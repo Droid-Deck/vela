@@ -168,10 +168,11 @@ static string optPowerLive = ""; static int optPowerStatsJobs = -1;   // package
 static const char* cName(uint32_t v) { for (auto& t : kCorner) if (t.v == v) return t.n; return "?"; }
 static const char* eName(int v) { if (v == HMX_OFF) return "off"; if (v == HMX_DEFAULT) return "default"; for (auto& t : kExpCorner) if ((int)t.v == v) return t.n; return "?"; }
 static const char* mName(uint32_t v) { for (auto& t : kMode) if (t.v == v) return t.n; return "?"; }
-// R4 governor start values (env FSR4NPUD_POWER_GOV, _GOV_DOWN_US, _GOV_UP_US, _GOV_Q, _GOV_RAILS, _GOV_FLOOR_US, _GOV_MIN); the rules: "R4 governor" below
-static int optGov = 1, optGovDownUs = 500, optGovUpUs = 150, optGovQ = 25, optGovRails = 0, optGovFloorUs = 0; static uint32_t optGovMin = DCVS_VOLTAGE_VCORNER_SVS_PLUS;
-static PowerSet powerDefaults() {   // exactly the package-15 ON vote for the --power-corner value
-  PowerSet s; s.core = s.bus = s.coreMin = s.busMin = gCornerVal; s.sleep = 0; s.sleepLat = 40; s.dcvs = gCornerDcvs ? 1 : 0;
+// R4/v19 governor start values (env FSR4NPUD_POWER_GOV, _GOV_DOWN_US, _GOV_UP_US, _GOV_Q, _GOV_RAILS, _GOV_FLOOR_US, _GOV_MIN, _POWER_SLEEP, _POWER_SLEEPLAT)
+static int optGov = 1, optGovDownUs = 500, optGovUpUs = 150, optGovQ = 25, optGovRails = 1, optGovFloorUs = 0; static uint32_t optGovMin = DCVS_VOLTAGE_VCORNER_SVS;
+static int optPowerSleep = 1; static uint32_t optPowerSleepLat = 1000;
+static PowerSet powerDefaults() {   // package-19 defaults: --power-corner (turbo), DSP sleep allowed (1000 us), governor core+bus down to svs
+  PowerSet s; s.core = s.bus = s.coreMin = s.busMin = gCornerVal; s.sleep = optPowerSleep; s.sleepLat = optPowerSleepLat; s.dcvs = gCornerDcvs ? 1 : 0;
   s.mode = gCornerDcvs ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN : QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE; s.hmx = HMX_OFF; s.hmxLow = 0;
   s.gov = (optGov && !gCornerDcvs) ? 1 : 0; s.govMin = optGovMin; s.govDown = optGovDownUs; s.govUp = optGovUpUs; s.govQ = optGovQ; s.govRails = optGovRails; s.govFloor = optGovFloorUs; return s; }
 static bool psEq(const PowerSet& a, const PowerSet& b) { return a.core == b.core && a.bus == b.bus && a.coreMin == b.coreMin && a.busMin == b.busMin && a.sleep == b.sleep
@@ -209,8 +210,8 @@ static string psParse(const string& txt, PowerSet& o) {
       else { bool ok = false; for (auto& t : kExpCorner) if (v == t.n) { ok = true; s.hmx = (int)t.v; } if (!ok) return "hmx=" + v.substr(0, 40) + ": not a corner name, default or off"; } }
     else if (ki == 9) { if (v != "high" && v != "low") return "hmxperf=" + v.substr(0, 40) + ": must be high or low"; s.hmxLow = v == "low"; }
     else if (ki == 10) { if (v != "0" && v != "1") return "gov=" + v.substr(0, 40) + ": must be 0 or 1"; s.gov = v[0] - '0'; }
-    else if (ki == 11) { bool ok = false; for (auto& t : kCorner) if (v == t.n && t.v >= DCVS_VOLTAGE_VCORNER_SVS_PLUS && t.v != DCVS_VOLTAGE_CORNER_DISABLE) { ok = true; s.govMin = t.v; }
-      if (!ok) return "govmin=" + v.substr(0, 40) + ": must be svs_plus, nom, nom_plus, turbo, turbo_plus or max (never below svs_plus)"; }
+    else if (ki == 11) { bool ok = false; for (auto& t : kCorner) if (v == t.n && t.v >= DCVS_VOLTAGE_VCORNER_SVS && t.v != DCVS_VOLTAGE_CORNER_DISABLE) { ok = true; s.govMin = t.v; }
+      if (!ok) return "govmin=" + v.substr(0, 40) + ": must be svs, svs_plus, nom, nom_plus, turbo, turbo_plus or max (never below svs)"; }
     else if (ki == 15) { if (v != "core" && v != "both") return "govrails=" + v.substr(0, 40) + ": must be core or both"; s.govRails = v == "both"; }
     else { if (v.empty() || v.size() > 5 || v.find_first_not_of("0123456789") != string::npos) return k + "=" + v.substr(0, 40) + ": must be a number";
       const int u = atoi(v.c_str()); if (ki == 14) { if (u < 1 || u > 50) return "govq=" + v + ": must be 1..50"; s.govQ = u; }
@@ -248,12 +249,11 @@ static string psParse(const string& txt, PowerSet& o) {
 // Limits: never below svs_plus (govmin=), never above the start corner (--power-corner, the package default) or the file's core=.
 // One client only (two clients, a pause > 2 s or a new client: top corner, start again). One "power_gov STEP" line per step.
 static int optGovLog = 0, optGovFloorPct = 40, optGovWinJobs = 20, optGovWinMs = 500, optGovDownWins = 4;   // the other governor options are defined above powerDefaults()
-static const uint32_t kGovLadder[] = {DCVS_VOLTAGE_VCORNER_SVS_PLUS, DCVS_VOLTAGE_VCORNER_NOM, DCVS_VOLTAGE_VCORNER_NOM_PLUS, DCVS_VOLTAGE_VCORNER_TURBO,
+static const uint32_t kGovLadder[] = {DCVS_VOLTAGE_VCORNER_SVS, DCVS_VOLTAGE_VCORNER_SVS_PLUS, DCVS_VOLTAGE_VCORNER_NOM, DCVS_VOLTAGE_VCORNER_NOM_PLUS, DCVS_VOLTAGE_VCORNER_TURBO,
   DCVS_VOLTAGE_VCORNER_TURBO_PLUS, DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER};
-enum { GOV_NL = 6, GOV_RING = 20 };
-// exec time at ladder[i-1] / exec time at ladder[i]: a guess used only until corner i-1 was visited (then the measured time).
-// Measured on RP6 with core = bus: max -> turbo 1.08, turbo -> nom 1.11..1.19 (TRIED 2026-11-23); nom -> svs_plus is not measured.
-static const double kGovRatio[GOV_NL] = {0, 1.20, 1.06, 1.06, 1.04, 1.04};
+enum { GOV_NL = 7, GOV_RING = 20 };
+// exec time at ladder[i-1] / exec time at ladder[i]: measured on RP6 SM8550 with core = bus (2026-11-29).
+static const double kGovRatio[GOV_NL] = {0, 1.18, 1.15, 1.08, 1.08, 1.04, 1.04};
 static int govIdx(uint32_t corner) { for (int i = 0; i < GOV_NL; i++) if (kGovLadder[i] == corner) return i; return -1; }
 struct Gov {
   bool active = false; int lo = 0, hi = 0, k = 0, client = -1, skip = 0, okWins = 0, lowN = 0, lowI = 0; double lastKick = 0, lastDone = 0, winT0 = 0;
@@ -281,9 +281,9 @@ static PowerSet psEff() {
 static void govLogCfg(const char* src);
 // stub backend only: the stub's execute delay scales with the effective core corner, so the governor can be tested off-device.
 // FSR4NPUD_STUB_CORNER_PCT="turbo=100,nom_plus=106,..." replaces entries of the table (percent of --stub-delay-us).
-static int gStubPct[GOV_NL + 2] = {135, 112, 106, 100, 96, 92, 160, 200};   // ladder order, then svs, svs2
+static int gStubPct[GOV_NL + 1] = {160, 135, 112, 106, 100, 96, 92, 200};   // ladder order (svs..max), then svs2
 static int stubCornerPct() { const uint32_t c = psEff().core; const int i = govIdx(c); if (i >= 0) return gStubPct[i];
-  return c == DCVS_VOLTAGE_VCORNER_SVS ? gStubPct[GOV_NL] : c == DCVS_VOLTAGE_VCORNER_SVS2 ? gStubPct[GOV_NL + 1] : 100; }
+  return c == DCVS_VOLTAGE_VCORNER_SVS2 ? gStubPct[GOV_NL] : 100; }
 // ---------------- NPUPWR: per-window execute statistics with the settings they ran under
 static vector<double> gWinEx, gWinSvc; static double gWinT0 = 0; static unsigned gWinN = 0;
 static double wall_s() { timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -428,9 +428,12 @@ static void powerVote(bool on, const char* why) {
       logf("power_vote release rc 0x%lx -> destroyPowerConfigId rc 0x%lx, new id rc 0x%lx", (unsigned long)e, (unsigned long)e2, (unsigned long)e3); e = e2; gHmxVoted = false; } }
   if (e == QNN_SUCCESS) gVoted = on;
   char hx[48] = ""; if (hs) snprintf(hx, sizeof hx, ", hmx %s rc 0x%lx", on ? eName(gPS.hmx) : "default", (unsigned long)eh);
-  if (on && !gPSFile && psEq(gPS, gPS0)) {   // start values: the package-15 line, word for word
-    char onTxt[128]; if (gCornerDcvs) snprintf(onTxt, sizeof onTxt, "ON corner dcvs (no corner vote 0x%x), DCVS on, adjust up-down, sleep disabled", gCornerVal);
-    else snprintf(onTxt, sizeof onTxt, "ON corner %s 0x%X, DCVS off, sleep disabled", optPowerCorner.c_str(), gCornerVal);
+  if (on && !gPSFile && psEq(gPS, gPS0)) {   // start values
+    char onTxt[160], slTxt[48];
+    if (gPS.sleep) snprintf(slTxt, sizeof slTxt, "sleep allowed (lat %u us)", gPS.sleepLat);
+    else snprintf(slTxt, sizeof slTxt, "sleep disabled");
+    if (gCornerDcvs) snprintf(onTxt, sizeof onTxt, "ON corner dcvs (no corner vote 0x%x), DCVS on, adjust up-down, %s", gCornerVal, slTxt);
+    else snprintf(onTxt, sizeof onTxt, "ON corner %s 0x%X, DCVS off, %s", optPowerCorner.c_str(), gCornerVal, slTxt);
     logf("power_vote %s (%s) rc 0x%lx", onTxt, why, (unsigned long)e); }
   else if (on) logf("power_vote ON %s (control file, gen %u) (%s) rc 0x%lx%s", psDesc(gPS).c_str(), gPSGen, why, (unsigned long)e, hx);
   else logf("power_vote %s (%s) rc 0x%lx%s", "OFF released (DCVS on, power saver, sleep allowed)", why, (unsigned long)e, hx); }
@@ -476,7 +479,7 @@ static void powerLiveCheck(bool force) {
 static double govPct(vector<double> v, int q) { sort(v.begin(), v.end()); size_t i = v.size() * (size_t)q / 100; if (i >= v.size()) i = v.size() - 1; return v[i]; }
 static void govLogCfg(const char* src) {
   static int was = -1;
-  if (gPS.gov && !gGov.active) { logf("power_gov OFF (%s): gov=1 but the core corner %s has no corner vote or is below svs_plus: nothing to steer", src, cName(gPS.core)); was = 0; return; }
+  if (gPS.gov && !gGov.active) { logf("power_gov OFF (%s): gov=1 but the core corner %s has no corner vote or is below svs: nothing to steer", src, cName(gPS.core)); was = 0; return; }
   if (!gGov.active) { if (was == 1) logf("power_gov OFF (%s): core back to %s 0x%X", src, cName(gPS.core), gPS.core); was = 0; return; }
   char fl[64]; if (gPS.govFloor > 0) snprintf(fl, sizeof fl, "%d us (govfloor)", gPS.govFloor); else snprintf(fl, sizeof fl, "%d %% of the exec time at the top", optGovFloorPct);
   logf("power_gov ON (%s): core between %s 0x%X and %s 0x%X, start at the top, rails %s | window >= %d jobs and >= %d ms | down: slack - predicted step >= %d us in %d windows, "
@@ -571,11 +574,13 @@ static string govEnv() {
   if (!(r = num("FSR4NPUD_POWER_GOV_FLOOR_US", 0, 50000, &optGovFloorUs)).empty()) return r; if (!(r = num("FSR4NPUD_POWER_GOV_FLOOR_PCT", 1, 200, &optGovFloorPct)).empty()) return r;
   if (!(r = num("FSR4NPUD_POWER_GOV_LOG", 0, 1, &optGovLog)).empty()) return r; if (!(r = num("FSR4NPUD_POWER_GOV_WIN_JOBS", 5, 1000, &optGovWinJobs)).empty()) return r;
   if (!(r = num("FSR4NPUD_POWER_GOV_WIN_MS", 50, 10000, &optGovWinMs)).empty()) return r; if (!(r = num("FSR4NPUD_POWER_GOV_DOWN_WINS", 1, 100, &optGovDownWins)).empty()) return r;
+  if (!(r = num("FSR4NPUD_POWER_SLEEP", 0, 1, &optPowerSleep)).empty()) return r;
+  { int sl = (int)optPowerSleepLat; if (!(r = num("FSR4NPUD_POWER_SLEEPLAT", 1, 65535, &sl)).empty()) return r; optPowerSleepLat = (uint32_t)sl; }
   if (const char* v = getenv("FSR4NPUD_POWER_GOV_RAILS")) { if (!strcmp(v, "core")) optGovRails = 0; else if (!strcmp(v, "both")) optGovRails = 1; else return "FSR4NPUD_POWER_GOV_RAILS must be core or both"; }
-  if (const char* v = getenv("FSR4NPUD_POWER_GOV_MIN")) { bool ok = false; for (auto& t : kCorner) if (!strcmp(v, t.n) && govIdx(t.v) >= 0) { ok = true; optGovMin = t.v; } if (!ok) return "FSR4NPUD_POWER_GOV_MIN must be svs_plus, nom, nom_plus, turbo, turbo_plus or max"; }
+  if (const char* v = getenv("FSR4NPUD_POWER_GOV_MIN")) { bool ok = false; for (auto& t : kCorner) if (!strcmp(v, t.n) && govIdx(t.v) >= 0) { ok = true; optGovMin = t.v; } if (!ok) return "FSR4NPUD_POWER_GOV_MIN must be svs, svs_plus, nom, nom_plus, turbo, turbo_plus or max"; }
   if (const char* v = getenv("FSR4NPUD_STUB_CORNER_PCT")) { string s = v; size_t a = 0; while (a < s.size()) { size_t b = s.find(',', a); if (b == string::npos) b = s.size(); string t = s.substr(a, b - a); a = b + 1; size_t q = t.find('=');
       if (q == string::npos) return "FSR4NPUD_STUB_CORNER_PCT: name=percent,..."; int p = atoi(t.c_str() + q + 1); string nm = t.substr(0, q); int ix = -1;
-      for (auto& c : kCorner) if (nm == c.n) ix = govIdx(c.v) >= 0 ? govIdx(c.v) : c.v == DCVS_VOLTAGE_VCORNER_SVS ? GOV_NL : c.v == DCVS_VOLTAGE_VCORNER_SVS2 ? GOV_NL + 1 : -1;
+      for (auto& c : kCorner) if (nm == c.n) ix = govIdx(c.v) >= 0 ? govIdx(c.v) : c.v == DCVS_VOLTAGE_VCORNER_SVS2 ? GOV_NL : -1;
       if (ix < 0 || p < 1 || p > 1000) return "FSR4NPUD_STUB_CORNER_PCT: bad entry " + t; gStubPct[ix] = p; } }
   return ""; }
 static string dmabufExporter(int fd) {   // /proc/self/fdinfo exp_name of a dma-buf: system = kernel dma-heap, else the fastrpc exporter

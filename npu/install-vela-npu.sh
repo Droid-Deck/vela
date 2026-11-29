@@ -1,24 +1,24 @@
 #!/bin/sh
-# Vela NPU system part, package 18: lets Vela run FSR 4 / FSR 4 Fast on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
-# Snapdragon 8 Gen 3, SM8650; Snapdragon 8 Elite, SM8750, experimental).
+# Vela NPU system part, package 19: lets Vela run FSR 4 / FSR 4 Fast on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
+# Snapdragon 8 Gen 3, SM8650; Snapdragon 8 Elite, SM8750, experimental; Snapdragon 8 Elite Gen 5, SM8850, experimental).
 # Needs sudo ONCE (it adds a system extension, a udev rule and system services). Run in Desktop mode -> Konsole, game closed:
 #   curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh | sudo sh
 # What it does:
-#   1. downloads vela-npu-sysext-18.raw (NPU daemon, 17 FSR 4 graphs for HTP v73 and for HTP v79, 5 ANF graph families for HTP v73, quic/fastrpc, and the
+#   1. downloads vela-npu-sysext-19.raw (NPU daemon, 17 FSR 4 graphs for HTP v73 and for HTP v79, 5 ANF graph families for HTP v73, quic/fastrpc, and the
 #      Qualcomm AI Engine Direct (QNN) runtime 2.47.0.260601, unmodified) and checks its sha256;
 #   2. reads the DSP shell and C++ runtime (3 files) read-only from your device's own dsp partition;
 #   3. installs both as systemd system extensions in /var/lib/extensions (nothing in armadaOS is overwritten), enables the
 #      NPU daemon, and checks each graph with a fixed input. Prints "Vela NPU: OK" or "Vela NPU: FAILED" + the reason.
-# Remove: uninstall-vela-npu.sh (same release). Options: --image <local vela-npu-sysext-18.raw>, --force.
+# Remove: uninstall-vela-npu.sh (same release). Options: --image <local vela-npu-sysext-19.raw>, --force.
 # The image carries the QNN runtime (no SDK download); library search paths: /usr/lib64/vela-npu only; root:root, umask 022.
 set -u
 umask 022
-VER=18
-# TAG: the release that carries vela-npu-sysext-18.raw (Vela 0.10.0; the image is attached to that release as an asset)
-TAG=v0.10.0
+VER=19
+# TAG: the release that carries vela-npu-sysext-19.raw (Vela 0.10.1; the image is attached to that release as an asset)
+TAG=v0.10.1
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
-IMAGE_SHA256=b4f2f260be4fc2f9339411fafe480ac7ee505caa34e3e9428550a0754e700807
+IMAGE_SHA256=80127f2bc959c158adbfe48e588a744bd45e3a20427da447b4bef1efc69d7bfd
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.
@@ -27,7 +27,7 @@ GRAPHS="nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf
 # Older packages: one unit per graph, or on-demand slots. All of these are stopped before the image is swapped.
 OLD_UNITS="vela-npu@nf4_exact.service vela-npu@nf4_k1h.service vela-npu@nf4_k1h_360.service vela-npu@nf4_k1h_450.service vela-npu@nf4up_k1h.service vela-npu@nf4up_k1h_450.service vela-npu@nf4up_k1h_360.service vela-npu-up.service"
 # DSP files from the device's dsp partition (/cdsp/<name>): the hashes of the tested Retroid Pocket 6; another hash = a warning
-# (another device, e.g. an SM8750 one, has its own copies: they are used)
+# (another device, e.g. an SM8750 or SM8850 one, has its own copies: they are used)
 DSP_FILES="cb2a0a8ed448bd6e0fea0a81bd0c3892b93373f3eff5c43ca577c7a0628d7251 fastrpc_shell_unsigned_3
 6050f67f1416a69a81d3b7f34fa4ccdca139d8c752a24698a7fd679bf418b90f libc++.so.1
 934f8039214f15b1a692a2278909a9468f1b5561affafbf60efb96e158583563 libc++abi.so.1"
@@ -101,12 +101,14 @@ if [ -n "$DT" ]; then
   if echo "$compat" | grep -qx "qcom,sm8550"; then CHIP=SM8550
   elif echo "$compat" | grep -qx "qcom,sm8650"; then CHIP=SM8650
   elif echo "$compat" | grep -qx "qcom,sm8750"; then CHIP=SM8750
-  else fail "the NPU graphs are built for Snapdragon 8 Gen 2 (SM8550), 8 Gen 3 (SM8650) and 8 Elite (SM8750) only; on this chip Vela runs FSR 4 on the GPU"; fi
+  elif echo "$compat" | grep -qx "qcom,kaanapali" || echo "$compat" | grep -qx "qcom,sm8850" || echo "$compat" | grep -qx "qcom,canoe" || echo "$compat" | grep -qx "qcom,canoep"; then CHIP=SM8850
+  else fail "the NPU graphs are built for Snapdragon 8 Gen 2 (SM8550), 8 Gen 3 (SM8650), 8 Elite (SM8750) and 8 Elite Gen 5 (SM8850) only; on this chip Vela runs FSR 4 on the GPU"; fi
 fi
 case $CHIP in
   SM8550) say "  chip: SM8550 (Snapdragon 8 Gen 2), HTP v73 graphs";;
   SM8650) say "  chip: SM8650 (Snapdragon 8 Gen 3), HTP v73 graphs on the HTP v75 runtime (same output hashes as SM8550)";;
-  SM8750) say "  chip: Snapdragon 8 Elite (SM8750): experimental. HTP v79 graphs (/usr/lib64/vela-npu/v79)"; WANT=$WANT_SM8750;;
+  SM8750) say "  chip: Snapdragon 8 Elite (SM8750): experimental. HTP v79 E-BS graphs (/usr/lib64/vela-npu/v79)"; WANT=$WANT_SM8750;;
+  SM8850) say "  chip: Snapdragon 8 Elite Gen 5 (SM8850): experimental. HTP v81 runtime (v81/ graphs if bundled, else HTP v73 graphs; same output hashes as SM8550)";;
 esac
 if [ "${VERSION_ID:-}" != 44 ] && [ $FORCE = 0 ]; then
   fail "the image is made for armadaOS VERSION_ID=44, this system has ${VERSION_ID:-?} (systemd-sysext would not load it). --force tries anyway"
@@ -213,7 +215,7 @@ for g in $GRAPHS; do s=fsr4npud_$g; w=$(echo "$WANT" | sed -n "s/^$s //p")
   else say "  FAILED $g (service $up, hash ${h:-none}, expected ${w:-any})"; bad=$((bad + 1)); fi
 done
 if [ "$CHIP" = SM8550 ] || [ "$CHIP" = SM8650 ]; then
-  say "  ANF graph families (Vela's own upscaler; a family loads on its first use, so a check is tried again for a few seconds)"
+  say "  ANF graph families (Adreno Neural Fusion, Qualcomm; a family loads on its first use, so a check is tried again for a few seconds)"
   ANF_FILE="$USER_HOME/.local/share/vela/npu_anf_check"; ANF_TXT="chip $CHIP
 package $VER"
   for g in $ANF_GRAPHS; do s=fsr4npud_$g; w=$(echo "$WANT_ANF" | sed -n "s/^$s //p"); ok=0; tries=0; h=""
@@ -230,11 +232,12 @@ $g FAILED ${h:-none}"; fi
   done
   # the Vela panel reads this file: on the Snapdragon 8 Gen 3 it offers ANF only when every family passed on this unit
   if mkdir -p "$(dirname "$ANF_FILE")" 2>/dev/null && printf '%s\n' "$ANF_TXT" > "$ANF_FILE" 2>/dev/null; then chown "$USER_NAME" "$(dirname "$ANF_FILE")" "$ANF_FILE" 2>/dev/null || true; fi
-else say "  ANF graphs are not checked on $CHIP (Vela's ANF runs on the Snapdragon 8 Gen 2 and 8 Gen 3 only for now)"; fi
+else say "  ANF graphs are not checked on $CHIP (Adreno Neural Fusion runs on the Snapdragon 8 Gen 2 and 8 Gen 3 only for now)"; fi
 [ $nohash = 0 ] || say "  $nohash graphs have no reference hash yet"
 if [ $bad = 0 ]; then
   say ""; say "Vela NPU: OK - all NPU graphs checked work. Start your game again; the Vela panel shows \"on the NPU\"."
   [ "$CHIP" = SM8750 ] && say "Snapdragon 8 Elite (SM8750) is experimental: please report how it runs."
+  [ "$CHIP" = SM8850 ] && say "Snapdragon 8 Elite Gen 5 (SM8850) is experimental on armadaOS: please report how it runs."
   exit 0
 fi
 say ""; say "Vela NPU: FAILED - $bad of the NPU graphs checked do not work. Logs: journalctl -b -u $UNIT -u vela-npu-listener"

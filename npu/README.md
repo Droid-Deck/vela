@@ -1,4 +1,4 @@
-# Vela NPU system part (package 18)
+# Vela NPU system part (package 19)
 
 It lets Vela run FSR 4, FSR 4 Fast and (package 18) ANF on the Hexagon NPU of the Snapdragon 8 Gen 2 (SM8550, HTP v73), of the Snapdragon 8 Gen 3
 (SM8650, HTP v75: the same v73 graphs on the v75 runtime) and, experimentally,
@@ -6,7 +6,7 @@ of the Snapdragon 8 Elite (SM8750, HTP v79: the AYN Odin 3 and other devices wit
 
 ## Install (Desktop mode → Konsole, game closed)
 
-1. Run: `curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/download/v0.10.0/install-vela-npu.sh | sudo sh`
+1. Run: `curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/download/v0.10.1/install-vela-npu.sh | sudo sh`
    Nothing else to download: the image carries the Qualcomm QNN runtime; the installer reads 3 DSP files from your device.
 2. It ends with `Vela NPU: OK - all NPU graphs checked work` or `Vela NPU: FAILED - <reason>`. Start the game again; the Vela
    panel shows "on the NPU".
@@ -15,7 +15,7 @@ When the NPU service starts, it checks one graph with a known input (the start s
 it switches to the `low4/` graphs, which are planned for a smaller memory window. If those are wrong too, the NPU stays off and
 Vela runs FSR 4 on the GPU. Details and the environment variables: sections "Package 17" and "Package 18" below. If the check fails on both sets, the installer says so ("Vela NPU: off on this unit ...", exit code 3) instead of "FAILED".
 
-Remove: `curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/download/v0.10.0/uninstall-vela-npu.sh | sudo sh`
+Remove: `curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/download/v0.10.1/uninstall-vela-npu.sh | sudo sh`
 
 ## Game resolutions on the NPU
 
@@ -33,7 +33,7 @@ Package 17 has the FSR 4 networks of package 14 (rebuilt in a faster form, same 
 
 | where | what | from |
 |---|---|---|
-| `/var/lib/extensions/armada-vela-npu.raw` | release asset `vela-npu-sysext-18.raw` (squashfs systemd system extension, 64 061 440 bytes, sha256 `b4f2f260be4fc2f9339411fafe480ac7ee505caa34e3e9428550a0754e700807`, list in `vela-npu-sysext-18.contents.txt`) | `mk_public_sysext.sh`, byte-reproducible (package 18: two builds, the same sha256; package 17: five of six, see below) |
+| `/var/lib/extensions/armada-vela-npu.raw` | release asset `vela-npu-sysext-19.raw` (squashfs systemd system extension, 82 726 912 bytes, sha256 `80127f2bc959c158adbfe48e588a744bd45e3a20427da447b4bef1efc69d7bfd`, list in `vela-npu-sysext-19.contents.txt`) | `mk_public_sysext.sh`, byte-reproducible (package 18: two builds, the same sha256; package 17: five of six, see below) |
 | inside: `/usr/lib64/vela-npu/fsr4npud`, `fsr4npu-check` | the NPU daemon (one process for all FSR 4 graphs) and its checker | ours, GPL-3.0-or-later; source and build steps: [`src/`](src/README.md) |
 | inside: `/usr/lib64/vela-npu/nf4*.bin` (17) | the FSR 4.1.1 network compiled for HTP v73 (also used on SM8650, with the HTP v75 runtime): 1920x1080 / 1600x900 / 1280x720 / 1600x904 / 1440x810 / 1280x800 / 1152x648 / 960x540 output × Performance / Ultra Performance, + exact | ours (from AMD's FSR 4 network) |
 | inside: `/usr/lib64/vela-npu/low4/nf4*.bin` (17) + `low4/SELFCHECK` | the same 17 graphs planned for a 4 MB memory window, for units whose NPU gives wrong results with the main set; used only if the start self-check fails | ours; recipe and hashes: [`graphs/pkg17/`](graphs/pkg17/README.md) |
@@ -131,3 +131,12 @@ Package 18 is package 17 plus ANF. Everything FSR 4 uses is unchanged: the 17 + 
 - Differences to package 17 (md5 of the files that changed): `diff_17_18` is in the build log of the release; the changed files are
   the daemon, the unit, `MANIFEST.md5`, `extension-release.armada-vela-npu`, the licence `README.txt` and the five ANF files.
 - The package 18 image build is byte-reproducible: two builds gave the same sha256.
+
+## Package 19 (Vela 0.10.1)
+
+Package 19 is package 18 plus an energy-efficient NPU daemon, refreshed HTP v79 graphs and startup fix for SM8750, and experimental HTP v81 support for SM8850 (PR #8).
+
+- **Energy-efficient `fsr4npud` v19** (source in [`src/`](src/README.md)): allows Hexagon HTP idle sleep between frames (`1000 us` latency budget, `FSR4NPUD_POWER_SLEEP=1`, `FSR4NPUD_POWER_SLEEPLAT=1000`), lowers the automatic power governor floor to `svs` (`0x40`), and scales the bus corner down together with the core corner (`rails=both`). All 22 graphs (17 FSR 4 v73 + 5 ANF) match bit-exact on SM8550 with lower system power draw and cooler GPU temperatures.
+- **HTP v79 (SM8750 / Snapdragon 8 Elite, issue #7):** replaces the 17 package-14 `v79/` graphs with 17 fresh E-BS `v79/` graphs and updates `units/vela-npu-setup-chip.conf` and `units/vela-npu-chip.conf` so SM8750 does not accidentally run the v73 `low4/SELFCHECK` and exit 4.
+- **HTP v81 (SM8850 / Snapdragon 8 Elite Gen 5, PR #8):** adds the 4 unmodified QAIRT 2.47.0.260601 V81 runtime libraries (each sha256-checked in `mk_public_sysext.sh`) and 17 E-BS `v81/` graphs.
+- The package 19 image build is byte-reproducible (`REPRO19 IDENTICAL`: two builds produce the exact same sha256 `80127f2bc959c158adbfe48e588a744bd45e3a20427da447b4bef1efc69d7bfd`).
