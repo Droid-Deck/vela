@@ -1,4 +1,4 @@
-# Vela NPU system part (package 21)
+# Vela NPU system part (package 22)
 
 It lets Vela run FSR 4, FSR 4 Fast and (package 18) ANF on the Hexagon NPU of the Snapdragon 8 Gen 2 (SM8550, HTP v73), of the Snapdragon 8 Gen 3
 (SM8650, HTP v75: the same v73 graphs on the v75 runtime) and, experimentally,
@@ -6,7 +6,7 @@ of the Snapdragon 8 Elite (SM8750, HTP v79: the AYN Odin 3 and other devices wit
 
 ## Install (Desktop mode → Konsole, game closed)
 
-1. Run: `curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/download/v0.11.0/install-vela-npu.sh | sudo sh`
+1. Run: `curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/download/v0.12.0/install-vela-npu.sh | sudo sh`
    Nothing else to download: the image carries the Qualcomm QNN runtime; the installer reads 3 DSP files from your device.
 2. It ends with `Vela NPU: OK - all NPU graphs checked work` or `Vela NPU: FAILED - <reason>`. Start the game again; the Vela
    panel shows "on the NPU".
@@ -15,7 +15,7 @@ When the NPU service starts, it checks one graph with a known input (the start s
 it switches to the `low4/` graphs, which are planned for a smaller memory window. If those are wrong too, the NPU stays off and
 Vela runs FSR 4 on the GPU. Details and the environment variables: sections "Package 17" and "Package 18" below. If the check fails on both sets, the installer says so ("Vela NPU: off on this unit ...", exit code 3) instead of "FAILED".
 
-Remove: `curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/download/v0.11.0/uninstall-vela-npu.sh | sudo sh`
+Remove: `curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/download/v0.12.0/uninstall-vela-npu.sh | sudo sh`
 
 ## Game resolutions on the NPU
 
@@ -33,7 +33,7 @@ Package 17 has the FSR 4 networks of package 14 (rebuilt in a faster form, same 
 
 | where | what | from |
 |---|---|---|
-| `/var/lib/extensions/armada-vela-npu.raw` | release asset `vela-npu-sysext-21.raw` (squashfs systemd system extension, 100 986 880 bytes, sha256 `6c0e974f041cd1268674979c062ad73fc2847f997c1b69c95de172ddef946a8c`, list in `vela-npu-sysext-21.contents.txt`) | `mk_public_sysext.sh`, byte-reproducible (package 18: two builds, the same sha256; package 17: five of six, see below) |
+| `/var/lib/extensions/armada-vela-npu.raw` | release asset `vela-npu-sysext-22.raw` (squashfs systemd system extension, 122 445 824 bytes, sha256 `aaf019b0b1e1803b332cb960dab3e2d9b49c85c2be5c16b9e9c66a096de897f6`, list in `vela-npu-sysext-22.contents.txt`) | `mk_public_sysext.sh`, byte-reproducible (`REPRO22 IDENTICAL`) |
 | inside: `/usr/lib64/vela-npu/fsr4npud`, `fsr4npu-check` | the NPU daemon (one process for all FSR 4 graphs) and its checker | ours, GPL-3.0-or-later; source and build steps: [`src/`](src/README.md) |
 | inside: `/usr/lib64/vela-npu/nf4*.bin` (17) | the FSR 4.1.1 network compiled for HTP v73 (also used on SM8650, with the HTP v75 runtime): 1920x1080 / 1600x900 / 1280x720 / 1600x904 / 1440x810 / 1280x800 / 1152x648 / 960x540 output × Performance / Ultra Performance, + exact | ours (from AMD's FSR 4 network) |
 | inside: `/usr/lib64/vela-npu/low4/nf4*.bin` (17) + `low4/SELFCHECK` | the same 17 graphs planned for a 4 MB memory window, for units whose NPU gives wrong results with the main set; used only if the start self-check fails | ours; recipe and hashes: [`graphs/pkg17/`](graphs/pkg17/README.md) |
@@ -160,3 +160,12 @@ Package 21 keeps all 68 One-View FSR 4.1.1 graphs from package 20 (with all 22 `
   - Quality (1.5×): `qsr_m15x_720` (`11.0 ms`)
 - Multi-chip fixes: `vela-npu.service` `CPUAffinity=4 5`, SM8850 `v81/` selfcheck mask + `soc_id` fallback (`618`/`660`/`661`) + `qcom,qcs8550`.
 - Byte-reproducible (`REPRO21 IDENTICAL`, sha256 `6c0e974f041cd1268674979c062ad73fc2847f997c1b69c95de172ddef946a8c`).
+
+## Package 22 (Vela 0.12.0)
+
+Package 22 builds on package 21 and adds:
+
+- **Fused On-NPU Universal FrameGen (`mlfi_fused.bin` × 4 HTP targets: `v73`, `low4`, `v79`, `v81`):** single Hexagon HTP graph chaining `mlfi_s1` + native HTP `GridSample` bilinear bridge + `mlfi_s3` (`19.4 ms` pure HTP exec on SM8550, `0.00 ms` CPU bridge vs `8.3–14.8 ms` on 4 CPU cores; `+50%` shown FPS on 1080p `vkcube`, `78.7 shown FPS` / `1.25 ms` GPU in Bright Memory: Infinite 1080p HDR10 with `gamemv=0`).
+- **Auto-Eco Multi-Client NPU Governor (`fsr4npud` v0.12):** `--power-preset auto|eco|perf|max`, live `/run/vela-npu/power/npu-power.ini` (uid 1000 writable via `vela-npu-setup.service`), multi-client contention boost + emergency step-up (`< 1 ms`), `write(done)` before stats, 4096-capped latency vectors, `prio=1` starvation fix, and accurate battery wattage readout (`|current_now| * voltage_now`).
+- **Multi-chip drop-in fix:** `vela-npu-chip.conf` now bind-mounts `sesr_xl_540.bin`, `qsr_l2x_360_qat.bin`, and `mlfi_fused.bin` on SM8750/SM8850; `install-vela-npu.sh` accepts `--local` as an alias for `--image`.
+- Byte-reproducible (`REPRO22 IDENTICAL`, `security gate ok`, sha256 `aaf019b0b1e1803b332cb960dab3e2d9b49c85c2be5c16b9e9c66a096de897f6`).

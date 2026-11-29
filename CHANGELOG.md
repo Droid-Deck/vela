@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.12.0 — 2026-11-29
+
+New
+
+- **Fused On-NPU Universal FrameGen (`mlfi_fused.bin`, Package 22):**
+  - Single end-to-end Hexagon HTP graph chaining `mlfi_s1` + native HTP `GridSample` bilinear warp bridge + `mlfi_s3` across all 4 HTP targets (`v73`, `low4`, `v79`, `v81`).
+  - Completely eliminates the 4-core CPU NEON bridge in games without GameMV or in menus (**`0.00 ms` CPU** down from `8.3–14.8 ms` on 4 CPU cores!).
+  - Verified live on SM8550: **`92.5 shown FPS` vs `61.8 shown FPS`** on 1080p `vkcube` (**+50%**), and **`78.7 shown FPS` (`1.25 ms` total FrameGen GPU, `0.00 ms` CPU bridge, `667/667` frames, 0 errors)** in Bright Memory: Infinite 1080p HDR10 running simultaneously with FSR 4 Fast on the same Hexagon NPU.
+- **FrameGen GPU Pipeline Optimization (`VK_LAYER_VELA_npufg`):**
+  - **64-bit `atomicMax` GameMV splatting (`fg10_mv64.comp`, `VK_KHR_shader_atomic_int64`):** fuses key+MV passes (6 dispatches vs 8), cutting `fgmv` GPU time from `0.54 ms → 0.41–0.46 ms` (`-22%`).
+  - **Zero-Copy Hold-and-Present (`heldRealIdx`, 6 swapchain images):** eliminates the full-frame history-to-swapchain copy (`hCp: 0.30–0.38 ms → 0.00 ms`), preserving `VkPresentIdKHR` / `VkSwapchainPresentFenceInfoEXT` cleanly for `vkd3d-proton` / Reflex.
+  - **Non-Blocking `T/2` Frame Pacing (`pacerThread`, live `pacing=0|1`):** presents generated mid-frame immediately and releases the held real frame at `T/2` with instant wake-cancel (`0.00 ms` game-thread stall, strict temporal order).
+  - Total 1080p HDR10 GameMV FrameGen GPU cost drops from **`2.15–2.35 ms` → `1.76–1.83 ms`** (`gpu_warp: 0.85–0.97 ms → 0.55–0.59 ms`).
+- **FSR 4 / FSR 4 Fast GPU Provider (`amd_fidelityfx_upscaler_vk.dll`):**
+  - **Barrier batching + `u15_mid` native format matching (`VELA_OPT_BARRIERS=1`):** removes redundant phantom scratch-clear `ALL_COMMANDS_BIT` barriers and matches `u15_mid` format to the game output (`-5.5%` on `u15`, `-21%` on `dlcc`; FSR 4 Standard total GPU `3.64–3.73 ms → 3.585 ms`).
+  - **Optimized Fast prepass (`q1mkb_v2`, `VELA_V12_PRE=1`):** `local_size_x=128` + `pre_wg` (0% dead threads vs 75%), dead depth fetches & Catmull-Rom stripped, packed `f16vec2` matmul, 128-bit `uvec4` stores, 3× smaller SPIR-V (`56 KB` vs `150 KB`).
+  - **Zero-overhead-when-off GPU micro-profiler (`VELA_FSR4_PROFILE=1|total`, `VELA_FSR4_PROF_FILE`):** per-stage Adreno timestamp profiling for live games under Proton.
+- **Auto-Eco Multi-Client NPU Governor & `fsr4npud` Micro-Latency Fixes (Package 22):**
+  - Enabled `eventfd` IPC (`use_efd=1`) in both `VK_LAYER_VELA_npufg` and `VK_LAYER_VELA_npusr` (`0.046–0.087 ms` IPC/inval overhead).
+  - Upgraded `fsr4npud` with `--power-preset auto|eco|perf|max`, live `/run/vela-npu/power/npu-power.ini` (uid 1000 writable via `vela-npu-setup.service`), multi-client Auto-Eco frequency scaling (`turbo_plus ↔ turbo ↔ nom_plus` in `< 1 ms`), `write(done)` before stats, 4096-capped latency vectors, `prio=1` starvation fix, and accurate battery wattage telemetry (`|current_now| × voltage_now`).
+  - Fixed `vela-npu-chip.conf` for SM8750/SM8850 to bind-mount `sesr_xl_540.bin`, `qsr_l2x_360_qat.bin`, and `mlfi_fused.bin`; added `--local` alias for `--image` in `install-vela-npu.sh`.
+  - Byte-reproducible `vela-npu-sysext-22.raw` (`122 445 824` bytes, `REPRO22 IDENTICAL`, `security gate ok`, sha256 `aaf019b0b1e1803b332cb960dab3e2d9b49c85c2be5c16b9e9c66a096de897f6`).
+
 ## 0.11.0 — 2026-11-29
 
 New

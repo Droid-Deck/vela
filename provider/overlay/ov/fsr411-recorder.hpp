@@ -61,11 +61,35 @@ inline void record_fsr411_frame(
     PFN_vkCmdPipelineBarrier2 pipeline_barrier2,
     PFN_vkCmdWriteTimestamp2 write_timestamp2,
     VkPipeline post_k2=VK_NULL_HANDLE, VkDeviceAddress inter_address=0,
-    fv::Bridge* fvb=nullptr, VkDeviceAddress fv_sadr=0, int part=0, bool fx=false, uint32_t k2t=0, bool pre_wg=false) {   // pre_wg: pipelines[0] reads gl_WorkGroupID.y as 2*y (vela_wg_pre)
+    fv::Bridge* fvb=nullptr, VkDeviceAddress fv_sadr=0, int part=0, bool fx=false, uint32_t k2t=0, bool pre_wg=false,
+    bool opt_barriers=false, VkQueryPool vprof_pool=VK_NULL_HANDLE, uint32_t vprof_base=0) {   // pre_wg: pipelines[0] reads gl_WorkGroupID.y as 2*y (vela_wg_pre)
     bool fv_ind=false;
+    const auto vts=[&](uint32_t slot){ if(vprof_pool) write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,vprof_pool,vprof_base+slot); };
     // History = L (K2 samples it, already READ_ONLY), reprojected = O (K2 writes it, already GENERAL): before K2 only recurrent moves;
     // a dropped TAIL (part 3) moves all three as before (L -> GENERAL, O -> READ_ONLY = the state after a K2 + swap)
     const auto tail_layouts=[&](bool all) {
+        if (opt_barriers) {
+            VkImageMemoryBarrier2 bs[3]{}; uint32_t n = 0;
+            for (auto image : {history, recurrent}) if (all || image == recurrent) {
+                auto& b = bs[n++]; b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; b.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; b.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = image; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            }
+            if (all) {
+                auto& b = bs[n++]; b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                b.oldLayout = VK_IMAGE_LAYOUT_GENERAL; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = reprojected; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            }
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; dep.imageMemoryBarrierCount = n; dep.pImageMemoryBarriers = bs;
+            pipeline_barrier2(command_buffer, &dep);
+            return;
+        }
         for (auto image : {history,recurrent}) if(all || image==recurrent)
             image_barrier(pipeline_barrier2,command_buffer,image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_IMAGE_LAYOUT_GENERAL,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
@@ -131,12 +155,14 @@ inline void record_fsr411_frame(
                 vkCmdPushConstants(command_buffer,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,24,p6.data());
             vkCmdBindPipeline(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,post_k2);
             if(timestamps)write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,timestamps,timestamp_base+54);
+            vts(2);
             if(!skip2){ if(kh){ if(fvb->k1_addr){ std::array<uint32_t,6> pa{push[0],push[1],push[2],push[3],uint32_t(fvb->k1_addr),uint32_t(fvb->k1_addr>>32)};
                     vkCmdPushConstants(command_buffer,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,24,pa.data());
                     vkCmdDispatchIndirect(command_buffer,fvb->ab,fvb->arg_off(1));   // K2a: groups only when WAIT(N-1) is OK
                     vkCmdPushConstants(command_buffer,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,24,p6.data()); }
                   vkCmdDispatchIndirect(command_buffer,fvb->ab,fvb->arg_off(27)); }   // K2b: groups only on fallback (or no k1 slot yet)
                 else vkCmdDispatch(command_buffer,k2t ? divide_up(width/2,k2t) : groups[0],k2t ? divide_up(height/2,k2t) : groups[1],1); }   // 14x14-block K2 tiles
+            vts(3);
             if(timestamps)write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,timestamps,timestamp_base+55);
             if(timestamps)write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,timestamps,timestamp_base+i*2+1);
             continue;
@@ -148,22 +174,28 @@ inline void record_fsr411_frame(
             vkCmdPushConstants(command_buffer,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,24,q6.data()); }
         else vkCmdPushConstants(command_buffer,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,count*4,push.data());
         if(timestamps)write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,timestamps,timestamp_base+i*2);
+        if(i==0) vts(8);
         if(fv_ind && ((i>=2 && i<=24) || (i==25 && fvb->k1h_frame))) vkCmdDispatchIndirect(command_buffer,fvb->ab,fvb->arg_off(i));
         else vkCmdDispatch(command_buffer,groups[0],groups[1],1);
 #if defined(FSR4_RESEARCH_CAPTURE)
         fsr4capture::after_pass(command_buffer,i+1);
 #endif
+        if(i==0) vts(9);
+        if(i==1) vts(10);
         if(timestamps)write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,timestamps,timestamp_base+i*2+1);
         if(timestamps && i==26) { write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,timestamps,timestamp_base+54);
             write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,timestamps,timestamp_base+55); }
-        if(i!=26)compute_barrier(pipeline_barrier2,command_buffer);
+        const bool skip_cb = opt_barriers && (part==1 || part==4) && ((i==0 && fp_hs) || i==1);
+        if(i!=26 && !skip_cb)compute_barrier(pipeline_barrier2,command_buffer);
         if(fvb && (i==1 || i==24)) fvb->dump(command_buffer,i==1 ? 0 : 1,fv_sadr,fv::kRegionVec);   // Debug dump: X0 / OUT (region 0)
         if(fvb && i==24) fvb->after_net(command_buffer,fv_sadr);
     }
     if(part==2) return;
     if(part==1 || part==4) {
+        if(fp_hs) vts(10);
         if(timestamps && part==4) for(uint32_t q=4;q<56;++q) write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,timestamps,timestamp_base+q);
-        if(fvb) fvb->head_kick(command_buffer,fv_sadr);
+        if(fvb) fvb->head_kick(command_buffer,fv_sadr,false);
+        vts(11);
         if(fvb) fvb->end_frame();
         return;
     }

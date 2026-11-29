@@ -478,11 +478,11 @@ struct Bridge {
         return true;
     }
     // HEAD(N) after border_0: the HTP(N) kick (pre(N) wrote its input slot; K2(N-1) has already read k1(N-1))
-    void head_kick(VkCommandBuffer cb, VkDeviceAddress sadr) {
+    void head_kick(VkCommandBuffer cb, VkDeviceAddress sadr, bool skip_pre_bar = false) {
         constexpr VkPipelineStageFlags CS = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         constexpr VkAccessFlags RW = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         const uint32_t ri = uint32_t(frame % NR);
-        bar(cb, CS, RW, CS, RW);
+        if (!skip_pre_bar || !pf_used) bar(cb, CS, RW, CS, RW);
         if (!pf_used) { xfer(cb, sadr, zbase + VkDeviceAddress(qin) * 16, 0); ++packs; bar(cb, CS, RW, CS, RW); }
         po_slot = uint32_t((seq + 1) & 1);
         const uint32_t kfl = VELA_NPU_F_TENSORS | VELA_NPU_F_ASYNC | VELA_NPU_F_ZEROCOPY | (pf_used ? VELA_NPU_F_INSLOT : 0u) | VELA_NPU_F_OUTSLOT;

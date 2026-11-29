@@ -188,8 +188,8 @@ static string psDesc(const PowerSet& s) {
   return b; }
 // Parses the control file text into o (missing keys = start values). Returns "" when valid, else the reason.
 static string psParse(const string& txt, PowerSet& o) {
-  PowerSet s = gPS0; bool seen[17] = {}; static const char* K[] = {"core", "bus", "coremin", "busmin", "sleep", "sleeplat", "dcvs", "mode", "hmx", "hmxperf",
-    "gov", "govmin", "govdown", "govup", "govq", "govrails", "govfloor"};
+  PowerSet s = gPS0; bool seen[18] = {}; static const char* K[] = {"core", "bus", "coremin", "busmin", "sleep", "sleeplat", "dcvs", "mode", "hmx", "hmxperf",
+    "gov", "govmin", "govdown", "govup", "govq", "govrails", "govfloor", "preset"};
   size_t i = 0, n = txt.size();
   while (i < n) {
     if (txt[i] == '#') { while (i < n && txt[i] != '\n') i++; continue; }
@@ -197,10 +197,17 @@ static string psParse(const string& txt, PowerSet& o) {
     size_t j = i; while (j < n && !isspace((unsigned char)txt[j]) && txt[j] != '#') j++;
     string tok = txt.substr(i, j - i); i = j; size_t eq = tok.find('=');
     if (eq == string::npos || eq == 0) return "token '" + tok.substr(0, 40) + "' is not key=value";
-    string k = tok.substr(0, eq), v = tok.substr(eq + 1); int ki = -1; for (int q = 0; q < 17; q++) if (k == K[q]) ki = q;
+    string k = tok.substr(0, eq), v = tok.substr(eq + 1); int ki = -1; for (int q = 0; q < 18; q++) if (k == K[q]) ki = q;
     if (ki < 0) return "unknown key '" + k.substr(0, 40) + "'";
     if (seen[ki]) return "key '" + k + "' given twice"; seen[ki] = true;
-    if (ki <= 3) { bool ok = false; uint32_t cv = 0; for (auto& t : kCorner) if (v == t.n) { ok = true; cv = t.v; } if (!ok) return k + "=" + v.substr(0, 40) + ": not a corner (max turbo_plus turbo nom_plus nom svs_plus svs svs2 dcvs)";
+    if (ki == 17) {
+      if (v == "auto") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 1; s.sleepLat = 1000; s.dcvs = 0; s.gov = 1; s.govMin = DCVS_VOLTAGE_VCORNER_SVS; s.govRails = 1; }
+      else if (v == "eco") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 1; s.sleepLat = 1000; s.dcvs = 0; s.gov = 1; s.govMin = DCVS_VOLTAGE_VCORNER_SVS; s.govRails = 1; s.govDown = 300; }
+      else if (v == "perf") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 0; s.dcvs = 0; s.gov = 0; }
+      else if (v == "max" || v == "burst") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER; s.sleep = 0; s.dcvs = 0; s.gov = 0; }
+      else return "preset=" + v.substr(0, 40) + ": must be auto, eco, perf or max";
+    }
+    else if (ki <= 3) { bool ok = false; uint32_t cv = 0; for (auto& t : kCorner) if (v == t.n) { ok = true; cv = t.v; } if (!ok) return k + "=" + v.substr(0, 40) + ": not a corner (max turbo_plus turbo nom_plus nom svs_plus svs svs2 dcvs)";
       if (ki == 0) s.core = cv; else if (ki == 1) s.bus = cv; else if (ki == 2) s.coreMin = cv; else s.busMin = cv; }
     else if (ki == 4 || ki == 6) { if (v != "0" && v != "1") return k + "=" + v.substr(0, 40) + ": must be 0 or 1"; (ki == 4 ? s.sleep : s.dcvs) = v[0] - '0'; }
     else if (ki == 5) { if (v.empty() || v.size() > 5 || v.find_first_not_of("0123456789") != string::npos) return "sleeplat=" + v.substr(0, 40) + ": must be 1..65535 (us)";
@@ -263,6 +270,7 @@ struct Gov {
   double holdUntil = 0, backoffMs = 2000, lastUpT = -1e18;    // after a failed step down
   double upProbeAt = 0, upBackoffMs = 4000;                   // after an up probe that found no stall
   int probe = 0; double pP = 0, pPm = 0, pH = 0, pG = 0, pGlo = 0;               // -1 / +1: the last step is checked in the next window against these
+  int mcDownCnt = 0, spikeCnt = 0; double mcLastT = 0;                          // multi-client Auto-Eco & instant spike guard
   unsigned nStep = 0, nWin = 0; };
 static Gov gGov;
 static void govReset() {   // new settings, a new ON vote, a new client: top corner, nothing learned
@@ -277,6 +285,7 @@ static PowerSet psEff() {
   PowerSet e = gPS; if (!gGov.active) return e;
   e.core = e.coreMin = kGovLadder[gGov.k];
   if (gPS.govRails && e.bus != DCVS_VOLTAGE_CORNER_DISABLE && e.bus > e.core) { e.bus = e.core; if (e.busMin > e.bus) e.busMin = e.bus; }
+  if (e.bus != DCVS_VOLTAGE_CORNER_DISABLE && e.bus < e.core) { e.bus = e.busMin = e.core; }
   return e; }
 static void govLogCfg(const char* src);
 // stub backend only: the stub's execute delay scales with the effective core corner, so the governor can be tested off-device.
@@ -287,13 +296,27 @@ static int stubCornerPct() { const uint32_t c = psEff().core; const int i = govI
 // ---------------- NPUPWR: per-window execute statistics with the settings they ran under
 static vector<double> gWinEx, gWinSvc; static double gWinT0 = 0; static unsigned gWinN = 0;
 static double wall_s() { timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static double readSysfsDouble(const char* path, double scale) {
+  FILE* f = fopen(path, "r"); if (!f) return -1.0;
+  long long v = 0; bool ok = (fscanf(f, "%lld", &v) == 1); fclose(f);
+  return ok ? (double)v * scale : -1.0;
+}
+static double readBatteryWatts() {
+  double iA = readSysfsDouble("/sys/class/power_supply/battery/current_now", 1e-6);
+  double vV = readSysfsDouble("/sys/class/power_supply/battery/voltage_now", 1e-6);
+  if (iA != -1.0 && vV > 0.5) return (iA < 0 ? -iA : iA) * vV;
+  return readSysfsDouble("/sys/class/power_supply/battery/power_now", 1e-6);
+}
 static void winFlush(const char* why) {
   if (gWinEx.empty()) { gWinT0 = now_ms(); return; }
   vector<double> e = gWinEx, v = gWinSvc; sort(e.begin(), e.end()); sort(v.begin(), v.end()); double sum = 0; for (double x : e) sum += x; const double dur = (now_ms() - gWinT0) / 1e3;
   char rc[32]; if (gPSRcKnown) snprintf(rc, sizeof rc, "0x%lx", gPSRc); else snprintf(rc, sizeof rc, "n/a");
-  logf("power_win %u gen %u jobs %zu over %.2f s (%.1f /s) exec mean %.3f p50 %.3f p90 %.3f max %.3f ms service p50 %.3f p90 %.3f ms | %s | %s rc %s | end %s | wall %.3f",
+  char pwr[48] = "";
+  double batW = readBatteryWatts();
+  if (batW >= 0.0) snprintf(pwr, sizeof pwr, " | bat %.2f W", batW);
+  logf("power_win %u gen %u jobs %zu over %.2f s (%.1f /s) exec mean %.3f p50 %.3f p90 %.3f max %.3f ms service p50 %.3f p90 %.3f ms | %s%s | %s rc %s | end %s | wall %.3f",
        ++gWinN, gPSGen, e.size(), dur, dur > 0 ? e.size() / dur : 0.0, sum / e.size(), e[e.size() / 2], e[e.size() * 9 / 10], e.back(), v.empty() ? 0.0 : v[v.size() / 2], v.empty() ? 0.0 : v[v.size() * 9 / 10],
-       psDesc(psEff()).c_str(), gPSFile ? "file" : "start values", rc, why, wall_s());
+       psDesc(psEff()).c_str(), pwr, gPSFile ? "file" : "start values", rc, why, wall_s());
   gWinEx.clear(); gWinSvc.clear(); gWinT0 = now_ms(); }
 static void winAdd(double ex, double svc) {
   if (optPowerStatsJobs <= 0) return; if (gWinEx.empty() && gWinT0 == 0) gWinT0 = now_ms();
@@ -463,8 +486,11 @@ static void powerLiveCheck(bool force) {
       && gLiveSig.cs == st.st_ctim.tv_sec && gLiveSig.cns == st.st_ctim.tv_nsec) return;
   gLiveSig.ino = st.st_ino; gLiveSig.size = st.st_size; gLiveSig.ms = st.st_mtim.tv_sec; gLiveSig.mns = st.st_mtim.tv_nsec; gLiveSig.cs = st.st_ctim.tv_sec; gLiveSig.cns = st.st_ctim.tv_nsec; gLiveSig.any = true;
   string why;
+  const bool ownerOk = st.st_uid == getuid() || st.st_uid == 0 ||
+                       find(allowUid.begin(), allowUid.end(), st.st_uid) != allowUid.end();
   if (!S_ISREG(st.st_mode)) why = "not a regular file (a symlink or other is refused)";
-  else if (st.st_uid != getuid() && st.st_uid != 0) why = "owner uid " + to_string((unsigned)st.st_uid) + " is neither the daemon's uid " + to_string((unsigned)getuid()) + " nor root";
+  else if (!ownerOk) why = "owner uid " + to_string((unsigned)st.st_uid) + " is not daemon/root/allow-uid";
+  else if (st.st_mode & 0002) why = "world-writable control file refused";
   else if (st.st_size > 4096) why = "larger than 4096 bytes";
   string txt;
   if (why.empty()) { int fd = open(optPowerLive.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW); if (fd < 0) why = string("open: ") + strerror(errno);
@@ -550,12 +576,50 @@ static void govWindow(double now) {
 static void govNotChain() {
   Gov& g = gGov; if (!g.active) return; g.client = -1; govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18;
   if (g.k != g.hi) govApply(g.hi, "a RUN message (not a frame chain): top corner"); }
-// Called after every good execute of the eventfd path: tKick = when the daemon read the kick, tDone = after the done was written.
-static void govJob(int clientId, int nClients, double tKick, double tDone, double exMs) {
+// Called after every good execute: tKick = when the daemon read the kick/run, tDone = after done was signalled.
+static void govJob(int clientId, int activeClients, double tKick, double tDone, double exMs, double totalDuty, double critMs, double dtEma) {
   Gov& g = gGov; if (!g.active) return;
-  if (nClients != 1 || clientId != g.client) {   // not one game's frame chain: top corner, start again
+  // 1. Instant emergency step-up (zero-window delay): never approach VELA_NPU_SLOW_MS=20ms or starve concurrent clients!
+  if (g.k < g.hi && (exMs > 14.5 || (dtEma > 4.0 && exMs > 0.62 * dtEma && ++g.spikeCnt >= 2))) {
+    g.spikeCnt = 0; g.mcDownCnt = 0; g.holdUntil = tDone + 4000;
+    char why[160]; snprintf(why, sizeof why, "emergency step-up: exec %.2f ms (dt %.1f ms duty %.0f%%)", exMs, dtEma, totalDuty * 100.0);
+    govApply(g.hi, why); return;
+  }
+  if (exMs <= 14.5 && !(dtEma > 4.0 && exMs > 0.62 * dtEma)) g.spikeCnt = 0;
+
+  // 2. Multi-client Auto-Eco & Boost (e.g. Upscaler + ML FrameGen running together!)
+  if (activeClients >= 2) {
+    g.client = -1; govClearWin(); g.probe = 0;
+    const int kBoostMax = GOV_NL - 1; // max (0xA0)
+    if (totalDuty > 0.78 && g.k < kBoostMax) {
+      g.mcDownCnt = 0; g.holdUntil = tDone + 5000;
+      char why[160]; snprintf(why, sizeof why, "multi-client contention boost (%d clients, duty %.0f%%, crit %.2f ms)", activeClients, totalDuty * 100.0, critMs);
+      govApply(min(g.k + 1, kBoostMax), why); return;
+    }
+    if (totalDuty > 0.62 && g.k < g.hi) {
+      g.mcDownCnt = 0; g.holdUntil = tDone + 4000;
+      char why[160]; snprintf(why, sizeof why, "multi-client pressure (%d clients, duty %.0f%%, crit %.2f ms): top corner", activeClients, totalDuty * 100.0, critMs);
+      govApply(g.hi, why); return;
+    }
+    if (g.k > g.lo && tDone >= g.holdUntil && totalDuty > 0.01 && totalDuty < 0.34 &&
+        totalDuty * kGovRatio[g.k] <= 0.44 && critMs * kGovRatio[g.k] <= 14.0) {
+      if (++g.mcDownCnt >= 40 && tDone - g.mcLastT >= 1000.0) {
+        g.mcDownCnt = 0; g.mcLastT = tDone;
+        char why[160]; snprintf(why, sizeof why, "multi-client eco (%d clients, duty %.0f%% -> %.0f%%, crit %.2f ms)",
+                                activeClients, totalDuty * 100.0, totalDuty * kGovRatio[g.k] * 100.0, critMs);
+        govApply(g.k - 1, why); return;
+      }
+    } else {
+      g.mcDownCnt = 0; g.mcLastT = tDone;
+    }
+    return;
+  }
+  // Single active client: return from multi-client burst above g.hi cleanly back to g.hi
+  if (g.k > g.hi) { govApply(g.hi, "back to single active client: restore top corner"); return; }
+
+  if (clientId != g.client) {   // new single client: top corner, start again
     const bool had = g.client >= 0; g.client = clientId; g.lastKick = tKick; g.lastDone = tDone; govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18;
-    if (g.k != g.hi) govApply(g.hi, had ? "another client or two clients at once: top corner" : "first client: top corner"); return; }
+    if (g.k != g.hi) govApply(g.hi, had ? "another client: top corner" : "first client: top corner"); return; }
   const double P = tKick - g.lastKick, G = tKick - g.lastDone; g.lastKick = tKick; g.lastDone = tDone;
   if (P > 2000) { govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; if (g.k != g.hi) govApply(g.hi, "first job after a pause > 2 s: top corner"); return; }
   if (P > 100) { govClearWin(); g.probe = 0; return; }   // a menu or a hitch: not a frame cadence
@@ -668,7 +732,12 @@ struct Client {
   void* rpcBase = nullptr; VkDeviceMemory vkMem = 0;
   void* stMap = nullptr; uint64_t stLen = 0; vector<double> vInv; long stale = 0;   // cached read-only view of the buffer (input invalidation / diagnostics)
   long frames = 0, errors = 0; vector<double> vExec, vFence, vSvc; double tConn = 0; bool timedOut = false;
+  double lastArrivalMs = 0, lastDoneMs = 0, dtEmaMs = 0, exEmaMs = 0; uint32_t activeStreak = 0;
 };
+static inline void pushCap(vector<double>& v, double x, size_t cap = 4096) {
+  if (v.size() < cap) v.push_back(x);
+  else v[v.size() ? ((size_t)(&v) ^ (size_t)(x * 1e6)) % cap : 0] = x;
+}
 static vector<Client*> clients; static int clientSeq = 0, clientsDone = 0; static bool gExiting = false;
 static void trimLoaded();
 
@@ -797,7 +866,7 @@ static int execute(Client* c, double* exMs, int slot = 0, int phase = 0) {
   if (gStInv < 0) { gStInv = getenv("FSR4NPUD_INPUT_INVALIDATE") ? atoi(getenv("FSR4NPUD_INPUT_INVALIDATE")) : 1; gStDiag = getenv("FSR4NPUD_INPUT_DIAG") ? atoi(getenv("FSR4NPUD_INPUT_DIAG")) : 0; logf("input cache invalidation %d, diagnostics %d", gStInv, gStDiag); }
   const uint64_t inOff = ((slot & 1) && c->alt) ? c->tAlt.off : c->t[0].off; const uint8_t* inP = (isQnn && c->stMap) ? (const uint8_t*)c->stMap + inOff : nullptr;
   if (inP && gStDiag) { gStA.resize(c->g->bytes[0]); memcpy(gStA.data(), inP, c->g->bytes[0]); }   // diagnostics: the coherent view = what the HTP reads (INV=0)
-  if (inP && gStInv) { double i0 = now_ms(); civac(inP, c->g->bytes[0]); c->vInv.push_back(now_ms() - i0); }
+  if (inP && gStInv) { double i0 = now_ms(); civac(inP, c->g->bytes[0]); pushCap(c->vInv, now_ms() - i0); }
   std::unique_lock<std::mutex> ql(gQnnMu, std::defer_lock); if (isQnn) ql.lock();   // before the clock: the timeouts count the execute, not a load beside it
   double t0 = now_ms(); int st = S_OK;
   uint64_t myId = ++gExecId; gExecSock = c->sock; gExecDone = c->done; gExecStart = t0;
@@ -835,6 +904,29 @@ static int execute(Client* c, double* exMs, int slot = 0, int phase = 0) {
   return st;
 }
 
+static void updateClientTelemetry(Client* c, double tRecv, double tDone, double exMs, int& outActive, double& outDuty, double& outCrit) {
+  if (c->lastArrivalMs > 0.0) {
+    double dt = tRecv - c->lastArrivalMs;
+    if (dt >= 4.0 && dt <= 120.0) {
+      c->dtEmaMs = c->dtEmaMs > 0.0 ? c->dtEmaMs * 0.85 + dt * 0.15 : dt;
+      c->activeStreak++;
+    } else if (dt > 2000.0) {
+      c->dtEmaMs = 0.0; c->activeStreak = 0;
+    }
+  }
+  c->exEmaMs = c->exEmaMs > 0.0 ? c->exEmaMs * 0.85 + exMs * 0.15 : exMs;
+  c->lastArrivalMs = tRecv;
+  c->lastDoneMs = tDone;
+  outActive = 0; outDuty = 0.0; outCrit = 0.0;
+  for (Client* cl : clients) {
+    if (!cl->ready || cl->lastDoneMs <= 0.0 || (tDone - cl->lastDoneMs) > 250.0) continue;
+    outActive++;
+    double d = cl->dtEmaMs > 4.0 ? cl->dtEmaMs : 16.67;
+    outDuty += cl->exEmaMs / d;
+    outCrit += cl->exEmaMs;
+  }
+}
+
 static void onRun(Client* c, const fsr4npu_msg& m, int* fds, int nfd, double tRecv) {
   fsr4npu_msg r; msgInit(r, M_DONE); r.seq = m.seq; double fenceMs = 0;
   if (!c->ready) { for (int i = 0; i < nfd; i++) close(fds[i]); sendErr(c, E_STATE, m.seq, "RUN before SETUP/ALLOC"); return; }
@@ -847,10 +939,19 @@ static void onRun(Client* c, const fsr4npu_msg& m, int* fds, int nfd, double tRe
   gExecSeq = m.seq; double ex = 0; int st = execute(c, &ex, (m.flags & F_PINGPONG) ? int(m.v[0] & 3) : 0, (m.flags & F_PHASE) ? int(m.v[1] & 0xff) : 0); if (c->timedOut) { dropClient(c, "execute exceeded the soft timeout (client was told E_TIMEOUT)"); return; }
   r.status = st; r.v[0] = (uint64_t)(ex * 1e6); r.v[1] = (uint64_t)(fenceMs * 1e6);
   if (!isQnn && st == S_OK && (m.flags & F_VERIFY)) { r.v[2] = fnv64((const uint8_t*)c->map[c->t[0].fd_idx] + c->t[0].off, c->g->bytes[0]); r.v[3] = fnv64((const uint8_t*)c->map[c->t[1].fd_idx] + c->t[1].off, c->g->bytes[1]); }
-  if (st) c->errors++; else { c->frames++; c->vExec.push_back(ex); c->vFence.push_back(fenceMs); }
-  c->vSvc.push_back(now_ms() - tRecv); if (!st) winAdd(ex, c->vSvc.back());
+  // Signal client FIRST before stats/governor so game never waits on logging or power votes!
   if (!sendMsg(c, r)) logf("client %d DONE send failed (client gone?)", c->id);
-  govNotChain();   // a RUN message is not the layer's frame chain: top corner (fsr4npu-check times stay those of the start corner)
+  const double tDone = now_ms(), svc = tDone - tRecv;
+  if (st) c->errors++; else { c->frames++; pushCap(c->vExec, ex); pushCap(c->vFence, fenceMs); }
+  pushCap(c->vSvc, svc); if (!st) winAdd(ex, svc);
+  if (!st && !(m.flags & F_VERIFY)) {
+    int nAct = 0; double duty = 0, crit = 0;
+    updateClientTelemetry(c, tRecv, tDone, ex, nAct, duty, crit);
+    if (c->activeStreak >= 10) govJob(c->id, nAct, tRecv, tDone, ex, duty, crit, c->dtEmaMs);
+    else govNotChain();
+  } else {
+    govNotChain();
+  }
 }
 
 static void handleMsg(Client* c) {
@@ -916,13 +1017,22 @@ static void handleMsg(Client* c) {
 }
 static void onKick(Client* c) {
   uint64_t v; if (read(c->kick, &v, 8) != 8) return; double tRecv = now_ms();
-  uint64_t out; if (!c->ready) out = 2 + (uint64_t)(-E_STATE);
+  uint64_t out; double ex = 0;
+  if (!c->ready) out = 2 + (uint64_t)(-E_STATE);
   else if (!c->registered) out = 2 + (uint64_t)(-E_BUSY);   // only reached by a family (ng > 1): not ready, the client runs its fallback
-  else { double ex = 0; int st = execute(c, &ex, int((v >> 32) & 3), int((v >> 40) & 0xff)); if (c->timedOut) { dropClient(c, "execute exceeded the soft timeout (client was told E_TIMEOUT)"); return; }
-    out = st ? 2 + (uint64_t)(-st) : 1; if (st) c->errors++; else { c->frames++; c->vExec.push_back(ex); } }
-  c->vSvc.push_back(now_ms() - tRecv); if (c->ready && out == 1) winAdd(c->vExec.back(), c->vSvc.back());
+  else { int st = execute(c, &ex, int((v >> 32) & 3), int((v >> 40) & 0xff)); if (c->timedOut) { dropClient(c, "execute exceeded the soft timeout (client was told E_TIMEOUT)"); return; }
+    out = st ? 2 + (uint64_t)(-st) : 1; if (st) c->errors++; else c->frames++; }
+  // Wake client IMMEDIATELY before stats/window flush/governor!
   if (write(c->done, &out, 8) != 8) logf("client %d done eventfd write failed", c->id);
-  if (c->ready && out == 1) govJob(c->id, (int)clients.size(), tRecv, now_ms(), c->vExec.back());
+  const double tDone = now_ms(), svc = tDone - tRecv;
+  pushCap(c->vSvc, svc);
+  if (c->ready && out == 1) {
+    pushCap(c->vExec, ex);
+    winAdd(ex, svc);
+    int nAct = 0; double duty = 0, crit = 0;
+    updateClientTelemetry(c, tRecv, tDone, ex, nAct, duty, crit);
+    govJob(c->id, nAct, tRecv, tDone, ex, duty, crit, c->dtEmaMs);
+  }
 }
 
 // ---------------- loader thread: file reads and context create/free, never on the frame path. The main thread owns the graph states; a job and its result pass through a locked queue.
@@ -1067,6 +1177,7 @@ int main(int argc, char** argv) {
   if (const char* gs = getenv("FSR4NPUD_GRAPH_SET")) optGraphSet = gs;
   { const string ge = govEnv(); if (!ge.empty()) { fprintf(stderr, "%s\n", ge.c_str()); return 2; } }   // R4 governor
   if (const char* pc = getenv("FSR4NPUD_POWER_CORNER")) if (*pc && !powerCornerParse(pc)) { fprintf(stderr, "FSR4NPUD_POWER_CORNER must be max, turbo_plus, turbo, nom_plus, nom, svs_plus, svs, svs2 or dcvs\n"); return 2; }
+  string optPowerPreset;
   for (int i = 1; i < argc; i++) { string a = argv[i]; auto nx = [&]() -> const char* { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(2); } return argv[++i]; };
     if (a == "--name") optName = nx(); else if (a == "--backend") optBackend = nx(); else if (a == "--ctx") optCtx = nx();
     else if (a == "--stub-bytes") optStubBytes = strtoull(nx(), 0, 10); else if (a == "--stub-nout") optStubNout = atoi(nx()); else if (a == "--stub-delay-us") optStubDelayUs = atoi(nx()); else if (a == "--stub-load-ms") optStubLoadMs = atoi(nx());
@@ -1076,6 +1187,7 @@ int main(int argc, char** argv) {
     else if (a == "--exit-after-clients") optExitAfter = atoi(nx()); else if (a == "--max-seconds") optMaxSec = atoi(nx()); else if (a == "--qnn-log") optQnnLog = atoi(nx()); else if (a == "--alloc") optAlloc = nx();
     else if (a == "--exec-hard-timeout-ms") optExecHardMs = atoi(nx()); else if (a == "--power-grace-ms") optPowerGraceMs = atoi(nx());
     else if (a == "--graph-set") optGraphSet = nx(); else if (a == "--power-live") optPowerLive = nx(); else if (a == "--power-stats-jobs") optPowerStatsJobs = atoi(nx());
+    else if (a == "--power-preset") optPowerPreset = nx();
     else if (a == "--power-corner") { if (!powerCornerParse(nx())) { fprintf(stderr, "--power-corner must be max, turbo_plus, turbo, nom_plus, nom, svs_plus, svs, svs2 or dcvs\n"); return 2; } }
     else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; } }
   if (optAlloc != "auto" && optAlloc != "rpcmem" && optAlloc != "vk" && optAlloc != "memfd") { fprintf(stderr, "--alloc must be auto, rpcmem, vk or memfd\n"); return 2; }
@@ -1086,6 +1198,11 @@ int main(int argc, char** argv) {
   if (!optPowerLive.empty() && optPowerLive[0] != '/') { fprintf(stderr, "--power-live / FSR4NPUD_POWER_LIVE must be an absolute path or off\n"); return 2; }
   if (optPowerStatsJobs < 0) optPowerStatsJobs = optPowerLive.empty() ? 0 : 600;
   gPS0 = gPS = powerDefaults();   // NPUPWR: the start values = the package-15 vote of --power-corner
+  if (!optPowerPreset.empty()) {
+    PowerSet ps; string err = psParse("preset=" + optPowerPreset, ps);
+    if (!err.empty()) { fprintf(stderr, "--power-preset: %s\n", err.c_str()); return 2; }
+    gPS0 = gPS = ps;
+  }
   govReset();
   gMemfd = optAlloc == "memfd";
   if (optExecHardMs < optExecTimeoutMs) optExecHardMs = optExecTimeoutMs;
@@ -1141,9 +1258,12 @@ int main(int argc, char** argv) {
   powerLiveCheck(true);
   std::thread loader(loaderMain);
   if (!oneGraph) for (Graph* g : graphs) if (g->ls >= 0) post(J_INFO, g);   // the sizes for HELLO and ALLOC, before the first client asks; a missing file shows in the log now
+  vector<pollfd> p; vector<Graph*> lg; vector<pair<Client*, int>> who;
+  p.reserve(64); lg.reserve(48); who.reserve(32);
   while (!gStop) {
-    vector<pollfd> p; vector<Graph*> lg; for (Graph* g : graphs) if (g->ls >= 0) { p.push_back({g->ls, POLLIN, 0}); lg.push_back(g); }
-    const size_t nl = lg.size(); p.push_back({gWakeFd, POLLIN, 0}); vector<pair<Client*, int>> who;
+    p.clear(); lg.clear(); who.clear();
+    for (Graph* g : graphs) if (g->ls >= 0) { p.push_back({g->ls, POLLIN, 0}); lg.push_back(g); }
+    const size_t nl = lg.size(); p.push_back({gWakeFd, POLLIN, 0});
     for (Client* c : clients) { Graph* g = c->g;
       // A client waits by not being read: until the sizes and the allocator are known, and after SETUP_OK until its handles are registered. Its kick stays in the eventfd. A hang-up is still seen.
       const bool wait = g->st != Graph::FAILED && (!g->infoReady || (isQnn && !gAllocReady) || (c->ready && !c->registered));
@@ -1165,14 +1285,25 @@ int main(int argc, char** argv) {
         else if (g->pins > optMaxClients) { sendErr(c, E_BUSY, 0, "too many clients"); dropClient(c, "busy"); clientsDone--; }
         else if (!c->quiet) { if (isQnn && !gVoted) { char w[48]; snprintf(w, sizeof w, "client %d connected", c->id); powerVote(true, w); } graphWanted(g); } }   // the vote first: the load runs at the top corner
     }
-    // Priority dispatch: run upscaler clients (nf4*, anf*, qsr_*, sesr_*) BEFORE async FrameGen (mlfi_*) when both are ready
-    for (int prio = 0; prio < 2; prio++) {
+    // Priority dispatch: run upscaler clients (nf4*, anf*, qsr_*, sesr_*) BEFORE async FrameGen (mlfi_*);
+    // after 1 FrameGen job with >1 clients, break back to poll() so any freshly arrived upscaler kick always preempts!
+    bool ranFg = false;
+    for (int prio = 0; prio < 2 && !ranFg; prio++) {
       for (size_t i = nl + 1; i < p.size(); i++) {
         Client* c = who[i - nl - 1].first; if (find(clients.begin(), clients.end(), c) == clients.end()) continue;
         const bool isFg = c->g->name.rfind("mlfi_", 0) == 0;
         if ((prio == 0) == isFg) continue;
-        if (who[i - nl - 1].second == 1) { if (p[i].revents & POLLIN) onKick(c); continue; }
-        if (p[i].revents & POLLIN) handleMsg(c); else if (p[i].revents & (POLLHUP | POLLERR | POLLNVAL)) dropClient(c, "socket closed (client died?)");
+        if (who[i - nl - 1].second == 1) {
+          if (p[i].revents & POLLIN) {
+            onKick(c);
+            if (isFg && clients.size() > 1) { ranFg = true; break; }
+          }
+          continue;
+        }
+        if (p[i].revents & POLLIN) {
+          handleMsg(c);
+          if (isFg && clients.size() > 1) { ranFg = true; break; }
+        } else if (p[i].revents & (POLLHUP | POLLERR | POLLNVAL)) dropClient(c, "socket closed (client died?)");
       }
     }
     if (p[nl].revents & POLLIN) { uint64_t v; if (read(gWakeFd, &v, 8) != 8) {} resultsApply(); }

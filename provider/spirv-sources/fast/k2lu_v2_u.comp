@@ -1,0 +1,277 @@
+#version 450
+// Derived from AMD FidelityFX SDK shaders (MIT); see ../amd/NOTICE.md. Modifications: GPL-3.0.
+// k2lu_v2: Cooperative LDS render-color+log2 tile, immediate per-pixel imageStore,
+// exact 5-exp2 quarter-exponent 3x3 anisotropic Gaussian, 1-exp2 overflow-proof tanh.
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#if defined(GL_AMD_gpu_shader_half_float)
+#extension GL_AMD_gpu_shader_half_float : require
+#elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#else
+#error No extension available for FP16.
+#endif
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, buffer_reference_align = 16, std430) readonly buffer CBVu { uvec4 value[4096]; };
+layout(buffer_reference, buffer_reference_align = 16, std430) readonly buffer CBVf { vec4 value[4096]; };
+layout(buffer_reference, buffer_reference_align = 16, std430) readonly buffer InterBuf { uvec4 value[]; };
+
+layout(push_constant, std430) uniform RootConstants
+{
+    uvec2 cbAddr;
+    uint uavBase;
+    uint srvBase;
+    uvec2 interAddr;
+} pc;
+
+layout(set = 1, binding = 1) uniform texture2D gTex32[];
+layout(set = 1, binding = 1) uniform mediump texture2D gTex16[];
+layout(set = 1, binding = 1) uniform writeonly image2D gImg32[];
+layout(set = 1, binding = 1) uniform writeonly mediump image2D gImg16[];
+
+spirv_instruction(set = "GLSL.std.450", id = 79) float spvNMin(float, float);
+spirv_instruction(set = "GLSL.std.450", id = 79) vec3 spvNMin(vec3, vec3);
+spirv_instruction(set = "GLSL.std.450", id = 80) float spvNMax(float, float);
+spirv_instruction(set = "GLSL.std.450", id = 80) vec3 spvNMax(vec3, vec3);
+
+spirv_instruction (extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6019, 6018], id = 4452)
+uint spvSUDot_uint_uint_uint(uint arg0, uint arg1, spirv_literal uint packedFormat);
+
+shared f16vec4 sTile[36 * 36];
+
+const float kLogScale = 0.08137547969818115234375;
+const float kExpScale = 12.28870391845703125;
+const float kInv150   = 0.006666666828095912933349609375;
+const float kDotScale = 0.0007044409285299479961395263671875;
+const float kGaussK   = -3.2654933929443359375;
+
+float dotRow(uvec4 xw, uint bias, uint w0, uint w1, uint w2, uint w3)
+{
+    uint s = (((bias + spvSUDot_uint_uint_uint(w0, xw.x, 0))
+                     + spvSUDot_uint_uint_uint(w1, xw.y, 0))
+                     + spvSUDot_uint_uint_uint(w2, xw.z, 0))
+                     + spvSUDot_uint_uint_uint(w3, xw.w, 0);
+    return float(int(s));
+}
+
+float sigm(uvec4 xw, uint bias, uint w0, uint w1, uint w2, uint w3)
+{
+    return 1.0 / (exp2(dotRow(xw, bias, w0, w1, w2, w3) * (-kDotScale)) + 1.0);
+}
+
+vec3 fetchLog(int rx, int ry, int rxMin, int ryMin, int tileW, bool useLds,
+              uint t3Idx, int rwMax, int rhMax, float scale150)
+{
+    if (useLds)
+    {
+        return vec3(sTile[(ry - ryMin) * tileW + (rx - rxMin)].xyz);
+    }
+    int cx = clamp(rx, 0, rwMax);
+    int cy = clamp(ry, 0, rhMax);
+    vec3 raw = texelFetch(gTex32[t3Idx], ivec2(cx, cy), 0).xyz;
+    return spvNMax(log2(raw * scale150 + 1.0) * kLogScale, vec3(0.0));
+}
+
+float q4(float v)
+{
+    float v2 = v * v;
+    return v2 * v2;
+}
+
+void doPixel(
+    uvec2 coord, uvec4 xw,
+    float thetaRaw, float sx, float sy, float blend, vec4 rec4,
+    vec4 cb0, vec4 cb1,
+    int rxMin, int ryMin, int tileW, bool useLds,
+    uint t3Idx, int rwMax, int rhMax,
+    float expVal, float scale150, bool doInvLog)
+{
+    // Immediately write recurrent output to free rec4 registers!
+    imageStore(gImg16[pc.uavBase + 6u], ivec2(coord), rec4);
+
+    // 1-exp2 overflow-proof exact tanh(thetaRaw * kDotScale * ln2)
+    float tScaled = thetaRaw * kDotScale;
+    float eu = exp2(-2.0 * abs(tScaled));
+    float th = (tScaled >= 0.0 ? 1.0 : -1.0) * ((1.0 - eu) / (1.0 + eu));
+
+    float a = sx * sx;
+    float b = sy * sy;
+    float c = (2.0 * th) * sx * sy;
+
+    float cx = (cb1.z - 0.5) + cb1.x * (float(coord.x) + 0.5);
+    float cy = (cb1.w - 0.5) + cb1.y * (float(coord.y) + 0.5);
+    int ix = int(roundEven(cx));
+    int iy = int(roundEven(cy));
+
+    float hx = cb0.z;
+    float hy = cb0.w;
+    float dx0 = (float(ix) - cx) * hx;
+    float dy0 = (float(iy) - cy) * hy;
+
+    // Exact 5-exp2 quarter-exponent 3x3 Gaussian (overflow/underflow-proof up to 3x+ UltraPerf!)
+    float alpha = (kGaussK * hx) * (2.0 * a * dx0 + c * dy0);
+    float beta  = (kGaussK * a) * (hx * hx);
+    float gamma = (kGaussK * hy) * (2.0 * b * dy0 + c * dx0);
+    float delta = (kGaussK * b) * (hy * hy);
+    float eps   = (kGaussK * c) * (hx * hy);
+
+    float Ax = exp2(0.25 * alpha); float invAx = 1.0 / Ax;
+    float Bx = exp2(0.25 * beta);
+    float Ay = exp2(0.25 * gamma); float invAy = 1.0 / Ay;
+    float By = exp2(0.25 * delta);
+    float Cq = exp2(0.25 * eps);   float invCq = 1.0 / Cq;
+
+    float xm = invAx * Bx;
+    float xp = Ax * Bx;
+    float ym = invAy * By;
+    float yp = Ay * By;
+
+    float w00 = q4((xm * ym) * Cq);
+    float w10 = q4(ym);
+    float w20 = q4((xp * ym) * invCq);
+    float w01 = q4(xm);
+    float w21 = q4(xp);
+    float w02 = q4((xm * yp) * invCq);
+    float w12 = q4(yp);
+    float w22 = q4((xp * yp) * Cq);
+
+    vec3 acc = fetchLog(ix, iy, rxMin, ryMin, tileW, useLds, t3Idx, rwMax, rhMax, scale150);
+    acc += fetchLog(ix - 1, iy - 1, rxMin, ryMin, tileW, useLds, t3Idx, rwMax, rhMax, scale150) * w00;
+    acc += fetchLog(ix,     iy - 1, rxMin, ryMin, tileW, useLds, t3Idx, rwMax, rhMax, scale150) * w10;
+    acc += fetchLog(ix + 1, iy - 1, rxMin, ryMin, tileW, useLds, t3Idx, rwMax, rhMax, scale150) * w20;
+    acc += fetchLog(ix - 1, iy,     rxMin, ryMin, tileW, useLds, t3Idx, rwMax, rhMax, scale150) * w01;
+    acc += fetchLog(ix + 1, iy,     rxMin, ryMin, tileW, useLds, t3Idx, rwMax, rhMax, scale150) * w21;
+    acc += fetchLog(ix - 1, iy + 1, rxMin, ryMin, tileW, useLds, t3Idx, rwMax, rhMax, scale150) * w02;
+    acc += fetchLog(ix,     iy + 1, rxMin, ryMin, tileW, useLds, t3Idx, rwMax, rhMax, scale150) * w12;
+    acc += fetchLog(ix + 1, iy + 1, rxMin, ryMin, tileW, useLds, t3Idx, rwMax, rhMax, scale150) * w22;
+
+    float invSumW = 1.0 / (1.0 + w00 + w10 + w20 + w01 + w21 + w02 + w12 + w22);
+    vec3 filt = acc * invSumW;
+
+    vec3 rep = vec3(f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(coord), 0).xyz));
+    vec3 histC = rep * blend + filt * (1.0 - blend);
+    imageStore(gImg32[pc.uavBase + 1u], ivec2(coord), vec4(histC, histC.x));
+
+    vec3 outC = histC;
+    if (doInvLog)
+    {
+        outC = spvNMax((exp2(histC * kExpScale) - 1.0) * kInv150, vec3(0.0)) / expVal;
+    }
+    outC = spvNMin(spvNMax(outC, vec3(0.0)), vec3(64000.0));
+    imageStore(gImg32[pc.uavBase + 2u], ivec2(coord), vec4(outC, outC.x));
+}
+
+void main()
+{
+    vec4 cb0 = CBVf(pc.cbAddr).value[0u];
+    vec4 cb1 = CBVf(pc.cbAddr).value[1u];
+    uvec4 cb4u = CBVu(pc.cbAddr).value[4u];
+    uvec4 cb5u = CBVu(pc.cbAddr).value[5u];
+    vec4 cb5f = CBVf(pc.cbAddr).value[5u];
+
+    float expVal = texelFetch(gTex32[pc.srvBase + 17u], ivec2(0, 0), 0).x / cb5f.y;
+    float scale150 = expVal * 150.0;
+    uint t3Idx = pc.srvBase + 3u;
+    int rwMax = int(cb4u.w - 1u);
+    int rhMax = int(cb5u.x - 1u);
+
+    // Cooperative workgroup LDS load of render-color + log2 tile
+    uint gx0 = gl_WorkGroupID.x << 5u;
+    uint gy0 = gl_WorkGroupID.y << 5u;
+    int rxMin = int(roundEven((cb1.z - 0.5) + cb1.x * (float(gx0) + 0.5))) - 1;
+    int rxMax = int(roundEven((cb1.z - 0.5) + cb1.x * (float(gx0 + 31u) + 0.5))) + 1;
+    int ryMin = int(roundEven((cb1.w - 0.5) + cb1.y * (float(gy0) + 0.5))) - 1;
+    int ryMax = int(roundEven((cb1.w - 0.5) + cb1.y * (float(gy0 + 31u) + 0.5))) + 1;
+    int tileW = rxMax - rxMin + 1;
+    int tileH = ryMax - ryMin + 1;
+    bool useLds = (tileW > 0 && tileH > 0 && tileW <= 36 && tileH <= 36);
+
+    if (useLds)
+    {
+        int total = tileW * tileH;
+        for (int idx = int(gl_LocalInvocationID.x); idx < total; idx += 256)
+        {
+            int ty = idx / tileW;
+            int tx = idx - ty * tileW;
+            int px = clamp(rxMin + tx, 0, rwMax);
+            int py = clamp(ryMin + ty, 0, rhMax);
+            vec3 raw = texelFetch(gTex32[t3Idx], ivec2(px, py), 0).xyz;
+            vec3 lc = spvNMax(log2(raw * scale150 + 1.0) * kLogScale, vec3(0.0));
+            sTile[idx] = f16vec4(float16_t(lc.x), float16_t(lc.y), float16_t(lc.z), float16_t(0.0));
+        }
+    }
+    barrier();
+
+    uint halfW = cb4u.x >> 1u;
+    uint halfH = cb4u.y >> 1u;
+    uint lid = gl_LocalInvocationID.x;
+    uint lid2 = lid >> 1u;
+    uint bx = ((lid & 1u) | (gl_WorkGroupID.x << 4u)) | (lid2 & 14u);
+    uint by = (((lid >> 5u) << 1u) | (lid2 & 1u)) + (gl_WorkGroupID.y << 4u);
+    if (bx >= halfW || by >= halfH) return;
+
+    uvec4 xw = InterBuf(pc.interAddr).value[by * halfW + bx];
+    bool doInvLog = (cb5u.w == 0u);
+    uint ox0 = bx << 1u;
+    uint oy0 = by << 1u;
+
+    {
+        vec4 rec4 = vec4(f16vec4(
+            float16_t(sigm(xw, 8243u, 4076016118u, 65145851u, 4161015800u, 3607434231u)),
+            float16_t(sigm(xw, 13618u, 4077520126u, 3907839227u, 4212124919u, 3691584503u)),
+            float16_t(sigm(xw, 4294946398u, 504100111u, 116990697u, 34935569u, 452787739u)),
+            float16_t(sigm(xw, 4294966736u, 4227997176u, 669182476u, 3975868681u, 4077715219u))));
+        float th = dotRow(xw, 1563u, 4197059345u, 167186435u, 4193521886u, 4294634721u);
+        float sx = 2.0 * sigm(xw, 4294963218u, 484450800u, 571471337u, 3672961521u, 33107756u);
+        float sy = 2.0 * sigm(xw, 1547u, 433916658u, 620227561u, 218820826u, 3995140127u);
+        float bl = sigm(xw, 26031u, 739642589u, 2447388427u, 3457802983u, 4015050658u);
+        doPixel(uvec2(ox0, oy0), xw, th, sx, sy, bl, rec4, cb0, cb1,
+                rxMin, ryMin, tileW, useLds, t3Idx, rwMax, rhMax, expVal, scale150, doInvLog);
+    }
+    {
+        vec4 rec4 = vec4(f16vec4(
+            float16_t(sigm(xw, 9651u, 3891794414u, 81921028u, 4110752496u, 3624276725u)),
+            float16_t(sigm(xw, 15282u, 4277600263u, 3924352503u, 4110739456u, 3758957304u)),
+            float16_t(sigm(xw, 4294954078u, 569961728u, 115805168u, 4194967058u, 503970593u)),
+            float16_t(sigm(xw, 4294963920u, 4278982913u, 669382914u, 4127124495u, 4010605066u))));
+        float th = dotRow(xw, 1435u, 4213312783u, 150473729u, 4210363618u, 33222887u);
+        float sx = 2.0 * sigm(xw, 4294967058u, 100076519u, 704771042u, 3706650618u, 255136500u);
+        float sy = 2.0 * sigm(xw, 7691u, 82444525u, 535227874u, 101316829u, 4232572668u);
+        float bl = sigm(xw, 44079u, 854003165u, 2834892542u, 3292192784u, 2831992537u);
+        doPixel(uvec2(ox0 | 1u, oy0), xw, th, sx, sy, bl, rec4, cb0, cb1,
+                rxMin, ryMin, tileW, useLds, t3Idx, rwMax, rhMax, expVal, scale150, doInvLog);
+    }
+    {
+        vec4 rec4 = vec4(f16vec4(
+            float16_t(sigm(xw, 2099u, 4143582211u, 82648308u, 4262006270u, 3657765358u)),
+            float16_t(sigm(xw, 14514u, 4079485179u, 3808558831u, 335865326u, 3707371497u)),
+            float16_t(sigm(xw, 4294950622u, 337183737u, 50274287u, 84482561u, 602534433u)),
+            float16_t(sigm(xw, 4294960592u, 5123u, 586213645u, 3926126860u, 68158737u))));
+        float th = dotRow(xw, 1307u, 4230220302u, 200739585u, 4193521379u, 16707557u);
+        float sx = 2.0 * sigm(xw, 2706u, 82000116u, 67568597u, 3706646509u, 435886618u);
+        float sy = 2.0 * sigm(xw, 4235u, 4225251584u, 4210425300u, 403631319u, 504165129u);
+        float bl = sigm(xw, 4294944687u, 2132404176u, 335151977u, 219214022u, 4044113365u);
+        doPixel(uvec2(ox0, oy0 | 1u), xw, th, sx, sy, bl, rec4, cb0, cb1,
+                rxMin, ryMin, tileW, useLds, t3Idx, rwMax, rhMax, expVal, scale150, doInvLog);
+    }
+    {
+        vec4 rec4 = vec4(f16vec4(
+            float16_t(sigm(xw, 7219u, 3958444789u, 81988095u, 4094302196u, 3641251828u)),
+            float16_t(sigm(xw, 25394u, 4228648175u, 3974163444u, 166715386u, 3320908029u)),
+            float16_t(sigm(xw, 4294954206u, 252377328u, 66060031u, 4127926533u, 637402151u)),
+            float16_t(sigm(xw, 4294958032u, 17043724u, 552857860u, 4010470672u, 68486154u))));
+        float th = dotRow(xw, 1051u, 4197059344u, 184028931u, 4210299360u, 16444640u);
+        float sx = 2.0 * sigm(xw, 4294960530u, 183574763u, 655487199u, 3924427524u, 405083382u);
+        float sy = 2.0 * sigm(xw, 4294965131u, 64696313u, 251522015u, 571144163u, 455340541u);
+        float bl = sigm(xw, 20911u, 989003236u, 4006483742u, 3678458846u, 4274259915u);
+        doPixel(uvec2(ox0 | 1u, oy0 | 1u), xw, th, sx, sy, bl, rec4, cb0, cb1,
+                rxMin, ryMin, tileW, useLds, t3Idx, rwMax, rhMax, expVal, scale150, doInvLog);
+    }
+}

@@ -14,6 +14,7 @@
 #include "model11-row-bounds.hpp"
 #include "../provider/vulkan_device_features.hpp"
 #include <algorithm>
+#include <cstdarg>
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
@@ -310,6 +311,22 @@ class QualityContext {
     uint32_t last_profile_base=0;
     uint64_t profile_serial=0;
     std::string profile_preset;
+    // Vela v0.12 zero-overhead-when-off GPU micro-profiler (VELA_FSR4_PROFILE=1|total) + barrier optimization flag
+    bool vela_opt_barriers = []{ const char* e = std::getenv("VELA_OPT_BARRIERS"); return !(e && e[0] == '0'); }();
+    int vela_prof_mode = 0; // 0=off, 1=detailed(15 ts), 2=total(2 ts)
+    VkQueryPool vela_prof_pool{};
+    FILE* vp_file = nullptr;
+    std::string vp_tag;
+    double vp_period = 0.0;
+    uint32_t vp_bits = 0;
+    uint64_t vp_cnt = 0;
+    double vp_tot=0, vp_tail=0, vp_k2=0, vp_dlcc=0, vp_bar=0, vp_spd=0, vp_pre=0, vp_b0=0, vp_kick=0, vp_u15=0;
+    void vp_log(const char* fmt, ...) noexcept {
+        char buf[512];
+        va_list ap; va_start(ap, fmt); std::vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+        std::fputs(buf, stderr); std::fflush(stderr);
+        if (vp_file) { std::fputs(buf, vp_file); std::fflush(vp_file); }
+    }
     float previous_exposure = 0;
     struct Frame {
         std::array<Buffer,3> descriptors{};
@@ -318,13 +335,59 @@ class QualityContext {
         bool used = false;
         bool descriptors_initialized=false;
         bool profile_pending=false;
-        uint32_t profile_base=0,width=0,height=0,render_width=0,render_height=0;
+        bool vprof_pending=false;
+        int vprof_dlcase=0;
+        bool vprof_has_u15=false;
+        uint32_t profile_base=0,vprof_base=0,width=0,height=0,render_width=0,render_height=0;
         uint64_t serial=0;
         ColorSpace color=ColorSpace::Linear;
         std::vector<VkImageView> views;
     };
     std::array<Frame,8> frames{};
     size_t next_frame = 0;
+    void collect_vela_profile(Frame& frame) noexcept {
+        if (!vela_prof_pool || !frame.vprof_pending) return;
+        frame.vprof_pending = false;
+        uint64_t v[16]{};
+        const uint32_t nq = (vela_prof_mode == 2) ? 2u : 15u;
+        if (vkGetQueryPoolResults(device, vela_prof_pool, frame.vprof_base, nq, sizeof(v), v, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+        auto dt = [&](uint32_t a, uint32_t b) -> double {
+            return double(fsr4vk::timestamp_delta(v[a], v[b], vp_bits)) * vp_period / 1e6;
+        };
+        if (vela_prof_mode == 2) {
+            vp_tot += dt(0, 1);
+        } else {
+            vp_tot += dt(0, 14);
+            if (frame.vprof_dlcase == 1 || frame.vprof_dlcase == 2) {
+                vp_tail += dt(1, 4);
+                vp_k2   += dt(2, 3);
+            } else {
+                vp_k2   += dt(2, 3);
+            }
+            vp_dlcc += dt(4, 5);
+            vp_bar  += dt(5, 6);
+            vp_spd  += dt(6, 7);
+            vp_pre  += dt(8, 9);
+            vp_b0   += dt(9, 10);
+            vp_kick += dt(10, 11);
+            if (frame.vprof_has_u15) vp_u15 += dt(12, 13);
+        }
+        vp_cnt++;
+        if (vp_cnt % 120 == 0) {
+            const double inv = 1.0 / 120.0;
+            if (vela_prof_mode == 2) {
+                vp_log("[VELA-FSR4-PROF] (n=%llu) %ux%u->%ux%u optBar=%d %s | tot=%.3fms\n",
+                    (unsigned long long)vp_cnt, frame.render_width, frame.render_height, frame.width, frame.height,
+                    int(vela_opt_barriers), vp_tag.c_str(), vp_tot * inv);
+            } else {
+                vp_log("[VELA-FSR4-PROF] (n=%llu) %ux%u->%ux%u optBar=%d %s | tot=%.3fms (tail=%.3f k2=%.3f dlcc=%.3f bar=%.3f spd=%.3f pre=%.3f b0=%.3f kick=%.3f u15=%.3f)\n",
+                    (unsigned long long)vp_cnt, frame.render_width, frame.render_height, frame.width, frame.height,
+                    int(vela_opt_barriers), vp_tag.c_str(), vp_tot * inv, vp_tail * inv, vp_k2 * inv, vp_dlcc * inv, vp_bar * inv,
+                    vp_spd * inv, vp_pre * inv, vp_b0 * inv, vp_kick * inv, vp_u15 * inv);
+            }
+            vp_tot = vp_tail = vp_k2 = vp_dlcc = vp_bar = vp_spd = vp_pre = vp_b0 = vp_kick = vp_u15 = 0.0;
+        }
+    }
     void collect_profile(Frame& frame) noexcept {
         if(!profile_queries || !frame.profile_pending) return;
         frame.profile_pending=false;
@@ -365,6 +428,12 @@ class QualityContext {
             profile_output.close();
             vkDestroyQueryPool(device,profile_queries,nullptr);
         }
+        if (vela_prof_pool) {
+            for (auto& f : frames) collect_vela_profile(f);
+            vkDestroyQueryPool(device, vela_prof_pool, nullptr);
+            vela_prof_pool = VK_NULL_HANDLE;
+        }
+        if (vp_file) { std::fclose(vp_file); vp_file = nullptr; }
         for (auto& f : frames) {
             for (auto view : f.views) vkDestroyImageView(device,view,nullptr);
             if (f.done) vkDestroyEvent(device,f.done,nullptr);
@@ -569,6 +638,38 @@ public:
                 } else if(build_message) build_message("profile samples="+profile_path);
             }
         }
+        if (const char* vp = std::getenv("VELA_FSR4_PROFILE"); vp && vp[0] && vp[0] != '0') {
+            vela_prof_mode = (std::strcmp(vp, "total") == 0) ? 2 : 1;
+            VkPhysicalDeviceProperties properties{};
+            vkGetPhysicalDeviceProperties(physical_device, &properties);
+            vp_period = properties.limits.timestampPeriod;
+            uint32_t fc = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &fc, nullptr);
+            std::vector<VkQueueFamilyProperties> fams(fc);
+            vkGetPhysicalDeviceQueueFamilyProperties(physical_device, &fc, fams.data());
+            if (queue_family_index < fc) vp_bits = fams[queue_family_index].timestampValidBits;
+            if (!vp_bits) {
+                for (const auto& f : fams) if (f.timestampValidBits) { vp_bits = f.timestampValidBits; break; }
+            }
+            if (vp_bits > 0 && vp_bits <= 64 && std::isfinite(vp_period) && vp_period > 0.0) {
+                VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                qci.queryCount = 16u * uint32_t(frames.size());
+                if (vkCreateQueryPool(device, &qci, nullptr, &vela_prof_pool) != VK_SUCCESS) {
+                    vela_prof_pool = VK_NULL_HANDLE;
+                    vela_prof_mode = 0;
+                } else {
+                    const char* pf = std::getenv("VELA_FSR4_PROF_FILE");
+                    if (!pf || !pf[0]) pf = "Z:/tmp/vela-fsr4-prof.log";
+                    vp_file = std::fopen(pf, "a");
+                    vp_tag = std::string("fast=") + std::to_string(fv::fast_setting()) + " v12pre=" + (vela_v12_pre_on() ? "1" : "0") + " v12k2=" + (vela_v12_k2_on() ? "1" : "0");
+                    vp_log("[VELA-FSR4-PROF] enabled mode=%s bits=%u period=%.3fns optBar=%d %s\n",
+                        vela_prof_mode == 2 ? "total" : "detail", vp_bits, vp_period, int(vela_opt_barriers), vp_tag.c_str());
+                }
+            } else {
+                vela_prof_mode = 0;
+            }
+        }
         VkSamplerCreateInfo sampler_info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sampler_info.magFilter = VK_FILTER_LINEAR;
         sampler_info.minFilter = VK_FILTER_LINEAR;
@@ -726,6 +827,7 @@ public:
                     x_fk_k2=true; std::fprintf(stderr,"Fast 1.5x: K2 %s (P720 + fused 1.5x to the 1080p output)\n",x_u15==2 ? "rha15s_p" : "rha15_p"); }
                 if((x_u15==1 || x_u15==2) && !x_fk_k2) std::fprintf(stderr,"Fast 1.5x: WARNING K2 not replaced (bundle not P k2lu): output only 720p\n");
                 if(!x_fk_k2 && fv::g_fast==2 && vela_ff_k2(code)) x_fk_k2=true;   // Legacy Fast K2 rha (embedded); Fast 1 keeps k2lu (full-res recurrent)
+                if(!x_fk_k2 && vela_v12_k2(code)) { /* v12 LDS-tiled k2lu_v2 keeps vela_k2u() == true for NPU k1h! */ }
                 k2_job=jobs.size(); jobs.push_back({std::move(code),"post_k2"}); }
             catch(const std::exception&) { }
         }
@@ -882,9 +984,17 @@ public:
         auto& frame = frames[next_frame];
         Image u15_game{};   // Modes 3 / 4: the game's image; everything of the core that writes / copies "output" uses u15_mid
         if(x_u15>=3 && x_u15_up) { u15_game=output;
-            if(!u15_mid.image || u15_mid.width!=main_constants.width || u15_mid.height!=main_constants.height) {
+            VkFormat u15_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+            if (vela_opt_barriers && u15_game.format != VK_FORMAT_UNDEFINED && u15_game.format != VK_FORMAT_R16G16B16A16_SFLOAT) {
+                VkFormatProperties fp{};
+                vkGetPhysicalDeviceFormatProperties(physical_device, u15_game.format, &fp);
+                const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+                                                  VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+                if ((fp.optimalTilingFeatures & need) == need) u15_fmt = u15_game.format;
+            }
+            if(!u15_mid.image || u15_mid.width!=main_constants.width || u15_mid.height!=main_constants.height || u15_mid.format!=u15_fmt) {
                 if(u15_mid.image) { vkDeviceWaitIdle(device); destroy_image(device,u15_mid); }
-                u15_mid=create_image(physical_device,device,main_constants.width,main_constants.height,VK_FORMAT_R16G16B16A16_SFLOAT,
+                u15_mid=create_image(physical_device,device,main_constants.width,main_constants.height,u15_fmt,
                     VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT);
                 u15_fresh=true; }
             output=u15_mid; }
@@ -895,6 +1005,7 @@ public:
             if (status != VK_EVENT_SET)
                 throw std::runtime_error("vkGetEventStatus failed with "+fsr4vk::result_description(status));
             collect_profile(frame); // Retired slot only; never WAIT_BIT.
+            collect_vela_profile(frame);
             check(vkResetEvent(device,frame.done),"vkResetEvent");
             frame.used = false;
         }
@@ -902,6 +1013,16 @@ public:
         frame.views.clear();
         frame.views.reserve(6);
         const uint32_t profile_base=uint32_t(next_frame)*profile_query_count;
+        const uint32_t vprof_base = uint32_t(next_frame) * 16u;
+        const bool vp_det = (vela_prof_pool != VK_NULL_HANDLE && vela_prof_mode == 1);
+        const bool vp_tot_only = (vela_prof_pool != VK_NULL_HANDLE && vela_prof_mode == 2);
+        const auto vp_ts = [&](uint32_t slot, VkPipelineStageFlags2 stg = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) {
+            if (vp_det) dispatch.cmd_write_timestamp2(command_buffer, stg, vela_prof_pool, vprof_base + slot);
+        };
+        if (vela_prof_pool) {
+            vkCmdResetQueryPool(command_buffer, vela_prof_pool, vprof_base, vp_tot_only ? 2u : 16u);
+            dispatch.cmd_write_timestamp2(command_buffer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, vela_prof_pool, vprof_base + 0u);
+        }
         Image supplied_exposure = exposure_image;
         if (nms_inputs) exposure_image = images[3];
         for (auto* image : {&color,&depth,&motion,&exposure_image,&output,
@@ -1067,10 +1188,11 @@ public:
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,u15_mid.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT);
             u15_fresh=false;
-        } else if(u15_game.image)
+        } else if(u15_game.image && !vela_opt_barriers)
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,u15_mid.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,0,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,0);
         bool dl_reset=false;
+        vp_ts(1);
         if(dl_case==1 || dl_case==2 || dl_case==-1) {   // TAIL of frame N-1 (constants slot N-1, post tables of this slot), or its transitions
             if(profile_queries) { vkCmdResetQueryPool(command_buffer,profile_queries,profile_base,profile_query_count); dl_reset=true; }
             std::array<VkDeviceAddress,3> ad{}; for(size_t i=0;i<3;++i) ad[i]=buffer_address(frame.descriptors[i]);
@@ -1080,10 +1202,14 @@ public:
                 bind_descriptor_buffers,set_descriptor_offsets,bind_embedded_samplers,profile_queries,profile_base+2,
                 main_constants.width,main_constants.height,model_capacity_width,model_capacity_height,
                 dispatch.cmd_pipeline_barrier2,dispatch.cmd_write_timestamp2,x_k2,x_inter.buffer ? buffer_address(x_inter) : 0,
-                fv_bridge,buffer_address(scratch),dl_case==1 ? 2 : 3,fx,(x_u15==1 || x_u15==2) ? 14u : 0u,x_pre_wg && pipelines[0]==x_pre_wg);
+                fv_bridge,buffer_address(scratch),dl_case==1 ? 2 : 3,fx,(x_u15==1 || x_u15==2) ? 14u : 0u,x_pre_wg && pipelines[0]==x_pre_wg,
+                vela_opt_barriers, vp_det ? vela_prof_pool : VK_NULL_HANDLE, vprof_base);
             dl_open=false;
             if(fx && dl_case==1) fx_lat^=1;   // The TAIL's K2 wrote O
+        } else if (vp_det) {
+            vp_ts(2); vp_ts(3);
         }
+        vp_ts(4);
         if(dl_case==3) {   // The first HEAD frame shows the entry frame's output again
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,output.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -1092,30 +1218,79 @@ public:
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,output.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT);
         }
-        if(dl_case==1 || dl_case==3) {   // colour(N) -> dl_cc for TAIL(N) in the next frame (same format and extent: bit-exact sampling)
-            image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,color.image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_WRITE_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
-            image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dl_cc.image,dl_case==3 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        if (vela_opt_barriers && (dl_case==1 || dl_case==3)) {
+            VkImageMemoryBarrier2 preB[4]{}; uint32_t pn = 0;
+            auto addIB = [&](VkImageMemoryBarrier2* arr, uint32_t& cnt, VkImage im, VkImageLayout ol, VkImageLayout nl,
+                             VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineStageFlags2 ds, VkAccessFlags2 da) {
+                auto& b = arr[cnt++]; b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                b.srcStageMask = ss; b.srcAccessMask = sa; b.dstStageMask = ds; b.dstAccessMask = da;
+                b.oldLayout = ol; b.newLayout = nl; b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = im; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            };
+            const VkPipelineStageFlags2 extStg = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            addIB(preB, pn, color.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  extStg, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            addIB(preB, pn, dl_cc.image, dl_case==3 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            if (fx) {
+                addIB(preB, pn, motion.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                      extStg, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                addIB(preB, pn, dl_mv.image, dl_case==3 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            }
+            VkDependencyInfo dp{VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; dp.imageMemoryBarrierCount = pn; dp.pImageMemoryBarriers = preB;
+            dispatch.cmd_pipeline_barrier2(command_buffer, &dp);
             VkImageCopy c{}; c.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; c.dstSubresource=c.srcSubresource; c.extent={color.width,color.height,1};
             vkCmdCopyImage(command_buffer,color.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dl_cc.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&c);
-            image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,color.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_PIPELINE_STAGE_2_COPY_BIT,0,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dl_cc.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            if (fx) {
+                VkImageCopy cm{}; cm.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; cm.dstSubresource=cm.srcSubresource; cm.extent={motion.width,motion.height,1};
+                vkCmdCopyImage(command_buffer,motion.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dl_mv.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&cm);
+            }
+            VkImageMemoryBarrier2 postB[4]{}; uint32_t qn = 0;
+            addIB(postB, qn, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_PIPELINE_STAGE_2_COPY_BIT, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            addIB(postB, qn, dl_cc.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            if (fx) {
+                addIB(postB, qn, motion.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_COPY_BIT, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                addIB(postB, qn, dl_mv.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                      VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            }
+            dp.imageMemoryBarrierCount = qn; dp.pImageMemoryBarriers = postB;
+            dispatch.cmd_pipeline_barrier2(command_buffer, &dp);
+        } else {
+            if(dl_case==1 || dl_case==3) {   // colour(N) -> dl_cc for TAIL(N) in the next frame (same format and extent: bit-exact sampling)
+                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,color.image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_WRITE_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dl_cc.image,dl_case==3 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                VkImageCopy c{}; c.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; c.dstSubresource=c.srcSubresource; c.extent={color.width,color.height,1};
+                vkCmdCopyImage(command_buffer,color.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dl_cc.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&c);
+                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,color.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COPY_BIT,0,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dl_cc.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            }
+            if(fx && (dl_case==1 || dl_case==3)) {   // MV(N) -> dl_mv (as colour -> dl_cc) for TAIL(N) in the next frame (same format and extent: bit-exact sampling)
+                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,motion.image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_WRITE_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dl_mv.image,dl_case==3 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                VkImageCopy c{}; c.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; c.dstSubresource=c.srcSubresource; c.extent={motion.width,motion.height,1};
+                vkCmdCopyImage(command_buffer,motion.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dl_mv.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&c);
+                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,motion.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COPY_BIT,0,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dl_mv.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            }
         }
-        if(fx && (dl_case==1 || dl_case==3)) {   // MV(N) -> dl_mv (as colour -> dl_cc) for TAIL(N) in the next frame (same format and extent: bit-exact sampling)
-            image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,motion.image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_WRITE_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
-            image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dl_mv.image,dl_case==3 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
-            VkImageCopy c{}; c.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; c.dstSubresource=c.srcSubresource; c.extent={motion.width,motion.height,1};
-            vkCmdCopyImage(command_buffer,motion.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dl_mv.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&c);
-            image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,motion.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_PIPELINE_STAGE_2_COPY_BIT,0,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dl_mv.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        }
+        vp_ts(5);
+        const bool need_full_fill = vela_always_fill || !initialized || vela_fill_w!=main_constants.width_lr || vela_fill_h!=main_constants.height_lr;
+        const bool need_pad_fill = !need_full_fill && fsr411 && ((x_pre_fused && pipelines[0]==x_pre_fused) || (x_pre_b1080 && pipelines[0]==x_pre_b1080))
+                && (main_constants.width&~1u)==fsr4::round_up(main_constants.width,8)
+                && fsr4::round_up(main_constants.height,8)>(main_constants.height&~1u) && fsr4::round_up(main_constants.height,8)/2+2<=542u;
+        const bool need_any_fill = need_full_fill || need_pad_fill;
         if (!initialized) {
             VkClearColorValue zero{};
             for (auto& i:images) {
@@ -1128,7 +1303,7 @@ public:
                     VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
             }
-        } else {
+        } else if (!vela_opt_barriers) {
             for (auto* i : {&images[fx ? fx_lat : 0],&recurrent})   // L after a TAIL swap
                 image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,i->image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT,
@@ -1137,35 +1312,56 @@ public:
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT);
         }
-        // Retain the zero-initialized scratch behavior of the reference runner.
-        VkMemoryBarrier2 before{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-        before.srcStageMask=VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        before.srcAccessMask=VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT;
-        before.dstStageMask=VK_PIPELINE_STAGE_2_CLEAR_BIT;
-        before.dstAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        dep.memoryBarrierCount=1; dep.pMemoryBarriers=&before;
-        dispatch.cmd_pipeline_barrier2(command_buffer,&dep);
-        // Vela: the zero fill is needed on the first frame and when the render size changes (edge elements are never written)
-        if(vela_always_fill || !initialized || vela_fill_w!=main_constants.width_lr || vela_fill_h!=main_constants.height_lr)
-            vkCmdFillBuffer(command_buffer,scratch.buffer,0,VK_WHOLE_SIZE,0);
-        // 4.1.1 pads the neural tensors to round_up(output, 8) / 2, the pre writes X0 only for output rows < (height & ~1). At a
-        // height that is not a multiple of 8 (900 -> X0 rows 450..451 of 452) those pad rows kept the previous frame's region-0 data (OUT of
-        // model_12) since 0.8.x skips the per-frame clear. Zero them every frame (= the reference runner's per-frame scratch clear) when the
-        // fused pre's fixed layout is in use (region 0 at offset 0, 962 x uvec4 rows, halo 1) and the width needs no pad; 1080p/720p: no pad rows.
-        // Also for the plain baked 1080-tier pre (same X0 layout; 900p UP without the fill 0/119 vs the reference runner).
-        else if(fsr411 && ((x_pre_fused && pipelines[0]==x_pre_fused) || (x_pre_b1080 && pipelines[0]==x_pre_b1080))
-                && (main_constants.width&~1u)==fsr4::round_up(main_constants.width,8)
-                && fsr4::round_up(main_constants.height,8)>(main_constants.height&~1u) && fsr4::round_up(main_constants.height,8)/2+2<=542u) {
-            const VkDeviceSize r0=(main_constants.height&~1u)/2+1,r1=fsr4::round_up(main_constants.height,8)/2+1;
-            vkCmdFillBuffer(command_buffer,scratch.buffer,15392ull*r0,15392ull*(r1-r0),0);
+        if (!vela_opt_barriers || need_any_fill) {
+            // Retain the zero-initialized scratch behavior of the reference runner.
+            VkMemoryBarrier2 before{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            before.srcStageMask=vela_opt_barriers ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            before.srcAccessMask=vela_opt_barriers ? (VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT) : (VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT);
+            before.dstStageMask=VK_PIPELINE_STAGE_2_CLEAR_BIT;
+            before.dstAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.memoryBarrierCount=1; dep.pMemoryBarriers=&before;
+            dispatch.cmd_pipeline_barrier2(command_buffer,&dep);
+            if(need_full_fill)
+                vkCmdFillBuffer(command_buffer,scratch.buffer,0,VK_WHOLE_SIZE,0);
+            else if(need_pad_fill) {
+                const VkDeviceSize r0=(main_constants.height&~1u)/2+1,r1=fsr4::round_up(main_constants.height,8)/2+1;
+                vkCmdFillBuffer(command_buffer,scratch.buffer,15392ull*r0,15392ull*(r1-r0),0);
+            }
+            before.srcStageMask=VK_PIPELINE_STAGE_2_CLEAR_BIT|VK_PIPELINE_STAGE_2_HOST_BIT;
+            before.srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT|VK_ACCESS_2_HOST_WRITE_BIT;
+            before.dstStageMask=VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            before.dstAccessMask=VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT|VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+            dispatch.cmd_pipeline_barrier2(command_buffer,&dep);
+        }
+        if (vela_opt_barriers && initialized) {
+            // Single batched barrier: history/recurrent/reprojected + exposure image + HOST->COMPUTE for constants/descriptors!
+            VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+            VkImageMemoryBarrier2 ib[4]{}; uint32_t ic = 0;
+            auto addI = [&](VkImage im, VkImageLayout ol, VkImageLayout nl, VkAccessFlags2 sa, VkAccessFlags2 da) {
+                auto& b = ib[ic++]; b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; b.srcAccessMask = sa;
+                b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; b.dstAccessMask = da;
+                b.oldLayout = ol; b.newLayout = nl; b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = im; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            };
+            addI(images[fx ? fx_lat : 0].image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+            addI(recurrent.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_2_SHADER_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+            addI(images[fx ? (fx_lat^1) : 1].image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_READ_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+            if (nms_inputs) {
+                addI(images[3].image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_READ_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+            }
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.memoryBarrierCount = need_any_fill ? 0u : 1u; dep.pMemoryBarriers = need_any_fill ? nullptr : &mb;
+            dep.imageMemoryBarrierCount = ic; dep.pImageMemoryBarriers = ib;
+            dispatch.cmd_pipeline_barrier2(command_buffer, &dep);
         }
         vela_fill_w=main_constants.width_lr; vela_fill_h=main_constants.height_lr;
-        before.srcStageMask=VK_PIPELINE_STAGE_2_CLEAR_BIT|VK_PIPELINE_STAGE_2_HOST_BIT;
-        before.srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT|VK_ACCESS_2_HOST_WRITE_BIT;
-        before.dstStageMask=VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        before.dstAccessMask=VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT|VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
-        dispatch.cmd_pipeline_barrier2(command_buffer,&dep);
+        vp_ts(6);
         std::array<VkDeviceAddress,3> addresses{};
 #if defined(FSR4_RESEARCH_CAPTURE)
         if(nms_inputs) {
@@ -1176,11 +1372,13 @@ public:
 #endif
         for(size_t i=0;i<3;++i) addresses[i]=buffer_address(frame.descriptors[i]);
         if (nms_inputs) {
-            if (initialized)
-                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,images[3].image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_IMAGE_LAYOUT_GENERAL,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
-            fsr4::compute_barrier(dispatch.cmd_pipeline_barrier2,command_buffer);
+            if (!vela_opt_barriers) {
+                if (initialized)
+                    image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,images[3].image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_IMAGE_LAYOUT_GENERAL,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT);
+                fsr4::compute_barrier(dispatch.cmd_pipeline_barrier2,command_buffer);
+            }
             std::array<VkDescriptorBufferBindingInfoEXT,3> bindings{};
             for (size_t i=0;i<3;++i) {
                 bindings[i].sType=VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
@@ -1211,6 +1409,7 @@ public:
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_READ_BIT);
         }
+        vp_ts(7);
         if (profile_queries && !nms_inputs && !dl_reset) vkCmdResetQueryPool(command_buffer,profile_queries,profile_base,profile_query_count);
         if(fsr411) fsr4::record_fsr411_frame(command_buffer,pipeline_layout,std::span<const VkPipeline>(pipelines).first(27),addresses,
             buffer_address(frame.constants),history.image,recurrent.image,reprojected.image,
@@ -1218,7 +1417,8 @@ public:
             main_constants.width,main_constants.height,model_capacity_width,model_capacity_height,
             dispatch.cmd_pipeline_barrier2,dispatch.cmd_write_timestamp2,
             x_split && pipelines[26]==x_k1 ? x_k2 : VK_NULL_HANDLE, x_inter.buffer ? buffer_address(x_inter) : 0,
-            fv_bridge,buffer_address(scratch),dl_case==1 ? 1 : dl_case==3 ? 4 : 0,fx,(x_u15==1 || x_u15==2) ? 14u : 0u,x_pre_wg && pipelines[0]==x_pre_wg);
+            fv_bridge,buffer_address(scratch),dl_case==1 ? 1 : dl_case==3 ? 4 : 0,fx,(x_u15==1 || x_u15==2) ? 14u : 0u,x_pre_wg && pipelines[0]==x_pre_wg,
+            vela_opt_barriers, vp_det ? vela_prof_pool : VK_NULL_HANDLE, vprof_base);
         else fsr4::record_quality_frame(command_buffer,pipeline_layout,std::span<const VkPipeline>(pipelines).first(kPasses.size()),addresses,
             buffer_address(frame.constants),history.image,recurrent.image,reprojected.image,
             bind_descriptor_buffers,set_descriptor_offsets,bind_embedded_samplers,profile_queries,profile_base+(nms_inputs ? 2 : 0),
@@ -1257,9 +1457,19 @@ public:
             const uint32_t up[6]{0,0,101,100,u15_mid.width,u15_mid.height};
             vkCmdPushConstants(command_buffer,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(up),up);
             if(profile_queries) dispatch.cmd_write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,profile_queries,profile_base+58);
+            vp_ts(12);
             vkCmdDispatch(command_buffer,(u15_mid.width/2+15)/16,(u15_mid.height/2+15)/16,1);
+            vp_ts(13);
             if(profile_queries) dispatch.cmd_write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,profile_queries,profile_base+59);
             if(profile_queries) for(uint32_t q=60;q<64;++q) dispatch.cmd_write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,profile_queries,profile_base+q);
+        } else if (vp_det) {
+            vp_ts(12); vp_ts(13);
+        }
+        if (vp_det) {
+            if (dl_case != 1 && dl_case != 3) vp_ts(11);
+            dispatch.cmd_write_timestamp2(command_buffer, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, vela_prof_pool, vprof_base + 14u);
+        } else if (vp_tot_only) {
+            dispatch.cmd_write_timestamp2(command_buffer, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, vela_prof_pool, vprof_base + 1u);
         }
         VkMemoryBarrier2 end{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         end.srcStageMask=VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -1269,6 +1479,10 @@ public:
         dispatch.cmd_set_event2(command_buffer,frame.done,&done);
         frame.used=true;
         frame.profile_pending=profile_queries!=VK_NULL_HANDLE;
+        frame.vprof_pending = (vela_prof_pool != VK_NULL_HANDLE);
+        frame.vprof_base = vprof_base;
+        frame.vprof_dlcase = dl_case;
+        frame.vprof_has_u15 = (u15_game.image != VK_NULL_HANDLE);
         frame.profile_base=profile_base;
         frame.serial=profile_serial++;
         frame.width=main_constants.width;frame.height=main_constants.height;

@@ -216,7 +216,7 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
       return false;
     }
   }
-  if (fsr4npu_alloc(s->npu, 0, &s->dmabufFd, &s->npuTot, s->npuOff) != 0) {
+  if (fsr4npu_alloc(s->npu, 1, &s->dmabufFd, &s->npuTot, s->npuOff) != 0) {
     LOGF("fsr4npu_alloc failed -> passthrough");
     return false;
   }
