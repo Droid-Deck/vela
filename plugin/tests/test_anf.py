@@ -37,7 +37,7 @@ assert sgsr3.dx11_upscaler("anf") == "sgsr3_12" and sgsr3.VULKAN_UPSCALER["anf"]
 assert device.policy({"soc": "SM8550"}, ())["anf"] is True
 assert device.policy({"soc": "SM8550"}, ())["anf_check"] is False, "SM8550: as before, no check file needed"
 assert device.policy({"soc": "SM8650"}, ())["anf"] is True and device.policy({"soc": "SM8650"}, ())["anf_check"] is True, "v73 graphs on the V75 runtime, after the check"
-assert not device.policy({"soc": "SM8750"}, ()).get("anf") and not device.policy({"soc": "SM8250"}, ()).get("anf")
+assert not device.policy({"soc": "SM8750"}, ()).get("anf") and not device.policy({"soc": "SM8850"}, (), ()).get("anf") and not device.policy({"soc": "SM8250"}, ()).get("anf")
 assert device.state({"soc": "SM8550"}, device.policy({"soc": "SM8550"}, ()))["anf"] is True
 
 # ---- the NPU service: the package's families
@@ -114,6 +114,21 @@ assert dict(P._models("static", s3))["anf"] is False
 assert dict(P._models("fsr4", s3, vulkan=True))["anf"] is False
 # FSR 4 stays the default model; ANF is never chosen for a game by "auto"
 assert P._default_model("fsr4", s3, npu_ok) == "fsr4"
+# 0.10.1 (PR #6 enij90): _apply_model_opts must populate s3["npu"] before checking _models (otherwise picking ANF raises "anf is not available")
+P.chip = device.policy({"soc": "SM8650"}, ())
+s3_anf = {**s3, "installed": True, "opts": {}, "api": "dx12"}
+npu_8650 = chk(npu.ANF_FAMILIES)["npu"]
+P.s3 = types.SimpleNamespace(scan=lambda a, fresh=False: {}, status=lambda a: dict(s3_anf))
+P.ag = types.SimpleNamespace(status=lambda *a: {"installed": False})
+P.npu = types.SimpleNamespace(status=lambda a: npu_8650)
+P.check = types.SimpleNamespace(check=lambda *a, **k: {"kind": "fsr4", "reason": None})
+P._launch_keep = lambda a, lo, vk=None: lo
+P.live = types.SimpleNamespace(set=lambda a, w: w)
+res_anf = P._apply_model_opts("12345", "anf", "%command%", "Default")
+assert res_anf["model"] == "anf", res_anf
+# failed NPU service must make presets.npu_ready False and hide ANF (Issue #2 LanMath1)
+assert not presets.npu_ready({"layer_found": True, "service": {"installed": True, "unit_state": "failed"}})
+assert dict(P._models("fsr4", {**s3, "npu": {**npu_8650, "service": {**npu_8650["service"], "unit_state": "failed"}}}))["anf"] is False
 
 # ---- the fork's log: ANF ran (the last live model is anf and its init line is in the run)
 LOG = ("Init SGSR3 2.0: render 960x540 -> 1920x1080\nSGSR3: Vela live model anf\nInit Vela ANF: ready, render 960x540 -> 1920x1080, family anf540s32\n")

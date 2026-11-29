@@ -837,6 +837,13 @@ class Reporter:
             return None
         return [line for line in out.splitlines() if GAMESCOPE_RX.search(line)][-JOURNAL_LINES:]
 
+    def npu_daemon_lines(self, start, end):
+        out = self._cmd(["journalctl", "-u", "vela-npu", "-q", "--no-pager", "-o", "short-iso",
+                         f"--since=@{start}", f"--until=@{end}"])
+        if out is None:
+            return None
+        return out.splitlines()[-JOURNAL_LINES:]
+
     def plugin_log_lines(self, appid):
         d = self.plugin_log_dir
         try:
@@ -913,6 +920,17 @@ class Reporter:
             if out:
                 s["mesa"] = out.strip().splitlines()
                 break
+        sysext = self._cmd(["systemd-sysext", "status"], timeout=5)
+        if sysext:
+            s["sysext"] = [ln.strip() for ln in sysext.strip().splitlines() if ln.strip()][:20]
+        try:
+            with open("/usr/lib64/libvulkan_freedreno.so", "rb") as f:
+                h = hashlib.sha256()
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+                s["turnip_sha256"] = h.hexdigest()
+        except OSError:
+            pass
         s["proton"] = self.proton(appid)
         return s
 
@@ -988,6 +1006,7 @@ class Reporter:
         gsc = self.gamescope_lines(start, end)
         if gsc is None:
             errors.append("journal not readable")
+        npu_dmn = self.npu_daemon_lines(start, end)
         npu_path = self.npu.layer_log(appid) if self.npu else None
         npu_text = read_text(npu_path, 0, NPU_TAIL) if npu_path else None
         intercept = bool(path and "intercept" in os.path.basename(path))
@@ -1080,6 +1099,8 @@ class Reporter:
             files["kernel_gpu.txt"] = "# kernel journal not readable (journalctl failed)\n"
         if gsc is not None:
             files["gamescope.txt"] = A("\n".join(gsc)) + "\n"
+        if npu_dmn is not None:
+            files["npu_daemon.txt"] = A("\n".join(npu_dmn)) + "\n"
         pl = self.plugin_log_lines(appid)
         if pl:
             files["plugin.log"] = A("\n".join(pl)) + "\n"

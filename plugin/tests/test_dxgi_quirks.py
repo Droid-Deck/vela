@@ -24,20 +24,24 @@ REGEN = " -> run: python tools/gen_dxgi_quirks.py"
 base, patches = gen.build_base()
 assert dxgi_quirks.BASE == base, f"dxgi_quirks.py is from {dxgi_quirks.BASE}, the DLL from {base}" + REGEN
 assert "0000" not in patches, "patch 0000 (changes Quirks.h) is in the DLL build: regenerate from the patched header (--header)"
-assert dxgi_quirks.ENTRIES >= 100 and len(dxgi_quirks.EXES) >= dxgi_quirks.ENTRIES, (dxgi_quirks.ENTRIES, len(dxgi_quirks.EXES))
+assert dxgi_quirks.ENTRIES >= 50 and len(dxgi_quirks.EXES) >= 120, (dxgi_quirks.ENTRIES, len(dxgi_quirks.EXES))
 repo = os.environ.get("VELA_OPTI_REPO", gen.DEFAULT_REPO)
 data = gen.header_at(repo, base)
 if data is None:
     print(f"note: no fork repo at {repo}: header re-parse skipped (VERSION.json base checked)")
 else:
-    assert hashlib.sha1(data).hexdigest() == dxgi_quirks.SOURCE_SHA1, "Quirks.h differs from the one the list came from" + REGEN
+    assert hashlib.sha1(data).hexdigest() == dxgi_quirks.SOURCE_SHA1, "GameConfigs.cpp/Quirks.h differs from the one the list came from" + REGEN
     entries, exes = gen.parse(data)
-    assert (entries, frozenset(exes)) == (dxgi_quirks.ENTRIES, dxgi_quirks.EXES), "list differs from the header" + REGEN
-    # the parser against a plain count: each DisableDxgiSpoofing in the table belongs to one entry
+    assert (entries, frozenset(exes)) == (dxgi_quirks.ENTRIES, dxgi_quirks.EXES), "list differs from the source" + REGEN
+    # the parser against a plain count
     table = gen._strip_comments(data.decode("utf-8", "replace"))
-    table = table[table.find("quirkTable[]"):]
-    table = table[:table.find("};")]
-    assert entries == len(re.findall(r"GameQuirk::DisableDxgiSpoofing\b", table)), entries
+    if "gameConfigs" in table:
+        table = table[table.find("gameConfigs"):]
+        assert entries == len(re.findall(r"\bDxgiSpoofing\s*=\s*false\b", table)), entries
+    else:
+        table = table[table.find("quirkTable[]"):]
+        table = table[:table.find("};")]
+        assert entries == len(re.findall(r"GameQuirk::DisableDxgiSpoofing\b", table)), entries
     assert gen.render(base, dxgi_quirks.SOURCE_SHA1, entries, exes) == open(
         os.path.join(ROOT, "py_modules", "dxgi_quirks.py"), encoding="utf-8").read(), "dxgi_quirks.py edited by hand" + REGEN
 

@@ -120,12 +120,16 @@ class Done:
 
 def runner(args, **kw):
     if args[0] == "journalctl":
+        if "vela-npu" in args:
+            return Done("2026-11-02T12:00:42+01:00 armada fsr4npud[99]: client 1 done frames 1200 errors 0\n")
         lines = HANG + FAULT + ["2026-11-02T12:00:40+01:00 armada kernel: wlan0: associated 3c:7a:aa:01:02:ff"] if "_TRANSPORT=kernel" in args \
             else ["2026-11-02T12:00:41+01:00 armada gamescope-session-plus[2194]: [gamescope] [Info]  xwm: Screenshot saved "
                   "to /var/home/armada/shots/x.png", "2026-11-02T12:00:41+01:00 armada sshd[1]: Accepted from 192.168.1.5"]
         return Done("\n".join(lines) + "\n")
     if args[0] == "rpm":
         return Done("mesa-vulkan-drivers-26.2.4-1.fc44.armada.aarch64\n")
+    if args[0] == "systemd-sysext":
+        return Done("HIERARCHY EXTENSIONS\n/usr      armada-vela-npu\n")
     raise OSError("no such tool")
 
 
@@ -177,7 +181,7 @@ gs = {"appid": "870780", "scan": {"install_dir": game}, "sgsr3": {"log": None}}
 p = R.build("870780", "crash", "\u0432\u044b\u043b\u0435\u0442\u0435\u043b\u0430 \u043d\u0430 \u0441\u0442\u0430\u0440\u0442\u0435, /var/home/armada", "VELA_NPU_LOG_FILE=/var/home/armada/n.log %command%",
             gs, "Control", "870780-20261102-120050.log", False, "prompt")
 names = [x["name"] for x in p["files"]]
-for n in ("optiscaler.log", "npu_layer.log", "game_state.json", "live.json", "launch_options.txt", "versions.json",
+for n in ("optiscaler.log", "npu_layer.log", "npu_daemon.txt", "game_state.json", "live.json", "launch_options.txt", "versions.json",
           "kernel_gpu.txt", "gamescope.txt", "plugin.log", "OptiScaler.ini", "meta.json", "README.txt"):
     assert n in names, (n, names)
 assert not any(report.DENY_RX.search(n) for n in names)

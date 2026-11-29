@@ -25,7 +25,9 @@ import sys
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 OUT = os.path.join(ROOT, "py_modules", "dxgi_quirks.py")
 VERSION_JSON = os.path.join(ROOT, "assets", "sgsr3", "VERSION.json")
-DEFAULT_REPO = "C:/src/ext/vela7/opti"
+DEFAULT_REPO = "C:/src/ext/fsr4r/REBASE/fork"
+FALLBACK_REPOS = ("C:/src/ext/fsr4r/REBASE/fork", "C:/src/ext/vela7/opti")
+GAME_CONFIGS_PATH = "OptiScaler/misc/GameConfigs.cpp"
 HEADER_PATH = "OptiScaler/misc/Quirks.h"
 FLAG = "DisableDxgiSpoofing"
 
@@ -34,19 +36,26 @@ def build_base():
     """(base commit, patches) of the shipped DLL, from VERSION.json."""
     with open(VERSION_JSON, encoding="utf-8") as f:
         v = json.load(f)
-    m = re.search(r"Sloptiscaler ([0-9a-f]{7,40})", v.get("source", ""))
+    src = v.get("source", "")
+    m = re.search(r"OptiScaler upstream ([0-9a-f]{7,40})", src) or re.search(r"Sloptiscaler ([0-9a-f]{7,40})", src)
     if not m:
-        raise SystemExit("VERSION.json 'source' names no 'Sloptiscaler <commit>'")
+        raise SystemExit("VERSION.json 'source' names no upstream / Sloptiscaler commit")
     return m.group(1), list(v.get("patches") or [])
 
 
 def header_at(repo, base):
-    """bytes of Quirks.h at <base> in the fork repo, or None when the repo / commit is not here."""
-    try:
-        return subprocess.run(["git", "-c", "safe.directory=*", "-C", repo, "show", f"{base}:{HEADER_PATH}"],
-                              capture_output=True, check=True, timeout=60).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
+    """bytes of GameConfigs.cpp (upstream) or Quirks.h (legacy) at <base> in the fork repo, or None."""
+    repos = [repo] + [r for r in FALLBACK_REPOS if r != repo]
+    for r in repos:
+        if not r or not os.path.isdir(r):
+            continue
+        for path in (GAME_CONFIGS_PATH, HEADER_PATH):
+            try:
+                return subprocess.run(["git", "-c", "safe.directory=*", "-C", r, "show", f"{base}:{path}"],
+                                      capture_output=True, check=True, timeout=60).stdout
+            except (OSError, subprocess.SubprocessError):
+                continue
+    return None
 
 
 def _strip_comments(text):
@@ -54,13 +63,71 @@ def _strip_comments(text):
     return re.sub(r"//[^\n]*", " ", text)
 
 
+def _brace_block(text, open_pos):
+    """Return (inside_text, end_index) for the '{' at open_pos."""
+    i, depth, in_str, esc = open_pos + 1, 1, False, False
+    while i < len(text) and depth:
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+        i += 1
+    return text[open_pos + 1:i - 1], i
+
+
+def _parse_game_configs(text):
+    m = re.search(r"\bgameConfigs\s*=\s*\{", text)
+    if not m:
+        raise ValueError("no gameConfigs = { in GameConfigs.cpp")
+    body, _ = _brace_block(text, m.end() - 1)
+    entries, exes = 0, set()
+    i = 0
+    while i < len(body):
+        j = body.find("{", i)
+        if j < 0:
+            break
+        block, i = _brace_block(body, j)
+        md = re.search(r"\.defaults\s*=\s*\{", block)
+        if not md:
+            continue
+        defs, _ = _brace_block(block, md.end() - 1)
+        if not re.search(r"\bDxgiSpoofing\s*=\s*false\b", defs):
+            continue
+        if re.search(r"\bOnNvidia\s*\([^)]*DxgiSpoofing\s*=\s*false", defs):
+            continue
+        entries += 1
+        me = re.search(r"\.exes\s*=\s*\{", block)
+        if me:
+            eb, _ = _brace_block(block, me.end() - 1)
+            for s in re.findall(r'"([^"]+)"', eb):
+                exes.add(s.lower())
+        mu = re.search(r"\.ueExes\s*=\s*\{", block)
+        if mu:
+            ub, _ = _brace_block(block, mu.end() - 1)
+            for s in re.findall(r'"([^"]+)"', ub):
+                exes.update({f"{s}-win64-shipping.exe".lower(), f"{s}-wingdk-shipping.exe".lower()})
+    return entries, exes
+
+
 def parse(header_bytes):
-    """(entries, exes): the quirkTable entries carrying DisableDxgiSpoofing and their exe names (lower case; a
-    QUIRK_ENTRY_UE(name) gives name-win64-shipping.exe and name-wingdk-shipping.exe, as the macro does)."""
+    """(entries, exes): GameConfigs.cpp entries with DxgiSpoofing=false, or legacy Quirks.h DisableDxgiSpoofing."""
     text = _strip_comments(header_bytes.decode("utf-8", "replace"))
+    if "gameConfigs" in text:
+        return _parse_game_configs(text)
     start = text.find("quirkTable[]")
     if start < 0:
-        raise ValueError("no quirkTable[] in the header")
+        raise ValueError("no gameConfigs or quirkTable[] in the source")
     end = text.find("};", start)
     table = text[start:end]
     entries, exes = 0, set()
@@ -83,9 +150,9 @@ def parse(header_bytes):
 
 def render(base, sha1, entries, exes):
     lines = [
-        '"""GENERATED by tools/gen_dxgi_quirks.py, do not edit: the exes whose OptiScaler quirk turns DXGI spoofing off',
-        f"(GameQuirk::DisableDxgiSpoofing, {HEADER_PATH} at Sloptiscaler {base}, the base of the shipped DLL).",
-        "sgsr3.ini_values() writes Spoofing.Dxgi=false for them, the value the quirk sets (our Dxgi=true would cancel it);",
+        '"""GENERATED by tools/gen_dxgi_quirks.py, do not edit: the exes whose OptiScaler config turns DXGI spoofing off',
+        f"(DxgiSpoofing = false, {GAME_CONFIGS_PATH} at OptiScaler {base}, the base of the shipped DLL).",
+        "sgsr3.ini_values() writes Spoofing.Dxgi=false for them, the value the config sets (our Dxgi=true would cancel it);",
         'a profiles.py "ini" still wins (Control keeps true). tests/test_dxgi_quirks.py checks it against VERSION.json."""',
         "import os",
         "",

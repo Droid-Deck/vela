@@ -132,6 +132,9 @@ else:
         "wait_unknown_time": gs(LOG0, run_secs=None),
         "wait_long_static": gs(LOG0, run_secs=600, static=True),
         "dx11_game_long": gs({**LOG0, "api": "dx11"}, model="sgsr2", run_secs=600, dx11_only=True),
+        "npu_failed_svc": {**gs({**LOG0, "sgsr3": True, "mode": "fsr4", "npu": {"state": "on", "mode": "exact", "reason": None}}),
+                           "sgsr3": {**gs(LOG0)["sgsr3"], "log": {**LOG0, "sgsr3": True, "mode": "fsr4", "npu": {"state": "on", "mode": "exact", "reason": None}},
+                                     "npu": {"service": {"installed": True, "running": False, "unit_state": "failed"}, "layer": None}}},
     }
     if c.returncode == 0:
         drv = os.path.join(out, "drv.js")
@@ -177,6 +180,8 @@ else:
         check("B14 the game's own FSR 2 (interceptor): no 'try another upscaler'", lines("wait_long_static")[0] == "FSR 4 · waiting for the first frame")
         check("B15 a DirectX 11 game that never asked: the same long-wait card", lines("dx11_game_long")[0] == en["st.neverAsked"])
         check("B16 WAIT_LONG_S is 300 s", WAIT == 300)
+        check("B17 failed NPU service never shows green 'on the NPU'",
+              R.get("npu_failed_svc", {}).get("dot") == "#e0b040" and "on the GPU" in (lines("npu_failed_svc")[0] or ""))
 
 # ---- the texts: generic, plain, the panel shows them
 check("C1 DX11FSR: no 'DX11 = SGSR 2 only' text; no text says FSR 4 / FSR 3 need DirectX 12", "dx11.only" not in en and

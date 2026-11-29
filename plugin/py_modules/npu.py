@@ -104,7 +104,7 @@ FULL_GRAPHS = ("nf4_exact.bin", "nf4_k1h.bin", "nf4_k1h_360.bin", K1H450_GRAPH, 
 # ask vela-npu.service, or their failed unit reads "inactive" (or the old Lite daemon "active"), and start at the second
 STATE_UNITS = (UNIT, OLD_UNITS["k1h_unit"])
 UNIT_UNKNOWN = "unknown"       # service()["unit_state"] when systemctl gave no answer at all
-MODES = (0, 1, 2)              # live key npu: off, exact (same output, no extra latency), async (+1 frame)
+MODES = (0, 1, 2)              # live key npu: 0=off, 1=async (+1 frame), 2=exact (same frame, no extra latency)
 CACHE_S = 30.0
 LOG_TAIL = 256 * 1024
 
