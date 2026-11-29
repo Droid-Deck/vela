@@ -1,10 +1,10 @@
 #!/bin/sh
-# Builds the Vela NPU system part, package 19: the systemd system extension vela-npu-sysext-19.raw.
+# Builds the Vela NPU system part, package 20: the systemd system extension vela-npu-sysext-20.raw.
 # Changes vs package 18:
 #   - fsr4npud v19: energy-efficient NPU power governor (allows HTP idle sleep with 1000 us latency budget, lowers
 #     governor floor to SVS 0x40, and scales bus corner alongside core on step-down; saves ~0.9 W total handheld power
 #     with zero quality loss and zero FPS loss).
-#   - HTP v79 (SM8750 / Snapdragon 8 Elite): 17 E-BS graphs (replaces pkg-14 non-E-BS v79/ graphs) + fixes
+#   - HTP v79 (SM8750 / Snapdragon 8 Elite): 17 One-View graphs (replaces pkg-14 non-E-BS v79/ graphs) + fixes
 #     vela-npu-setup-chip.conf / vela-npu-chip.conf so SM8750 does not accidentally run the v73 low4/SELFCHECK
 #     and exit 4.
 #   - HTP v81 (SM8850 / Snapdragon 8 Elite Gen 5, PR #8): adds the 4 unmodified QAIRT 2.47.0.260601 V81 runtime
@@ -13,7 +13,7 @@
 # Reproducible: fixed SOURCE_DATE_EPOCH, all-root, no xattrs, 1 thread (two builds give the same sha256).
 set -e
 umask 022
-VER=19
+VER=20
 EPOCH=1761955200   # 2025-11-01 00:00 UTC
 SYSLIB=/usr/lib64/vela-npu
 dnf -y -q install squashfs-tools patchelf binutils >/dev/null 2>&1 || true
@@ -83,8 +83,8 @@ SM8850_DESC="SM8850 (HTP v73 graphs, HTP v81 runtime)"
 [ -n "$G81" ] && SM8850_DESC="SM8850 (HTP v81, graphs in v81/)"
 cat > $D/README.txt <<R
 Vela NPU system part, package $VER (public image).
-Ours: fsr4npud, fsr4npu-check (the NPU daemon and its checker), the 17 E-BS FSR 4 graphs nf4*.bin (HTP v73, Snapdragon 8 Gen 2 SM8550; on Snapdragon 8 Gen 3 SM8650 with HTP v75 runtime and Snapdragon 8 Elite Gen 5 SM8850 with HTP v81 runtime),
-v79/nf4*.bin (the same 17 E-BS graphs for HTP v79, Snapdragon 8 Elite SM8750), optionally v81/nf4*.bin (HTP v81 when GRAPHS_V81 is set),
+Ours: fsr4npud, fsr4npu-check (the NPU daemon and its checker), the 17 One-View FSR 4.1.1 graphs nf4*.bin (HTP v73, Snapdragon 8 Gen 2 SM8550; on Snapdragon 8 Gen 3 SM8650 with HTP v75 runtime and Snapdragon 8 Elite Gen 5 SM8850 with HTP v81 runtime),
+v79/nf4*.bin (the same 17 One-View graphs for HTP v79, Snapdragon 8 Elite SM8750), optionally v81/nf4*.bin (HTP v81 when GRAPHS_V81 is set),
 the systemd units and drop-ins, the udev rule, and the five Adreno Neural Fusion (Qualcomm) graph families anf*s32.bin (HTP v73, 32 phase graphs each).
 low4/nf4*.bin: the 17 HTP v73 graphs planned for a 4 MB VTCM window; fsr4npud checks one released graph at start (low4/SELFCHECK) and uses low4/ on v73 units with a faulty upper VTCM window.
 quic/fastrpc (BSD-3-Clause, fastrpc-BSD-3-Clause.txt): cdsprpcd, libcdsprpc, libcdsp_default_listener, built from source.

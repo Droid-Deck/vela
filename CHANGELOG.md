@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.10.2 — 2026-11-29
+
+New
+
+- **NPU package 20 — One-View FSR 4 graphs across all 17 resolutions and all 4 HTP targets (`v73`, `low4`, `v79`, `v81`):**
+  - Replaces the previous 2-view FSR 4.1.1 graphs with **One-View** graphs (68 context binaries total, all with **0 B VTCM spill**, including the 4 MB `low4` fallback set).
+  - **13.4% to 41.6% faster Hexagon HTP execution** across every resolution and preset (`nf4_k1h`: `8.64 → 6.60 ms`, `nf4_k1h_450`: `5.85 → 3.53 ms`, `nf4_k1h_400`: `3.80 → 2.22 ms`, `nf4_k1h_360`: `3.64 → 2.48 ms`, `nf4_k1h_270`: `2.23 → 1.36 ms`).
+  - **Major in-game FPS gain under the energy-efficient `fsr4npud` v19 governor (`svs` + idle sleep):** on 1080p games where the previous 2-view graph ran at `13.6 ms` on `svs`, One-View drops HTP time to `9.0 ms` (`-33.9%`), unlocking **+37% to +43% higher FPS** while keeping the exact same low power draw and 1:1 visual sharpness.
+  - **Smaller sysext image:** `77.8 MB` (`-5.0 MB` vs package 19), byte-reproducible (`REPRO20 IDENTICAL`).
+
+Verification (Retroid Pocket 6, SM8550, stock Mesa 26.2.6)
+
+- **Hardware self-check (`V1V17HW`):** `17/17 PASS` bit-exact against x86 HTP simulator hashes across all 4 targets (`v73`, `low4`, `v79`, `v81`).
+- **Deep Rock Galactic 1080p (`960×540 → 1920×1080`, `fsr4npud` v19 `svs` + sleep):**
+  - HTP time: `13.62 → 9.00 ms` (`-33.9%`), `0` fallbacks.
+  - `fsr4`: **`51.3 → 70.4 FPS` (`+19.1 FPS`, `+37.2%`)**, 1% low `36.0 → 45.2 FPS`, p99 `27.33 → 18.66 ms`.
+  - `fsr4fast`: **`54.3 → 77.6 FPS` (`+23.3 FPS`, `+42.9%`)**, 1% low `37.8 → 55.6 FPS`, p99 `25.98 → 17.06 ms`.
+  - 1:1 visual comparison: `PSNR 36.16 dB`, `MAE 2.31` across two live launches, zero text or edge artifacts.
+- **Manor Lords 720p (`640×360 → 1280×720`, `fsr4npud` v19 `svs` + sleep):**
+  - HTP time: `6.83 → 4.55 ms` (`-33.4%`), `9,000+` NPU frames, `0` fallbacks.
+  - 1% low: `38.6 → 39.8 FPS` (`+1.2 FPS`), visually identical 1:1.
+- **Manor Lords 1080p:** visually identical 1:1 (`0` fallbacks).
+- **Plugin unit tests:** `84/84` pass.
+
 ## 0.10.1 — 2026-11-29
 
 Vela 0.10.1 ships **NPU package 19** with a more energy-efficient NPU daemon, fixes ANF on Snapdragon 8 Gen 3 and the NPU self-check bug on Snapdragon 8 Elite, and adds experimental Snapdragon 8 Elite Gen 5 (SM8850) support.

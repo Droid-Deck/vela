@@ -1,4 +1,4 @@
-# Vela NPU system part (package 19)
+# Vela NPU system part (package 20)
 
 It lets Vela run FSR 4, FSR 4 Fast and (package 18) ANF on the Hexagon NPU of the Snapdragon 8 Gen 2 (SM8550, HTP v73), of the Snapdragon 8 Gen 3
 (SM8650, HTP v75: the same v73 graphs on the v75 runtime) and, experimentally,
@@ -6,7 +6,7 @@ of the Snapdragon 8 Elite (SM8750, HTP v79: the AYN Odin 3 and other devices wit
 
 ## Install (Desktop mode → Konsole, game closed)
 
-1. Run: `curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/download/v0.10.1/install-vela-npu.sh | sudo sh`
+1. Run: `curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/download/v0.10.2/install-vela-npu.sh | sudo sh`
    Nothing else to download: the image carries the Qualcomm QNN runtime; the installer reads 3 DSP files from your device.
 2. It ends with `Vela NPU: OK - all NPU graphs checked work` or `Vela NPU: FAILED - <reason>`. Start the game again; the Vela
    panel shows "on the NPU".
@@ -15,7 +15,7 @@ When the NPU service starts, it checks one graph with a known input (the start s
 it switches to the `low4/` graphs, which are planned for a smaller memory window. If those are wrong too, the NPU stays off and
 Vela runs FSR 4 on the GPU. Details and the environment variables: sections "Package 17" and "Package 18" below. If the check fails on both sets, the installer says so ("Vela NPU: off on this unit ...", exit code 3) instead of "FAILED".
 
-Remove: `curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/download/v0.10.1/uninstall-vela-npu.sh | sudo sh`
+Remove: `curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/download/v0.10.2/uninstall-vela-npu.sh | sudo sh`
 
 ## Game resolutions on the NPU
 
@@ -33,7 +33,7 @@ Package 17 has the FSR 4 networks of package 14 (rebuilt in a faster form, same 
 
 | where | what | from |
 |---|---|---|
-| `/var/lib/extensions/armada-vela-npu.raw` | release asset `vela-npu-sysext-19.raw` (squashfs systemd system extension, 82 726 912 bytes, sha256 `80127f2bc959c158adbfe48e588a744bd45e3a20427da447b4bef1efc69d7bfd`, list in `vela-npu-sysext-19.contents.txt`) | `mk_public_sysext.sh`, byte-reproducible (package 18: two builds, the same sha256; package 17: five of six, see below) |
+| `/var/lib/extensions/armada-vela-npu.raw` | release asset `vela-npu-sysext-20.raw` (squashfs systemd system extension, 77 770 752 bytes, sha256 `a4abb30b0aca8ce64f3d38abe437529b0c7e2be7137a7024581074bd66c97ba4`, list in `vela-npu-sysext-20.contents.txt`) | `mk_public_sysext.sh`, byte-reproducible (package 18: two builds, the same sha256; package 17: five of six, see below) |
 | inside: `/usr/lib64/vela-npu/fsr4npud`, `fsr4npu-check` | the NPU daemon (one process for all FSR 4 graphs) and its checker | ours, GPL-3.0-or-later; source and build steps: [`src/`](src/README.md) |
 | inside: `/usr/lib64/vela-npu/nf4*.bin` (17) | the FSR 4.1.1 network compiled for HTP v73 (also used on SM8650, with the HTP v75 runtime): 1920x1080 / 1600x900 / 1280x720 / 1600x904 / 1440x810 / 1280x800 / 1152x648 / 960x540 output × Performance / Ultra Performance, + exact | ours (from AMD's FSR 4 network) |
 | inside: `/usr/lib64/vela-npu/low4/nf4*.bin` (17) + `low4/SELFCHECK` | the same 17 graphs planned for a 4 MB memory window, for units whose NPU gives wrong results with the main set; used only if the start self-check fails | ours; recipe and hashes: [`graphs/pkg17/`](graphs/pkg17/README.md) |
@@ -140,3 +140,11 @@ Package 19 is package 18 plus an energy-efficient NPU daemon, refreshed HTP v79 
 - **HTP v79 (SM8750 / Snapdragon 8 Elite, issue #7):** replaces the 17 package-14 `v79/` graphs with 17 fresh E-BS `v79/` graphs and updates `units/vela-npu-setup-chip.conf` and `units/vela-npu-chip.conf` so SM8750 does not accidentally run the v73 `low4/SELFCHECK` and exit 4.
 - **HTP v81 (SM8850 / Snapdragon 8 Elite Gen 5, PR #8):** adds the 4 unmodified QAIRT 2.47.0.260601 V81 runtime libraries (each sha256-checked in `mk_public_sysext.sh`) and 17 E-BS `v81/` graphs.
 - The package 19 image build is byte-reproducible (`REPRO19 IDENTICAL`: two builds produce the exact same sha256 `80127f2bc959c158adbfe48e588a744bd45e3a20427da447b4bef1efc69d7bfd`).
+
+## Package 20 (Vela 0.10.2)
+
+Package 20 replaces all 17×4 = 68 FSR 4.1.1 graphs (`v73`, `low4`, `v79`, `v81`) with **One-View** graphs:
+
+- **13.4% to 41.6% faster Hexagon HTP execution** across all 17 resolutions with **0 B VTCM spill** (including the 4 MB `low4` set) and 100% hash parity across all 4 targets (`17/17 PASS` bit-exact on SM8550 hardware).
+- **In-game FPS gain under the energy-efficient `fsr4npud` v19 governor (`svs` + idle sleep):** Deep Rock Galactic 1080p HTP drops `13.62 → 9.00 ms` (`-33.9%`), lifting real FPS from `51.3 → 70.4 FPS` (`+37.2%`) on `fsr4` and `54.3 → 77.6 FPS` (`+42.9%`) on `fsr4fast`, with 1:1 visual parity (`PSNR 36.16 dB`). Manor Lords 720p HTP drops `6.83 → 4.55 ms` (`-33.4%`).
+- Byte-reproducible (`REPRO20 IDENTICAL`, sha256 `a4abb30b0aca8ce64f3d38abe437529b0c7e2be7137a7024581074bd66c97ba4`, 5.0 MB smaller than package 19).
