@@ -22,8 +22,9 @@ import npu
 SR_LAYER = "VK_LAYER_VELA_npusr"
 SR_LIB = "libVkLayer_VELA_npusr.so"
 SR_MANIFEST = "VkLayer_VELA_npusr.json"
-SR_GRAPHS = ("qsr_m2x_540_qat.bin", "qsr_m2x_360_qat.bin", "qsr_m15x_720.bin")
-SR_SOCKETS = ("fsr4npud_qsr_m2x_540_qat", "fsr4npud_qsr_m2x_360_qat", "fsr4npud_qsr_m15x_720")
+SR_INSTALLED_MANIFEST = "VkLayer_VELA_npu_20_sr.json"
+SR_GRAPHS = ("qsr_m2x_540_qat.bin", "qsr_m2x_360_qat.bin", "qsr_m15x_720_v2.bin", "qsr_m15x_720.bin")
+SR_SOCKETS = ("fsr4npud_qsr_m2x_540_qat", "fsr4npud_qsr_m2x_360_qat", "fsr4npud_qsr_m15x_720_v2", "fsr4npud_qsr_m15x_720")
 SR_ULTRA_GRAPHS = ("sesr_xl_540.bin", "qsr_l2x_360_qat.bin")
 SR_ULTRA_SOCKETS = ("fsr4npud_sesr_xl_540", "fsr4npud_qsr_l2x_360_qat")
 SR_MODES = ("off", "quality", "ultra", "performance")
@@ -31,8 +32,12 @@ SR_MODES = ("off", "quality", "ultra", "performance")
 FG_LAYER = "VK_LAYER_VELA_npufg"
 FG_LIB = "libVkLayer_VELA_npufg.so"
 FG_MANIFEST = "VkLayer_VELA_npufg.json"
+FG_INSTALLED_MANIFEST = "VkLayer_VELA_npu_30_fg.json"
 FG_GRAPHS = ("mlfi_s1.bin", "mlfi_s3.bin")
+FG_FAST_GRAPHS = ("mlfi_fused.bin", "mlfi_s3_320.bin")
 FG_SOCKETS = ("fsr4npud_mlfi_s1", "fsr4npud_mlfi_s3")
+FG_FAST_SOCKETS = ("fsr4npud_mlfi_fused", "fsr4npud_mlfi_s3_320")
+FG_MULTS = (2, 3)
 LIVE_DIR = "/tmp/vela-live"
 
 
@@ -128,7 +133,11 @@ class NpuExtra:
     def fg_installed(self):
         if all(npu.socket_listening(self._proc, s) for s in FG_SOCKETS):
             return True
-        return any(all(os.path.isfile(os.path.join(d, g)) for g in FG_GRAPHS) for d in self._graph_dirs())
+        if all(npu.socket_listening(self._proc, s) for s in FG_FAST_SOCKETS):
+            return True
+        if any(all(os.path.isfile(os.path.join(d, g)) for g in FG_GRAPHS) for d in self._graph_dirs()):
+            return True
+        return any(all(os.path.isfile(os.path.join(d, g)) for g in FG_FAST_GRAPHS) for d in self._graph_dirs())
 
     def sr_ultra_installed(self):
         if any(npu.socket_listening(self._proc, s) for s in SR_ULTRA_SOCKETS):
@@ -149,13 +158,16 @@ class NpuExtra:
     def live_fg_path(self, appid):
         return os.path.join(self._live_dir, f"npufg-{appid}.ini")
 
-    def write_live_fg(self, appid, on):
+    def write_live_fg(self, appid, on, mult=2):
         path = self.live_fg_path(appid)
+        m = 3 if int(mult or 2) >= 3 else 2
         try:
             os.makedirs(self._live_dir, exist_ok=True)
             tmp = path + ".new"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(f"fg={1 if on else 0}\n")
+                if on:
+                    f.write(f"mult={m}\n")
             os.replace(tmp, path)
             return True
         except OSError as e:
@@ -170,7 +182,7 @@ class NpuExtra:
                 continue
             path = self.live_fg_path(appid)
             if not os.path.exists(path):
-                if self.write_live_fg(appid, True):
+                if self.write_live_fg(appid, True, st.get("fg_mult", 2)):
                     written.append(appid)
         return written
 
@@ -186,10 +198,18 @@ class NpuExtra:
         layer["disable_environment"] = {disable_env[0]: disable_env[1]}
         return json.dumps(m, indent=2) + "\n"
 
-    def _sync_one(self, want, manifest_name, layer_name, lib_name, enable_env, disable_env):
-        path = os.path.join(self.layer_dir, manifest_name)
+    def _sync_one(self, want, asset_manifest, installed_manifest, layer_name, lib_name, enable_env, disable_env):
+        # Clean up legacy unprefixed manifest so Vulkan always chains npu -> npu_20_sr -> npu_30_fg
+        legacy = os.path.join(self.layer_dir, asset_manifest)
+        if asset_manifest != installed_manifest and os.path.exists(legacy):
+            try:
+                os.remove(legacy)
+                self.log(f"npu_extra: removed legacy manifest ({legacy})")
+            except OSError:
+                pass
+        path = os.path.join(self.layer_dir, installed_manifest)
         if want:
-            text = self._manifest_text(manifest_name, layer_name, lib_name, enable_env, disable_env)
+            text = self._manifest_text(asset_manifest, layer_name, lib_name, enable_env, disable_env)
             try:
                 with open(path, encoding="utf-8") as f:
                     if f.read() == text:
@@ -213,13 +233,13 @@ class NpuExtra:
         want_sr = self.sr_layer_found() and any(st.get("sr", "off") != "off" for st in games.values())
         # Keep FG implicit manifest installed whenever FG is ready so vela-launch can attach 0ms standby live FG to any game.
         want_fg = self.fg_layer_found() and (self.fg_ready() or any(bool(st.get("fg")) for st in games.values()))
-        sr_ok = self._sync_one(want_sr, SR_MANIFEST, SR_LAYER, SR_LIB, ("VELA_NPUSR", "1"), ("DISABLE_VELA_NPUSR", "1"))
-        fg_ok = self._sync_one(want_fg, FG_MANIFEST, FG_LAYER, FG_LIB, ("VELA_NPUFG", "1"), ("DISABLE_VELA_NPUFG", "1"))
+        sr_ok = self._sync_one(want_sr, SR_MANIFEST, SR_INSTALLED_MANIFEST, SR_LAYER, SR_LIB, ("VELA_NPUSR", "1"), ("DISABLE_VELA_NPUSR", "1"))
+        fg_ok = self._sync_one(want_fg, FG_MANIFEST, FG_INSTALLED_MANIFEST, FG_LAYER, FG_LIB, ("VELA_NPUFG", "1"), ("DISABLE_VELA_NPUFG", "1"))
         return {"sr": sr_ok, "fg": fg_ok}
 
     def manifest_out(self):
         removed = False
-        for name in (SR_MANIFEST, FG_MANIFEST):
+        for name in (SR_MANIFEST, FG_MANIFEST, SR_INSTALLED_MANIFEST, FG_INSTALLED_MANIFEST):
             path = os.path.join(self.layer_dir, name)
             if os.path.exists(path):
                 os.remove(path)
@@ -258,7 +278,7 @@ class NpuExtra:
                 out[a] = st
         return out
 
-    def tokens_for(self, sr, fg, appid=None):
+    def tokens_for(self, sr, fg, appid=None, fg_mult=2):
         out = []
         if sr == "quality":
             out.extend(["VELA_NPUSR=1", "VELA_NPUSR_15X=1"])
@@ -268,6 +288,8 @@ class NpuExtra:
             out.append("VELA_NPUSR=1")
         if fg:
             out.extend(["VELA_NPUFG=1", "VELA_NPUFG_ASYNC=1", "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1", "DXVK_MAX_FRAME_LATENCY=1"])
+            if int(fg_mult or 2) >= 3:
+                out.append("VELA_NPUFG_MULT=3")
             if appid is not None:
                 out.append(f"VELA_NPUFG_LIVE_FILE={self.live_fg_path(appid)}")
         return out
@@ -279,12 +301,14 @@ class NpuExtra:
             return {**launchopts.empty_record(), **st["added"]}
         return launchopts.empty_record()
 
-    def apply(self, appid, launch_options, sr=None, fg=None):
-        """Update per-game Universal NPU Upscaler (sr) and/or 2x NPU FrameGen (fg) and return new launch options."""
+    def apply(self, appid, launch_options, sr=None, fg=None, fg_mult=None):
+        """Update per-game Universal NPU Upscaler (sr) and/or NPU FrameGen (fg, fg_mult=2|3) and return new launch options."""
         appid = str(appid)
         st = self.read(appid) or {}
         new_sr = st.get("sr", "off") if sr is None else str(sr)
         new_fg = bool(st.get("fg")) if fg is None else bool(fg)
+        cur_mult = 3 if int(st.get("fg_mult") or 2) >= 3 else 2
+        new_mult = cur_mult if fg_mult is None else (3 if int(fg_mult) >= 3 else 2)
         if new_sr not in SR_MODES:
             raise ValueError(f"unknown npu_sr mode {new_sr}")
         if new_sr != "off" and not self.sr_layer_found():
@@ -293,10 +317,10 @@ class NpuExtra:
             raise RuntimeError(f"plugin files assets/npu ({FG_LIB}, {FG_MANIFEST}) are missing")
 
         # Always update the live FG toggle file so a running game with standby layer reacts immediately
-        if fg is not None:
-            self.write_live_fg(appid, new_fg)
+        if fg is not None or fg_mult is not None:
+            self.write_live_fg(appid, new_fg, new_mult)
 
-        tokens = self.tokens_for(new_sr, new_fg, appid=appid)
+        tokens = self.tokens_for(new_sr, new_fg, appid=appid, fg_mult=new_mult)
         had = bool(st.get("tokens"))
         if not tokens:
             if not had:
@@ -321,10 +345,10 @@ class NpuExtra:
             st = {"launch_prev": launch_options, "installed_at": time.time()}
             new, rec = launchopts.add(launch_options or "", tokens)
 
-        st.update({"sr": new_sr, "fg": new_fg, "tokens": tokens, "added": rec, "launch_set": new, "updated_at": time.time()})
+        st.update({"sr": new_sr, "fg": new_fg, "fg_mult": new_mult, "tokens": tokens, "added": rec, "launch_set": new, "updated_at": time.time()})
         self._write(appid, st)
         self.sync_manifests()
-        self.log(f"npu_extra: {appid} sr={new_sr} fg={int(new_fg)}, launch: {new}")
+        self.log(f"npu_extra: {appid} sr={new_sr} fg={int(new_fg)} mult={new_mult}x, launch: {new}")
         return new
 
     def status(self, appid, running=False):
@@ -332,6 +356,7 @@ class NpuExtra:
         st = self.read(appid) or {}
         sr = st.get("sr", "off") if st.get("sr") in SR_MODES else "off"
         fg = bool(st.get("fg"))
+        fg_mult = 3 if int(st.get("fg_mult") or 2) >= 3 else 2
         rt = running_layer_state(appid, self._proc_root) if running else {"fg_loaded": False, "fg_live": False, "sr_mode": "off"}
         fg_live = bool(rt["fg_live"])
         fg_loaded = bool(rt["fg_loaded"])
@@ -342,6 +367,7 @@ class NpuExtra:
         return {
             "sr": sr,
             "fg": fg,
+            "fg_mult": fg_mult,
             "sr_layer": self.sr_layer_found(),
             "fg_layer": self.fg_layer_found(),
             "sr_installed": self.sr_installed(),

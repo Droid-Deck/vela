@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.13.0 — 2026-11-29
+
+New
+
+- **3× Multi-Frame Generation (`2×` / `3×` live toggle) & FrameGen v2 (`VK_LAYER_VELA_npufg`, Package 23):**
+  - New `mlfi_s3_320.bin` (320×180 W8A16 blend-weight refinement graph, `0 B` VTCM spill across `v73`, `low4`, `v79`, `v81`): **`1.78 ms` p50** on SM8550 turbo (vs `5.90 ms` for v0.12 `mlfi_s3`, **3.31× faster**). In live games (*Bright Memory: Infinite*, 1,290 frames, 0 errors), Auto-Eco steps Hexagon NPU all the way down to minimum **`svs 0x40`** voltage rail while still running at **`2.82 ms` p50**.
+  - **Live 3× MFG (`mult=2|3`):** parametric `t = 1/3, 2/3` warp shaders, 8 swapchain images, dual-entry non-blocking `pacerThread`, and live `2× (60–120 Hz)` / `3× (120 Hz)` selector in the Vela panel. Verified on *Bright Memory: Infinite* (1080p HDR10): **~36 real FPS → ~108 shown FPS** (`0.91 ms` GPU for both generated frames, 0 errors).
+  - **Resident Evil 4 / DRS `gm=0` fix:** skips `Fsr4Warm` prewarm metadata emission, uses global atomic sequence counter across context recreations, and adds dynamic `VELAFGM1` ring reallocation (`426×240 → 640×360`). Verified on *Resident Evil 4*: **`gm=0 → 100% GameMV`** (`wait = 0.70 ms`, **`41.4 → 54.1+ shown FPS`**, **+31%**).
+  - **SDR direct-to-swapchain warp (`dir=1, swapRB=1`):** eliminates the 8 MB intermediate `genImg` copy on `B8G8R8A8_UNORM` / sRGB swapchains (`genCp = 0.00 ms`, `gpu_warp = 0.60 ms`, verified clean colors on *Into the Dead: Our Darkest Days*).
+  - GPU & Multi-API optimizations: `fg10_mv64` `ddP` depth reuse, 128-bit coalesced `bridge_gamemv`, UBWC on `histImg`, `oldSwapchain` pacer flush, `pNext` sanitization, `vkQueueBindSparse` / `vkGetDeviceQueue{,2}` hooks, and `VKD3D_SWAPCHAIN_LATENCY_FRAMES=1` / `DXVK_MAX_FRAME_LATENCY=1` in standby.
+- **FSR 4 / FSR 4 Fast GPU v2 (`amd_fidelityfx_upscaler_vk.dll`):**
+  - **`u15c_v2` (5-tap HW-bilinear Catmull-Rom + reversible HDR tonemap + anti-ringing):** drops FSR 4 Fast 1.5× upscale from **`1.025 ms → 0.500 ms`** (**2.05× faster**).
+  - **`k2lu_v3` (zero-LDS FP16 register-cached K2, enabled for FSR 4 Fast ≤720p only):** **`0.611 ms → 0.552 ms` (−9.7%)**; total FSR 4 Fast GPU budget drops **`2.262 ms → 1.672 ms` (−26.1%)**. Standard 1080p keeps faster v0.12 `k2lu` (`1.452 ms`) paired with **`pl_v2`** (`1.998 ms → 1.961 ms`).
+- **Universal NPU SR v2 (`VK_LAYER_VELA_npusr`, Package 23) — 3.34× faster + bit-exact SM8550 HTP fix:**
+  - New `qsr_m15x_720_v2.bin` (`C_in=64 → Slice(48) → DepthToSpace(4) → QuickSRNet → C_out=32`, all 4 HTP targets `v73`, `low4`, `v79`, `v81`) + `pack_s2d4.comp` + `unpack_d2s3.comp` + async double-buffered unpack (`0.07 ms` CPU wait) + `surfFits` windowed-game guard.
+  - Drops NPU time from **`11.03 ms → 3.30 ms` p50 (3.34× faster, `0 B` VTCM spill)** and fixes the SM8550 HTP v73 unaligned `C_in=3` DMA striping bug: **`0 / 6,220,800` differing bytes vs HTP simulator (`RESULT OK` 20/20 runs)**!
+- **Vela Panel & Layer Ordering:**
+  - Honest status card for games without a built-in upscaler (`Universal NPU Ready` / active green card instead of "Vela does not work here") and live `2×` / `3×` FrameGen selector.
+  - Deterministic Vulkan implicit layer manifest order (`VkLayer_VELA_npu.json` → `VkLayer_VELA_npu_20_sr.json` → `VkLayer_VELA_npu_30_fg.json`) with automatic legacy cleanup.
+  - Byte-reproducible `vela-npu-sysext-23.raw` (`124 166 144` bytes, `REPRO23 IDENTICAL`, `security gate ok`, sha256 `769982780eb4904fc418f46e4103eb9a2cface87c1cd904d496e11bdd3fa4351`).
+
 ## 0.12.0 — 2026-11-29
 
 New

@@ -22,6 +22,7 @@ type Hint = { id: string; code?: string; got?: string; res?: string; soc?: strin
 type NpuExtraState = {
   sr: "off" | "quality" | "ultra" | "performance";
   fg: boolean;
+  fg_mult?: number;
   sr_layer: boolean;
   fg_layer: boolean;
   sr_installed: boolean;
@@ -73,7 +74,7 @@ const api = {
   game: wrap<[appid: string, window: string | null, launch: string | null], GameState>("game_state"),
   applyModel: wrap<[appid: string, model: string, launch: string | null, resolution: string | null], Switched>("apply_model"),
   applyNpuSr: wrap<[appid: string, mode: string, launch: string | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_sr"),
-  applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
+  applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: number | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
   llfgOff: wrap<[appid: string, launch: string | null], Switched>("llfg_off"),
   launchFix: wrap<[appid: string, launch: string | null], { launch_options: string | null }>("launch_fix"),
   windowFix: wrap<[appid: string], { resolution: string | null }>("window_fix"),
@@ -480,9 +481,9 @@ function GameContent({ visible }: { visible: boolean }) {
     const r = await api.applyNpuSr(game.appid, mode, launch);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
   });
-  const toggleNpuFg = (fgOn: boolean) => run(async () => {
+  const toggleNpuFg = (fgOn: boolean, mult?: number) => run(async () => {
     const launch = await launchOptions(game.appid);
-    const r = await api.applyNpuFg(game.appid, fgOn, launch);
+    const r = await api.applyNpuFg(game.appid, fgOn, launch, mult ?? null);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
   });
 
@@ -547,7 +548,7 @@ function GameContent({ visible }: { visible: boolean }) {
           {fsr1 && <div style={{ ...LINE, marginTop: 6 }}>{t("steam_fsr1")}</div>}
         </div>
       </PanelSectionRow>
-      {(supported || fsr1) && (<>
+      {(supported || (fsr1 && !gs.npu_extra?.sr_ready && !gs.npu_extra?.fg_ready)) && (<>
         <PanelSectionRow><div style={HEAD}>{t("t.sectionModel")}</div></PanelSectionRow>
         <PanelSectionRow>
           <Focusable style={{ display: "flex", flexDirection: "column" }} flow-children="vertical">
@@ -581,6 +582,23 @@ function GameContent({ visible }: { visible: boolean }) {
               onChange={(v: boolean) => toggleNpuFg(v)}
             />
           </PanelSectionRow>
+          {gs.npu_extra.fg && (
+            <PanelSectionRow>
+              <Focusable style={{ display: "flex", gap: 6, marginBottom: 4 }} flow-children="horizontal">
+                {([2, 3] as const).map((m) => {
+                  const cur = (gs.npu_extra!.fg_mult ?? 2) >= 3 ? 3 : 2;
+                  const lit = cur === m;
+                  return (
+                    <DialogButton key={m} disabled={busy} onClick={() => !lit && toggleNpuFg(true, m)}
+                      style={{ minWidth: 0, flex: 1, padding: "6px 8px", fontSize: 12, fontWeight: 600,
+                        ...(lit ? { background: "#1a9fff", color: "white" } : {}) }}>
+                      {lit ? "✓ " : ""}{m === 2 ? t("npu_extra.fg.mult2") : t("npu_extra.fg.mult3")}
+                    </DialogButton>
+                  );
+                })}
+              </Focusable>
+            </PanelSectionRow>
+          )}
           {gs.running && gs.npu_extra.fg_needs_restart && (
             <PanelSectionRow>
               <div style={{ borderRadius: 6, padding: "8px 10px", background: "rgba(224,176,64,0.14)" }}>
@@ -596,13 +614,17 @@ function GameContent({ visible }: { visible: boolean }) {
           {gs.running && gs.npu_extra.fg && !gs.npu_extra.fg_needs_restart && (
             <PanelSectionRow>
               <div style={{ fontSize: 12, color: GREEN }}>
-                ● {gs.npu_extra.fg_live ? t("npu_extra.fg.activeLive") : t("npu_extra.fg.active")}
+                ● {gs.npu_extra.fg_live
+                    ? t("npu_extra.fg.activeLive", { mult: (gs.npu_extra.fg_mult ?? 2) >= 3 ? "3×" : "2×" })
+                    : t("npu_extra.fg.active", { mult: (gs.npu_extra.fg_mult ?? 2) >= 3 ? "3×" : "2×" })}
               </div>
             </PanelSectionRow>
           )}
           {!gs.running && gs.npu_extra.fg && (
             <PanelSectionRow>
-              <div style={{ fontSize: 12, color: GREEN }}>● {t("npu_extra.fg.onIdle")}</div>
+              <div style={{ fontSize: 12, color: GREEN }}>
+                ● {t("npu_extra.fg.onIdle", { mult: (gs.npu_extra.fg_mult ?? 2) >= 3 ? "3×" : "2×" })}
+              </div>
             </PanelSectionRow>
           )}
         </>)}

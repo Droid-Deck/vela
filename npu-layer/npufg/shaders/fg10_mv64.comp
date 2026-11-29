@@ -132,8 +132,9 @@ void main() {
     int i = idx(q);
 
     if (pc.mode == 9) {
+        if (pc.which != 0) ddP[i] = ddC[i];
+        else dilate(1, q);
         dilate(0, q);
-        dilate(1, q);
         kv1[i] = uint64_t(0);
         kv2[i] = uint64_t(0);
     } else if (pc.mode == 3) {

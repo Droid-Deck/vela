@@ -1,0 +1,74 @@
+#version 450
+// Derived from AMD FidelityFX SDK shaders (MIT); see ../amd/NOTICE.md. Modifications: GPL-3.0.
+// Vela v0.13 FSR 4 Fast 1.5x spatial upscaler (e.g. 1280x720 -> 1920x1080):
+//   - Zero-LDS 16x8 workgroup (1 pixel/thread, 100% Adreno 740 wave occupancy, no barrier).
+//   - 5-tap HW-bilinear Catmull-Rom using the embedded immutable linear sampler (set=3, binding=0).
+//   - Reversible HDR tonemap c/(2+c) + strict [min5, max5] anti-ringing -> crisp edges, zero HDR halos.
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+layout(push_constant, std430) uniform PC {
+    uvec2 outSize;
+    uint  uav;
+    uint  srv;
+    uvec2 inSize;
+} pc;
+
+layout(set = 1, binding = 1) uniform texture2D tex[];
+layout(set = 3, binding = 0) uniform sampler gSamp;
+layout(set = 1, binding = 1) uniform writeonly image2D img[];
+
+vec3 tmFwd(vec3 c)
+{
+    c = max(c, vec3(0.0));
+    return c / (vec3(2.0) + c);
+}
+
+void main()
+{
+    uvec2 op = gl_GlobalInvocationID.xy;
+    if (op.x >= pc.outSize.x || op.y >= pc.outSize.y) return;
+
+    vec2 invOut = vec2(1.0) / vec2(pc.outSize);
+    vec2 invIn  = vec2(1.0) / vec2(pc.inSize);
+    vec2 srcPos = (vec2(op) + 0.5) * (vec2(pc.inSize) * invOut);
+
+    vec2 tc = floor(srcPos - 0.5) + 0.5;
+    vec2 f  = srcPos - tc;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0  = -0.5 * f3 + f2 - 0.5 * f;
+    vec2 w1  =  1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w2  = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+    vec2 w3  =  0.5 * f3 - 0.5 * f2;
+
+    vec2 w12   = w1 + w2;
+    vec2 off12 = w2 / w12;
+
+    vec2 tc0  = (tc - 1.0) * invIn;
+    vec2 tc12 = (tc + off12) * invIn;
+    vec2 tc3  = (tc + 2.0) * invIn;
+
+    vec3 t0 = tmFwd(textureLod(sampler2D(tex[pc.srv], gSamp), vec2(tc12.x, tc0.y),  0.0).rgb);
+    vec3 t1 = tmFwd(textureLod(sampler2D(tex[pc.srv], gSamp), vec2(tc0.x,  tc12.y), 0.0).rgb);
+    vec3 t2 = tmFwd(textureLod(sampler2D(tex[pc.srv], gSamp), vec2(tc12.x, tc12.y), 0.0).rgb);
+    vec3 t3 = tmFwd(textureLod(sampler2D(tex[pc.srv], gSamp), vec2(tc3.x,  tc12.y), 0.0).rgb);
+    vec3 t4 = tmFwd(textureLod(sampler2D(tex[pc.srv], gSamp), vec2(tc12.x, tc3.y),  0.0).rgb);
+
+    float wt0 = w12.x * w0.y;
+    float wt1 = w0.x  * w12.y;
+    float wt2 = w12.x * w12.y;
+    float wt3 = w3.x  * w12.y;
+    float wt4 = w12.x * w3.y;
+    float invSum = 1.0 / (wt0 + wt1 + wt2 + wt3 + wt4);
+
+    vec3 tm = (t0 * wt0 + t1 * wt1 + t2 * wt2 + t3 * wt3 + t4 * wt4) * invSum;
+    vec3 min5 = min(t0, min(t1, min(t2, min(t3, t4))));
+    vec3 max5 = max(t0, max(t1, max(t2, max(t3, t4))));
+    tm = clamp(tm, min5, max5);
+
+    vec3 hdr = (2.0 * tm) / max(vec3(1.0) - tm, vec3(3.125e-5));
+    hdr = clamp(hdr, vec3(0.0), vec3(64000.0));
+    imageStore(img[pc.uav], ivec2(op), vec4(hdr, hdr.x));
+}

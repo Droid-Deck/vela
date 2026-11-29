@@ -1,7 +1,6 @@
 #version 450
-// Decodes AMD FSR 4.0.2 ML FG Stage 3 output weights5 [1, 272, 480, 5] FP16 -> 480x270 RGBA16F texture
-// Stores normalized (w0, w1, w2, w3); warp pass reconstructs w4 = max(0, 1 - sum(w0..w3)).
-// Preserves full 5-weight GameMV disocclusion blend AND collapses identically for ML-only fallback.
+// Decodes AMD FSR 4.0.2 ML FG Stage 3 output weights5 [1, s3HPad, s3W, 5] FP16 -> s3W x s3H RGBA16F texture
+// v0.13: Parametric s3W/s3H (supports 320x180 mlfi_s3_320 AND 480x270 mlfi_s3).
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer S3OutBuf {
@@ -9,23 +8,29 @@ layout(set = 0, binding = 0, std430) readonly buffer S3OutBuf {
 } uIn;
 layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D uWeightsTex;
 
+layout(push_constant) uniform PC {
+    int s3W;
+    int s3H;
+} pc;
+
 vec4 normWeights5(float w0, float w1, float w2, float w3, float w4) {
     w0 = max(w0, 0.0); w1 = max(w1, 0.0); w2 = max(w2, 0.0); w3 = max(w3, 0.0); w4 = max(w4, 0.0);
     float s = w0 + w1 + w2 + w3 + w4;
-    if (!(s > 0.05)) return vec4(0.0, 0.0, 0.0, 0.0); // implies w4 = 1.0 -> 0.5*(i0+i1)
+    if (!(s > 0.05)) return vec4(0.0, 0.0, 0.0, 0.0);
     return vec4(w0, w1, w2, w3) / s;
 }
 
 void main() {
+    int halfW = pc.s3W >> 1;
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
-    if (gid.x >= 240 || gid.y >= 270) return;
+    if (gid.x >= halfW || gid.y >= pc.s3H) return;
 
-    uint base = uint(gid.y * 240 + gid.x) * 5u;
-    vec2 a0 = unpackHalf2x16(uIn.data[base + 0u]); // (p0.w0, p0.w1)
-    vec2 a1 = unpackHalf2x16(uIn.data[base + 1u]); // (p0.w2, p0.w3)
-    vec2 a2 = unpackHalf2x16(uIn.data[base + 2u]); // (p0.w4, p1.w0)
-    vec2 a3 = unpackHalf2x16(uIn.data[base + 3u]); // (p1.w1, p1.w2)
-    vec2 a4 = unpackHalf2x16(uIn.data[base + 4u]); // (p1.w3, p1.w4)
+    uint base = uint(gid.y * halfW + gid.x) * 5u;
+    vec2 a0 = unpackHalf2x16(uIn.data[base + 0u]);
+    vec2 a1 = unpackHalf2x16(uIn.data[base + 1u]);
+    vec2 a2 = unpackHalf2x16(uIn.data[base + 2u]);
+    vec2 a3 = unpackHalf2x16(uIn.data[base + 3u]);
+    vec2 a4 = unpackHalf2x16(uIn.data[base + 4u]);
 
     vec4 wP0 = normWeights5(a0.x, a0.y, a1.x, a1.y, a2.x);
     vec4 wP1 = normWeights5(a2.y, a3.x, a3.y, a4.x, a4.y);

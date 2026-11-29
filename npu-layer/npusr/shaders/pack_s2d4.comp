@@ -1,0 +1,46 @@
+#version 450
+// Pack RGBA8 swapchain image (W x H) -> HTP-C64-aligned [1, H/4, W/4, 64] uint8 (4x4 DCR RGB tile + 16 pad).
+// Each thread processes one 4x4 pixel tile and writes 4 x uvec4 (64 bytes, 100% cache-line aligned!).
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, std430) writeonly buffer DstS2D4 {
+    uvec4 data[];
+} uDst;
+
+layout(push_constant) uniform PC {
+    int blkW; // W / 4 (e.g. 320 for 1280x720)
+    int blkH; // H / 4 (e.g. 180 for 1280x720)
+} pc;
+
+uvec3 ld(int x, int y) {
+    vec3 c = texelFetch(uSrc, ivec2(x, y), 0).rgb;
+    return uvec3(clamp(c * 255.0 + 0.5, 0.0, 255.0));
+}
+
+uvec3 pack4(uvec3 p0, uvec3 p1, uvec3 p2, uvec3 p3) {
+    uint w0 = p0.r | (p0.g << 8u) | (p0.b << 16u) | (p1.r << 24u);
+    uint w1 = p1.g | (p1.b << 8u) | (p2.r << 16u) | (p2.g << 24u);
+    uint w2 = p2.b | (p3.r << 8u) | (p3.g << 16u) | (p3.b << 24u);
+    return uvec3(w0, w1, w2);
+}
+
+void main() {
+    int bx = int(gl_GlobalInvocationID.x);
+    int by = int(gl_GlobalInvocationID.y);
+    if (bx >= pc.blkW || by >= pc.blkH) return;
+
+    int x0 = bx * 4;
+    int y0 = by * 4;
+
+    uvec3 r0 = pack4(ld(x0+0, y0+0), ld(x0+1, y0+0), ld(x0+2, y0+0), ld(x0+3, y0+0));
+    uvec3 r1 = pack4(ld(x0+0, y0+1), ld(x0+1, y0+1), ld(x0+2, y0+1), ld(x0+3, y0+1));
+    uvec3 r2 = pack4(ld(x0+0, y0+2), ld(x0+1, y0+2), ld(x0+2, y0+2), ld(x0+3, y0+2));
+    uvec3 r3 = pack4(ld(x0+0, y0+3), ld(x0+1, y0+3), ld(x0+2, y0+3), ld(x0+3, y0+3));
+
+    int base = (by * pc.blkW + bx) * 4;
+    uDst.data[base + 0] = uvec4(r0.x, r0.y, r0.z, r1.x);
+    uDst.data[base + 1] = uvec4(r1.y, r1.z, r2.x, r2.y);
+    uDst.data[base + 2] = uvec4(r2.z, r3.x, r3.y, r3.z);
+    uDst.data[base + 3] = uvec4(0u, 0u, 0u, 0u);
+}

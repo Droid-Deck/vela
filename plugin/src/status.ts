@@ -21,11 +21,19 @@ export type NpuStatus = {
 };
 export type S3State = { installed: boolean; intact: boolean | null; log: S3Log | null; menu_hint: string; static_fsr2?: object | null; live?: Live; npu?: NpuStatus | null };
 export type Check = { kind: string; reason: string | null; pending?: string | null; dx11_only?: boolean };
+export type NpuExtraBrief = {
+  sr: "off" | "quality" | "ultra" | "performance";
+  fg: boolean;
+  fg_mult?: number;
+  sr_ready?: boolean;
+  fg_ready?: boolean;
+};
 // the part of the game state the card reads
 export type StatusIn = {
   running: boolean; sgsr3: S3State; check: Check; scan?: { inputs?: string[] | null }; model: string;
   layer_on?: boolean; not_in_launch?: "wrapped" | "left_out" | null;
   run_secs?: number | null;  // PANELWHY: how long this run has been going (main.py)
+  npu_extra?: NpuExtraBrief | null;
 };
 
 // text = the first line; sub and why = the lines under it, in this order
@@ -45,7 +53,25 @@ export const fellBackWhy = (why: string | null | undefined, want: string) =>
 export function statusOf(gs: StatusIn): Status {
   const s3 = gs.sgsr3, c = gs.check;
   if (gs.layer_on) return { dot: YELLOW, text: t("st.layer"), sub: gs.running ? t("st.layerRunning") : t("st.layerOff") };
-  if (c.kind === "none") return { dot: GREY, text: t("not_supported"), sub: reasonText(c.pending ?? c.reason) };
+  if (c.kind === "none") {
+    const nx = gs.npu_extra;
+    const blocked = ["anticheat", "not_installed"].includes(c.reason ?? "");
+    if (nx && !blocked) {
+      const srOn = nx.sr !== "off";
+      const fgOn = !!nx.fg;
+      const mult = (nx.fg_mult ?? 2) >= 3 ? "3×" : "2×";
+      if (srOn || fgOn) {
+        const parts: string[] = [];
+        if (srOn) parts.push(t("npu_extra.st.sr"));
+        if (fgOn) parts.push(t("npu_extra.st.fg", { mult }));
+        return { dot: GREEN, text: parts.join(" + "), sub: gs.running ? t("npu_extra.st.running") : t("npu_extra.st.idle") };
+      }
+      if (nx.sr_ready || nx.fg_ready) {
+        return { dot: GREY, text: t("npu_extra.st.ready"), sub: t("npu_extra.st.readySub") };
+      }
+    }
+    return { dot: GREY, text: t("not_supported"), sub: reasonText(c.pending ?? c.reason) };
+  }
   if (!s3.installed) return { dot: GREY, text: t("st.off") };  // NOFG (2026-11-15): no frame-generation / any-game status any more
   if (s3.intact === false) return { dot: RED, text: t("st.filesChanged"), sub: t("st.filesChangedSub") };
   // V03c: set up, but Vela is not in this game's launch (options that wrap %command% in a shell command, or the launcher left the

@@ -65,14 +65,16 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # sync_manifests installs FG manifest when fg_ready so vela-launch can inject 0ms standby live FG
     nx.sync_manifests()
-    fg_man_path = os.path.join(home, ".local", "share", "vulkan", "implicit_layer.d", npu_extra.FG_MANIFEST)
-    sr_man_path = os.path.join(home, ".local", "share", "vulkan", "implicit_layer.d", npu_extra.SR_MANIFEST)
+    fg_man_path = os.path.join(home, ".local", "share", "vulkan", "implicit_layer.d", npu_extra.FG_INSTALLED_MANIFEST)
+    sr_man_path = os.path.join(home, ".local", "share", "vulkan", "implicit_layer.d", npu_extra.SR_INSTALLED_MANIFEST)
+    assert npu_extra.SR_INSTALLED_MANIFEST < npu_extra.FG_INSTALLED_MANIFEST
     assert os.path.isfile(fg_man_path) and not os.path.exists(sr_man_path)
 
     # vela_launch.inject_npufg_standby attaches standby env when FG manifest is present
     env_in = {"HOME": home, "SteamAppId": "1091500"}
     env_out = vela_launch.inject_npufg_standby(env_in, home=home, live_dir=live_dir)
     assert env_out["VELA_NPUFG"] == "1" and env_out["VELA_NPUFG_ASYNC"] == "1"
+    assert env_out["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] == "1" and env_out["DXVK_MAX_FRAME_LATENCY"] == "1"
     assert env_out["VELA_NPUFG_LIVE_FILE"] == os.path.join(live_dir, "npufg-1091500.ini")
     # Respects DISABLE_VELA_NPUFG=1
     env_dis = vela_launch.inject_npufg_standby({**env_in, "DISABLE_VELA_NPUFG": "1"}, home=home, live_dir=live_dir)
@@ -90,11 +92,20 @@ with tempfile.TemporaryDirectory() as tmp:
     lo_u = nx.apply("12345", lo1, sr="ultra")
     assert "VELA_NPUSR=1" in lo_u and "VELA_NPUSR_ULTRA=1" in lo_u and "VELA_NPUSR_15X=1" not in lo_u
 
-    # Also enable 2x NPU FrameGen + switch SR to Performance 2x -> live file written with fg=1
+    # Also enable 2x NPU FrameGen + switch SR to Performance 2x -> live file written with fg=1 + mult=2
     lo2 = nx.apply("12345", lo_u, sr="performance", fg=True)
     assert "VELA_NPUSR=1" in lo2 and "VELA_NPUSR_15X=1" not in lo2 and "VELA_NPUSR_ULTRA=1" not in lo2
     assert "VELA_NPUFG=1" in lo2 and "VELA_NPUFG_ASYNC=1" in lo2 and "VELA_NPUFG_LIVE_FILE=" in lo2
-    assert open(nx.live_fg_path("12345")).read().strip() == "fg=1"
+    live_txt = open(nx.live_fg_path("12345")).read().strip()
+    assert "fg=1" in live_txt and "mult=2" in live_txt
+
+    # Switch to 3x MFG live -> live file has mult=3 and launch options have VELA_NPUFG_MULT=3
+    lo2_3x = nx.apply("12345", lo2, fg=True, fg_mult=3)
+    assert "VELA_NPUFG_MULT=3" in lo2_3x
+    live_txt3 = open(nx.live_fg_path("12345")).read().strip()
+    assert "fg=1" in live_txt3 and "mult=3" in live_txt3
+    lo2 = nx.apply("12345", lo2_3x, fg=True, fg_mult=2)
+    assert "VELA_NPUFG_MULT=3" not in lo2
 
     # Simulate running game WITHOUT layer attached -> fg_needs_restart=True, sr_needs_restart=True
     p1 = os.path.join(proc_root, "4201")
@@ -135,7 +146,8 @@ with tempfile.TemporaryDirectory() as tmp:
     nx.apply("99999", "", sr="quality", fg=True)
     os.remove(nx.live_fg_path("99999"))
     assert nx.ensure_live() == ["99999"]
-    assert open(nx.live_fg_path("99999")).read().strip() == "fg=1"
+    live99 = open(nx.live_fg_path("99999")).read().strip()
+    assert "fg=1" in live99 and "mult=2" in live99, live99
 
     # Uninstall cleanup removes active manifests
     assert nx.manifest_out() is True

@@ -1,0 +1,59 @@
+#version 450
+// Unpack QuickSRNet-Medium 1.5x v2 output [1, H/2, W/2, 32] uint8 -> RGBA8 output (outW x outH).
+// Each thread reads 32 bytes (2 uvec4 loads = 9 contiguous RGB triplets in [dy, dx, rgb] order)
+// and writes the 3x3 pixel block directly with optional R<->B swap for DMA vkCmdCopyImage to BGRA8.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer SrcD2S3 {
+    uvec4 data[];
+} uSrc;
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D uDst;
+
+layout(push_constant) uniform PC {
+    int blkW;    // e.g. 640 (for 1280->1920)
+    int blkH;    // e.g. 360 (for 720->1080)
+    int swapRB;  // 1 for BGRA8 swapchain -> pure vkCmdCopyImage
+} pc;
+
+void storePx(ivec2 pos, uint r, uint g, uint b) {
+    const float s = 1.0 / 255.0;
+    vec4 c = (pc.swapRB != 0)
+        ? vec4(float(b), float(g), float(r), 255.0) * s
+        : vec4(float(r), float(g), float(b), 255.0) * s;
+    imageStore(uDst, pos, c);
+}
+
+void main() {
+    int bx = int(gl_GlobalInvocationID.x);
+    int by = int(gl_GlobalInvocationID.y);
+    if (bx >= pc.blkW || by >= pc.blkH) return;
+
+    int idx2 = (by * pc.blkW + bx) * 2;
+    uvec4 a = uSrc.data[idx2 + 0];
+    uvec4 b = uSrc.data[idx2 + 1];
+
+    uint w0 = a.x, w1 = a.y, w2 = a.z, w3 = a.w;
+    uint w4 = b.x, w5 = b.y, w6 = b.z;
+    int ox = bx * 3;
+    int oy = by * 3;
+
+    // 9 pixels (27 bytes): [dy=0..2][dx=0..2][r, g, b]
+    // p0: bytes 0,1,2   (w0: 0..2)
+    storePx(ivec2(ox + 0, oy + 0),  w0 & 0xFFu,        (w0 >> 8u) & 0xFFu,  (w0 >> 16u) & 0xFFu);
+    // p1: bytes 3,4,5   (w0:3, w1:0,1)
+    storePx(ivec2(ox + 1, oy + 0),  w0 >> 24u,          w1 & 0xFFu,         (w1 >> 8u) & 0xFFu);
+    // p2: bytes 6,7,8   (w1:2,3, w2:0)
+    storePx(ivec2(ox + 2, oy + 0), (w1 >> 16u) & 0xFFu, w1 >> 24u,           w2 & 0xFFu);
+    // p3: bytes 9,10,11 (w2:1,2,3)
+    storePx(ivec2(ox + 0, oy + 1), (w2 >> 8u) & 0xFFu, (w2 >> 16u) & 0xFFu,  w2 >> 24u);
+    // p4: bytes 12,13,14 (w3:0,1,2)
+    storePx(ivec2(ox + 1, oy + 1),  w3 & 0xFFu,        (w3 >> 8u) & 0xFFu,  (w3 >> 16u) & 0xFFu);
+    // p5: bytes 15,16,17 (w3:3, w4:0,1)
+    storePx(ivec2(ox + 2, oy + 1),  w3 >> 24u,          w4 & 0xFFu,         (w4 >> 8u) & 0xFFu);
+    // p6: bytes 18,19,20 (w4:2,3, w5:0)
+    storePx(ivec2(ox + 0, oy + 2), (w4 >> 16u) & 0xFFu, w4 >> 24u,           w5 & 0xFFu);
+    // p7: bytes 21,22,23 (w5:1,2,3)
+    storePx(ivec2(ox + 1, oy + 2), (w5 >> 8u) & 0xFFu, (w5 >> 16u) & 0xFFu,  w5 >> 24u);
+    // p8: bytes 24,25,26 (w6:0,1,2)
+    storePx(ivec2(ox + 2, oy + 2),  w6 & 0xFFu,        (w6 >> 8u) & 0xFFu,  (w6 >> 16u) & 0xFFu);
+}

@@ -484,17 +484,21 @@ def keep_stderr(env=None, kits=None):
     return False
 
 
-NPUFG_MANIFEST = os.path.join(".local", "share", "vulkan", "implicit_layer.d", "VkLayer_VELA_npufg.json")
+NPUFG_MANIFESTS = (
+    os.path.join(".local", "share", "vulkan", "implicit_layer.d", "VkLayer_VELA_npu_30_fg.json"),
+    os.path.join(".local", "share", "vulkan", "implicit_layer.d", "VkLayer_VELA_npufg.json"),
+)
+NPUFG_MANIFEST = NPUFG_MANIFESTS[0]
 NPUFG_LIVE_DIR = "/tmp/vela-live"
 
 
 def inject_npufg_standby(env, home=None, live_dir=NPUFG_LIVE_DIR):
     """Attach VK_LAYER_VELA_npufg in 0ms standby mode so FrameGen can be toggled live mid-game without restarting.
-    Only activates when the plugin installed VkLayer_VELA_npufg.json (NPU package 21+) and DISABLE_VELA_NPUFG != 1."""
+    Only activates when the plugin installed the FG manifest (NPU package 21+) and DISABLE_VELA_NPUFG != 1."""
     if env.get("DISABLE_VELA_NPUFG") == "1":
         return env
     base = home or env.get("HOME") or os.path.expanduser("~")
-    if not base or not os.path.isfile(os.path.join(base, NPUFG_MANIFEST)):
+    if not base or not any(os.path.isfile(os.path.join(base, m)) for m in NPUFG_MANIFESTS):
         return env
     aid = app_id(env)
     if not aid:
@@ -502,6 +506,8 @@ def inject_npufg_standby(env, home=None, live_dir=NPUFG_LIVE_DIR):
     out = dict(env)
     out.setdefault("VELA_NPUFG", "1")
     out.setdefault("VELA_NPUFG_ASYNC", "1")
+    out.setdefault("VKD3D_SWAPCHAIN_LATENCY_FRAMES", "1")
+    out.setdefault("DXVK_MAX_FRAME_LATENCY", "1")
     out.setdefault("VELA_NPUFG_LIVE_FILE", os.path.join(live_dir, f"npufg-{aid}.ini"))
     out.setdefault("VELA_NPUFG_LOG_FILE", os.path.join(live_dir, f"npufg-{aid}.log"))
     out.setdefault("VELA_NPU_SLOW_MS", "45")

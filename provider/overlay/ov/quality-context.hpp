@@ -289,7 +289,7 @@ class QualityContext {
     bool x_fk_k2=false;
     int x_u15=0;   // 1 / 2 = this core serves 1080p UP at 720p with the fused 1.5x K2
     // 3 / 4 = normal Fast P K2 into u15_mid (internal, core output size) + separate 1.5x pass x_u15_up (cubic / bilinear) to the game image
-    Image u15_mid{}; VkPipeline x_u15_up{}; bool u15_fresh=false;
+    Image u15_mid{}; VkPipeline x_u15_up{}; bool u15_fresh=false; bool x_u15_v2=false;
     bool x_w64=false;   // pass-01 with requiredSubgroupSize 64 (set before the compile jobs); x_fk_k2: K2 replaced by VELA_FK_K2 (k2lu-derived, reads the HTP k1 tensor)
     bool x_k1h_ok=false;   // pass-27 = K2P k1x and pass-28 = K2P k2lu: K2 can read the HTP k1 tensor itself (nf4_k1h)
     VkPipeline x_pre_fx{};   // pipelines[0] when it is the fx1 pre (no reprojected store)
@@ -662,7 +662,11 @@ public:
                     const char* pf = std::getenv("VELA_FSR4_PROF_FILE");
                     if (!pf || !pf[0]) pf = "Z:/tmp/vela-fsr4-prof.log";
                     vp_file = std::fopen(pf, "a");
-                    vp_tag = std::string("fast=") + std::to_string(fv::fast_setting()) + " v12pre=" + (vela_v12_pre_on() ? "1" : "0") + " v12k2=" + (vela_v12_k2_on() ? "1" : "0");
+                    vp_tag = std::string("fast=") + std::to_string(fv::fast_setting())
+                        + " v12pre=" + (vela_v12_pre_on() ? "1" : "0")
+                        + " v13u15=" + (vela_v13_u15_on() ? "1" : "0")
+                        + " v13k2=" + (vela_v13_k2_on() ? "1" : "0")
+                        + " v13pl=" + (vela_v13_pl_on() ? "1" : "0");
                     vp_log("[VELA-FSR4-PROF] enabled mode=%s bits=%u period=%.3fns optBar=%d %s\n",
                         vela_prof_mode == 2 ? "total" : "detail", vp_bits, vp_period, int(vela_opt_barriers), vp_tag.c_str());
                 }
@@ -827,7 +831,7 @@ public:
                     x_fk_k2=true; std::fprintf(stderr,"Fast 1.5x: K2 %s (P720 + fused 1.5x to the 1080p output)\n",x_u15==2 ? "rha15s_p" : "rha15_p"); }
                 if((x_u15==1 || x_u15==2) && !x_fk_k2) std::fprintf(stderr,"Fast 1.5x: WARNING K2 not replaced (bundle not P k2lu): output only 720p\n");
                 if(!x_fk_k2 && fv::g_fast==2 && vela_ff_k2(code)) x_fk_k2=true;   // Legacy Fast K2 rha (embedded); Fast 1 keeps k2lu (full-res recurrent)
-                if(!x_fk_k2 && vela_v12_k2(code)) { /* v12 LDS-tiled k2lu_v2 keeps vela_k2u() == true for NPU k1h! */ }
+                if(!x_fk_k2 && fv::g_fast==1 && vela_v12_k2(code)) { /* v13 zero-LDS k2lu_v3 wins at 720p Fast (-9.7%); 1080p Standard keeps v12 k2lu */ }
                 k2_job=jobs.size(); jobs.push_back({std::move(code),"post_k2"}); }
             catch(const std::exception&) { }
         }
@@ -848,9 +852,18 @@ public:
             catch(const std::exception&) { x_k2=VK_NULL_HANDLE; }
         }
         if(!x_k2) x_split=false;
-        if(x_u15>=3) { const std::uint32_t* b=x_u15==3 ? kU15C : kU15B; const std::size_t n=x_u15==3 ? std::size(kU15C) : std::size(kU15B);
-            x_u15_up=create_pipeline(std::vector<std::uint32_t>(b,b+n),"u15_up");
-            std::fprintf(stderr,"Fast 1.5x: separate 1.5x pass %s (K2 = Fast P at the core size -> internal image -> game output)\n",x_u15==3 ? "FP16 LDS EASU (HDR-safe)" : "bilinear"); }
+        if(x_u15>=3) {
+            if (x_u15 == 3 && vela_v13_u15_on()) {
+                x_u15_up = create_pipeline(std::vector<std::uint32_t>(kV13U15cV2, kV13U15cV2 + std::size(kV13U15cV2)), "u15_up_v2");
+                x_u15_v2 = true;
+                std::fprintf(stderr, "Fast 1.5x: separate 1.5x pass v13 zero-LDS 5-tap Catmull-Rom (HDR-safe)\n");
+            } else {
+                const std::uint32_t* b=x_u15==3 ? kU15C : kU15B; const std::size_t n=x_u15==3 ? std::size(kU15C) : std::size(kU15B);
+                x_u15_up=create_pipeline(std::vector<std::uint32_t>(b,b+n),"u15_up");
+                x_u15_v2 = false;
+                std::fprintf(stderr,"Fast 1.5x: separate 1.5x pass %s (K2 = Fast P at the core size -> internal image -> game output)\n",x_u15==3 ? "FP16 LDS EASU (HDR-safe)" : "bilinear");
+            }
+        }
         if(fsr411 && fv::env_i("FV_DEBUG",0)!=0) std::fprintf(stderr,"FV k1h load: dir %s k2_job %d k2 %d k2u %d k1x %d k1h_ok %d split %d\n",shader_dir.string().c_str(),int(k2_job!=SIZE_MAX),int(x_k2!=VK_NULL_HANDLE),
             int(k2_job!=SIZE_MAX && vela_k2u(jobs[k2_job].code)),int(fs::exists(shader_dir/"pass-27.spv") && vela_k1x(read_spirv(shader_dir/"pass-27.spv"))),int(x_k1h_ok),int(x_split));
 
@@ -1453,12 +1466,14 @@ public:
             bind_descriptor_buffers(command_buffer,3,ub.data());
             const uint32_t ui[]{0,1,2}; const VkDeviceSize uo[]{0,0,0};
             set_descriptor_offsets(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,3,ui,uo);
+            if (x_u15_v2) bind_embedded_samplers(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 3);
             vkCmdBindPipeline(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,x_u15_up);
-            const uint32_t up[6]{0,0,101,100,u15_mid.width,u15_mid.height};
+            const uint32_t up[6]{x_u15_v2 ? u15_game.width : 0u, x_u15_v2 ? u15_game.height : 0u, 101, 100, u15_mid.width, u15_mid.height};
             vkCmdPushConstants(command_buffer,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(up),up);
             if(profile_queries) dispatch.cmd_write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,profile_queries,profile_base+58);
             vp_ts(12);
-            vkCmdDispatch(command_buffer,(u15_mid.width/2+15)/16,(u15_mid.height/2+15)/16,1);
+            if (x_u15_v2) vkCmdDispatch(command_buffer, (u15_game.width + 15u) / 16u, (u15_game.height + 7u) / 8u, 1);
+            else vkCmdDispatch(command_buffer,(u15_mid.width/2+15)/16,(u15_mid.height/2+15)/16,1);
             vp_ts(13);
             if(profile_queries) dispatch.cmd_write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,profile_queries,profile_base+59);
             if(profile_queries) for(uint32_t q=60;q<64;++q) dispatch.cmd_write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,profile_queries,profile_base+q);

@@ -117,12 +117,17 @@ struct ProviderContext {
     }
 };
 
+static std::atomic<uint32_t> g_vela_fg_seq{0};
+
 static void emitFgMotionMeta(ProviderContext& p, VkCommandBuffer cb,
                              const fsr4core::Image& motion, const fsr4core::Image& depth,
                              uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh,
                              float mvScaleX, float mvScaleY, float jitterX, float jitterY,
-                             bool reset) noexcept {
+                             bool reset,
+                             uint32_t mvState, uint32_t depthState) noexcept {
     if (!cb || !motion.image || !depth.image || !rw || !rh) return;
+    // Skip 1-frame throw-away prewarm dispatches (e.g. Fsr4Warm 426x240) so they never poison npufg's ring!
+    if (p.first_dispatch && reset) return;
     if (const char* e = std::getenv("VELA_FG_META"); e && e[0] == '0') return;
     try {
         if (!p.fg_marker.buffer) {
@@ -131,13 +136,18 @@ static void emitFgMotionMeta(ProviderContext& p, VkCommandBuffer cb,
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         }
+        auto stateToLayout = [](uint32_t st) -> uint32_t {
+            if (st == FFX_API_RESOURCE_STATE_UNORDERED_ACCESS)
+                return static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL);
+            return static_cast<uint32_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        };
         VelaFgMetaCmd cmd{};
         cmd.magic       = VELA_FG_MAGIC_META;
         cmd.ver         = VELA_FG_ABI_VER;
         cmd.op          = VELA_FG_OP_MOTION;
         cmd.flags       = VELA_FG_F_DEPTH_INVERTED | VELA_FG_F_MV_NORM_UV |
                           (reset ? VELA_FG_F_RESET : 0u);
-        cmd.seq         = ++p.fg_seq;
+        cmd.seq         = g_vela_fg_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
         cmd.mvImage     = reinterpret_cast<uint64_t>(motion.image);
         cmd.depthImage  = reinterpret_cast<uint64_t>(depth.image);
         cmd.mvFormat    = static_cast<uint32_t>(motion.format);
@@ -150,8 +160,8 @@ static void emitFgMotionMeta(ProviderContext& p, VkCommandBuffer cb,
         cmd.renderH     = rh;
         cmd.displayW    = dw;
         cmd.displayH    = dh;
-        cmd.mvLayout    = static_cast<uint32_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        cmd.depthLayout = static_cast<uint32_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        cmd.mvLayout    = stateToLayout(mvState);
+        cmd.depthLayout = stateToLayout(depthState);
         cmd.mvScaleX    = mvScaleX;
         cmd.mvScaleY    = mvScaleY;
         cmd.jitterX     = jitterX;
@@ -873,7 +883,8 @@ static ffxReturnCode_t dispatchImpl(
             c.reset=d.reset || provider->last_output_width!=ow || provider->last_output_height!=oh;
             c.pre_exposure=fsr4::sanitize_pre_exposure(d.preExposure);
             emitFgMotionMeta(*provider, static_cast<VkCommandBuffer>(d.commandList), motion, depth,
-                             rw, rh, gow, goh, c.mv_scale[0], c.mv_scale[1], c.jitter[0], c.jitter[1], c.reset != 0);
+                             rw, rh, gow, goh, c.mv_scale[0], c.mv_scale[1], c.jitter[0], c.jitter[1],
+                             c.reset != 0, d.motionVectors.state, d.depth.state);
             provider->lite->record(static_cast<VkCommandBuffer>(d.commandList),color,depth,motion,output,c);
             for(const auto& line : provider->lite->take_npu_lines())   // "Vela NPU: ..." lines for the panel
                 provider_message(*provider,FFX_API_MESSAGE_TYPE_WARNING,line);
@@ -999,7 +1010,8 @@ static ffxReturnCode_t dispatchImpl(
             provider_message(*provider,FFX_API_MESSAGE_TYPE_WARNING,
                              "FSR4 Vulkan replaced invalid pre-exposure with 1.0");
         emitFgMotionMeta(*provider, static_cast<VkCommandBuffer>(d.commandList), motion, depth,
-                         rw, rh, gow, goh, c.mv_scale[0], c.mv_scale[1], c.jitter[0], c.jitter[1], c.reset != 0);
+                         rw, rh, gow, goh, c.mv_scale[0], c.mv_scale[1], c.jitter[0], c.jitter[1],
+                         c.reset != 0, d.motionVectors.state, d.depth.state);
         core->record(static_cast<VkCommandBuffer>(d.commandList),color,depth,motion,exposure,output,c);
         for(const auto& line : fv::take_lines())   // "Vela NPU: ..." lines of the full network
             provider_message(*provider,FFX_API_MESSAGE_TYPE_WARNING,line);
