@@ -123,3 +123,10 @@ in short form.
 
 - The OptiScaler fork now builds on a newer commit of the same project (optiscaler/OptiScaler, GPL-3.0); the inner components listed above
   come from that upstream as before. No other third-party code or data is new in 0.10.0.
+
+## 0.10.1
+
+- NPU package 19 (`vela-npu-sysext-19.raw`) adds the four unmodified Qualcomm AI Engine Direct (QNN) 2.47.0.260601 HTP v81 runtime libraries
+  (`libQnnHtpV81Stub.so`, `libQnnHtpV81Skel.so`, `libQairtHtpV81Skel.so`, `libQnnHtpV81.so`) under the same Qualcomm AI Stack License
+  (`Qualcomm-AI-Stack-LICENSE.pdf`, `QNN_NOTICE.txt`), plus E-BS HTP v79 and v81 graphs compiled from the same AMD FSR 4.1.1 network.
+- No other third-party code or data is new in 0.10.1.

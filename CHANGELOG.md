@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.10.1 — 2026-11-29
+
+Vela 0.10.1 ships **NPU package 19** with a more energy-efficient NPU daemon, fixes ANF on Snapdragon 8 Gen 3 and the NPU self-check bug on Snapdragon 8 Elite, and adds experimental Snapdragon 8 Elite Gen 5 (SM8850) support.
+
+New
+- **More energy-efficient NPU daemon (NPU package 19).** `fsr4npud` now allows Hexagon HTP idle sleep between frames (`1000 us` latency budget), lowers the automatic power governor floor to `svs` (`0x40`), and scales the bus corner down together with the core corner. Same bit-exact output across all 22 graphs (17 FSR 4 + 5 ANF) and same FPS, with lower power draw (`-0.14` to `-0.25 W` vs package 18, up to `-0.93 W` vs fixed turbo, and `-0.44 W` when idle after switching to SGSR 2) and cooler GPU temperatures (`-0.7 °C` in our 720p Manor Lords A/B run, 19 645 NPU frames, 0 errors).
+- **Experimental Snapdragon 8 Elite Gen 5 (SM8850, HTP v81) support (PR #8).** Package 19 adds the four unmodified Qualcomm QNN 2.47.0.260601 V81 runtime libraries, 17 E-BS HTP v81 graphs (`v81/`), chip-aware systemd drop-ins, and plugin device detection. We do not have an SM8850 device to test on — please report how it runs in #8.
+- **Updated Snapdragon 8 Elite (SM8750, HTP v79) graphs and startup fix (#7).** Package 19 replaces the older package-14 `v79/` graphs with fresh E-BS `v79/` graphs and fixes the systemd chip drop-ins so SM8750 units no longer accidentally run the v73 `low4/SELFCHECK` and exit with code 4. Untested on an AYN Odin 3 by us yet — please report back in #7.
+- **Better diagnostic reports.** Problem reports sent from the panel now include `journalctl -u vela-npu`, `systemd-sysext status`, and the Turnip driver SHA-256.
+
+Fixed
+- **ANF on Snapdragon 8 Gen 3 (PR #6).** Fixed a plugin bug where `_apply_model_opts` did not pass the NPU state into model selection, preventing ANF from turning on after all 5 ANF families passed the installer check.
+- **Honest NPU status in the panel (#2).** When `vela-npu.service` is in a `failed` state, the panel no longer shows a misleading green "on the NPU" status.
+- **Updated game compatibility quirks.** `dxgi_quirks` was regenerated from upstream OptiScaler `6de775c5` (`GameConfigs.cpp`: 67 entries, 158 game executables, up from 148).
+
+Verification (Retroid Pocket 6, SM8550, stock Mesa 26.2.6)
+- Plugin unit tests: **84/84 pass**.
+- `fsr4npud` v19 hardware hash check: **22/22 graphs bit-exact** (17 v73 FSR 4 + 5 ANF), plus `SELFCHECK` exit-4 safety path verified.
+- Manor Lords 720p (`v19gov4`, bit-exact `nf4_k1h_360`, pkg 18 vs pkg 19 daemon): `54.3 / 54.3 fps`, `19 645` NPU frames, `0` errors; USB power `6.85 → 6.71 W` mean (`6.60 → 6.35 W` median), GPU `62.3 → 61.6 °C`.
+- Haste (Vulkan, cool start, `r101ha3`): FSR 4 `40.5 / 40.4 fps` on the NPU (`13 275` frames, `0` errors), SGSR 2 `49.1 / 49.1 fps`.
+
+Known issues
+- Snapdragon 8 Elite (SM8750) and 8 Elite Gen 5 (SM8850) support in package 19 is experimental and untested by us on hardware.
+- ANF on Snapdragon 8 Gen 3 (SM8650) was verified bit-exact (5/5 families) by a contributor on a Lenovo Legion Tab Gen 3 (PR #6), not tested by us in a game.
+- On some Retroid Pocket 6 units the NPU produces wrong results even with the smaller `low4/` graphs (#2); there the NPU stays off and FSR 4 runs on the GPU.
+- FSR 3 and DittoSR in native Vulkan games don't start on our device; Vela uses SGSR 2 there.
+- DirectX 12 through `Engine.ini` (#5) is covered by unit tests only.
+- Scenes without a depth buffer still use FSR 1.
+- FSR 4 Fast: black rectangles in some games on 8 Elite (not seen on 8 Gen 2).
+
 ## 0.10.0 — 2026-11-25
 
 Vela 0.10.0 makes FSR 4 in Vulkan games really run on the NPU, updates OptiScaler to the current upstream, and adds ANF for Snapdragon 8 Gen 3.
