@@ -1,0 +1,41 @@
+#version 450
+// Pack RGBA8 swapchain image (W x H) -> tightly-packed RGB8 NHWC uint8 in fsr4npud dma-buf SSBO.
+// Each thread processes 4 horizontal pixels = 12 bytes = 3 uint32 writes (coalesced, zero bank conflicts).
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, std430) writeonly buffer DstRgb {
+    uint data[];
+} uDst;
+
+layout(push_constant) uniform PC {
+    int W;   // must be multiple of 4 (e.g. 960, 640)
+    int H;   // e.g. 540, 360
+} pc;
+
+uvec3 loadRgb8(int x, int y) {
+    vec3 c = texelFetch(uSrc, ivec2(x, y), 0).rgb;
+    return uvec3(clamp(c * 255.0 + 0.5, 0.0, 255.0));
+}
+
+void main() {
+    int gx = int(gl_GlobalInvocationID.x);
+    int y  = int(gl_GlobalInvocationID.y);
+    int x0 = gx * 4;
+    if (x0 >= pc.W || y >= pc.H) return;
+
+    uvec3 p0 = loadRgb8(x0 + 0, y);
+    uvec3 p1 = loadRgb8(x0 + 1, y);
+    uvec3 p2 = loadRgb8(x0 + 2, y);
+    uvec3 p3 = loadRgb8(x0 + 3, y);
+
+    // 12 bytes: [r0 g0 b0 r1] [g1 b1 r2 g2] [b2 r3 g3 b3]
+    uint w0 = p0.r | (p0.g << 8u) | (p0.b << 16u) | (p1.r << 24u);
+    uint w1 = p1.g | (p1.b << 8u) | (p2.r << 16u) | (p2.g << 24u);
+    uint w2 = p2.b | (p3.r << 8u) | (p3.g << 16u) | (p3.b << 24u);
+
+    int base = (y * (pc.W >> 2) + gx) * 3;
+    uDst.data[base + 0] = w0;
+    uDst.data[base + 1] = w1;
+    uDst.data[base + 2] = w2;
+}

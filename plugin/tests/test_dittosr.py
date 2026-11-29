@@ -160,6 +160,10 @@ for label, line in (("DittoSR line", REAL_DITTO), ("FSR 3 line (a fork naming th
     o = summary(HEAD + SWITCH + VERS + line)
     ok(o["mode"] == "dittosr" and o["sgsr3"] and o["dittosr_fallback"] is None and o["render"] == "960x540", (label, o))
     ok(o["fsr3_fallback"] is None, o)
+# DITTOFIX: real OptiScaler fork logs a second "InitFFX Vela live: handle ... model dittosr -> DittoSR 0.5.4 (...)" line AFTER _RX_FFX_UP
+TRAIL_DITTO = "[15:04:38.817230] [I] InitFFX Vela live: handle 1000003 model dittosr -> DittoSR 0.5.4 (FFX provider S:\\g\\dittosr\\amd_fidelityfx_upscaler_dx12.dll)\n"
+o = summary(HEAD + SWITCH + VERS + REAL_DITTO + TRAIL_DITTO)
+ok(o["mode"] == "dittosr" and o["sgsr3"] and o["dittosr_fallback"] is None and o["render"] == "960x540", ("trailing InitFFX line", o))
 down = SWITCH + "Vela: can't load Z:\\g\\dittosr\\amd_fidelityfx_upscaler_dx12.dll\n" \
     "Vela live: dittosr cannot run in this game; FSR 3 instead\n" + "Vela: FFX upscaler index 0 (3.1.4) for FSR 3\n"
 o = summary(HEAD + down)

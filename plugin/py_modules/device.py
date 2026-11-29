@@ -120,6 +120,8 @@ def refresh(owner, v79_dirs=V79_DIRS, v81_dirs=None, log=None):
         return False
     owner.chip = pol
     owner.npu.chip = pol
+    if getattr(owner, "npu_extra", None) is not None:
+        owner.npu_extra.chip = pol
     if log:
         log(f"Vela device: NPU part changed: {state(owner.dev, pol)}")
     return True

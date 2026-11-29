@@ -1,0 +1,145 @@
+"""Unit tests for Universal Any-Game NPU Upscaler (npusr) and Live 2x AMD FSR 4 ML FrameGen (npufg)."""
+import json
+import os
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.join(HERE, "..")
+sys.path.insert(0, os.path.join(ROOT, "py_modules"))
+import npu_extra  # noqa: E402
+import vela_launch  # noqa: E402
+
+with tempfile.TemporaryDirectory() as tmp:
+    assets = os.path.join(tmp, "assets")
+    home = os.path.join(tmp, "home")
+    settings = os.path.join(tmp, "settings")
+    gdir = os.path.join(tmp, "graphs")
+    live_dir = os.path.join(tmp, "live")
+    proc_root = os.path.join(tmp, "proc")
+    os.makedirs(assets)
+    os.makedirs(home)
+    os.makedirs(settings)
+    os.makedirs(gdir)
+    os.makedirs(proc_root)
+
+    # Create dummy layer files + manifests
+    for lib, man, lname in (
+        (npu_extra.SR_LIB, npu_extra.SR_MANIFEST, npu_extra.SR_LAYER),
+        (npu_extra.FG_LIB, npu_extra.FG_MANIFEST, npu_extra.FG_LAYER),
+    ):
+        open(os.path.join(assets, lib), "wb").write(b"\x7fELF")
+        json.dump({"file_format_version": "1.2.0", "layer": {"name": lname}}, open(os.path.join(assets, man), "w"))
+
+    # Before package 21 graphs exist -> not ready
+    nx = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None,
+                            proc_net_unix=os.path.join(tmp, "no_proc"), graph_dir=gdir,
+                            live_dir=live_dir, proc_root=proc_root)
+    st0 = nx.status("12345")
+    assert st0["sr"] == "off" and st0["fg"] is False
+    assert st0["sr_layer"] and st0["fg_layer"]
+    assert not st0["sr_installed"] and not st0["fg_installed"]
+    assert not st0["sr_ready"] and not st0["fg_ready"]
+
+    # Add package 21 graphs -> ready!
+    for g in npu_extra.SR_GRAPHS + npu_extra.SR_ULTRA_GRAPHS + npu_extra.FG_GRAPHS:
+        open(os.path.join(gdir, g), "wb").write(b"QNN")
+    st1 = nx.status("12345")
+    assert st1["sr_ready"] and st1["sr_ultra_ready"] and st1["fg_ready"]
+
+    # Chip gate off -> not ready
+    nx_no = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None,
+                               proc_net_unix=os.path.join(tmp, "no_proc"), graph_dir=gdir,
+                               chip={"npu": False}, live_dir=live_dir, proc_root=proc_root)
+    assert not nx_no.sr_ready() and not nx_no.fg_ready()
+
+    # Chip-specific graph_dir (SM8750 v79 / SM8850 v81) is checked too
+    v81_dir = os.path.join(tmp, "v81")
+    os.makedirs(v81_dir)
+    for g in npu_extra.SR_GRAPHS + npu_extra.FG_GRAPHS:
+        open(os.path.join(v81_dir, g), "wb").write(b"QNN81")
+    nx_v81 = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None,
+                                proc_net_unix=os.path.join(tmp, "no_proc"), graph_dir=os.path.join(tmp, "empty_g"),
+                                chip={"npu": True, "graph_dir": v81_dir}, live_dir=live_dir, proc_root=proc_root)
+    assert nx_v81.sr_ready() and nx_v81.fg_ready()
+
+    # sync_manifests installs FG manifest when fg_ready so vela-launch can inject 0ms standby live FG
+    nx.sync_manifests()
+    fg_man_path = os.path.join(home, ".local", "share", "vulkan", "implicit_layer.d", npu_extra.FG_MANIFEST)
+    sr_man_path = os.path.join(home, ".local", "share", "vulkan", "implicit_layer.d", npu_extra.SR_MANIFEST)
+    assert os.path.isfile(fg_man_path) and not os.path.exists(sr_man_path)
+
+    # vela_launch.inject_npufg_standby attaches standby env when FG manifest is present
+    env_in = {"HOME": home, "SteamAppId": "1091500"}
+    env_out = vela_launch.inject_npufg_standby(env_in, home=home, live_dir=live_dir)
+    assert env_out["VELA_NPUFG"] == "1" and env_out["VELA_NPUFG_ASYNC"] == "1"
+    assert env_out["VELA_NPUFG_LIVE_FILE"] == os.path.join(live_dir, "npufg-1091500.ini")
+    # Respects DISABLE_VELA_NPUFG=1
+    env_dis = vela_launch.inject_npufg_standby({**env_in, "DISABLE_VELA_NPUFG": "1"}, home=home, live_dir=live_dir)
+    assert "VELA_NPUFG" not in env_dis
+
+    # Enable Quality 1.5x on a game with existing player options
+    orig = "MANGOHUD=1 %command% -dx12"
+    lo1 = nx.apply("12345", orig, sr="quality")
+    assert "VELA_NPUSR=1" in lo1 and "VELA_NPUSR_15X=1" in lo1 and "MANGOHUD=1" in lo1 and "-dx12" in lo1
+    assert os.path.isfile(sr_man_path)
+    m_sr = json.load(open(sr_man_path))
+    assert m_sr["layer"]["library_path"] == os.path.join(os.path.abspath(assets), npu_extra.SR_LIB)
+
+    # Enable Ultra 2x (SESR-XL / Large QAT) -> VELA_NPUSR=1 VELA_NPUSR_ULTRA=1
+    lo_u = nx.apply("12345", lo1, sr="ultra")
+    assert "VELA_NPUSR=1" in lo_u and "VELA_NPUSR_ULTRA=1" in lo_u and "VELA_NPUSR_15X=1" not in lo_u
+
+    # Also enable 2x NPU FrameGen + switch SR to Performance 2x -> live file written with fg=1
+    lo2 = nx.apply("12345", lo_u, sr="performance", fg=True)
+    assert "VELA_NPUSR=1" in lo2 and "VELA_NPUSR_15X=1" not in lo2 and "VELA_NPUSR_ULTRA=1" not in lo2
+    assert "VELA_NPUFG=1" in lo2 and "VELA_NPUFG_ASYNC=1" in lo2 and "VELA_NPUFG_LIVE_FILE=" in lo2
+    assert open(nx.live_fg_path("12345")).read().strip() == "fg=1"
+
+    # Simulate running game WITHOUT layer attached -> fg_needs_restart=True, sr_needs_restart=True
+    p1 = os.path.join(proc_root, "4201")
+    os.makedirs(p1)
+    open(os.path.join(p1, "environ"), "wb").write(b"SteamAppId=12345\x00PATH=/usr/bin\x00")
+    st_un = nx.status("12345", running=True)
+    assert st_un["fg_needs_restart"] is True and st_un["fg_live"] is False and st_un["fg_running"] is False
+    assert st_un["sr_needs_restart"] is True and st_un["sr_running"] == "off"
+
+    # Simulate running game WITH standby live FG + performance SR attached -> no restart needed!
+    open(os.path.join(p1, "environ"), "wb").write(
+        b"SteamAppId=12345\x00VELA_NPUFG=1\x00VELA_NPUFG_LIVE_FILE=/tmp/vela-live/npufg-12345.ini\x00VELA_NPUSR=1\x00"
+    )
+    st_live = nx.status("12345", running=True)
+    assert st_live["fg_live"] is True and st_live["fg_running"] is True and st_live["fg_needs_restart"] is False
+    assert st_live["sr_running"] == "performance" and st_live["sr_needs_restart"] is False
+
+    # Turn SR off while keeping FG on -> SR now needs restart while game runs, FG stays live
+    lo3 = nx.apply("12345", lo2, sr="off")
+    assert "VELA_NPUSR=1" not in lo3 and "VELA_NPUFG=1" in lo3
+    assert not os.path.exists(sr_man_path) and os.path.isfile(fg_man_path)
+    st_sr_off = nx.status("12345", running=True)
+    assert st_sr_off["sr_needs_restart"] is True and st_sr_off["fg_needs_restart"] is False
+
+    # Turn FG off -> live file becomes fg=0 (instant live OFF!), launch options restored byte-for-byte
+    lo4 = nx.apply("12345", lo3, fg=False)
+    assert lo4 == orig, (lo4, orig)
+    assert open(nx.live_fg_path("12345")).read().strip() == "fg=0"
+    st_fg_off = nx.status("12345", running=True)
+    assert st_fg_off["fg_needs_restart"] is False and st_fg_off["fg_running"] is False
+
+    # Simulate running game with OLD static FG (no LIVE_FILE) -> turning FG off asks for restart
+    open(os.path.join(p1, "environ"), "wb").write(b"SteamAppId=12345\x00VELA_NPUFG=1\x00")
+    st_old_fg = nx.status("12345", running=True)
+    assert st_old_fg["fg_loaded"] is True and st_old_fg["fg_live"] is False and st_old_fg["fg_needs_restart"] is True
+
+    # ensure_live restores missing live file for enabled games
+    nx.apply("99999", "", sr="quality", fg=True)
+    os.remove(nx.live_fg_path("99999"))
+    assert nx.ensure_live() == ["99999"]
+    assert open(nx.live_fg_path("99999")).read().strip() == "fg=1"
+
+    # Uninstall cleanup removes active manifests
+    assert nx.manifest_out() is True
+    assert not os.path.exists(sr_man_path)
+    assert not os.path.exists(fg_man_path)
+
+print("test_npu_extra OK")

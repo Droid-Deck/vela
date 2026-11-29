@@ -1312,15 +1312,28 @@ def log_summary(path, since=0.0):
         mode = "anf"
     # FSR 3.1 (live fsr3): the last switch asked for it; it runs when the FFX backend took a 3.x upscaler after it
     lives = list(_RX_LIVE.finditer(text))
+    # DITTOFIX: InitFFX logs a second "Vela live: handle ... model dittosr -> DittoSR 0.5.4" line AFTER
+    # "Vela: FFX upscaler index ... for DittoSR"; walk back over consecutive lines of the same live model so
+    # seg3/segd cover the full init sequence AND preserve "(the game draws WxH)" from the TryEvaluate line.
+    live_start = lives[-1].start() if lives else 0
+    live_render = None
+    if lives:
+        last_model = lives[-1].group(1)
+        for m in reversed(lives):
+            if m.group(1) != last_model:
+                break
+            live_start = m.start()
+            if live_render is None and m.group(2):
+                live_render = f"{m.group(2)}x{m.group(3)}"
     fsr3_want = bool(lives) and lives[-1].group(1) == "fsr3"
-    seg3 = text[lives[-1].start():] if fsr3_want else ""
+    seg3 = text[live_start:] if fsr3_want else ""
     fsr3 = _RX_FSR3.findall(seg3)
     fsr3_ok = bool(fsr3) and not any(k in seg3 for k in ("_createContext error", "can't load amd_fidelityfx_dx12"))
     if fsr3_ok:
         mode = "fsr3"
     # DITTO: DittoSR (live dittosr), or FSR 3 after DittoSR's fallback line
     ditto_want = bool(lives) and lives[-1].group(1) == "dittosr"
-    segd = text[lives[-1].start():] if ditto_want else ""
+    segd = text[live_start:] if ditto_want else ""
     ditto_down = _RX_DITTO_DOWN.search(segd)
     ditto_ups = _RX_FFX_UP.findall(segd[ditto_down.end():] if ditto_down else segd)
     ditto_ok = bool(ditto_ups) and not ditto_down and "_createContext error" not in segd
@@ -1345,7 +1358,7 @@ def log_summary(path, since=0.0):
     return {
         "time": st.st_mtime,
         "sgsr3": bool(inits) or ffx_ok,
-        "render": (f"{lives[-1].group(2)}x{lives[-1].group(3)}" if lives[-1].group(2) else None) if ffx_ok else
+        "render": live_render if ffx_ok else
         f"{last[1]}x{last[2]}" if last else None,
         "output": f"{last[3]}x{last[4]}" if last else None,
         "mode": mode,

@@ -1165,9 +1165,16 @@ int main(int argc, char** argv) {
         else if (g->pins > optMaxClients) { sendErr(c, E_BUSY, 0, "too many clients"); dropClient(c, "busy"); clientsDone--; }
         else if (!c->quiet) { if (isQnn && !gVoted) { char w[48]; snprintf(w, sizeof w, "client %d connected", c->id); powerVote(true, w); } graphWanted(g); } }   // the vote first: the load runs at the top corner
     }
-    for (size_t i = nl + 1; i < p.size(); i++) { Client* c = who[i - nl - 1].first; if (find(clients.begin(), clients.end(), c) == clients.end()) continue;
-      if (who[i - nl - 1].second == 1) { if (p[i].revents & POLLIN) onKick(c); continue; }
-      if (p[i].revents & POLLIN) handleMsg(c); else if (p[i].revents & (POLLHUP | POLLERR | POLLNVAL)) dropClient(c, "socket closed (client died?)"); }
+    // Priority dispatch: run upscaler clients (nf4*, anf*, qsr_*, sesr_*) BEFORE async FrameGen (mlfi_*) when both are ready
+    for (int prio = 0; prio < 2; prio++) {
+      for (size_t i = nl + 1; i < p.size(); i++) {
+        Client* c = who[i - nl - 1].first; if (find(clients.begin(), clients.end(), c) == clients.end()) continue;
+        const bool isFg = c->g->name.rfind("mlfi_", 0) == 0;
+        if ((prio == 0) == isFg) continue;
+        if (who[i - nl - 1].second == 1) { if (p[i].revents & POLLIN) onKick(c); continue; }
+        if (p[i].revents & POLLIN) handleMsg(c); else if (p[i].revents & (POLLHUP | POLLERR | POLLNVAL)) dropClient(c, "socket closed (client died?)");
+      }
+    }
     if (p[nl].revents & POLLIN) { uint64_t v; if (read(gWakeFd, &v, 8) != 8) {} resultsApply(); }
     { double tn = now_ms(); for (Graph* g : graphs) if (g->st == Graph::LOADED && g->pins == 0 && !g->keep && tn - g->lastUse >= optGraphIdleMs) startUnload(g, "idle"); }
     if (optExitAfter > 0 && clientsDone >= optExitAfter) { logf("served %d clients, exiting", clientsDone); break; }

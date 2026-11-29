@@ -21,6 +21,7 @@ import learn  # noqa: E402
 import live  # noqa: E402
 import nofg  # noqa: E402
 import npu  # noqa: E402
+import npu_extra  # noqa: E402
 import presets  # noqa: E402
 import report  # noqa: E402
 import sgsr3  # noqa: E402
@@ -103,6 +104,12 @@ class Plugin:
             self.npu.sync_manifest()
         except (OSError, ValueError) as e:
             decky.logger.error(f"npu: layer manifest: {e}")
+        self.npu_extra = npu_extra.NpuExtra(os.path.join(ASSETS, "npu"), home, settings, log=decky.logger.info, chip=self.chip)
+        try:
+            self.npu_extra.sync_manifests()
+            self.npu_extra.ensure_live()
+        except (OSError, ValueError) as e:
+            decky.logger.error(f"npu_extra: layer manifests: {e}")
         # NOFG (owner 2026-11-15): frame generation is out of Vela (the lp0 layer, anyfsr4.py, moved to _removed). Once, for a game
         # an older build left with the layer: its live file back, the layer manifest moved aside; Steam's launch options back when the
         # panel shows the game (launch_pending -> launch_fix). Its upscaler settings (Vela's kit, the NPU layer) stay.
@@ -167,6 +174,8 @@ class Plugin:
                 await self._step(self._mirror_live, running)  # 0.8.26 (GitHub #4): live settings under a hidden id
                 # V04 (audit 2026-11-09): the live files in /tmp again when something removed them while the plugin runs
                 await self._step(self.live.ensure)
+                if getattr(self, "npu_extra", None) is not None:
+                    await self._step(self.npu_extra.ensure_live)
                 if self.up.reset_pending:  # Gamescope was not up at plugin start
                     await self._step(self.up.restore_steam_filter)
                 # V14 (audit 2026-11-09): the full check of a closed set-up game (the last run's log kept, every kit file
@@ -244,7 +253,7 @@ class Plugin:
     def _uninstall_sync(self):
         s3 = getattr(self, "s3", None)
         kits = s3.kits_uninstall() if s3 else []
-        gone = [n for n in ("npu",) if getattr(self, n, None) is not None and getattr(self, n).manifest_out()]
+        gone = [n for n in ("npu", "npu_extra") if getattr(self, n, None) is not None and getattr(self, n).manifest_out()]
         copy = []
         for appid in list(getattr(getattr(self, "up", None), "cfg", {}).get("sgsr3", [])) if s3 else []:
             try:
@@ -396,7 +405,12 @@ class Plugin:
         """window: Steam's resolution override for the game as the panel read it (GetResolutionOverrideForApp; None = not
         read): the steps say when it is not the window the mode needs (0.8.11)."""
         if getattr(self, "chip", None) is not None:
-            device.refresh(self, self.v79_dirs, self.v81_dirs, log=decky.logger.info)  # 0.8.21: NPU part installed while the plugin runs
+            if device.refresh(self, self.v79_dirs, self.v81_dirs, log=decky.logger.info):  # 0.8.21: NPU part installed while the plugin runs
+                if getattr(self, "npu_extra", None) is not None:
+                    try:
+                        self.npu_extra.sync_manifests()
+                    except (OSError, ValueError) as e:
+                        decky.logger.error(f"npu_extra: layer manifests: {e}")
         running = gameutil.running_appids()
         self._learn(appid, running)  # 0.8.26: a launcher's shortcut that runs: where its game is (the scan below uses it)
         self._mirror_live(running)
@@ -426,7 +440,9 @@ class Plugin:
         ag = self.ag.status(appid, scan, appid in running)
         lat = self.lat.status(appid, scan, appid in running)
         # the game folder is the truth (the game may have been reinstalled or verified); keep Gamescope in step
-        self._sync_gamescope(appid, s3["installed"], ag["installed"])
+        nx = getattr(self, "npu_extra", None)
+        nx_st = nx.status(appid, running=(appid in running)) if nx is not None else None
+        self._sync_gamescope(appid, s3["installed"], ag["installed"] or bool(nx_st and nx_st.get("sr") != "off"))
         if s3["installed"]:
             kept = self.s3.keep_runs(appid, appid in running)
             if kept:
@@ -441,7 +457,7 @@ class Plugin:
                 self.cfg.ensure(appid, scan.get("install_dir"), cfg, appid in running)
                 s3["game_cfg"] = self.cfg.status(appid)
         out = {"appid": appid, "running": appid in running, "scan": scan, "sgsr3": s3, "anygame": ag,
-               "latency": lat, "suggest": suggest(scan, s3, ag),
+               "latency": lat, "suggest": suggest(scan, s3, ag), "npu_extra": nx_st,
                # PANELWHY: how long this run has been going (None: not running / unknown); the panel's waiting card uses it
                "run_secs": max(0, int(time.time() - started)) if started else None}
         out.update(self._model_state(appid, out, window))
@@ -606,8 +622,10 @@ class Plugin:
                 out["hint"] = {"id": chip["note"], "code": "chip_no_npu", "soc": self.dev.get("soc") or "",
                                "chip": self.dev.get("machine") or self.dev.get("gpu") or ""}  # the panel words it
         o = s3.get("opts") or {}
-        out["llfg_on"] = appid in self.up.cfg.get("llfg_pending", []) or bool(self.lat.wanted(appid).get("on")) or \
-            bool(s3.get("installed") and (o.get("fg") or o.get("latency") or o.get("fps", "off") != "off"))
+        nx_fg = bool(getattr(self, "npu_extra", None) and (self.npu_extra.read(appid) or {}).get("fg"))
+        out["llfg_on"] = appid in self.up.cfg.get("llfg_pending", []) or \
+            (not nx_fg and bool(self.lat.wanted(appid).get("on"))) or \
+            bool(s3.get("installed") and (o.get("fg") or (not nx_fg and o.get("latency")) or o.get("fps", "off") != "off"))
         return out
 
     def _live_migrate(self, appid, kind, s3, npu_st):
@@ -633,8 +651,9 @@ class Plugin:
     def _llfg_active(self, appid):
         st = self.s3.status(appid)
         o = st.get("opts") or {}
-        return bool(self.lat.wanted(appid).get("on")) or \
-            bool(st["installed"] and (o.get("fg") or o.get("latency") or o.get("fps", "off") != "off"))
+        nx_fg = bool(getattr(self, "npu_extra", None) and (self.npu_extra.read(appid) or {}).get("fg"))
+        return (not nx_fg and bool(self.lat.wanted(appid).get("on"))) or \
+            bool(st["installed"] and (o.get("fg") or (not nx_fg and o.get("latency")) or o.get("fps", "off") != "off"))
 
     def _llfg_pending(self, appid, add):
         with self.up.lock:
@@ -962,6 +981,39 @@ class Plugin:
             self.s3.learned.confirm(appid)  # the player set Vela up for the game the panel named
             self.s3.cache.pop(str(appid), None)
         return res
+
+    def _apply_npu_extra(self, appid, launch_options, sr=None, fg=None):
+        if launch_options is None:
+            raise RuntimeError(sgsr3.NOT_READ)
+        nx = getattr(self, "npu_extra", None)
+        if nx is None:
+            raise RuntimeError("npu_extra is not initialized")
+        new_launch = nx.apply(appid, launch_options, sr=sr, fg=fg)
+        running = appid in gameutil.running_appids()
+        st = nx.status(appid, running=running)
+        scan = self.s3.scan(appid)
+        s3_st = self.s3.status(appid)
+        s3_on = bool(s3_st.get("installed"))
+        ag_on = bool(self.ag.status(appid, scan).get("installed"))
+        if fg is not None:
+            # Auto Low-Latency Stack for FrameGen (-37..-47 ms): UE r.OneFrameThreadLag=0 + Reflex/LatencyFleX
+            try:
+                self.lat.set(appid, bool(fg), "off", scan, running=running)
+            except Exception as e:
+                decky.logger.info(f"npu_extra: auto low-latency Engine.ini skipped for {appid}: {e}")
+            if s3_on:
+                try:
+                    self.s3.set_ini(appid, {**(s3_st.get("opts") or {}), "latency": bool(fg)})
+                except Exception as e:
+                    decky.logger.info(f"npu_extra: auto low-latency OptiScaler.ini skipped for {appid}: {e}")
+        self._sync_gamescope(appid, s3_on, ag_on or st["sr"] != "off")
+        return {"launch_options": new_launch, "npu_extra": st}
+
+    async def apply_npu_sr(self, appid, mode, launch_options):
+        return await self._run(self._apply_npu_extra, str(appid), launch_options, str(mode), None)
+
+    async def apply_npu_fg(self, appid, on, launch_options):
+        return await self._run(self._apply_npu_extra, str(appid), launch_options, None, bool(on))
 
     def _window_fix(self, appid):
         """0.8.15: the panel puts Steam's window of a set-up game back to the full screen (an old window pick of 720p / 900p

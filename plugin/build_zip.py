@@ -26,7 +26,13 @@ ASSETS = ["assets/sgsr3/OptiScaler.dll", "assets/sgsr3/OptiScaler.ini", "assets/
 # separate download the plugin fetches once (anyfsr4.fetch_pack), never in this zip
 SKIP_DIRS = ("assets/layer", "assets/anyfsr4")  # NOFG (2026-11-15): the lp0 layer (frame generation) left the plugin
 # 0.8.0: the FSR 4 network on the NPU: our layer VK_LAYER_VELA_npu and its manifest
-NPU_ASSETS = ["assets/npu/libVkLayer_VELA_npu.so", "assets/npu/VkLayer_VELA_npu.json"]
+# 0.11.0: Universal NPU Upscaler (VK_LAYER_VELA_npusr) & Single-Shot 2x NPU FrameGen (VK_LAYER_VELA_npufg)
+NPU_ASSETS = [
+    "assets/npu/libVkLayer_VELA_npu.so", "assets/npu/VkLayer_VELA_npu.json",
+    "assets/npu/libVkLayer_VELA_npusr.so", "assets/npu/VkLayer_VELA_npusr.json",
+    "assets/npu/libVkLayer_VELA_npufg.so", "assets/npu/VkLayer_VELA_npufg.json",
+]
+NPU_LIBS = {p for p in NPU_ASSETS if p.endswith(".so")}
 NPU_LIB = NPU_ASSETS[0]
 
 
@@ -53,7 +59,7 @@ def main(argv=None):
         if not os.path.isfile(os.path.join(HERE, asset)):
             raise SystemExit(f"{asset} is missing (assets/sgsr3/VERSION.json lists the files and their sources)")
     for asset in NPU_ASSETS:
-        if not os.path.isfile(os.path.join(HERE, asset)) and not (args.no_npu and asset == NPU_LIB):
+        if not os.path.isfile(os.path.join(HERE, asset)) and not (args.no_npu and asset in NPU_LIBS):
             raise SystemExit(f"{asset} is missing: build the Vela NPU layer (npu-layer/build.sh), copy it to "
                              f"assets/npu/, or pass --no-npu for a test build without it")
     for top in ("py_modules", "assets"):
@@ -62,7 +68,7 @@ def main(argv=None):
                        and os.path.relpath(os.path.join(root, d), HERE).replace(os.sep, "/") not in SKIP_DIRS]
             paths += [os.path.relpath(os.path.join(root, f), HERE).replace(os.sep, "/") for f in files if not f.endswith(".pyc")]
     if args.no_npu:
-        paths = [p for p in paths if p != NPU_LIB]  # a stray .so must not slip into a "without" build
+        paths = [p for p in paths if p not in NPU_LIBS]  # a stray .so must not slip into a "without" build
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
         for rel in paths:
             z.write(os.path.join(HERE, rel), f"{NAME}/{rel}")

@@ -1,0 +1,7 @@
+{
+  global:
+    npusr_GetInstanceProcAddr;
+    npusr_GetDeviceProcAddr;
+  local:
+    *;
+};

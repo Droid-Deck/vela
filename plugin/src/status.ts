@@ -66,7 +66,7 @@ export function statusOf(gs: StatusIn): Status {
         why: fellBackWhy(L.fsr4_why, failedName) };
     return { dot: GREEN, text: t("st.onIdle", { m: wantName }), sub: t("st.onIdleSub") };
   }
-  if (!L) return { dot: YELLOW, text: t("st.nextStart") };
+  if (!L) return { dot: YELLOW, text: t("st.nextStart"), sub: t("st.nextStartSub") };
   const sizes = L.render && L.output ? `${px(L.render)} → ${px(L.output)}` : undefined;
   // the chosen model could not run: the one short reason the log gives
   if (L.not_offered) return { dot: YELLOW, text: t("st.notOffered", { key: L.not_offered, runs }), sub: sizes };

@@ -3,7 +3,7 @@ import { DialogButton, Focusable, PanelSection, PanelSectionRow, Router, staticC
 import { useEffect, useState } from "react";
 import { LuScanEye } from "react-icons/lu";
 import { makePoll, makeSerial } from "./serial";
-import { Check, S3State, statusOf, YELLOW } from "./status";
+import { Check, GREEN, S3State, statusOf, YELLOW } from "./status";
 import {
   hintText, Key, MODEL_IDS, MODEL_NAME, modelNote, ModelId, NAME, REPORT_REASONS, ReportReason, reportWhy, t, updateError,
 } from "./strings";
@@ -19,6 +19,24 @@ declare const appStore: any;
 type Res<T> = { ok: true; data: T } | { ok: false; error: string };
 // the run's log, the check and the status card: src/status.ts
 type Hint = { id: string; code?: string; got?: string; res?: string; soc?: string; chip?: string };
+type NpuExtraState = {
+  sr: "off" | "quality" | "ultra" | "performance";
+  fg: boolean;
+  sr_layer: boolean;
+  fg_layer: boolean;
+  sr_installed: boolean;
+  fg_installed: boolean;
+  sr_ready: boolean;
+  sr_ultra_ready?: boolean;
+  fg_ready: boolean;
+  active: boolean;
+  fg_live?: boolean;
+  fg_loaded?: boolean;
+  fg_running?: boolean;
+  fg_needs_restart?: boolean;
+  sr_running?: "off" | "quality" | "ultra" | "performance";
+  sr_needs_restart?: boolean;
+};
 type GameState = {
   appid: string; running: boolean; sgsr3: S3State; check: Check; scan?: { inputs?: string[] | null };
   models: { id: ModelId; ok: boolean; why?: string | null }[]; model: ModelId | "off"; hint: Hint | null;
@@ -27,6 +45,7 @@ type GameState = {
   llfg_on?: boolean; layer_on?: boolean; launch_fix?: boolean; window_fix?: boolean;
   not_in_launch?: "wrapped" | "left_out" | null;  // V03c: set up, but Vela is not in the game's launch
   report?: ReportPanel | null;
+  npu_extra?: NpuExtraState | null;
   run_secs?: number | null;  // PANELWHY: how long this run has been going
   vk_dlss?: boolean;         // a native Vulkan game on a DLSS-path model (FSR 4): the player picks DLSS in the game's graphics settings
   dx12_choice?: boolean;     // PANELWHY: a DirectX 11 game whose own Steam launch entries offer DirectX 12
@@ -53,6 +72,8 @@ function wrap<A extends any[], T>(name: string) {
 const api = {
   game: wrap<[appid: string, window: string | null, launch: string | null], GameState>("game_state"),
   applyModel: wrap<[appid: string, model: string, launch: string | null, resolution: string | null], Switched>("apply_model"),
+  applyNpuSr: wrap<[appid: string, mode: string, launch: string | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_sr"),
+  applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
   llfgOff: wrap<[appid: string, launch: string | null], Switched>("llfg_off"),
   launchFix: wrap<[appid: string, launch: string | null], { launch_options: string | null }>("launch_fix"),
   windowFix: wrap<[appid: string], { resolution: string | null }>("window_fix"),
@@ -454,6 +475,16 @@ function GameContent({ visible }: { visible: boolean }) {
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
     await setOverride(r.resolution);
   }, queued);
+  const pickNpuSr = (mode: "off" | "quality" | "ultra" | "performance") => run(async () => {
+    const launch = await launchOptions(game.appid);
+    const r = await api.applyNpuSr(game.appid, mode, launch);
+    if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
+  });
+  const toggleNpuFg = (fgOn: boolean) => run(async () => {
+    const launch = await launchOptions(game.appid);
+    const r = await api.applyNpuFg(game.appid, fgOn, launch);
+    if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
+  });
 
   // ---- silent one-time fixes of what an older Vela left ----
   if (gs.llfg_on && !busy && llfgFixed !== game.appid) {
@@ -511,6 +542,8 @@ function GameContent({ visible }: { visible: boolean }) {
           {gs.learned && !gs.learned.confirmed && !on && supported && <div style={{ ...LINE, opacity: 1, color: YELLOW }}>{t("learned.confirm")}</div>}
           {on && gs.handoff && <div style={{ ...LINE, opacity: 1, color: YELLOW, marginTop: 6 }}>→ {t("learned.launcherOpen")}</div>}
           {on && gs.hint && <div style={{ ...LINE, opacity: 1, color: YELLOW, marginTop: 6 }}>→ {hintText(gs.hint)}</div>}
+          {gs.running && gs.npu_extra?.fg_needs_restart && <div style={{ ...LINE, opacity: 1, color: YELLOW, marginTop: 6 }}>→ {t("npu_extra.fg.topRestart")}</div>}
+          {gs.running && gs.npu_extra?.sr_needs_restart && <div style={{ ...LINE, opacity: 1, color: YELLOW, marginTop: 6 }}>→ {t("npu_extra.sr.topRestart")}</div>}
           {fsr1 && <div style={{ ...LINE, marginTop: 6 }}>{t("steam_fsr1")}</div>}
         </div>
       </PanelSectionRow>
@@ -529,6 +562,100 @@ function GameContent({ visible }: { visible: boolean }) {
         {gs.check.dx11_only && gs.dx12_choice && !(on && gs.hint?.id === "dx12_choice") && <Small>{t("dx11.dx12Entry")}</Small>}
         {busy && <Small>{t("t.busy")}</Small>}
         {supported && !busy && (model === "off" ? offered.size > 0 && <Small>{t("t.pickHint")}</Small> : speed && <Small>{speed}</Small>)}
+      </>)}
+      {gs.npu_extra && !["anticheat", "not_installed"].includes(gs.check.reason ?? "") && (<>
+        {(gs.npu_extra.fg_layer || gs.npu_extra.fg) && (<>
+          <PanelSectionRow><div style={HEAD}>{t("npu_extra.head")}</div></PanelSectionRow>
+          <PanelSectionRow>
+            <ToggleField
+              label={t("npu_extra.fg.label")}
+              description={
+                !(gs.npu_extra.fg_ready || gs.npu_extra.fg)
+                  ? t("npu_extra.fg.needPkg")
+                  : gs.running && !gs.npu_extra.fg && gs.npu_extra.fg_live
+                    ? t("npu_extra.fg.descLiveOff")
+                    : t("npu_extra.fg.desc")
+              }
+              checked={gs.npu_extra.fg}
+              disabled={busy || (!gs.npu_extra.fg_ready && !gs.npu_extra.fg)}
+              onChange={(v: boolean) => toggleNpuFg(v)}
+            />
+          </PanelSectionRow>
+          {gs.running && gs.npu_extra.fg_needs_restart && (
+            <PanelSectionRow>
+              <div style={{ borderRadius: 6, padding: "8px 10px", background: "rgba(224,176,64,0.14)" }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: YELLOW }}>
+                  ● {gs.npu_extra.fg ? t("npu_extra.fg.restartOn") : t("npu_extra.fg.restartOff")}
+                </div>
+                <div style={{ ...LINE, opacity: 0.9 }}>
+                  {gs.npu_extra.fg ? t("npu_extra.fg.restartOnSub") : t("npu_extra.fg.restartOffSub")}
+                </div>
+              </div>
+            </PanelSectionRow>
+          )}
+          {gs.running && gs.npu_extra.fg && !gs.npu_extra.fg_needs_restart && (
+            <PanelSectionRow>
+              <div style={{ fontSize: 12, color: GREEN }}>
+                ● {gs.npu_extra.fg_live ? t("npu_extra.fg.activeLive") : t("npu_extra.fg.active")}
+              </div>
+            </PanelSectionRow>
+          )}
+          {!gs.running && gs.npu_extra.fg && (
+            <PanelSectionRow>
+              <div style={{ fontSize: 12, color: GREEN }}>● {t("npu_extra.fg.onIdle")}</div>
+            </PanelSectionRow>
+          )}
+        </>)}
+        {(!supported || gs.npu_extra.sr !== "off") && (gs.npu_extra.sr_layer || gs.npu_extra.sr !== "off") && (<>
+          <PanelSectionRow><div style={HEAD}>{t("npu_extra.sr.head")}</div></PanelSectionRow>
+          <PanelSectionRow>
+            <Focusable style={{ display: "flex", flexDirection: "column" }} flow-children="vertical">
+              {(["off", "quality", "ultra", "performance"] as const).map((m) => {
+                const lit = gs.npu_extra!.sr === m;
+                const ok = m === "off" || (m === "ultra" ? !!(gs.npu_extra!.sr_ultra_ready ?? gs.npu_extra!.sr_ready) : !!gs.npu_extra!.sr_ready);
+                const title = m === "off" ? t("npu_extra.sr.off")
+                  : m === "quality" ? t("npu_extra.sr.quality")
+                  : m === "ultra" ? t("npu_extra.sr.ultra")
+                  : t("npu_extra.sr.perf");
+                const note = m === "off" ? null
+                  : m === "quality" ? t("npu_extra.sr.qualityNote")
+                  : m === "ultra" ? t("npu_extra.sr.ultraNote")
+                  : t("npu_extra.sr.perfNote");
+                return (
+                  <DialogButton key={m} disabled={busy || !ok} onClick={() => !lit && pickNpuSr(m)}
+                    style={{ minWidth: 0, padding: "8px 12px", textAlign: "left", marginBottom: 6,
+                      ...(lit ? { background: "#1a9fff", color: "white" } : {}) }}>
+                    <div style={{ fontSize: 14, fontWeight: 600 }}>{lit ? "✓ " : ""}{title}</div>
+                    {note && <div style={{ fontSize: 12, opacity: lit ? 0.95 : 0.7, marginTop: 2 }}>{note}</div>}
+                  </DialogButton>
+                );
+              })}
+            </Focusable>
+          </PanelSectionRow>
+          {gs.running && gs.npu_extra.sr_needs_restart && (
+            <PanelSectionRow>
+              <div style={{ borderRadius: 6, padding: "8px 10px", background: "rgba(224,176,64,0.14)" }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: YELLOW }}>
+                  ● {gs.npu_extra.sr !== "off" ? t("npu_extra.sr.restartOn") : t("npu_extra.sr.restartOff")}
+                </div>
+                <div style={{ ...LINE, opacity: 0.9 }}>
+                  {gs.npu_extra.sr !== "off" ? t("npu_extra.sr.restartOnSub") : t("npu_extra.sr.restartOffSub")}
+                </div>
+              </div>
+            </PanelSectionRow>
+          )}
+          {gs.running && gs.npu_extra.sr !== "off" && !gs.npu_extra.sr_needs_restart && (
+            <PanelSectionRow>
+              <div style={{ fontSize: 12, color: GREEN }}>● {t("npu_extra.sr.active")}</div>
+            </PanelSectionRow>
+          )}
+          {!gs.running && gs.npu_extra.sr !== "off" && (
+            <PanelSectionRow>
+              <div style={{ fontSize: 12, color: GREEN }}>● {t("npu_extra.sr.onIdle")}</div>
+            </PanelSectionRow>
+          )}
+          <Small>{gs.npu_extra.sr_ready || gs.npu_extra.sr !== "off" ? t("npu_extra.sr.note") : t("npu_extra.sr.needPkg")}</Small>
+        </>)}
       </>)}
       <ReportBox game={game} rp={gs.report} onDone={() => { refresh().catch(() => undefined); }} />
     </PanelSection>

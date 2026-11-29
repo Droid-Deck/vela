@@ -484,6 +484,30 @@ def keep_stderr(env=None, kits=None):
     return False
 
 
+NPUFG_MANIFEST = os.path.join(".local", "share", "vulkan", "implicit_layer.d", "VkLayer_VELA_npufg.json")
+NPUFG_LIVE_DIR = "/tmp/vela-live"
+
+
+def inject_npufg_standby(env, home=None, live_dir=NPUFG_LIVE_DIR):
+    """Attach VK_LAYER_VELA_npufg in 0ms standby mode so FrameGen can be toggled live mid-game without restarting.
+    Only activates when the plugin installed VkLayer_VELA_npufg.json (NPU package 21+) and DISABLE_VELA_NPUFG != 1."""
+    if env.get("DISABLE_VELA_NPUFG") == "1":
+        return env
+    base = home or env.get("HOME") or os.path.expanduser("~")
+    if not base or not os.path.isfile(os.path.join(base, NPUFG_MANIFEST)):
+        return env
+    aid = app_id(env)
+    if not aid:
+        return env
+    out = dict(env)
+    out.setdefault("VELA_NPUFG", "1")
+    out.setdefault("VELA_NPUFG_ASYNC", "1")
+    out.setdefault("VELA_NPUFG_LIVE_FILE", os.path.join(live_dir, f"npufg-{aid}.ini"))
+    out.setdefault("VELA_NPUFG_LOG_FILE", os.path.join(live_dir, f"npufg-{aid}.log"))
+    out.setdefault("VELA_NPU_SLOW_MS", "45")
+    return out
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
@@ -507,9 +531,14 @@ def main(argv=None):
     if planned:
         cmd, env = planned
         try:
+            env = inject_npufg_standby(env)
             os.execvpe(cmd[0], cmd, env)
         except (OSError, ValueError) as e:
             log(f"overlay launch failed: {e}", app_id(os.environ))
+    extra = inject_npufg_standby(dict(os.environ))
+    for k, v in extra.items():
+        if k not in os.environ:
+            os.environ[k] = v
     os.execvp(args[0], args)
 
 

@@ -1,0 +1,37 @@
+#version 450
+// Unpack tightly-packed RGB8 NHWC uint8 from fsr4npud dma-buf SSBO -> RGBA8 swapchain image (W x H).
+// Each thread unpacks 4 horizontal pixels = 3 uint32 reads (coalesced, zero-copy).
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer SrcRgb {
+    uint data[];
+} uSrc;
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D uDst;
+
+layout(push_constant) uniform PC {
+    int W;   // must be multiple of 4 (e.g. 1920, 1280)
+    int H;   // e.g. 1080, 720
+} pc;
+
+void main() {
+    int gx = int(gl_GlobalInvocationID.x);
+    int y  = int(gl_GlobalInvocationID.y);
+    int x0 = gx * 4;
+    if (x0 >= pc.W || y >= pc.H) return;
+
+    int base = (y * (pc.W >> 2) + gx) * 3;
+    uint w0 = uSrc.data[base + 0];
+    uint w1 = uSrc.data[base + 1];
+    uint w2 = uSrc.data[base + 2];
+
+    const float s = 1.0 / 255.0;
+    vec4 p0 = vec4(float(w0 & 0xFFu), float((w0 >> 8u) & 0xFFu), float((w0 >> 16u) & 0xFFu), 255.0) * s;
+    vec4 p1 = vec4(float(w0 >> 24u),  float(w1 & 0xFFu),         float((w1 >> 8u) & 0xFFu),  255.0) * s;
+    vec4 p2 = vec4(float((w1 >> 16u) & 0xFFu), float(w1 >> 24u), float(w2 & 0xFFu),          255.0) * s;
+    vec4 p3 = vec4(float((w2 >> 8u) & 0xFFu),  float((w2 >> 16u) & 0xFFu), float(w2 >> 24u), 255.0) * s;
+
+    imageStore(uDst, ivec2(x0 + 0, y), p0);
+    imageStore(uDst, ivec2(x0 + 1, y), p1);
+    imageStore(uDst, ivec2(x0 + 2, y), p2);
+    imageStore(uDst, ivec2(x0 + 3, y), p3);
+}

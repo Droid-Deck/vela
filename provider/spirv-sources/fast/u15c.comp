@@ -1,5 +1,11 @@
 #version 450
-// Derived from AMD FidelityFX SDK shaders (MIT); see ../amd/NOTICE.md. Modifications: GPL-3.0.
+// Derived from AMD FidelityFX SDK FSR 1.0 EASU shaders (MIT); see ../amd/NOTICE.md. Modifications: GPL-3.0.
+// Vela FSR 4 Fast 1.5x spatial upscaler (e.g. 1280x720 -> 1920x1080):
+//   - Replaces FP32 un-clamped linear-HDR Keys bicubic with FP16 LDS-tiled HDR-safe AMD FSR 1.0 EASU (no RCAS).
+//   - Cooperative 36x36 tile load into 10.1 KB FP16 LDS (~5 fetches/thread vs 36 in old u15c.comp!).
+//   - Reversible HDR tonemap c/(2+c) on load -> zero HDR ringing + high FP16 precision up to 1000+ nits.
+//   - 12-tap anisotropic Lanczos-2 + strict RGB min4/max4 anti-ringing in packed FP16 (wave128 double-rate on Adreno 740).
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_EXT_nonuniform_qualifier : require
 
@@ -7,98 +13,160 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(push_constant, std430) uniform PC { uvec2 unused; uint uav; uint srv; uvec2 size; } pc;
 layout(set = 1, binding = 1) uniform texture2D tex[];
 layout(set = 1, binding = 1) uniform writeonly image2D img[];
+
+// 36x36x8 B = 10,368 B LDS: .rgb = tonemapped c/(2+c), .a = luma (0.5*B + 0.5*R + G)
+shared f16vec4 sTile[36][36];
+
+f16vec2 rcpSafeH2(f16vec2 x) {
+    return f16vec2(1.0hf) / max(x, f16vec2(1.0hf / 32768.0hf));
+}
+
+void easuSetH(inout f16vec2 dirPX, inout f16vec2 dirPY, inout f16vec2 lenP,
+              f16vec2 pp, bool biST,
+              f16vec2 lA, f16vec2 lB, f16vec2 lC, f16vec2 lD, f16vec2 lE)
+{
+    f16vec2 w = biST
+        ? (f16vec2(1.0hf, 0.0hf) + f16vec2(-pp.x, pp.x)) * f16vec2(1.0hf - pp.y)
+        : (f16vec2(1.0hf, 0.0hf) + f16vec2(-pp.x, pp.x)) * f16vec2(pp.y);
+
+    f16vec2 dc = lD - lC;
+    f16vec2 cb = lC - lB;
+    f16vec2 lenX = rcpSafeH2(max(abs(dc), abs(cb)));
+    f16vec2 dirX = lD - lB;
+    dirPX += dirX * w;
+    lenX = clamp(abs(dirX) * lenX, f16vec2(0.0hf), f16vec2(1.0hf));
+    lenX *= lenX;
+    lenP += lenX * w;
+
+    f16vec2 ec = lE - lC;
+    f16vec2 ca = lC - lA;
+    f16vec2 lenY = rcpSafeH2(max(abs(ec), abs(ca)));
+    f16vec2 dirY = lE - lA;
+    dirPY += dirY * w;
+    lenY = clamp(abs(dirY) * lenY, f16vec2(0.0hf), f16vec2(1.0hf));
+    lenY *= lenY;
+    lenP += lenY * w;
+}
+
+void easuTapH(inout f16vec2 aCR, inout f16vec2 aCG, inout f16vec2 aCB, inout f16vec2 aW,
+              f16vec2 offX, f16vec2 offY, f16vec2 dir, f16vec2 len,
+              float16_t lob, float16_t clp,
+              f16vec2 cR, f16vec2 cG, f16vec2 cB)
+{
+    f16vec2 vX = offX * dir.xx + offY * dir.yy;
+    f16vec2 vY = offX * (-dir.yy) + offY * dir.xx;
+    vX *= len.x;
+    vY *= len.y;
+    f16vec2 d2 = min(vX * vX + vY * vY, f16vec2(clp));
+    f16vec2 wB = f16vec2(0.4hf) * d2 - f16vec2(1.0hf);
+    f16vec2 wA = f16vec2(lob) * d2 - f16vec2(1.0hf);
+    wB *= wB;
+    wA *= wA;
+    wB = f16vec2(1.5625hf) * wB - f16vec2(0.5625hf);
+    f16vec2 w = wB * wA;
+    aCR += cR * w;
+    aCG += cG * w;
+    aCB += cB * w;
+    aW  += w;
+}
+
+vec3 evalEasu(int lx, int ly, f16vec2 ppp)
+{
+    // 12-tap cross centered at (lx, ly) = floor(ip) inside sTile[36][36]:
+    //      b c
+    //    e f g h
+    //    i j k l
+    //      n o
+    f16vec4 b = sTile[ly - 1][lx    ];
+    f16vec4 c = sTile[ly - 1][lx + 1];
+    f16vec4 e = sTile[ly    ][lx - 1];
+    f16vec4 f = sTile[ly    ][lx    ];
+    f16vec4 g = sTile[ly    ][lx + 1];
+    f16vec4 h = sTile[ly    ][lx + 2];
+    f16vec4 i = sTile[ly + 1][lx - 1];
+    f16vec4 j = sTile[ly + 1][lx    ];
+    f16vec4 k = sTile[ly + 1][lx + 1];
+    f16vec4 l = sTile[ly + 1][lx + 2];
+    f16vec4 n = sTile[ly + 2][lx    ];
+    f16vec4 o = sTile[ly + 2][lx + 1];
+
+    f16vec2 dirPX = f16vec2(0.0hf);
+    f16vec2 dirPY = f16vec2(0.0hf);
+    f16vec2 lenP  = f16vec2(0.0hf);
+    easuSetH(dirPX, dirPY, lenP, ppp, true,  f16vec2(b.w, c.w), f16vec2(e.w, f.w), f16vec2(f.w, g.w), f16vec2(g.w, h.w), f16vec2(j.w, k.w));
+    easuSetH(dirPX, dirPY, lenP, ppp, false, f16vec2(f.w, g.w), f16vec2(i.w, j.w), f16vec2(j.w, k.w), f16vec2(k.w, l.w), f16vec2(n.w, o.w));
+
+    f16vec2 dir = f16vec2(dirPX.x + dirPX.y, dirPY.x + dirPY.y);
+    float16_t len = lenP.x + lenP.y;
+
+    float16_t dirR = dir.x * dir.x + dir.y * dir.y;
+    bool zro = dirR < float16_t(1.0 / 32768.0);
+    dirR = zro ? 1.0hf : inversesqrt(dirR);
+    dir.x = zro ? 1.0hf : dir.x;
+    dir.y = zro ? 0.0hf : dir.y;
+    dir *= dirR;
+
+    len *= 0.5hf;
+    len *= len;
+    float16_t stretch = (dir.x * dir.x + dir.y * dir.y) / max(abs(dir.x), abs(dir.y));
+    f16vec2 len2 = f16vec2(1.0hf + (stretch - 1.0hf) * len, 1.0hf - 0.5hf * len);
+    float16_t lob = 0.5hf + float16_t((0.25 - 0.04) - 0.5) * len;
+    float16_t clp = 1.0hf / lob;
+
+    f16vec3 min4 = min(min(f.rgb, g.rgb), min(j.rgb, k.rgb));
+    f16vec3 max4 = max(max(f.rgb, g.rgb), max(j.rgb, k.rgb));
+
+    f16vec2 pR = f16vec2(0.0hf), pG = f16vec2(0.0hf), pB = f16vec2(0.0hf), pW = f16vec2(0.0hf);
+    easuTapH(pR, pG, pB, pW, f16vec2( 0.0hf,  1.0hf) - ppp.xx, f16vec2(-1.0hf, -1.0hf) - ppp.yy, dir, len2, lob, clp, f16vec2(b.r, c.r), f16vec2(b.g, c.g), f16vec2(b.b, c.b));
+    easuTapH(pR, pG, pB, pW, f16vec2(-1.0hf,  0.0hf) - ppp.xx, f16vec2( 1.0hf,  1.0hf) - ppp.yy, dir, len2, lob, clp, f16vec2(i.r, j.r), f16vec2(i.g, j.g), f16vec2(i.b, j.b));
+    easuTapH(pR, pG, pB, pW, f16vec2( 0.0hf, -1.0hf) - ppp.xx, f16vec2( 0.0hf,  0.0hf) - ppp.yy, dir, len2, lob, clp, f16vec2(f.r, e.r), f16vec2(f.g, e.g), f16vec2(f.b, e.b));
+    easuTapH(pR, pG, pB, pW, f16vec2( 1.0hf,  2.0hf) - ppp.xx, f16vec2( 1.0hf,  1.0hf) - ppp.yy, dir, len2, lob, clp, f16vec2(k.r, l.r), f16vec2(k.g, l.g), f16vec2(k.b, l.b));
+    easuTapH(pR, pG, pB, pW, f16vec2( 2.0hf,  1.0hf) - ppp.xx, f16vec2( 0.0hf,  0.0hf) - ppp.yy, dir, len2, lob, clp, f16vec2(h.r, g.r), f16vec2(h.g, g.g), f16vec2(h.b, g.b));
+    easuTapH(pR, pG, pB, pW, f16vec2( 1.0hf,  0.0hf) - ppp.xx, f16vec2( 2.0hf,  2.0hf) - ppp.yy, dir, len2, lob, clp, f16vec2(o.r, n.r), f16vec2(o.g, n.g), f16vec2(o.b, n.b));
+
+    f16vec3 aC = f16vec3(pR.x + pR.y, pG.x + pG.y, pB.x + pB.y);
+    float16_t aW = pW.x + pW.y;
+    f16vec3 tm = clamp(aC / max(aW, 1.0e-4hf), min4, max4);
+
+    // Invert reversible HDR tonemap c/(2+c) -> 2*tm / (1 - tm) in FP32 for full dynamic range
+    vec3 tmf = vec3(tm);
+    vec3 hdr = (2.0 * tmf) / max(vec3(1.0) - tmf, vec3(3.125e-5));
+    return clamp(hdr, vec3(0.0), vec3(64000.0));
+}
+
 void main()
 {
+    ivec2 mx = ivec2(pc.size) - 1;
+    ivec2 wgBase = ivec2(gl_WorkGroupID.xy) * 32 - ivec2(2);
+    uint tid = gl_LocalInvocationIndex;
+
+    // Cooperative load of 36x36 source tile (1296 texels across 256 threads = ~5 fetches/thread)
+    for (uint idx = tid; idx < 36u * 36u; idx += 256u) {
+        int ty = int(idx / 36u);
+        int tx = int(idx % 36u);
+        ivec2 sp = clamp(wgBase + ivec2(tx, ty), ivec2(0), mx);
+        vec3 c = max(texelFetch(tex[pc.srv], sp, 0).rgb, vec3(0.0));
+        vec3 tm = c / (vec3(2.0) + c);
+        float16_t r = float16_t(tm.r), g = float16_t(tm.g), b = float16_t(tm.b);
+        float16_t luma = b * 0.5hf + (r * 0.5hf + g);
+        sTile[ty][tx] = f16vec4(r, g, b, luma);
+    }
+    barrier();
+
     uint bx = gl_GlobalInvocationID.x, by = gl_GlobalInvocationID.y;
     if (bx >= pc.size.x / 2u || by >= pc.size.y / 2u) return;
-    ivec2 mx = ivec2(pc.size) - 1; int gx = int(bx) * 2 + (-2), gy = int(by) * 2 + (-2);
-    int x0 = clamp(gx + 0, 0, mx.x);
-    int x1 = clamp(gx + 1, 0, mx.x);
-    int x2 = clamp(gx + 2, 0, mx.x);
-    int x3 = clamp(gx + 3, 0, mx.x);
-    int x4 = clamp(gx + 4, 0, mx.x);
-    int x5 = clamp(gx + 5, 0, mx.x);
-    vec3 o00 = vec3(0.0), o01 = vec3(0.0), o02 = vec3(0.0), o10 = vec3(0.0), o11 = vec3(0.0), o12 = vec3(0.0), o20 = vec3(0.0), o21 = vec3(0.0), o22 = vec3(0.0);
-    { int y = clamp(gy + 0, 0, mx.y);
-      vec3 c0 = texelFetch(tex[pc.srv], ivec2(x0, y), 0).xyz; vec3 c1 = texelFetch(tex[pc.srv], ivec2(x1, y), 0).xyz; vec3 c2 = texelFetch(tex[pc.srv], ivec2(x2, y), 0).xyz; vec3 c3 = texelFetch(tex[pc.srv], ivec2(x3, y), 0).xyz; vec3 c4 = texelFetch(tex[pc.srv], ivec2(x4, y), 0).xyz; vec3 c5 = texelFetch(tex[pc.srv], ivec2(x5, y), 0).xyz;
-      vec3 h0 = -0.017361111 * c0 + 0.160879630 * c1 + 0.943287037 * c2 + -0.086805556 * c3;
-      vec3 h1 = -0.093750000 * c1 + 0.593750000 * c2 + 0.593750000 * c3 + -0.093750000 * c4;
-      vec3 h2 = -0.086805556 * c2 + 0.943287037 * c3 + 0.160879630 * c4 + -0.017361111 * c5;
-      o00 += -0.017361111 * h0;
-      o01 += -0.017361111 * h1;
-      o02 += -0.017361111 * h2;
-    }
-    { int y = clamp(gy + 1, 0, mx.y);
-      vec3 c0 = texelFetch(tex[pc.srv], ivec2(x0, y), 0).xyz; vec3 c1 = texelFetch(tex[pc.srv], ivec2(x1, y), 0).xyz; vec3 c2 = texelFetch(tex[pc.srv], ivec2(x2, y), 0).xyz; vec3 c3 = texelFetch(tex[pc.srv], ivec2(x3, y), 0).xyz; vec3 c4 = texelFetch(tex[pc.srv], ivec2(x4, y), 0).xyz; vec3 c5 = texelFetch(tex[pc.srv], ivec2(x5, y), 0).xyz;
-      vec3 h0 = -0.017361111 * c0 + 0.160879630 * c1 + 0.943287037 * c2 + -0.086805556 * c3;
-      vec3 h1 = -0.093750000 * c1 + 0.593750000 * c2 + 0.593750000 * c3 + -0.093750000 * c4;
-      vec3 h2 = -0.086805556 * c2 + 0.943287037 * c3 + 0.160879630 * c4 + -0.017361111 * c5;
-      o00 += 0.160879630 * h0;
-      o01 += 0.160879630 * h1;
-      o02 += 0.160879630 * h2;
-      o10 += -0.093750000 * h0;
-      o11 += -0.093750000 * h1;
-      o12 += -0.093750000 * h2;
-    }
-    { int y = clamp(gy + 2, 0, mx.y);
-      vec3 c0 = texelFetch(tex[pc.srv], ivec2(x0, y), 0).xyz; vec3 c1 = texelFetch(tex[pc.srv], ivec2(x1, y), 0).xyz; vec3 c2 = texelFetch(tex[pc.srv], ivec2(x2, y), 0).xyz; vec3 c3 = texelFetch(tex[pc.srv], ivec2(x3, y), 0).xyz; vec3 c4 = texelFetch(tex[pc.srv], ivec2(x4, y), 0).xyz; vec3 c5 = texelFetch(tex[pc.srv], ivec2(x5, y), 0).xyz;
-      vec3 h0 = -0.017361111 * c0 + 0.160879630 * c1 + 0.943287037 * c2 + -0.086805556 * c3;
-      vec3 h1 = -0.093750000 * c1 + 0.593750000 * c2 + 0.593750000 * c3 + -0.093750000 * c4;
-      vec3 h2 = -0.086805556 * c2 + 0.943287037 * c3 + 0.160879630 * c4 + -0.017361111 * c5;
-      o00 += 0.943287037 * h0;
-      o01 += 0.943287037 * h1;
-      o02 += 0.943287037 * h2;
-      o10 += 0.593750000 * h0;
-      o11 += 0.593750000 * h1;
-      o12 += 0.593750000 * h2;
-      o20 += -0.086805556 * h0;
-      o21 += -0.086805556 * h1;
-      o22 += -0.086805556 * h2;
-    }
-    { int y = clamp(gy + 3, 0, mx.y);
-      vec3 c0 = texelFetch(tex[pc.srv], ivec2(x0, y), 0).xyz; vec3 c1 = texelFetch(tex[pc.srv], ivec2(x1, y), 0).xyz; vec3 c2 = texelFetch(tex[pc.srv], ivec2(x2, y), 0).xyz; vec3 c3 = texelFetch(tex[pc.srv], ivec2(x3, y), 0).xyz; vec3 c4 = texelFetch(tex[pc.srv], ivec2(x4, y), 0).xyz; vec3 c5 = texelFetch(tex[pc.srv], ivec2(x5, y), 0).xyz;
-      vec3 h0 = -0.017361111 * c0 + 0.160879630 * c1 + 0.943287037 * c2 + -0.086805556 * c3;
-      vec3 h1 = -0.093750000 * c1 + 0.593750000 * c2 + 0.593750000 * c3 + -0.093750000 * c4;
-      vec3 h2 = -0.086805556 * c2 + 0.943287037 * c3 + 0.160879630 * c4 + -0.017361111 * c5;
-      o00 += -0.086805556 * h0;
-      o01 += -0.086805556 * h1;
-      o02 += -0.086805556 * h2;
-      o10 += 0.593750000 * h0;
-      o11 += 0.593750000 * h1;
-      o12 += 0.593750000 * h2;
-      o20 += 0.943287037 * h0;
-      o21 += 0.943287037 * h1;
-      o22 += 0.943287037 * h2;
-    }
-    { int y = clamp(gy + 4, 0, mx.y);
-      vec3 c0 = texelFetch(tex[pc.srv], ivec2(x0, y), 0).xyz; vec3 c1 = texelFetch(tex[pc.srv], ivec2(x1, y), 0).xyz; vec3 c2 = texelFetch(tex[pc.srv], ivec2(x2, y), 0).xyz; vec3 c3 = texelFetch(tex[pc.srv], ivec2(x3, y), 0).xyz; vec3 c4 = texelFetch(tex[pc.srv], ivec2(x4, y), 0).xyz; vec3 c5 = texelFetch(tex[pc.srv], ivec2(x5, y), 0).xyz;
-      vec3 h0 = -0.017361111 * c0 + 0.160879630 * c1 + 0.943287037 * c2 + -0.086805556 * c3;
-      vec3 h1 = -0.093750000 * c1 + 0.593750000 * c2 + 0.593750000 * c3 + -0.093750000 * c4;
-      vec3 h2 = -0.086805556 * c2 + 0.943287037 * c3 + 0.160879630 * c4 + -0.017361111 * c5;
-      o10 += -0.093750000 * h0;
-      o11 += -0.093750000 * h1;
-      o12 += -0.093750000 * h2;
-      o20 += 0.160879630 * h0;
-      o21 += 0.160879630 * h1;
-      o22 += 0.160879630 * h2;
-    }
-    { int y = clamp(gy + 5, 0, mx.y);
-      vec3 c0 = texelFetch(tex[pc.srv], ivec2(x0, y), 0).xyz; vec3 c1 = texelFetch(tex[pc.srv], ivec2(x1, y), 0).xyz; vec3 c2 = texelFetch(tex[pc.srv], ivec2(x2, y), 0).xyz; vec3 c3 = texelFetch(tex[pc.srv], ivec2(x3, y), 0).xyz; vec3 c4 = texelFetch(tex[pc.srv], ivec2(x4, y), 0).xyz; vec3 c5 = texelFetch(tex[pc.srv], ivec2(x5, y), 0).xyz;
-      vec3 h0 = -0.017361111 * c0 + 0.160879630 * c1 + 0.943287037 * c2 + -0.086805556 * c3;
-      vec3 h1 = -0.093750000 * c1 + 0.593750000 * c2 + 0.593750000 * c3 + -0.093750000 * c4;
-      vec3 h2 = -0.086805556 * c2 + 0.943287037 * c3 + 0.160879630 * c4 + -0.017361111 * c5;
-      o20 += -0.017361111 * h0;
-      o21 += -0.017361111 * h1;
-      o22 += -0.017361111 * h2;
-    }
+
+    int lx0 = int(gl_LocalInvocationID.x) * 2 + 1;
+    int ly0 = int(gl_LocalInvocationID.y) * 2 + 1;
     ivec2 ob = ivec2(int(bx) * 3, int(by) * 3);
-    { vec3 v = clamp(o00, vec3(0.0), vec3(64000.0)); imageStore(img[pc.uav], ob + ivec2(0, 0), vec4(v, v.x)); }
-    { vec3 v = clamp(o01, vec3(0.0), vec3(64000.0)); imageStore(img[pc.uav], ob + ivec2(1, 0), vec4(v, v.x)); }
-    { vec3 v = clamp(o02, vec3(0.0), vec3(64000.0)); imageStore(img[pc.uav], ob + ivec2(2, 0), vec4(v, v.x)); }
-    { vec3 v = clamp(o10, vec3(0.0), vec3(64000.0)); imageStore(img[pc.uav], ob + ivec2(0, 1), vec4(v, v.x)); }
-    { vec3 v = clamp(o11, vec3(0.0), vec3(64000.0)); imageStore(img[pc.uav], ob + ivec2(1, 1), vec4(v, v.x)); }
-    { vec3 v = clamp(o12, vec3(0.0), vec3(64000.0)); imageStore(img[pc.uav], ob + ivec2(2, 1), vec4(v, v.x)); }
-    { vec3 v = clamp(o20, vec3(0.0), vec3(64000.0)); imageStore(img[pc.uav], ob + ivec2(0, 2), vec4(v, v.x)); }
-    { vec3 v = clamp(o21, vec3(0.0), vec3(64000.0)); imageStore(img[pc.uav], ob + ivec2(1, 2), vec4(v, v.x)); }
-    { vec3 v = clamp(o22, vec3(0.0), vec3(64000.0)); imageStore(img[pc.uav], ob + ivec2(2, 2), vec4(v, v.x)); }
+
+    const float16_t PH[3] = float16_t[](float16_t(5.0 / 6.0), 0.5hf, float16_t(1.0 / 6.0));
+
+    for (int dy = 0; dy < 3; ++dy) {
+        float16_t py = PH[dy];
+        for (int dx = 0; dx < 3; ++dx) {
+            vec3 v = evalEasu(lx0 + dx, ly0 + dy, f16vec2(PH[dx], py));
+            imageStore(img[pc.uav], ob + ivec2(dx, dy), vec4(v, v.x));
+        }
+    }
 }

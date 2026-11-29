@@ -27,9 +27,10 @@ It replaces a game's own upscaler (DLSS, FSR 2/3 or XeSS) with **FSR 4**, which 
 
 | | |
 |---|---|
-| 🧠 **FSR 4 on the NPU** — AMD's FSR 4 network runs on the Hexagon NPU, so the GPU keeps its time for the game | ⚡ **FSR 4 Fast** — the same network with lighter GPU passes, for more FPS |
+| 🧠 **FSR 4 on the NPU** — AMD's FSR 4 network runs on the Hexagon NPU, so the GPU keeps its time for the game | ⚡ **FSR 4 Fast** — the same network with FP16 EASU passes, for more FPS |
+| 🎞 **FSR 4 ML FrameGen (2×)** — genuine AMD FSR 4.0.2 ML Frame Generation on the Hexagon NPU with GameMV + HDR10 + live ON/OFF | 🔍 **Universal NPU Upscaler** — QuickSRNet / SESR-XL on the NPU for games without DLSS / FSR / XeSS |
 | 🎮 **Works with DLSS, FSR 2/3 and XeSS** — whatever upscaler the game offers | 🛠 **Game profiles** — Control, Resident Evil 4 and Deep Rock Galactic are set up for you |
-| 🔁 **Switch while playing** — change the model in the panel; **Off** puts the game back as it was | 🩺 **Report a problem** — one button sends an anonymised report, only when you press Send |
+| 🔁 **Switch while playing** — change the model or toggle FrameGen live; **Off** puts the game back as it was | 🩺 **Report a problem** — one button sends an anonymised report, only when you press Send |
 
 ## Models
 

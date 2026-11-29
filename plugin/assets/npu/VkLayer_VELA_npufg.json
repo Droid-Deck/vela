@@ -1,0 +1,21 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_VELA_npufg",
+    "type": "GLOBAL",
+    "library_path": "./libVkLayer_VELA_npufg.so",
+    "api_version": "1.3.275",
+    "implementation_version": "1",
+    "description": "Vela AMD FSR 4.0.2 ML Frame Generation Layer (mlfi_s1 + mlfi_s3 on Hexagon NPU + Adreno Warp)",
+    "functions": {
+      "vkGetInstanceProcAddr": "npufg_GetInstanceProcAddr",
+      "vkGetDeviceProcAddr": "npufg_GetDeviceProcAddr"
+    },
+    "enable_environment": {
+      "VELA_NPUFG": "1"
+    },
+    "disable_environment": {
+      "DISABLE_VELA_NPUFG": "1"
+    }
+  }
+}

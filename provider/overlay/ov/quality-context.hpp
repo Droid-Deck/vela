@@ -748,7 +748,7 @@ public:
         if(!x_k2) x_split=false;
         if(x_u15>=3) { const std::uint32_t* b=x_u15==3 ? kU15C : kU15B; const std::size_t n=x_u15==3 ? std::size(kU15C) : std::size(kU15B);
             x_u15_up=create_pipeline(std::vector<std::uint32_t>(b,b+n),"u15_up");
-            std::fprintf(stderr,"Fast 1.5x: separate 1.5x pass %s (K2 = Fast P at the core size -> internal image -> game output)\n",x_u15==3 ? "cubic a=-0.75" : "bilinear"); }
+            std::fprintf(stderr,"Fast 1.5x: separate 1.5x pass %s (K2 = Fast P at the core size -> internal image -> game output)\n",x_u15==3 ? "FP16 LDS EASU (HDR-safe)" : "bilinear"); }
         if(fsr411 && fv::env_i("FV_DEBUG",0)!=0) std::fprintf(stderr,"FV k1h load: dir %s k2_job %d k2 %d k2u %d k1x %d k1h_ok %d split %d\n",shader_dir.string().c_str(),int(k2_job!=SIZE_MAX),int(x_k2!=VK_NULL_HANDLE),
             int(k2_job!=SIZE_MAX && vela_k2u(jobs[k2_job].code)),int(fs::exists(shader_dir/"pass-27.spv") && vela_k1x(read_spirv(shader_dir/"pass-27.spv"))),int(x_k1h_ok),int(x_split));
 

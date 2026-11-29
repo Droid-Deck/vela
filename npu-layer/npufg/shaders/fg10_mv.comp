@@ -1,0 +1,216 @@
+#version 450
+// Depth-dilated GameMV splatting for Vela AMD FSR 4.0.2 ML FrameGen (480x270 grid)
+// Adapted from AMD FSR 4.0.2 FG prepare (2-pass 32-bit atomicMax, zero 64-bit atomics).
+// Modes:
+//   9  = dilate C (MV + depth) + dilate P (depth) + clear both splat pairs
+//   3  = splat key (1 -> 0, amount=1.0, field=0, keysrc=0)
+//   4  = splat mv  (1 -> 0, amount=1.0, field=0, keysrc=0)
+//   10 = unpack 1->0 into forward field fA/vA + clear key/mvb
+//   6  = depth-aware hole fill (ping-pong which=0 A->B, which=1 B->A)
+//   11 = splat key for both spl0 (0->0.5) & spl1 (1->0.5)
+//   12 = splat mv  for both spl0 (0->0.5) & spl1 (1->0.5)
+//   13 = write uGameMvTex (RGBA16F, negated UV for +sampling), uGameValTex (RG8), and splCpu (uvec4)
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, set = 0, binding = 0)  buffer Dmv    { vec2  dmv[];    };
+layout(std430, set = 0, binding = 1)  buffer DdC    { float ddC[];    };
+layout(std430, set = 0, binding = 2)  buffer DdP    { float ddP[];    };
+layout(std430, set = 0, binding = 3)  buffer Key    { uint  key[];    };
+layout(std430, set = 0, binding = 4)  buffer Mvb    { uint  mvb[];    };
+layout(std430, set = 0, binding = 5)  buffer FA     { vec2  fA[];     };
+layout(std430, set = 0, binding = 6)  buffer FB     { vec2  fB[];     };
+layout(std430, set = 0, binding = 7)  buffer VA     { uint  vA[];     };
+layout(std430, set = 0, binding = 8)  buffer VB     { uint  vB[];     };
+layout(std430, set = 0, binding = 9)  buffer Key2   { uint  key2[];   };
+layout(std430, set = 0, binding = 10) buffer Mvb2   { uint  mvb2[];   };
+layout(std430, set = 0, binding = 11) writeonly buffer SplCpu { uvec4 splCpu[]; };
+
+layout(set = 0, binding = 12) uniform sampler2D texMv;
+layout(set = 0, binding = 13) uniform sampler2D texDepC;
+layout(set = 0, binding = 14) uniform sampler2D texDepP;
+layout(set = 0, binding = 15, rgba16f) writeonly uniform image2D uGameMvTex;
+layout(set = 0, binding = 16, rg8)     writeonly uniform image2D uGameValTex;
+
+layout(push_constant) uniform Pc {
+    ivec2 sz;       // (480, 270)
+    ivec2 rsz;      // (renderW, renderH)
+    int mode;
+    int which;      // mode 6 ping-pong (0: A->B, 1: B->A)
+    int rev;        // 1 = inverted depth (1.0=near, 0.0=far)
+    int hasDepth;   // 1 = depth available
+    float scalex;   // raw MV.x * scalex = UV delta (prev - curr)
+    float scaley;   // raw MV.y * scaley = UV delta (prev - curr)
+    int flip;       // 1 = flip Y on sample
+    int pad;
+} pc;
+
+const uint NOMV = 0x7BFF7BFFu;
+
+int idx(ivec2 q) { return q.y * pc.sz.x + q.x; }
+
+float depthAt(int which, ivec2 rp) {
+    if (pc.hasDepth == 0) return 0.5;
+    ivec2 r = clamp(rp, ivec2(0), pc.rsz - 1);
+    if (pc.flip != 0) r.y = pc.rsz.y - 1 - r.y;
+    return which == 0 ? texelFetch(texDepC, r, 0).r : texelFetch(texDepP, r, 0).r;
+}
+
+vec2 mvUvAt(ivec2 rp) {
+    ivec2 r = clamp(rp, ivec2(0), pc.rsz - 1);
+    if (pc.flip != 0) r.y = pc.rsz.y - 1 - r.y;
+    vec2 m = texelFetch(texMv, r, 0).rg;
+    return vec2(m.x * pc.scalex, m.y * pc.scaley);
+}
+
+uint keyBits(float dep) {
+    float dd = abs(max(dep, 1e-37));
+    if (pc.rev != 0) dd = 1.0 - dd;
+    return max(floatBitsToUint(1.0 - dd), 1u);
+}
+
+vec2 sanitizeMv(vec2 v, out bool ok) {
+    if (any(isnan(v)) || any(isinf(v)) || any(greaterThan(abs(v), vec2(2.0)))) {
+        ok = false;
+        return vec2(0.0);
+    }
+    ok = true;
+    return v;
+}
+
+void dilate(int m, ivec2 q) {
+    ivec2 rp = ivec2((vec2(q) + 0.5) * vec2(pc.rsz) / vec2(pc.sz));
+    int i = idx(q);
+    float best = depthAt(m == 0 ? 0 : 1, rp);
+    ivec2 bestRp = rp;
+    if (pc.hasDepth != 0) {
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dy == 0) continue;
+                ivec2 np = rp + ivec2(dx, dy);
+                float d = depthAt(m == 0 ? 0 : 1, np);
+                bool nearer = (pc.rev != 0) ? (d > best) : (d < best);
+                if (nearer) {
+                    best = d;
+                    bestRp = np;
+                }
+            }
+        }
+    }
+    if (m == 0) { dmv[i] = mvUvAt(bestRp); ddC[i] = best; }
+    else { ddP[i] = best; }
+}
+
+void splatTargets(ivec2 p, int field, int keysrc, float amount, out ivec2 t0, out uint k, out uint v) {
+    int i = idx(p);
+    bool useB = (field != 0 && pc.which != 0);
+    bool valid = (field == 0) ? true : ((useB ? vB[i] : vA[i]) != 0u);
+    vec2 f = (field == 0) ? dmv[i] : (useB ? fB[i] : fA[i]);
+    vec2 mvd = valid ? (f * amount) : vec2(0.0);
+    bool finOk = true;
+    mvd = sanitizeMv(mvd, finOk);
+    valid = valid && finOk;
+    k = keyBits(keysrc == 0 ? ddC[i] : ddP[i]);
+    v = valid ? packHalf2x16(mvd) : NOMV;
+    t0 = ivec2(trunc(vec2(p) + 0.5 + mvd * vec2(pc.sz)));
+}
+
+void splatPass(ivec2 q, int field, int keysrc, float amount, bool second, bool keyPass) {
+    ivec2 t0; uint k, v;
+    splatTargets(q, field, keysrc, amount, t0, k, v);
+    if (v == NOMV) return;
+    for (int oy = 0; oy <= 1; oy++) {
+        for (int ox = 0; ox <= 1; ox++) {
+            ivec2 t = t0 + ivec2(ox, oy);
+            if (t.x < 0 || t.y < 0 || t.x >= pc.sz.x || t.y >= pc.sz.y) continue;
+            int j = idx(t);
+            if (!second) {
+                if (keyPass) { if (k > key[j]) atomicMax(key[j], k); }
+                else if (key[j] == k && v > mvb[j]) atomicMax(mvb[j], v);
+            } else {
+                if (keyPass) { if (k > key2[j]) atomicMax(key2[j], k); }
+                else if (key2[j] == k && v > mvb2[j]) atomicMax(mvb2[j], v);
+            }
+        }
+    }
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= pc.sz.x || q.y >= pc.sz.y) return;
+    int i = idx(q);
+
+    if (pc.mode == 9) {
+        dilate(0, q);
+        dilate(1, q);
+        key[i] = 0u; mvb[i] = 0u;
+        key2[i] = 0u; mvb2[i] = 0u;
+    } else if (pc.mode == 3 || pc.mode == 4) {
+        splatPass(q, 0, 0, 1.0, false, pc.mode == 3);
+    } else if (pc.mode == 10) {
+        uint k = key[i], m = mvb[i];
+        bool ok = (k >= 1u && m != NOMV);
+        fA[i] = ok ? -unpackHalf2x16(m) : vec2(0.0);
+        vA[i] = ok ? 1u : 0u;
+        key[i] = 0u; mvb[i] = 0u;
+    } else if (pc.mode == 6) {
+        bool ab = (pc.which == 0);
+        uint vi = ab ? vA[i] : vB[i];
+        vec2 fi = ab ? fA[i] : fB[i];
+        vec2 of; uint ov;
+        if (vi != 0u) {
+            of = fi; ov = 1u;
+        } else {
+            float far = (pc.rev != 0) ? -1e30 : 1e30;
+            float bd = -far; vec2 bf = vec2(0.0); bool got = false;
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    ivec2 n = q + ivec2(dx, dy);
+                    if (n.x < 0 || n.y < 0 || n.x >= pc.sz.x || n.y >= pc.sz.y) continue;
+                    int j = idx(n);
+                    if ((ab ? vA[j] : vB[j]) == 0u) continue;
+                    float dd = ddP[j];
+                    bool better = (pc.rev != 0) ? (dd < bd) : (dd > bd);
+                    if (better) { bd = dd; bf = ab ? fA[j] : fB[j]; }
+                    got = true;
+                }
+            }
+            of = got ? bf : fi;
+            ov = got ? 1u : 0u;
+        }
+        if (ab) { fB[i] = of; vB[i] = ov; }
+        else    { fA[i] = of; vA[i] = ov; }
+    } else if (pc.mode == 11 || pc.mode == 12) {
+        splatPass(q, 1, 1, 0.5, false, pc.mode == 11);
+        splatPass(q, 0, 0, 0.5, true,  pc.mode == 11);
+    } else if (pc.mode == 13) {
+        uint k0 = key[i],  m0 = mvb[i];
+        uint k1 = key2[i], m1 = mvb2[i];
+        bool ok0 = (k0 >= 1u && m0 != NOMV);
+        bool ok1 = (k1 >= 1u && m1 != NOMV);
+
+        vec2 mv0 = ok0 ? unpackHalf2x16(m0) : vec2(0.0);
+        vec2 mv1 = ok1 ? unpackHalf2x16(m1) : vec2(0.0);
+
+        bool f0ok = true, f1ok = true;
+        uint fv0 = (pc.which != 0) ? vB[i] : vA[i];
+        vec2 ff0 = (pc.which != 0) ? fB[i] : fA[i];
+        vec2 fb0 = (fv0 != 0u) ? sanitizeMv(0.5 * ff0, f0ok) : vec2(0.0);
+        vec2 fb1 = sanitizeMv(0.5 * dmv[i], f1ok);
+
+        vec2 d0 = ok0 ? mv0 : fb0;
+        vec2 d1 = ok1 ? mv1 : fb1;
+
+        // Negate so sampling frame 0/1 uses additive (uv + flow) identical to mlfi_s1 flowImg!
+        vec2 s0 = -d0;
+        vec2 s1 = -d1;
+        imageStore(uGameMvTex,  q, vec4(s0, s1));
+        imageStore(uGameValTex, q, vec4(ok0 ? 1.0 : 0.0, ok1 ? 1.0 : 0.0, 0.0, 0.0));
+        if (pc.pad != 0) {
+            splCpu[i] = uvec4(
+                ok0 ? packHalf2x16(-mv0) : NOMV,
+                ok1 ? packHalf2x16(-mv1) : NOMV,
+                packHalf2x16(s0),
+                packHalf2x16(s1));
+        }
+    }
+}

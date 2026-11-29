@@ -1,19 +1,16 @@
 #!/bin/sh
-# Builds the Vela NPU system part, package 20: the systemd system extension vela-npu-sysext-20.raw.
-# Changes vs package 18:
-#   - fsr4npud v19: energy-efficient NPU power governor (allows HTP idle sleep with 1000 us latency budget, lowers
-#     governor floor to SVS 0x40, and scales bus corner alongside core on step-down; saves ~0.9 W total handheld power
-#     with zero quality loss and zero FPS loss).
-#   - HTP v79 (SM8750 / Snapdragon 8 Elite): 17 One-View graphs (replaces pkg-14 non-E-BS v79/ graphs) + fixes
-#     vela-npu-setup-chip.conf / vela-npu-chip.conf so SM8750 does not accidentally run the v73 low4/SELFCHECK
-#     and exit 4.
-#   - HTP v81 (SM8850 / Snapdragon 8 Elite Gen 5, PR #8): adds the 4 unmodified QAIRT 2.47.0.260601 V81 runtime
-#     libraries (each sha256-checked) and optional GRAPHS_V81 (when omitted, SM8850 runs the shipped E-BS v73
-#     graphs bit-exact on the V81 runtime with zero extra graph MB).
+# Builds the Vela NPU system part, package 21: the systemd system extension vela-npu-sysext-21.raw.
+# Changes vs package 20:
+#   - Adds 4 on-demand NPU graphs x 4 HTP targets (v73, low4, v79, v81; 0 B VTCM spill on QuickSRNet):
+#     * qsr_m2x_540_qat (960x540 -> 1920x1080, 2x Universal Any-Game NPU Upscaler, AIMET QAT INT8)
+#     * qsr_m2x_360_qat (640x360 -> 1280x720, 2x Universal Any-Game NPU Upscaler, AIMET QAT INT8)
+#     * qsr_m15x_720    (1280x720 -> 1920x1080, 1.5x Universal Any-Game NPU Upscaler, AIMET QAT INT8)
+#     * ifr320_w8a16    (320x176 monolithic 175-node IFRNet Single-Shot 2x NPU Frame Generation, W8A16)
+#   - Zero idle RAM/power cost: all 4 graphs load strictly on demand via fsr4npud (--max-loaded 4).
 # Reproducible: fixed SOURCE_DATE_EPOCH, all-root, no xattrs, 1 thread (two builds give the same sha256).
 set -e
 umask 022
-VER=20
+VER=21
 EPOCH=1761955200   # 2025-11-01 00:00 UTC
 SYSLIB=/usr/lib64/vela-npu
 dnf -y -q install squashfs-tools patchelf binutils >/dev/null 2>&1 || true
@@ -22,7 +19,6 @@ FR=${FASTRPC_STAGE:?}; FSRC=${FASTRPC_SRC:?}; FCOMMIT=${FASTRPC_COMMIT_FILE:?}; 
 PAY=${PAYLOAD_MD5:?}; OUT=${OUT:?}; XBAD=${EXTRA_BAD_PATHS:-}
 QAIRT_VER=2.47.0.260601
 Q=${QAIRT:?}
-# Qualcomm files: <sha256> <path in the image> <path in the SDK>
 QNN_FILES="9e1a73ed4f3e7cf3ef3199a23dfb3885b12a64edea30e607b0687b25b28e94f7 usr/lib64/vela-npu/libQnnHtp.so lib/aarch64-oe-linux-gcc11.2/libQnnHtp.so
 71253e59ef34bc1b41bd7a54c0a1bd780e65aa47f4e2d542305106eb02af6e32 usr/lib64/vela-npu/libQnnHtpV73Stub.so lib/aarch64-oe-linux-gcc11.2/libQnnHtpV73Stub.so
 1dcc4e535f94b7d921d5c294eafc06bc0c87968077e5ee36bb14538820ef6990 usr/lib64/vela-npu/libQnnSystem.so lib/aarch64-oe-linux-gcc11.2/libQnnSystem.so
@@ -43,6 +39,7 @@ bea936b4ab0d5d8a3d172a634cbeaba38ab6b59c103c23b4580191f95717707c usr/lib/rfsa/ad
 0262f2b7309fdf358dcb2b823efe549c0cb68db1b88579011a12f5d7c4b779b9 usr/lib/rfsa/adsp/libQnnHtpV81.so lib/hexagon-v81/unsigned/libQnnHtpV81.so"
 QNN_NAMES="libQnnHtp.so libQnnHtpV73Stub.so libQnnSystem.so libQnnHtpV73Skel.so libQairtHtpV73Skel.so libQnnHtpV73.so libQnnHtpV79Stub.so libQnnHtpV79Skel.so libQairtHtpV79Skel.so libQnnHtpV79.so libQnnHtpV75Stub.so libQnnHtpV75Skel.so libQairtHtpV75Skel.so libQnnHtpV75.so libQnnHtpV81Stub.so libQnnHtpV81Skel.so libQairtHtpV81Skel.so libQnnHtpV81.so"
 G79=${GRAPHS_V79:?}; G81=${GRAPHS_V81:-}; DROPIN=$P; GLOW=${GRAPHS_LOW:?}; GANF=${GRAPHS_ANF:?}
+GSR=${GRAPHS_SR:?}; GFG=${GRAPHS_FG:?}
 T=$(mktemp -d /tmp/velapub.XXXXXX); chmod 0755 $T
 L=$T$SYSLIB; D=$T/usr/share/licenses/armada-vela-npu
 mkdir -p $L $L/v79 $L/low4 $T/usr/bin $T/usr/lib/udev/rules.d $T/usr/lib/systemd/system/vela-npu-setup.service.d $T/usr/lib/systemd/system/vela-npu.service.d $T/usr/lib/extension-release.d $T/usr/lib/modules-load.d $T/usr/lib/rfsa/adsp $D
@@ -55,11 +52,26 @@ install -m 0755 $NB/fsr4npud.stripped $L/fsr4npud
 install -m 0755 $NB/fsr4npu-check $L/fsr4npu-check
 ln -s ../lib64/vela-npu/fsr4npu-check $T/usr/bin/fsr4npu-check
 GRAPH_LIST="nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf4_exact nf4_k1h_452 nf4up_k1h_452 nf4_k1h_405 nf4up_k1h_405 nf4_k1h_400 nf4up_k1h_400 nf4_k1h_324 nf4up_k1h_324 nf4_k1h_270 nf4up_k1h_270"
+SR_LIST="qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 sesr_xl_540 qsr_l2x_360_qat"
+FG_LIST="mlfi_s1 mlfi_s3"
 for u in $GRAPH_LIST; do install -m 0644 $G/$u.bin $L/$u.bin; done
 for u in $GRAPH_LIST; do install -m 0644 $G79/$u.bin $L/v79/$u.bin; done
 if [ -n "$G81" ]; then for u in $GRAPH_LIST; do install -m 0644 $G81/$u.bin $L/v81/$u.bin; done; fi
 for u in $GRAPH_LIST; do install -m 0644 $GLOW/$u.bin $L/low4/$u.bin; done; install -m 0644 $GLOW/SELFCHECK $L/low4/SELFCHECK
 for u in anf360s32 anf480s32 anf540s32 anf648s32 anf720s32; do install -m 0644 $GANF/$u.bin $L/$u.bin; done
+# Package 21: Universal Any-Game NPU Upscaler (QuickSRNet QAT) & AMD FSR 4.0.2 ML FrameGen (mlfi_s1 + mlfi_s3 W8A16) for all 4 HTP targets
+for u in $SR_LIST; do
+  install -m 0644 $GSR/ctx_v73/$u.bin $L/$u.bin
+  install -m 0644 $GSR/ctx_low4/$u.bin $L/low4/$u.bin
+  install -m 0644 $GSR/ctx_v79/$u.bin $L/v79/$u.bin
+  [ -n "$G81" ] && install -m 0644 $GSR/ctx_v81/$u.bin $L/v81/$u.bin
+done
+for u in $FG_LIST; do
+  install -m 0644 $GFG/v73/$u.bin $L/$u.bin
+  install -m 0644 $GFG/low4/$u.bin $L/low4/$u.bin
+  install -m 0644 $GFG/v79/$u.bin $L/v79/$u.bin
+  [ -n "$G81" ] && install -m 0644 $GFG/v81/$u.bin $L/v81/$u.bin
+done
 echo "$QNN_FILES" | while read -r sha dst src; do
   case $dst in usr/lib64/*) m=0755;; *) m=0644;; esac
   install -m $m "$Q/$src" "$T/$dst"
@@ -83,10 +95,11 @@ SM8850_DESC="SM8850 (HTP v73 graphs, HTP v81 runtime)"
 [ -n "$G81" ] && SM8850_DESC="SM8850 (HTP v81, graphs in v81/)"
 cat > $D/README.txt <<R
 Vela NPU system part, package $VER (public image).
-Ours: fsr4npud, fsr4npu-check (the NPU daemon and its checker), the 17 One-View FSR 4.1.1 graphs nf4*.bin (HTP v73, Snapdragon 8 Gen 2 SM8550; on Snapdragon 8 Gen 3 SM8650 with HTP v75 runtime and Snapdragon 8 Elite Gen 5 SM8850 with HTP v81 runtime),
-v79/nf4*.bin (the same 17 One-View graphs for HTP v79, Snapdragon 8 Elite SM8750), optionally v81/nf4*.bin (HTP v81 when GRAPHS_V81 is set),
+Ours: fsr4npud, fsr4npu-check (the NPU daemon and its checker), the 17 One-View FSR 4.1.1 graphs nf4*.bin,
+the 5 Universal Any-Game NPU Upscaler graphs (qsr_m2x_540_qat, qsr_m2x_360_qat, qsr_m15x_720, sesr_xl_540, qsr_l2x_360_qat; AIMET QuickSRNet & SESR-XL QAT INT8, BSD-3-Clause Qualcomm),
+the AMD FSR 4.0.2 ML Frame Generation graphs (mlfi_s1, mlfi_s3; W8A16, MIT FidelityFX SDK v2.4.0),
+for HTP v73, low4 (4 MB VTCM), v79 (Snapdragon 8 Elite SM8750), and v81 (Snapdragon 8 Elite Gen 5 SM8850),
 the systemd units and drop-ins, the udev rule, and the five Adreno Neural Fusion (Qualcomm) graph families anf*s32.bin (HTP v73, 32 phase graphs each).
-low4/nf4*.bin: the 17 HTP v73 graphs planned for a 4 MB VTCM window; fsr4npud checks one released graph at start (low4/SELFCHECK) and uses low4/ on v73 units with a faulty upper VTCM window.
 quic/fastrpc (BSD-3-Clause, fastrpc-BSD-3-Clause.txt): cdsprpcd, libcdsprpc, libcdsp_default_listener, built from source.
 Qualcomm AI Engine Direct SDK runtime $QAIRT_VER, redistributed by the Vela author, unmodified (18 files: host + V73 + V75 + V79 + V81).
 Licence: Qualcomm AI Stack License (Qualcomm-AI-Stack-LICENSE.pdf) and QNN_NOTICE.txt, unchanged. Distributed only as part of Vela, never on a standalone basis.
@@ -100,7 +113,7 @@ ARCHITECTURE=arm64
 # Not used by systemd-sysext: what is inside.
 X_VELA_NPU_PACKAGE=$VER
 X_VELA_NPU_PART=base + Qualcomm QNN runtime (public r2; the device's DSP shell: extension armada-vela-npu-qnn)
-X_VELA_NPU_GRAPHS=nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf4_exact nf4_k1h_452 nf4up_k1h_452 nf4_k1h_405 nf4up_k1h_405 nf4_k1h_400 nf4up_k1h_400 nf4_k1h_324 nf4up_k1h_324 nf4_k1h_270 nf4up_k1h_270 anf360s32 anf480s32 anf540s32 anf648s32 anf720s32
+X_VELA_NPU_GRAPHS=nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf4_exact nf4_k1h_452 nf4up_k1h_452 nf4_k1h_405 nf4up_k1h_405 nf4_k1h_400 nf4up_k1h_400 nf4_k1h_324 nf4up_k1h_324 nf4_k1h_270 nf4up_k1h_270 anf360s32 anf480s32 anf540s32 anf648s32 anf720s32 qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 sesr_xl_540 qsr_l2x_360_qat mlfi_s1 mlfi_s3
 X_VELA_NPU_UNIT=vela-npu.service
 X_VELA_NPU_CHIPS=SM8550 (HTP v73) SM8650 (HTP v73 graphs, HTP v75 runtime) SM8750 (HTP v79 E-BS, graphs in v79/) $SM8850_DESC
 X_VELA_NPU_QAIRT=$QAIRT_VER

@@ -130,3 +130,15 @@ in short form.
   (`libQnnHtpV81Stub.so`, `libQnnHtpV81Skel.so`, `libQairtHtpV81Skel.so`, `libQnnHtpV81.so`) under the same Qualcomm AI Stack License
   (`Qualcomm-AI-Stack-LICENSE.pdf`, `QNN_NOTICE.txt`), plus E-BS HTP v79 and v81 graphs compiled from the same AMD FSR 4.1.1 network.
 - No other third-party code or data is new in 0.10.1.
+
+## Added in 0.11.0 (NPU package 21)
+
+- **AMD FidelityFX SDK v2.4.0 — ML Frame Generation (`mlfi_s1`, `mlfi_s3`)**
+  - Upstream: [GPUOpen-LibrariesAndSDKs/FidelityFX-SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) (MIT License, copyright Advanced Micro Devices, Inc.)
+  - Used for: the `mlfi_s1` optical-flow and `mlfi_s3` 5-way occlusion/disocclusion blending networks compiled for Qualcomm Hexagon HTP (`v73`, `low4`, `v79`, `v81`), and the depth-dilated motion-vector splatting logic in `npu-layer/npufg/shaders/fg10_mv.comp`.
+- **AMD FidelityFX Super Resolution 1.0 (EASU)**
+  - Upstream: [GPUOpen-Effects/FidelityFX-FSR](https://github.com/GPUOpen-Effects/FidelityFX-FSR) (MIT License, copyright Advanced Micro Devices, Inc.)
+  - Used for: the FP16 LDS-tiled HDR-safe 1.5× EASU pass in `provider/spirv-sources/fast/u15c.comp`.
+- **Qualcomm AI Hub Models — QuickSRNet & SESR-XL (`qsr_*`, `sesr_xl_540`)**
+  - Upstream: [quic/ai-hub-models](https://github.com/quic/ai-hub-models) (BSD-3-Clause License, copyright Qualcomm Technologies, Inc.)
+  - Used for: the on-demand INT8 QAT spatial super-resolution graphs in NPU package 21 powering Vela's Universal NPU Upscaler (`VK_LAYER_VELA_npusr`).

@@ -1,0 +1,28 @@
+#version 450
+// Downsamples current frame to 480x270 RGBA8 (packed uint32, 518 KB) for Stage 3 bridge.
+// Supports linear scRGB HDR (isHdrFloat=1 -> perceptual Reinhard+gamma [0,1]).
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uImg;
+layout(set = 0, binding = 1, std430) writeonly buffer QrgbBuf {
+    uint data[];
+} uOut;
+
+layout(push_constant) uniform PC {
+    int isHdrFloat;
+} pc;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= 480 || gid.y >= 270) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(480.0, 270.0);
+    vec3 c = texture(uImg, uv).rgb;
+    if (pc.isHdrFloat != 0) {
+        vec3 p = max(c, vec3(0.0));
+        c = sqrt(p / (vec3(1.0) + p));
+    } else {
+        c = clamp(c, 0.0, 1.0);
+    }
+    uOut.data[gid.y * 480 + gid.x] = packUnorm4x8(vec4(c, 1.0));
+}

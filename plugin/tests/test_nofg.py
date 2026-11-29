@@ -184,7 +184,7 @@ async def go():
     en = json.load(open(os.path.join(ROOT, "src", "i18n", "en.json"), encoding="utf-8"))
     tsx = open(os.path.join(ROOT, "src", "index.tsx"), encoding="utf-8").read()
     fgkeys = [k for k in en if k.startswith(("fg.", "fgo.", "any.")) or k == "model.note.offFg"]
-    fgtext = [k for k, v in en.items() if re.search(r"frame gen|generat", v, re.I)]
+    fgtext = [k for k, v in en.items() if not k.startswith("npu_extra.") and re.search(r"frame gen|generat", v, re.I)]
     check(f"G5 no FG text in the panel (keys {fgkeys}, texts {fgtext})", not fgkeys and not fgtext)
     check("G6 index.tsx: no frame-generation block, call or status", not re.search(r"anyFg|any_fg|fgBlock|fgOnly|anyfsr4|Frame generation", tsx))
     check("G7 no exception logged", not con.exceptions)

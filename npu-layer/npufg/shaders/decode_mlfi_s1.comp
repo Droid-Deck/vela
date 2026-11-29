@@ -1,0 +1,20 @@
+#version 450
+// Decodes AMD FSR 4.0.2 ML FG Stage 1 output flow_px [1, 144, 240, 4] FP16 -> 240x135 RGBA16F texture
+// Pre-divides by (240.0, 135.0) so warp_mlfi does a single hardware FMA!
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer S1OutBuf {
+    uvec2 data[];
+} uIn;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D uFlowTex;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= 240 || gid.y >= 135) return;
+
+    uvec2 raw = uIn.data[gid.y * 240 + gid.x];
+    vec2 f0 = unpackHalf2x16(raw.x);
+    vec2 f1 = unpackHalf2x16(raw.y);
+    vec2 inv = vec2(1.0 / 240.0, 1.0 / 135.0);
+    imageStore(uFlowTex, gid, vec4(f0 * inv, f1 * inv));
+}

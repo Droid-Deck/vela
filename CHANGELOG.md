@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.11.0 — 2026-11-29
+
+New
+
+- **AMD FSR 4.0.2 ML Frame Generation (2×) on Hexagon NPU (`VK_LAYER_VELA_npufg`):**
+  - Runs genuine **AMD FSR 4.0.2 ML Frame Generation** (`mlfi_s1` bidirectional optical flow + `mlfi_s3` 5-way occlusion/disocclusion blend weights, W8A16, extracted from FidelityFX SDK v2.4.0) on the Qualcomm Hexagon NPU via `fsr4npud`, paired with a zero-stall async hardware-bilinear Adreno compute warp (`vkCmdCopyImage`, zero queue-mutex overhead on the game's render thread, 4-thread ARM64 NEON SIMD bridge, automatic scene-cut detection, dedicated `VELA_NPUFG_LOG_FILE`).
+  - **Automatic GameMV + Depth + Stage-3-Only Acceleration (`VELAFGM1`):** when running alongside Vela's FSR 4 / FSR 4 Fast / DittoSR provider (`amd_fidelityfx_upscaler_vk.dll`), the provider tunnels exact per-frame Game Motion Vectors, Depth, and camera-cut `RESET` flags via `vkCmdUpdateBuffer`. `VK_LAYER_VELA_npufg` runs AMD's depth-dilated splatting (`fg10_mv.comp`, `0.54 ms` GPU) + **zero-CPU in-`cbPack` GPU Stage-3 bridge (`bridge_gamemv.comp`, `0.40 ms` GPU, `0.00 ms` CPU!)**, **skips Stage 1 (`mlfi_s1`, saving `10.5 ms` of NPU time per frame — running Stage 3 only in `~6.1–6.5 ms`!)**, applies the full 5-weight disocclusion blend, and protects static HUD/UI overlays from motion warping. Seamlessly falls back to `mlfi_s1 + mlfi_s3` in menus or games without an upscaler.
+  - **Live ON/OFF switching mid-game:** `vela-launch` attaches `VK_LAYER_VELA_npufg` in 0 ms standby mode automatically when Package 21 is installed (also sets `VELA_NPU_SLOW_MS=45` so simultaneous FSR 4 + FG never triggers false GPU fallbacks); toggling **FSR 4 ML FrameGen (2×)** in the Vela panel turns generation on/off live without restarting the game (releasing NPU power immediately when off). Clear restart banners appear whenever a running game needs a restart.
+  - **Full native HDR + Direct-to-Swapchain Compute Warp:** bit-exact `R16G16B16A16_SFLOAT` (`HDR10_scRGB`, `warp_mlfi_hdr.comp`) and native 10-bit `A2B10G10R10` (`HDR10 PQ`, `warp_mlfi_10bit.comp`) paths writing directly into swapchain images (`VK_IMAGE_USAGE_STORAGE_BIT`, `0.00 ms` gen-frame copy, `0.96 ms` total `cbWarp` at 1080p!) with perceptual NPU packing — zero overexposure or highlight clipping.
+  - **Auto Low-Latency Stack:** enabling FrameGen automatically configures `VKD3D_SWAPCHAIN_LATENCY_FRAMES=1`, `DXVK_MAX_FRAME_LATENCY=1`, `5` swapchain images, UE4/UE5 `r.OneFrameThreadLag=0` (`Engine.ini`, cleanly restored on Off), and OptiScaler `[fakenvapi] ForceReflex=2` / `ForceLatencyFlex=true`.
+  - Works in **any Vulkan / DXVK / VKD3D game** — standalone or layered on top of FSR 4 / FSR 4 Fast / FSR 3 / SGSR 2 / DittoSR / ANF.
+- **Upgraded FSR 4 Fast (`720p → 1080p` 1.5× pass):**
+  - Replaced the FP32 bicubic pass (`u15c.comp`) with **FP16 LDS-tiled HDR-safe AMD FSR 1.0 EASU** (reversible HDR tonemap, 12-tap anisotropic Lanczos-2, `min4/max4` anti-ringing clamp, no RCAS) — sharper edges and zero HDR ringing halos around bright neon/lights.
+- **Universal Any-Game NPU Upscaler (`VK_LAYER_VELA_npusr`):**
+  - Spatial neural upscaler (**Qualcomm QuickSRNet QAT INT8 & SESR-XL**, BSD-3-Clause) running on Hexagon NPU for games **without** built-in DLSS, FSR, or XeSS.
+  - Three opt-in presets in the Vela Decky panel (**Universal NPU Upscaler**):
+    - **Quality (1.5×):** `1280×720 → 1920×1080` (`qsr_m15x_720`, `11.0 ms` on SM8550, `0 B` VTCM spill, `+2.3..+5.6 dB` vs Lanczos).
+    - **Ultra (2×):** `960×540 → 1920×1080` (`sesr_xl_540`, `6.23 ms` on SM8550) or `640×360 → 1280×720` (`qsr_l2x_360_qat`, `5.65 ms` on SM8550) — higher-capacity neural quality for 2× upscaling with automatic fallback to Medium.
+    - **Performance (2×):** `960×540 → 1920×1080` (`qsr_m2x_540_qat`, `2.2 ms` on SM8550) or `640×360 → 1280×720` (`qsr_m2x_360_qat`, `1.2 ms` on SM8550) — fastest zero-copy 2× path.
+  - Intercepts both `vkGetPhysicalDeviceSurfaceCapabilitiesKHR` and `vkGetPhysicalDeviceSurfaceCapabilities2KHR`.
+- **DittoSR panel status fix:** fixed OptiScaler log parser (`sgsr3.py`) so live `InitFFX Vela live: ... model dittosr -> DittoSR 0.5.4` lines are recognized cleanly without false "did not start" warnings.
+- **NPU package 21 (`vela-npu-sysext-21.raw`, `100.99 MB`):**
+  - Upgrades `fsr4npud` with **Upscaler-over-FrameGen queue priority** (dispatches upscaler clients before async `mlfi_*` clients in the same wakeup to eliminate NPU stalls).
+  - Includes all 17×4 One-View FSR 4 graphs from package 20 plus all 7 new on-demand graphs (`qsr_m2x_540_qat`, `qsr_m2x_360_qat`, `qsr_m15x_720`, `sesr_xl_540`, `qsr_l2x_360_qat`, `mlfi_s1`, `mlfi_s3`) across all 4 HTP targets (`v73`, `low4`, `v79`, `v81`).
+  - Fixes SM8550 HTP v73 `mlfi_s3` dot-grid artifact (`vtcm_mb=6` on `v73`, `vtcm_mb=4` on `low4`: `0 / 129,600` bad pixels on hardware).
+  - Patches all 24 `low4/*.bin` VTCM headers (`4 → 8 MiB`) for faulty-VTCM SM8550 units (GitHub #2), sets `CPUAffinity=4 5` in `vela-npu.service`, adds SM8850 `v81/` selfcheck mask + `soc_id` fallback (`618`/`660`/`661`) + `qcom,qcs8550` support.
+  - Zero idle RAM/power cost: all graphs load strictly on demand via `fsr4npud` v19.
+  - Byte-reproducible (`REPRO21 IDENTICAL`, `security gate ok`).
+
+Verification (Retroid Pocket 6, SM8550, stock Mesa 26.2.6)
+
+- **Bright Memory: Infinite 1080p HDR10 PQ (`A2B10G10R10`) — FSR 4 Fast + AMD FSR 4.0.2 ML FrameGen (2×) + `VELAFGM1` In-Pack GPU Bridge:**
+  - Native `VK_FORMAT_A2B10G10R10_UNORM_PACK32` (`warp=10bit(dir=1)`, `5 swapchain imgs`), **`1,680 / 1,680` (100%) 3D frames** on `VELAFGM1`, **`0.00 ms` CPU bridge**, **`0.00 ms` `mlfi_s1`**, `mlfi_s3 = 6.51 ms`, total layer GPU time **`2.34 ms`** (`cbPack 1.38 ms` + `cbWarp 0.96 ms`, `genCp 0.00 ms`).
+  - `FG=OFF`: **`42.2 real FPS` (`23.69 ms/f`)** → `FG=ON`: **`38.2 real FPS → 76.4 shown FPS` (`26.1 ms/f`, only `+2.4 ms/f` total overhead at 1080p HDR10!)**, visually verified crisp HUD & HDR highlights (`0` errors, `0` fallbacks).
+- **Cyberpunk 2077 1080p HDR10_scRGB — FSR 4 Fast (FP16 LDS EASU) + AMD FSR 4.0.2 ML FrameGen (2×) + `VELAFGM1` GameMV Stage-3-Only:**
+  - Native `VK_FORMAT_R16G16B16A16_SFLOAT` (`hdrF=1, hdrW=1, gamemv=1, skipS1=1, copy=1/1, 5 swapchain imgs`), **0 HDR overexposure**, **0 pixel-grid artifacts**, **0 HUD warping** (visually verified on 1080p & zoomed crops).
+  - **`1,174 / 1,174` (100%) 3D benchmark frames** captured via `VELAFGM1` (`render=640x360, mvFmt=R16G16_SFLOAT, depFmt=D32_SFLOAT_S8_UINT`), **`mlfi_s1` skipped (`0.00 ms`)**, `mlfi_s3 = 6.16 ms`, `wait = 0.00 ms` on 3D frames, `cuts=5` exact camera cuts.
+  - Concurrent FSR 4 Fast NPU peak contention cut in half (`kick->done` max `16.31 ms → 8.04 ms`, mean `2.66 ms`, `0` timeouts, `0` errors).
+  - Live `fg=1 → fg=0 → fg=1` toggle verified mid-benchmark (clean 0 ms passthrough + HTP power release on OFF, 3 ms reconnect on ON).
+- **Manor Lords 720p — AMD FSR 4.0.2 ML FrameGen (2×) (`mlfifg1`):**
+  - Native 720p: **`23.7 FPS`** (`p99 43.16 ms`).
+  - With AMD FSR 4.0.2 ML FG 2×: **`45.7 FPS` (`×1.93`, `+92.8%`)**, `p99 44.58 ms` (`+1.4 ms`), **`4,325` frames on `@mlfi_s1` (`10.54 ms` p50) + `4,325` frames on `@mlfi_s3` (`4.71 ms` p50)**, `0` errors, `0` GPU faults, 1:1 visual parity verified.
+- **Universal NPU Upscaler (`QuickSRNet & SESR-XL QAT INT8`):**
+  - SM8550 hardware benchmarks: `qsr_m2x_540_qat` `2.29 ms`, `qsr_m2x_360_qat` `1.18 ms`, `qsr_l2x_360_qat` `5.65 ms`, `sesr_xl_540` `6.23 ms`, `qsr_m15x_720` `11.02 ms` (`0` errors, `0 B` VTCM spill).
+- **Plugin unit tests:** `85/85` pass (`test_npu_extra`, `test_dittosr` 65 checks, `test_strings` 200 texts, `test_nofg` 30/30).
+
 ## 0.10.2 — 2026-11-29
 
 New
