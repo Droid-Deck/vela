@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.4 — 2026-11-30
+
+- **No forced restarts when switching Universal NPU Upscale modes:** the layer now auto-detects `720p` (Quality 1.5×) vs `540p` (Performance / Ultra 2×) dynamically when you change resolution in game settings, while keeping Steam auto-resolution for games without those options in-game.
+- **Helpful tip when combining Ultra + FrameGen:** reminds that `Performance + FG` is much lighter and faster (~115–120 FPS) than `Ultra + FG`.
+
 ## 0.14.3 — 2026-11-30
 
 - **Fixed FPS limiter with FrameGen:** FrameGen no longer forces `MAILBOX` mode over `FIFO`, so SteamOS / Gamescope FPS limits work properly instead of letting games run uncapped to 180+ FPS. (Power users can still opt into `MAILBOX` via `VELA_NPUFG_MAILBOX=1`.)

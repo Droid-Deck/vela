@@ -647,7 +647,10 @@ function Content() {
   // Header status pills
   const srTel = nx?.sr_telemetry ?? null;
   const fgTel = nx?.fg_telemetry ?? null;
-  const srIdleRes = !!(ready && gs?.running && nx && nx.sr !== "off" && !srNeedsRestart && srTel?.state === "idle_res");
+  const srWantH = nx?.sr === "quality" ? 720 : 540;
+  const srIdleRes = !!(ready && gs?.running && nx && nx.sr !== "off" && !srNeedsRestart && srTel && (
+    srTel.state === "idle_res" || (srTel.state === "active" && srTel.inH !== srWantH && !(nx.sr !== "quality" && srTel.inH === 360))
+  ));
   let srPillText = "Upscale: Off";
   let srPillTone: PillTone = "muted";
   if (ready && gs) {
@@ -772,15 +775,17 @@ function Content() {
             <div style={AMBER_PILL}>{t("npu_extra.sr.needPkg")}</div>
           ) : srIdleRes && srTel ? (
             <div style={AMBER_PILL}>
-              Game at {srTel.inW}×{srTel.inH} — set {nx.sr === "quality" ? "1280×720" : "960×540"} Windowed
+              Game at {srTel.inW}×{srTel.inH} — set {nx.sr === "quality" ? "1280×720" : "960×540"} in game (or restart)
             </div>
           ) : gs.running && nx.sr !== "off" && srTel?.state === "active" ? (
             <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>
               ● {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
+              {nx.sr === "ultra" && nx.fg ? " · Tip: Performance + FG hits ~115–120 FPS" : ""}
             </div>
           ) : nx.sr !== "off" ? (
             <div style={HINT_LINE}>
               Auto resolution: <strong style={{ color: "#e2e8f0" }}>{nx.sr === "quality" ? "1280×720" : "960×540"}</strong> → 1080p.
+              {nx.sr === "ultra" && nx.fg ? " Tip: Performance + FG is faster (~115–120 FPS)." : ""}
             </div>
           ) : null}
         </Focusable>

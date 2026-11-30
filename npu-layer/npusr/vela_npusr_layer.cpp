@@ -777,6 +777,12 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
 
 static void spoofSurfCaps(VkSurfaceCapabilitiesKHR* caps) {
   bool want15x = getenv("VELA_NPUSR_15X") && atoi(getenv("VELA_NPUSR_15X")) != 0;
+  const char* lf = getenv("VELA_NPUSR_LIVE_FILE");
+  if (lf && lf[0]) {
+    LiveCfg lc = readLiveCfg(lf);
+    if (lc.sr == "quality") want15x = true;
+    else if (lc.sr == "performance" || lc.sr == "ultra") want15x = false;
+  }
   if (!getenv("VELA_NPUSR_NO_SPOOF")) {
     if (caps->currentExtent.width == 1920 && caps->currentExtent.height == 1080) {
       caps->currentExtent.width  = want15x ? 1280 : 960;

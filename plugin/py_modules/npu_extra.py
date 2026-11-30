@@ -334,14 +334,10 @@ class NpuExtra:
 
     def tokens_for(self, sr, fg, appid=None, fg_mult=2):
         out = []
-        if sr == "quality":
-            out.extend(["VELA_NPUSR=1", "VELA_NPUSR_15X=1"])
-        elif sr == "ultra":
-            out.extend(["VELA_NPUSR=1", "VELA_NPUSR_ULTRA=1"])
-        elif sr == "performance":
+        if sr != "off":
             out.append("VELA_NPUSR=1")
-        if sr != "off" and appid is not None:
-            out.append(f"VELA_NPUSR_LIVE_FILE={self.live_sr_path(appid)}")
+            if appid is not None:
+                out.append(f"VELA_NPUSR_LIVE_FILE={self.live_sr_path(appid)}")
         if fg:
             out.extend(["VELA_NPUFG=1", "VELA_NPUFG_ASYNC=1", "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1", "DXVK_MAX_FRAME_LATENCY=3"])
             if int(fg_mult or 2) >= 3:
@@ -426,18 +422,10 @@ class NpuExtra:
             sr_running = "off"
             sr_needs_restart = False
         elif sr_live and sr_loaded != "off":
-            # Live SR supports instant zero-restart switching:
-            # - off <-> performance <-> ultra (when launched in 2x performance/ultra)
-            # - off <-> quality (when launched in 1.5x quality)
-            if sr == "off":
-                sr_running = "off"
-                sr_needs_restart = False
-            elif sr_loaded == "quality":
-                sr_needs_restart = (sr != "quality")
-                sr_running = "quality" if not sr_needs_restart else sr_loaded
-            else:
-                sr_needs_restart = (sr == "quality")
-                sr_running = sr if not sr_needs_restart else sr_loaded
+            # Live SR auto-detects 1.5x (720p) vs 2x (540p/360p) by actual swapchain size on resize,
+            # so Off / Performance / Ultra / Quality all switch without forcing a game restart.
+            sr_needs_restart = False
+            sr_running = sr
         else:
             sr_running = sr_loaded
             sr_needs_restart = bool(sr != sr_running)

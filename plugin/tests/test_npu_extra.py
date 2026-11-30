@@ -80,18 +80,18 @@ with tempfile.TemporaryDirectory() as tmp:
     env_dis = vela_launch.inject_npufg_standby({**env_in, "DISABLE_VELA_NPUFG": "1"}, home=home, live_dir=live_dir)
     assert "VELA_NPUFG" not in env_dis
 
-    # Enable Quality 1.5x on a game with existing player options
+    # Enable Quality 1.5x on a game with existing player options (unified VELA_NPUSR=1 + LIVE_FILE tokens)
     orig = "MANGOHUD=1 %command% -dx12"
     lo1 = nx.apply("12345", orig, sr="quality")
-    assert "VELA_NPUSR=1" in lo1 and "VELA_NPUSR_15X=1" in lo1 and "VELA_NPUSR_LIVE_FILE=" in lo1 and "MANGOHUD=1" in lo1 and "-dx12" in lo1
+    assert "VELA_NPUSR=1" in lo1 and "VELA_NPUSR_LIVE_FILE=" in lo1 and "MANGOHUD=1" in lo1 and "-dx12" in lo1
     assert open(nx.live_sr_path("12345")).read().strip() == "sr=quality"
     assert os.path.isfile(sr_man_path)
     m_sr = json.load(open(sr_man_path))
     assert m_sr["layer"]["library_path"] == os.path.join(os.path.abspath(assets), npu_extra.SR_LIB)
 
-    # Enable Ultra 2x (SESR-XL / Large QAT) -> VELA_NPUSR=1 VELA_NPUSR_ULTRA=1
+    # Enable Ultra 2x -> unified tokens, live file updated to sr=ultra
     lo_u = nx.apply("12345", lo1, sr="ultra")
-    assert "VELA_NPUSR=1" in lo_u and "VELA_NPUSR_ULTRA=1" in lo_u and "VELA_NPUSR_15X=1" not in lo_u
+    assert "VELA_NPUSR=1" in lo_u and "VELA_NPUSR_LIVE_FILE=" in lo_u
     assert open(nx.live_sr_path("12345")).read().strip() == "sr=ultra"
 
     # Also enable 2x NPU FrameGen + switch SR to Performance 2x -> live file written with fg=1 + mult=2
@@ -156,7 +156,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert st_sr_l["sr_live"] is True and st_sr_l["sr_needs_restart"] is False and st_sr_l["sr_running"] == "ultra"
     assert st_sr_l["sr_telemetry"] and st_sr_l["sr_telemetry"]["state"] == "active" and st_sr_l["sr_telemetry"]["npuMs"] == 2.49
     lo_sr_q = nx.apply("12345", lo_sr_l, sr="quality")
-    assert nx.status("12345", running=True)["sr_needs_restart"] is True  # 2x -> 1.5x requires restart
+    assert nx.status("12345", running=True)["sr_needs_restart"] is False  # layer auto-detects 720p/540p on resize without forced restart
     lo_sr_0 = nx.apply("12345", lo_sr_q, sr="off")
     assert lo_sr_0 == orig and nx.status("12345", running=True)["sr_needs_restart"] is False
 
