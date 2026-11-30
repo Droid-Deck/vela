@@ -221,6 +221,14 @@ const HINT_LINE: CSSProperties = {
   padding: "2px 2px 0",
 };
 const SMALL: CSSProperties = { fontSize: 11.5, lineHeight: 1.35, color: "#94a3b8" };
+const SECTION_LABEL: CSSProperties = {
+  fontSize: 10.5,
+  fontWeight: 700,
+  letterSpacing: "0.05em",
+  textTransform: "uppercase",
+  color: "#94a3b8",
+  padding: "2px 2px 0",
+};
 const BUMPER: CSSProperties = {
   fontSize: 10,
   fontWeight: 700,
@@ -233,30 +241,151 @@ const BUMPER: CSSProperties = {
   userSelect: "none",
   flexShrink: 0,
 };
-const tileStyle = (active: boolean, disabled?: boolean): CSSProperties => ({
-  minWidth: 0,
-  width: "100%",
-  margin: 0,
-  padding: "7px 10px",
-  textAlign: "left",
-  borderRadius: 8,
-  lineHeight: 1.25,
-  boxSizing: "border-box",
-  background: active ? "linear-gradient(135deg, rgba(26,159,255,0.34), rgba(26,159,255,0.16))" : "rgba(255,255,255,0.055)",
-  border: active ? "1px solid #2da8ff" : "1px solid rgba(255,255,255,0.09)",
-  color: "#edf1f7",
-  opacity: disabled && !active ? 0.45 : 1,
-});
-const COMPACT_BTN: CSSProperties = {
-  minWidth: 0,
-  width: "100%",
-  margin: 0,
-  padding: "6px 10px",
-  fontSize: 12,
-  fontWeight: 600,
-  borderRadius: 7,
-  lineHeight: 1.25,
-};
+
+// Scoped GamepadUI focus styles: ensures Steam's .gpfocus class and our focus state ALWAYS stand out clearly.
+const VELA_CSS = `
+.vela-btn {
+  transition: transform 90ms ease, box-shadow 90ms ease, background 90ms ease, border-color 90ms ease !important;
+  outline: none !important;
+}
+.vela-tile.gpfocus, .vela-tile:focus, .vela-tile.vela-focused {
+  background: rgba(255, 255, 255, 0.24) !important;
+  border-color: #ffffff !important;
+  box-shadow: inset 0 0 0 1px #ffffff, 0 0 12px rgba(56, 189, 248, 0.6) !important;
+  transform: translateY(-1px) !important;
+}
+.vela-tile.vela-active.gpfocus, .vela-tile.vela-active:focus, .vela-tile.vela-active.vela-focused {
+  background: linear-gradient(135deg, #25a9ff, #0284c7) !important;
+  border-color: #ffffff !important;
+  box-shadow: inset 0 0 0 1px #ffffff, 0 0 14px rgba(56, 189, 248, 0.75) !important;
+}
+.vela-tab.gpfocus, .vela-tab:focus, .vela-tab.vela-focused {
+  background: #ffffff !important;
+  color: #0b1220 !important;
+  border-color: #ffffff !important;
+  box-shadow: inset 0 0 0 1.5px #38bdf8, 0 2px 10px rgba(255, 255, 255, 0.35) !important;
+}
+.vela-action.gpfocus, .vela-action:focus, .vela-action.vela-focused {
+  background: #ffffff !important;
+  color: #0b1220 !important;
+  border-color: #ffffff !important;
+  box-shadow: inset 0 0 0 1.5px #38bdf8, 0 2px 10px rgba(255, 255, 255, 0.3) !important;
+}
+.vela-toggle-card .Panel {
+  padding: 0 !important;
+}
+`;
+
+type VelaBtnVariant = "tile" | "tab" | "action" | "primary";
+function VelaBtn({
+  variant = "action",
+  active = false,
+  disabled = false,
+  busy = false,
+  preferredFocus,
+  style,
+  onClick,
+  children,
+}: {
+  variant?: VelaBtnVariant;
+  active?: boolean;
+  disabled?: boolean;
+  busy?: boolean;
+  preferredFocus?: boolean;
+  style?: CSSProperties;
+  onClick?: () => void;
+  children: ReactNode;
+}) {
+  const [focused, setFocused] = useState(false);
+  const isTile = variant === "tile";
+  const isTab = variant === "tab";
+  const isPrimary = variant === "primary";
+
+  let base: CSSProperties;
+  if (isTile) {
+    base = {
+      minWidth: 0,
+      width: "100%",
+      flex: 1,
+      margin: 0,
+      padding: "8px 10px",
+      textAlign: "left",
+      borderRadius: 8,
+      lineHeight: 1.25,
+      boxSizing: "border-box",
+      background: focused
+        ? (active ? "linear-gradient(135deg, #25a9ff, #0284c7)" : "rgba(255,255,255,0.22)")
+        : (active ? "linear-gradient(135deg, rgba(26,159,255,0.34), rgba(14,165,233,0.16))" : "rgba(255,255,255,0.06)"),
+      border: focused ? "2px solid #ffffff" : (active ? "1.5px solid #38bdf8" : "1px solid rgba(255,255,255,0.11)"),
+      boxShadow: focused ? "0 0 0 1px #ffffff, 0 0 14px rgba(56,189,248,0.6)" : "none",
+      transform: focused ? "translateY(-1px)" : "none",
+      color: "#edf1f7",
+      opacity: disabled && !active ? 0.4 : busy ? 0.78 : 1,
+    };
+  } else if (isTab) {
+    base = {
+      minWidth: 0,
+      width: "100%",
+      flex: 1,
+      margin: 0,
+      padding: "6px 4px",
+      borderRadius: 7,
+      fontSize: 11.5,
+      fontWeight: 700,
+      lineHeight: 1.2,
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 5,
+      boxSizing: "border-box",
+      background: focused ? "#ffffff" : (active ? "#1a9fff" : "rgba(255,255,255,0.065)"),
+      color: focused ? "#0b1220" : (active ? "#ffffff" : "#cbd5e1"),
+      border: focused ? "1.5px solid #ffffff" : (active ? "1px solid #38bdf8" : "1px solid rgba(255,255,255,0.10)"),
+      boxShadow: focused ? "0 0 0 2px #38bdf8, 0 2px 10px rgba(255,255,255,0.32)" : "none",
+    };
+  } else {
+    base = {
+      minWidth: 0,
+      width: "100%",
+      margin: 0,
+      padding: "7px 10px",
+      fontSize: 12,
+      fontWeight: 600,
+      borderRadius: 7,
+      lineHeight: 1.25,
+      boxSizing: "border-box",
+      background: focused ? "#ffffff" : (isPrimary || active ? "#1a9fff" : "rgba(255,255,255,0.08)"),
+      color: focused ? "#0b1220" : (isPrimary || active ? "#ffffff" : "#e2e8f0"),
+      border: focused ? "1.5px solid #ffffff" : (isPrimary || active ? "1px solid #38bdf8" : "1px solid rgba(255,255,255,0.12)"),
+      boxShadow: focused ? "0 0 0 2px #38bdf8, 0 2px 10px rgba(255,255,255,0.28)" : "none",
+      opacity: disabled ? 0.45 : busy ? 0.78 : 1,
+    };
+  }
+
+  const cls = [
+    "vela-btn",
+    isTile ? "vela-tile" : isTab ? "vela-tab" : "vela-action",
+    active ? "vela-active" : "",
+    focused ? "vela-focused" : "",
+  ].filter(Boolean).join(" ");
+
+  return (
+    <DialogButton
+      className={cls}
+      disabled={disabled}
+      preferredFocus={preferredFocus}
+      noFocusRing={true}
+      onGamepadFocus={() => setFocused(true)}
+      onGamepadBlur={() => setFocused(false)}
+      onClick={() => {
+        if (!disabled && !busy && onClick) onClick();
+      }}
+      style={{ ...base, ...style }}
+    >
+      {children}
+    </DialogButton>
+  );
+}
 
 function chunkPairs<T>(items: readonly T[]): T[][] {
   const rows: T[][] = [];
@@ -331,33 +460,33 @@ function ReportBox({ game, rp, onDone }: { game: { appid: string; name: string }
         <div style={{ borderRadius: 7, padding: "7px 9px", background: "rgba(245,158,11,0.14)", border: "1px solid rgba(245,158,11,0.32)" }}>
           <div style={{ fontSize: 12, fontWeight: 600, color: "#fcd34d" }}>Last run ended early ({name})</div>
           {p.why.length > 0 && <div style={{ fontSize: 11, color: "#cbd5e1", marginTop: 2 }}>{p.why.map(reportWhy).join(" · ")}</div>}
-          <Focusable style={{ display: "flex", gap: 6, marginTop: 7 }} flow-children="horizontal">
-            <DialogButton style={{ ...COMPACT_BTN, background: "#1a9fff", color: "#fff", flex: 1 }}
+          <Focusable style={{ display: "flex", gap: 6, marginTop: 7 }} flow-children="row">
+            <VelaBtn variant="primary" style={{ flex: 1 }}
               onClick={() => start({ appid: p.appid, name, log: p.key }, crashy ? "crash" : "fsr")}>
               Send log
-            </DialogButton>
-            <DialogButton style={{ ...COMPACT_BTN, width: "auto", flexShrink: 0 }} onClick={() => answer(false)}>
+            </VelaBtn>
+            <VelaBtn style={{ width: "auto", flexShrink: 0 }} onClick={() => answer(false)}>
               Dismiss
-            </DialogButton>
+            </VelaBtn>
           </Focusable>
           <div style={{ marginTop: 5 }}>
-            <DialogButton style={{ ...COMPACT_BTN, padding: "4px 8px", fontSize: 11, opacity: 0.8 }} onClick={() => answer(true)}>
+            <VelaBtn style={{ padding: "5px 8px", fontSize: 11 }} onClick={() => answer(true)}>
               {t("rp.askNever")}
-            </DialogButton>
+            </VelaBtn>
           </div>
         </div>
-        <DialogButton style={COMPACT_BTN} onClick={() => start({ appid: game.appid, name: game.name, log: null }, "crash")}>
+        <VelaBtn onClick={() => start({ appid: game.appid, name: game.name, log: null }, "crash")}>
           {t("rp.button")}
-        </DialogButton>
+        </VelaBtn>
       </div>
     );
   }
   if (!open) {
     return (
       <div style={CARD}>
-        <DialogButton style={COMPACT_BTN} onClick={() => start({ appid: game.appid, name: game.name, log: null }, "crash")}>
+        <VelaBtn onClick={() => start({ appid: game.appid, name: game.name, log: null }, "crash")}>
           {t("rp.button")}
-        </DialogButton>
+        </VelaBtn>
       </div>
     );
   }
@@ -366,28 +495,27 @@ function ReportBox({ game, rp, onDone }: { game: { appid: string; name: string }
     <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 7 }}>
       <div style={{ fontSize: 11.5, fontWeight: 600, color: "#cbd5e1" }}>{t("rp.title")} · {target?.name ?? game.name}</div>
       {phase === "form" || phase === "collecting" ? (<>
-        <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="vertical">
+        <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
           {chunkPairs(REPORT_REASONS).map((pair, idx) => (
-            <Focusable key={idx} style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 5 }} flow-children="horizontal">
+            <Focusable key={idx} style={{ display: "flex", gap: 5 }} flow-children="row">
               {pair.map((r) => (
-                <DialogButton key={r} disabled={busy} onClick={() => setReason(r)}
-                  style={{ ...COMPACT_BTN, padding: "5px 8px", textAlign: "left", fontSize: 11.5,
-                    ...(reason === r ? { background: "#1a9fff", color: "#fff" } : { background: "rgba(255,255,255,0.06)" }) }}>
+                <VelaBtn key={r} busy={busy} active={reason === r} onClick={() => setReason(r)}
+                  style={{ flex: 1, padding: "6px 8px", textAlign: "left", fontSize: 11.5 }}>
                   {reason === r ? "✓ " : ""}{t(`rp.reason.${r}` as Key)}
-                </DialogButton>
+                </VelaBtn>
               ))}
             </Focusable>
           ))}
         </Focusable>
         <TextField label={t("rp.textLabel")} value={text} disabled={busy}
           onChange={(e: any) => setText(String(e?.target?.value ?? "").slice(0, 500))} />
-        <Focusable style={{ display: "flex", gap: 6 }} flow-children="horizontal">
-          <DialogButton disabled={busy} onClick={collect} style={{ ...COMPACT_BTN, background: "#1a9fff", color: "#fff", flex: 1 }}>
+        <Focusable style={{ display: "flex", gap: 6 }} flow-children="row">
+          <VelaBtn variant="primary" busy={busy} onClick={collect} style={{ flex: 1 }}>
             {phase === "collecting" ? t("rp.collecting") : t("rp.collect")}
-          </DialogButton>
-          <DialogButton disabled={busy} onClick={reset} style={{ ...COMPACT_BTN, width: "auto", flexShrink: 0 }}>
+          </VelaBtn>
+          <VelaBtn busy={busy} onClick={reset} style={{ width: "auto", flexShrink: 0 }}>
             {t("rp.cancel")}
-          </DialogButton>
+          </VelaBtn>
         </Focusable>
       </>) : (<>
         {pv && phase !== "done" && (
@@ -396,15 +524,15 @@ function ReportBox({ game, rp, onDone }: { game: { appid: string; name: string }
             {pv.files.map((f) => <div key={f.name}>• {f.name} · {Math.max(1, Math.round(f.bytes / 1024))} KB</div>)}
           </div>
         )}
-        <Focusable style={{ display: "flex", gap: 6 }} flow-children="horizontal">
+        <Focusable style={{ display: "flex", gap: 6 }} flow-children="row">
           {phase !== "done" && pv?.configured && (
-            <DialogButton disabled={busy} onClick={send} style={{ ...COMPACT_BTN, background: "#1a9fff", color: "#fff", flex: 1 }}>
+            <VelaBtn variant="primary" busy={busy} onClick={send} style={{ flex: 1 }}>
               {phase === "sending" ? t("rp.sending") : msg ? t("rp.retry") : t("rp.send")}
-            </DialogButton>
+            </VelaBtn>
           )}
-          <DialogButton disabled={busy} onClick={reset} style={{ ...COMPACT_BTN, flex: phase === "done" ? 1 : undefined, width: phase === "done" ? "100%" : "auto" }}>
+          <VelaBtn busy={busy} onClick={reset} style={{ flex: phase === "done" ? 1 : undefined, width: phase === "done" ? "100%" : "auto" }}>
             {phase === "done" ? "OK" : t("rp.cancel")}
-          </DialogButton>
+          </VelaBtn>
         </Focusable>
       </>)}
       {msg && <div style={{ ...SMALL, color: phase === "done" ? "#6ee7b7" : "#cbd5e1" }}>{msg}</div>}
@@ -455,12 +583,12 @@ function UpdateBanner({ up }: { up: Updates }) {
   if (!up.st?.available) return null;
   return (
     <div style={{ borderRadius: 7, padding: "7px 9px", background: "rgba(26,159,255,0.16)", border: "1px solid rgba(56,189,248,0.34)" }}>
-      <Focusable style={{ display: "flex", alignItems: "center", gap: 8 }} flow-children="horizontal">
+      <Focusable style={{ display: "flex", alignItems: "center", gap: 8 }} flow-children="row">
         <div style={{ fontSize: 12, fontWeight: 600, color: "#fff", flexGrow: 1 }}>{t("up.available", { v: up.st.latest ?? "" })}</div>
-        <DialogButton disabled={up.phase === "preparing"} onClick={up.install}
-          style={{ minWidth: 0, width: "auto", flexShrink: 0, margin: 0, padding: "4px 10px", fontSize: 11.5, fontWeight: 600, background: "#1a9fff", color: "#fff", borderRadius: 6 }}>
+        <VelaBtn variant="primary" busy={up.phase === "preparing"} onClick={up.install}
+          style={{ width: "auto", flexShrink: 0, padding: "5px 10px", fontSize: 11.5 }}>
           {up.phase === "preparing" ? t("up.preparing") : t("up.update")}
-        </DialogButton>
+        </VelaBtn>
       </Focusable>
       {up.phase === "confirm" && <div style={{ ...SMALL, marginTop: 4 }}>{t("up.confirm")}</div>}
       {up.msg && <div style={{ ...SMALL, color: "#fcd34d", marginTop: 4 }}>{up.msg}</div>}
@@ -473,7 +601,7 @@ function UpdateSection({ up }: { up: Updates }) {
   const err = up.manual === "done" && st?.error ? updateError(st.error) : null;
   const upToDate = up.manual === "done" && !st?.available && !err && !up.msg;
   return (
-    <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 8 }}>
+    <div className="vela-toggle-card" style={{ ...CARD, display: "flex", flexDirection: "column", gap: 8 }}>
       <UpdateBanner up={up} />
       <ToggleField
         label={t("up.auto")}
@@ -482,9 +610,9 @@ function UpdateSection({ up }: { up: Updates }) {
         bottomSeparator="none"
         onChange={(on: boolean) => up.enable(on)}
       />
-      <DialogButton disabled={up.manual === "checking"} onClick={up.checkNow} style={COMPACT_BTN}>
+      <VelaBtn busy={up.manual === "checking"} onClick={up.checkNow}>
         {up.manual === "checking" ? t("up.checking") : upToDate ? "✓ Up to date" : t("up.checkNow")}
-      </DialogButton>
+      </VelaBtn>
       {err && <div style={{ ...SMALL, color: "#fcd34d" }}>{err}</div>}
       {!st?.available && up.msg && <div style={{ ...SMALL, color: "#fcd34d" }}>{up.msg}</div>}
     </div>
@@ -748,25 +876,28 @@ function Content() {
         { id: "ultra", name: t("npu_extra.sr.ultra"), tag: t("npu_extra.sr.ultraNote") },
       ];
       return (
-        <Focusable style={{ display: "flex", flexDirection: "column", gap: compact ? 5 : 7 }} flow-children="vertical">
+        <Focusable style={{ display: "flex", flexDirection: "column", gap: compact ? 6 : 7 }} flow-children="column">
           {compact && (
-            <div style={{ fontSize: 11, fontWeight: 600, color: "#94a3b8", paddingTop: 4, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
+            <div style={{ ...SECTION_LABEL, paddingTop: 6, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
               Universal NPU Upscale (DX11 / fallback)
             </div>
           )}
           {chunkPairs(srModes).map((pair, idx) => (
-            <Focusable key={idx} style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }} flow-children="horizontal">
+            <Focusable key={idx} style={{ display: "flex", gap: 6 }} flow-children="row">
               {pair.map((m) => {
                 const lit = nx.sr === m.id;
                 const ok = m.id === "off" || (m.id === "ultra" ? !!(nx.sr_ultra_ready ?? nx.sr_ready) : !!nx.sr_ready);
                 return (
-                  <DialogButton key={m.id} disabled={busy || !ok} onClick={() => !lit && pickNpuSr(m.id)} style={{ ...tileStyle(lit, !ok), padding: compact ? "7px 9px" : "9px 10px" }}>
+                  <VelaBtn key={m.id} variant="tile" active={lit} disabled={!ok} busy={busy}
+                    preferredFocus={!compact && lit}
+                    onClick={() => !lit && pickNpuSr(m.id)}
+                    style={{ padding: compact ? "7px 9px" : "9px 10px" }}>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
                       <span style={{ fontSize: compact ? 12 : 13, fontWeight: 700, color: "#fff" }}>{m.name}</span>
                       {lit && <span style={{ fontSize: 11.5, fontWeight: 700, color: "#7dd3fc" }}>✓</span>}
                     </div>
-                    <div style={{ fontSize: 11, color: lit ? "#bae6fd" : "#94a3b8", marginTop: 2 }}>{m.tag}</div>
-                  </DialogButton>
+                    <div style={{ fontSize: 11, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2 }}>{m.tag}</div>
+                  </VelaBtn>
                 );
               })}
             </Focusable>
@@ -820,30 +951,32 @@ function Content() {
         foot = <div style={HINT_LINE}>Select <strong style={{ color: "#e2e8f0" }}>DLSS</strong> or <strong style={{ color: "#e2e8f0" }}>FSR</strong> in game settings.</div>;
       }
       return (
-        <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="vertical">
-          <DialogButton disabled={busy} onClick={() => !offAct && pick("off")}
-            style={{ ...tileStyle(offAct), display: "flex", alignItems: "center", justifyContent: "space-between", padding: "7px 11px" }}>
+        <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+          <VelaBtn variant="tile" active={offAct} busy={busy} preferredFocus={offAct}
+            onClick={() => !offAct && pick("off")}
+            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "8px 11px" }}>
             <span style={{ fontSize: 13, fontWeight: 700, color: "#fff" }}>{t("off_title")}</span>
-            <span style={{ fontSize: 11, fontWeight: offAct ? 600 : 400, color: offAct ? "#bae6fd" : "#94a3b8" }}>
+            <span style={{ fontSize: 11, fontWeight: offAct ? 600 : 400, color: offAct ? "#e0f2fe" : "#94a3b8" }}>
               {offAct ? `✓ ${MODEL_TAG.off}` : MODEL_TAG.off}
             </span>
-          </DialogButton>
+          </VelaBtn>
           {chunkPairs(offeredModels).map((pair, idx) => (
-            <Focusable key={idx} style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }} flow-children="horizontal">
+            <Focusable key={idx} style={{ display: "flex", gap: 6 }} flow-children="row">
               {pair.map((m) => {
                 const lit = model === m;
                 const ok = !!offered.get(m);
                 const sub = ok ? MODEL_TAG[m] : why.get(m) === "chip_no_fsr4" ? "Needs 8 Gen 2+" : t("not_in_build");
                 return (
-                  <DialogButton key={m} disabled={busy || !ok} onClick={() => !lit && pick(m)} style={tileStyle(lit, !ok)}>
+                  <VelaBtn key={m} variant="tile" active={lit} disabled={!ok} busy={busy} preferredFocus={lit}
+                    onClick={() => !lit && pick(m)}>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
                       <span style={{ fontSize: 12.5, fontWeight: 700, color: "#fff", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                         {MODEL_NAME[m]}
                       </span>
                       {lit && <span style={{ fontSize: 11.5, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
                     </div>
-                    <div style={{ fontSize: 11, color: lit ? "#bae6fd" : "#94a3b8", marginTop: 2 }}>{sub}</div>
-                  </DialogButton>
+                    <div style={{ fontSize: 11, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2 }}>{sub}</div>
+                  </VelaBtn>
                 );
               })}
             </Focusable>
@@ -851,9 +984,9 @@ function Content() {
           {foot}
           {model === "off" && nx && !blocked && (nx.sr_layer || nx.sr !== "off") && renderUniversalSr(true)}
           {model !== "off" && nx && nx.sr !== "off" && (
-            <DialogButton disabled={busy} onClick={() => pickNpuSr("off")} style={COMPACT_BTN}>
+            <VelaBtn busy={busy} onClick={() => pickNpuSr("off")}>
               Disable Universal Upscale
-            </DialogButton>
+            </VelaBtn>
           )}
         </Focusable>
       );
@@ -910,51 +1043,54 @@ function Content() {
     const curCap = nx.fg_cap ?? 0;
     const capOpts: readonly number[] = [0, 30, 40, 45, 60];
     return (
-      <Focusable style={{ display: "flex", flexDirection: "column", gap: 8 }} flow-children="vertical">
-        <div style={{ ...CARD, padding: "2px 10px" }}>
+      <Focusable style={{ display: "flex", flexDirection: "column", gap: 8 }} flow-children="column">
+        <div className="vela-toggle-card" style={{ ...CARD, padding: "2px 10px" }}>
           <ToggleField
             label={t("npu_extra.fg.label")}
             description={fgDesc}
             checked={nx.fg}
-            disabled={busy || (!nx.fg_ready && !nx.fg)}
+            disabled={!nx.fg_ready && !nx.fg}
             bottomSeparator="none"
-            onChange={(v: boolean) => toggleNpuFg(v)}
+            onChange={(v: boolean) => { if (!busy) toggleNpuFg(v); }}
           />
         </div>
         {nx.fg && (
-          <Focusable style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }} flow-children="horizontal">
+          <Focusable style={{ display: "flex", gap: 6 }} flow-children="row">
             {([2, 3] as const).map((m) => {
               const lit = curMult === m;
               return (
-                <DialogButton key={m} disabled={busy} onClick={() => !lit && toggleNpuFg(true, m)} style={{ ...tileStyle(lit), padding: "9px 10px" }}>
+                <VelaBtn key={m} variant="tile" active={lit} busy={busy}
+                  onClick={() => !lit && toggleNpuFg(true, m)}
+                  style={{ padding: "9px 10px" }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                     <span style={{ fontSize: 13.5, fontWeight: 700, color: "#fff" }}>{m}×</span>
                     {lit && <span style={{ fontSize: 11.5, fontWeight: 700, color: "#7dd3fc" }}>✓</span>}
                   </div>
-                  <div style={{ fontSize: 11, color: lit ? "#bae6fd" : "#94a3b8", marginTop: 2 }}>
+                  <div style={{ fontSize: 11, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2 }}>
                     {m === 2 ? t("npu_extra.fg.mult2") : t("npu_extra.fg.mult3")}
                   </div>
-                </DialogButton>
+                </VelaBtn>
               );
             })}
           </Focusable>
         )}
         {nx.fg && (
-          <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="vertical">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, color: "#94a3b8", padding: "0 2px" }}>
-              <span style={{ fontWeight: 600 }}>Base FPS Cap (pre-FG)</span>
-              <span style={{ color: curCap > 0 ? "#7dd3fc" : "#94a3b8", fontWeight: curCap > 0 ? 600 : 400 }}>
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "2px 2px 0" }}>
+              <span style={SECTION_LABEL}>Base FPS Cap</span>
+              <span style={{ fontSize: 11, color: curCap > 0 ? "#7dd3fc" : "#94a3b8", fontWeight: curCap > 0 ? 600 : 400 }}>
                 {curCap > 0 ? `${curCap} → ${curCap * curMult} FPS` : "Uncapped"}
               </span>
             </div>
-            <Focusable style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 4 }} flow-children="horizontal">
+            <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
               {capOpts.map((c) => {
                 const lit = curCap === c;
                 return (
-                  <DialogButton key={c} disabled={busy} onClick={() => !lit && toggleNpuFg(true, curMult, c)}
-                    style={{ ...tileStyle(lit), padding: "6px 2px", textAlign: "center", fontSize: 11.5, fontWeight: lit ? 700 : 500 }}>
+                  <VelaBtn key={c} variant="tile" active={lit} busy={busy}
+                    onClick={() => !lit && toggleNpuFg(true, curMult, c)}
+                    style={{ padding: "7px 2px", textAlign: "center", fontSize: 12, fontWeight: lit ? 700 : 600 }}>
                     {c === 0 ? "Off" : String(c)}
-                  </DialogButton>
+                  </VelaBtn>
                 );
               })}
             </Focusable>
@@ -992,7 +1128,7 @@ function Content() {
       npuColor = DOT_AMBER;
     }
     return (
-      <Focusable style={{ display: "flex", flexDirection: "column", gap: 8 }} flow-children="vertical">
+      <Focusable style={{ display: "flex", flexDirection: "column", gap: 8 }} flow-children="column">
         <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 5, fontSize: 12 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span style={{ color: "#94a3b8" }}>NPU</span>
@@ -1012,7 +1148,8 @@ function Content() {
   };
 
   return (
-    <Focusable onButtonDown={onButtonDown} flow-children="vertical">
+    <Focusable onButtonDown={onButtonDown} flow-children="column">
+      <style>{VELA_CSS}</style>
       <PanelSection>
         {/* Compact Persistent Header */}
         <PanelSectionRow>
@@ -1041,11 +1178,11 @@ function Content() {
           </div>
         </PanelSectionRow>
 
-        {/* Top 3-Tab Bar with LB / RB hints */}
+        {/* Top 3-Tab Bar (D-pad Left/Right + A, or LB / RB from anywhere) */}
         <PanelSectionRow>
           <div style={{ display: "flex", alignItems: "center", gap: 5, marginBottom: 8 }}>
             <span style={BUMPER} onClick={() => stepTab(-1)}>LB</span>
-            <Focusable style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 4, flex: 1 }} flow-children="horizontal">
+            <Focusable style={{ display: "flex", gap: 4, flex: 1 }} flow-children="row">
               {TABS.map((tb) => {
                 const act = tab === tb.id;
                 let dotColor: string | null = null;
@@ -1053,30 +1190,16 @@ function Content() {
                 if (tb.id === "fg" && fgTabOn) dotColor = fgNeedsRestart ? DOT_AMBER : DOT_BLUE;
                 if (tb.id === "system" && sysBadge) dotColor = DOT_AMBER;
                 return (
-                  <DialogButton
+                  <VelaBtn
                     key={tb.id}
+                    variant="tab"
+                    active={act}
+                    preferredFocus={act}
                     onClick={() => setTab(tb.id)}
-                    style={{
-                      minWidth: 0,
-                      width: "100%",
-                      margin: 0,
-                      padding: "6px 4px",
-                      borderRadius: 7,
-                      fontSize: 11.5,
-                      fontWeight: 600,
-                      lineHeight: 1.2,
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      gap: 5,
-                      background: act ? "#1a9fff" : "rgba(255,255,255,0.06)",
-                      color: act ? "#fff" : "#cbd5e1",
-                      border: act ? "1px solid #38bdf8" : "1px solid rgba(255,255,255,0.08)",
-                    }}
                   >
                     <span>{tb.label}</span>
                     {dotColor && <TabDot color={dotColor} />}
-                  </DialogButton>
+                  </VelaBtn>
                 );
               })}
             </Focusable>

@@ -59,6 +59,13 @@ GAMESCOPE_RX = re.compile(r"gamescope|VELA_FSR4FG|VELA_NPUSR|VELA_NPUFG|fsr4npud
 # a file name the bundle never carries, whatever asks for it (the bundle only takes the files below anyway)
 DENY_RX = re.compile(r"(^|[/\\])\.env|token|secret|password|credential|cookie|\.(png|jpe?g|bmp|webp|dds|sav)$|"
                      r"(^|[/\\])saves?([/\\]|$)|savegame", re.I)
+# Exact filename allowlist enforced by the deployed relay Worker (0.8.16 schema).
+# Any extra zip entry (e.g. game_stderr.txt, npu_daemon.txt) is rejected with HTTP 422.
+RELAY_ALLOWED_FILES = frozenset({
+    "optiscaler.log", "npu_layer.log", "game_state.json", "live.json",
+    "launch_options.txt", "versions.json", "kernel_gpu.txt", "gamescope.txt",
+    "plugin.log", "OptiScaler.ini", "meta.json", "README.txt",
+})
 _RX_TS = re.compile(r"^\[(\d\d):(\d\d):(\d\d)(?:\.\d+)?\]", re.M)
 
 # ---- anonymising ----------------------------------------------------------------------------------------------------
@@ -1055,11 +1062,18 @@ class Reporter:
             "flags": {k: v for k, v in fl.items() if k not in ("why",)}, "why": fl.get("why", []),
         }
         if path:
-            files["layer.log" if is_layer else "optiscaler.log"] = A(run_text or "")
+            files["optiscaler.log"] = A(run_text or "")
         elif not_this_run:
             files["optiscaler.log"] = not_this_run + "\n"
+        npu_parts = []
         if npu_text:
-            files["npu_layer.log"] = A(npu_text)
+            npu_parts.append(A(npu_text).rstrip("\n"))
+        if npu_dmn is not None:
+            # Kept inside npu_layer.log (relay allowlist rejects extra filenames like npu_daemon.txt with 422)
+            dmn_body = A("\n".join(npu_dmn)).rstrip("\n")
+            npu_parts.append("# === vela-npu daemon ===\n" + (dmn_body if dmn_body else "(no lines in window)"))
+        if npu_parts:
+            files["npu_layer.log"] = "\n\n".join(npu_parts).rstrip("\n") + "\n"
         if game_state is not None:
             files["game_state.json"] = json.dumps(A.obj(game_state), ensure_ascii=False, indent=1)
         files["live.json"] = json.dumps(A.obj(self.live_values(appid)), ensure_ascii=False, indent=1)
@@ -1118,8 +1132,6 @@ class Reporter:
             gsc_parts.append(se_block)
         if gsc_parts:
             files["gamescope.txt"] = "\n\n".join(p for p in gsc_parts if p is not None).rstrip("\n") + "\n"
-        if npu_dmn is not None:
-            files["npu_daemon.txt"] = A("\n".join(npu_dmn)) + "\n"
         pl = self.plugin_log_lines(appid)
         if pl:
             files["plugin.log"] = A("\n".join(pl)) + "\n"
@@ -1135,7 +1147,7 @@ class Reporter:
         files["meta.json"] = json.dumps(meta, ensure_ascii=False, indent=1)
         files["README.txt"] = README
         for n in files:
-            if DENY_RX.search(n):
+            if DENY_RX.search(n) or n not in RELAY_ALLOWED_FILES:
                 raise RuntimeError(f"refused file {n}")
         data = self._zip(files)
         if len(data) > MAX_ZIP and "optiscaler.log" in files:
@@ -1216,14 +1228,27 @@ class Reporter:
             raise RuntimeError(f"rate_limited:{wait}")
         with open(self._path(local_id + ".zip"), "rb") as f:
             data = f.read()
-        # Compatibility: fold legacy game_stderr.txt into gamescope.txt so already-saved reports pass relay allowlist (no 422)
+        # Compatibility: fold any non-allowlisted files from older saved zips (e.g. game_stderr.txt, npu_daemon.txt, layer.log)
+        # into allowlisted files so already-saved reports pass the relay allowlist without HTTP 422.
         try:
             with zipfile.ZipFile(io.BytesIO(data), "r") as zin:
-                if "game_stderr.txt" in zin.namelist():
-                    rep = {n: zin.read(n).decode("utf-8", "replace") for n in zin.namelist() if n != "game_stderr.txt"}
-                    se = zin.read("game_stderr.txt").decode("utf-8", "replace")
-                    prev = (rep.get("gamescope.txt") or "").rstrip("\n")
-                    rep["gamescope.txt"] = (prev + "\n\n" + se if prev else se).rstrip("\n") + "\n"
+                names = zin.namelist()
+                extra = [n for n in names if n not in RELAY_ALLOWED_FILES]
+                if extra:
+                    rep = {n: zin.read(n).decode("utf-8", "replace") for n in names if n in RELAY_ALLOWED_FILES}
+                    fold_target = {
+                        "game_stderr.txt": ("gamescope.txt", None),
+                        "npu_daemon.txt": ("npu_layer.log", "# === vela-npu daemon ==="),
+                        "layer.log": ("optiscaler.log", "# === layer.log ==="),
+                    }
+                    for n in extra:
+                        if DENY_RX.search(n):
+                            continue
+                        content = zin.read(n).decode("utf-8", "replace").rstrip("\n")
+                        dst, hdr = fold_target.get(n, ("gamescope.txt", f"# === {n} ==="))
+                        block = f"{hdr}\n{content}" if hdr else content
+                        prev = (rep.get(dst) or "").rstrip("\n")
+                        rep[dst] = (prev + "\n\n" + block if prev else block).rstrip("\n") + "\n"
                     data = self._zip(rep)
         except zipfile.BadZipFile:
             pass
@@ -1329,7 +1354,7 @@ Never included: saves, screenshots, .env-like files, tokens, Steam login data.
 meta.json          reason, the player's text, flags of the run (no clean exit, GPU hang/faults, FSR 4 fallback, NPU fallback);
                    crash: where the game crashed (from game stderr in gamescope.txt: module, address, whether it is one of Vela's files)
 optiscaler.log     the run's OptiScaler.log (or the interceptor's log), head + tail when large
-npu_layer.log      the Vela NPU layer's log of this game
+npu_layer.log      the Vela NPU layer's log of this game, plus vela-npu daemon journal lines in the run window
 game_state.json    what the panel showed (scan, model, log summary, NPU SR/FG status)
 live.json          live settings (model, NPU, FrameGen and Universal NPU SR ini + live status)
 launch_options.txt Steam launch options of the game

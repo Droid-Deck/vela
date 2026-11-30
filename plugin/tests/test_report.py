@@ -181,12 +181,16 @@ gs = {"appid": "870780", "scan": {"install_dir": game}, "sgsr3": {"log": None}}
 p = R.build("870780", "crash", "\u0432\u044b\u043b\u0435\u0442\u0435\u043b\u0430 \u043d\u0430 \u0441\u0442\u0430\u0440\u0442\u0435, /var/home/armada", "VELA_NPU_LOG_FILE=/var/home/armada/n.log %command%",
             gs, "Control", "870780-20261102-120050.log", False, "prompt")
 names = [x["name"] for x in p["files"]]
-for n in ("optiscaler.log", "npu_layer.log", "npu_daemon.txt", "game_state.json", "live.json", "launch_options.txt", "versions.json",
+for n in ("optiscaler.log", "npu_layer.log", "game_state.json", "live.json", "launch_options.txt", "versions.json",
           "kernel_gpu.txt", "gamescope.txt", "plugin.log", "OptiScaler.ini", "meta.json", "README.txt"):
     assert n in names, (n, names)
+assert "npu_daemon.txt" not in names and "game_stderr.txt" not in names, names
+assert set(names) <= report.RELAY_ALLOWED_FILES, set(names) - report.RELAY_ALLOWED_FILES
 assert not any(report.DENY_RX.search(n) for n in names)
 z = zipfile.ZipFile(p["path"])
 assert sorted(z.namelist()) == sorted(names) and p["zip_bytes"] <= report.MAX_ZIP
+npu_blob = z.read("npu_layer.log").decode("utf-8")
+assert "=== vela-npu daemon ===" in npu_blob and "fsr4npud[99]" in npu_blob, npu_blob
 blob = "\n".join(z.read(n).decode("utf-8") for n in z.namelist())
 for bad in ("/var/home/armada", "\\var\\home\\armada", "3c:7a:aa", "192.168.1.5", "SAVE", "TELEGRAM_BOT_TOKEN=x", " armada "):
     assert bad not in blob, bad
@@ -263,7 +267,20 @@ except RuntimeError as ex:
     assert str(ex).startswith("rate_limited:"), ex
 assert len(got) == 3
 clock[0] += report.RATE_WINDOW
+# Verify legacy saved zips containing npu_daemon.txt + game_stderr.txt are repacked on send() to RELAY_ALLOWED_FILES
+with zipfile.ZipFile(p4["path"], "a", zipfile.ZIP_DEFLATED) as zleg:
+    zleg.writestr("npu_daemon.txt", "legacy daemon line\n")
+    zleg.writestr("game_stderr.txt", "legacy stderr line\n")
 assert R2.send(p4["id"])["report_id"] == "VELA-ABC423"  # the zip was kept: resent later
+_, body4 = got[-1]
+zstart = body4.index(b"PK\x03\x04")
+zend = body4.rindex(b"\r\n--vela")
+import io
+with zipfile.ZipFile(io.BytesIO(body4[zstart:zend]), "r") as zsent:
+    assert set(zsent.namelist()) <= report.RELAY_ALLOWED_FILES, zsent.namelist()
+    assert "npu_daemon.txt" not in zsent.namelist() and "game_stderr.txt" not in zsent.namelist()
+    assert "legacy daemon line" in zsent.read("npu_layer.log").decode("utf-8")
+    assert "legacy stderr line" in zsent.read("gamescope.txt").decode("utf-8")
 # bad answers / bad input
 try:
     R2.build("870780", "nope")

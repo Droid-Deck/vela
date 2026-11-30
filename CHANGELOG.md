@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.6 — 2026-11-30
+
+- **Fixed Gamepad / D-pad navigation & focus highlight in the panel:** every tab, upscaler tile, multiplier, Base FPS Cap button, and System button now shows a crisp high-contrast focus highlight as you move with the D-pad, uses proper SteamOS row/column focus flow, and keeps focus when switching options.
+- **Fixed "Report a problem" upload error (`422: file not allowed: "npu_daemon.txt"`):** NPU daemon logs are now bundled inside `npu_layer.log`, and every report zip is checked against the server's exact allowed file list so uploads can no longer fail with HTTP 422.
+- **Already-saved reports can now be sent cleanly:** pressing **Send again** on older saved reports automatically repacks `npu_daemon.txt` and `game_stderr.txt` before uploading.
+
 ## 0.14.5 — 2026-11-30
 
 - **Built-in Base FPS Cap for FrameGen (`Off / 30 / 40 / 45 / 60`):** limits the game's render FPS *before* Frame Generation directly on the `FrameGen` tab (live, no restart). Lock base FPS to `30` for smooth `60` (2×) / `90` (3×), or `40` for `80` (2×) / `120` (3×) with lower power draw while keeping Steam's own FPS limiter at 120 / Off.
