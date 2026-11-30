@@ -203,9 +203,9 @@ stderr_at(T - 2, secret + fixture("stderr_crash_dxgi.txt"))   # vela-launch star
 p = R.build(APP, "crash", "", "~/.local/share/vela/bin/vela-launch %command%", None, "Game")
 z = zipfile.ZipFile(p["path"])
 names = z.namelist()
-ok("game_stderr.txt" in names and "game_stderr.txt" in [f["name"] for f in p["files"]], names)
-se = z.read("game_stderr.txt").decode()
-ok(se.startswith("# the game's stderr of the run that started ") and "stderr-" in se.splitlines()[0], se.splitlines()[0])
+ok("game_stderr.txt" not in names and "gamescope.txt" in names and "gamescope.txt" in [f["name"] for f in p["files"]], names)
+se = z.read("gamescope.txt").decode()
+ok("# the game's stderr of the run that started " in se and "stderr-" in se, se[:160])
 ok("Unhandled exception: page fault on read access" in se and "=>0 0x00006fffff4123ab in dxgi" in se, "the crash lines are there")
 ok("an earlier run" not in se, "not another run's file")
 for bad in ("/var/home/armada", "\\var\\home\\armada", "abc123secret", "76561198000000001", "armada-host", " armada "):
@@ -218,7 +218,7 @@ ok(meta["flags"]["crash_module"] == "dxgi" and meta["flags"]["crash_addr"] == "0
 ok(meta["crash"].startswith("page fault on read access to 0x10 in dxgi (+0x123ab)") and "ours, OptiScaler" in meta["crash"], meta["crash"])
 ok(meta["crash_detail"]["frames"][0] == "dxgi" and meta["crash_detail"]["ours_in_stack"] is True, meta["crash_detail"])
 readme = z.read("README.txt").decode()
-ok("game_stderr.txt" in readme and "crash:" in readme, "README lists the new file")
+ok("gamescope.txt" in readme and "VELA_FSR4FG" in readme and "crash:" in readme, "README lists gamescope.txt + FG/stderr")
 
 # the earlier run (a kept log's record) gets its own file: the game's exe crashed there, not ours
 R._write("run_starts.json", [{"appid": APP, "at": int(T - 900), "cmd": "vela-launch x", "vela": True, "end": int(T - 850)}])
@@ -227,7 +227,7 @@ clock[0] += 2  # a new report id
 p = R.build(APP, "crash", "", None, None, "Game")
 meta = json.loads(zipfile.ZipFile(p["path"]).read("meta.json"))
 ok(meta["flags"]["crash_module"] == "game" and meta["flags"]["crash_ours"] is False and "an earlier run" in
-   zipfile.ZipFile(p["path"]).read("game_stderr.txt").decode(), meta["flags"])
+   zipfile.ZipFile(p["path"]).read("gamescope.txt").decode(), meta["flags"])
 
 # a run with no stderr file (an older launcher, the kit off): no file, meta says so, no error
 R._write("run_starts.json", [{"appid": APP, "at": int(T + 5000), "cmd": "x", "vela": True}])

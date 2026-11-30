@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.2 — 2026-11-30
+
+- **Fixed "Report a problem" upload error (422):** reports no longer fail with `file not allowed: "game_stderr.txt"` — game crash logs are now bundled inside `gamescope.txt`, and already-saved reports can be resent cleanly with "Send again".
+- **FrameGen & Universal NPU Upscaler diagnostics in reports:** problem reports now include FrameGen and NPU Upscaler logs, live status, and layer versions so freezes or issues with FrameGen can be diagnosed properly.
+
 ## 0.14.1 — 2026-11-30
 
 - **Fixed false NPU disable on Snapdragon 8 Elite (SM8750, NPU Package 25):** healthy SM8750 units have tiny normal rounding differences between runs that previously triggered the new startup self-check and turned the NPU off. The check now allows normal rounding noise while still safely disabling genuinely faulty chips.

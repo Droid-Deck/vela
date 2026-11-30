@@ -55,7 +55,7 @@ GPU_RX = re.compile(r"drm|msm|adreno|kgsl|gmu|\bgpu|hangcheck|gamescope|smmu|iom
                     r"out of memory|oom-kill|segfault|systemd-coredump", re.I)
 HANG_RX = re.compile(r"hangcheck|gpu lockup|gpu hang|offending task", re.I)
 FAULT_RX = re.compile(r"\*\*\* gpu fault|adreno_fault_handler|arm-smmu.*fault", re.I)
-GAMESCOPE_RX = re.compile(r"gamescope", re.I)
+GAMESCOPE_RX = re.compile(r"gamescope|VELA_FSR4FG|VELA_NPUSR|VELA_NPUFG|fsr4npud", re.I)
 # a file name the bundle never carries, whatever asks for it (the bundle only takes the files below anyway)
 DENY_RX = re.compile(r"(^|[/\\])\.env|token|secret|password|credential|cookie|\.(png|jpe?g|bmp|webp|dds|sav)$|"
                      r"(^|[/\\])saves?([/\\]|$)|savegame", re.I)
@@ -213,7 +213,7 @@ def npu_session(text):
 
 
 RUN_STARTS_KEEP = 60
-VELA_MARKS = ("vela-launch", "VELA_NPU=", "LP0_ENABLE=", "VELA_LAUNCH_DONE=")
+VELA_MARKS = ("vela-launch", "VELA_NPU=", "VELA_NPUSR=", "VELA_NPUFG=", "LP0_ENABLE=", "VELA_LAUNCH_DONE=")
 
 
 def launch_command(appid, proc="/proc"):
@@ -873,7 +873,8 @@ class Reporter:
         v["md5"] = {rel: file_md5(os.path.join(a, rel)) for rel in (
             "sgsr3/OptiScaler.dll", "sgsr3/amd_fidelityfx_upscaler_vk.dll", "sgsr3/amd_fidelityfx_dx12.dll",
             "sgsr3/OptiPatcher.asi", "sgsr3/dittosr/amd_fidelityfx_upscaler_dx12.dll", "sgsr3/dittosr/dittosr.ini",
-            "staticfsr/dxgi.dll", "npu/libVkLayer_VELA_npu.so")}
+            "staticfsr/dxgi.dll", "npu/libVkLayer_VELA_npu.so",
+            "npu/libVkLayer_VELA_npusr.so", "npu/libVkLayer_VELA_npufg.so")}
         # what is in the game folder now (ours, an older build of ours, or the game's own)
         if self.s3:
             try:
@@ -961,6 +962,17 @@ class Reporter:
             out["settings"] = {"error": str(e)}
         t = read_text(os.path.join(self.live_tmp, f"{appid}.ini"))
         out["tmp_ini"] = t
+        for key, fname in (("npufg_ini", f"npufg-{appid}.ini"), ("npusr_ini", f"npusr-{appid}.ini")):
+            v = read_text(os.path.join(self.live_tmp, fname))
+            if v is not None:
+                out[key] = v
+        for key, fname in (("npufg_status", f"npufg-{appid}.status.json"), ("npusr_status", f"npusr-{appid}.status.json")):
+            raw = read_text(os.path.join(self.live_tmp, fname))
+            if raw:
+                try:
+                    out[key] = json.loads(raw)
+                except ValueError:
+                    out[key] = raw[:512]
         return out
 
     # -- the bundle
@@ -1065,12 +1077,13 @@ class Reporter:
         except Exception as e:
             errors.append(f"game stderr: {e}")
         se_text = read_text(se_path, STDERR_HEAD, STDERR_TAIL) if se_path else None
+        se_block = None
         crash = {}
         if se_text is not None:
             se_text = A(se_text)
-            files["game_stderr.txt"] = (f"# the game's stderr of the run that started "
-                                        f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(self.stderr_runs_start(se_path)))}"
-                                        f" ({os.path.basename(se_path)}, kept by vela-launch)\n" + se_text)
+            se_block = (f"# the game's stderr of the run that started "
+                        f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(self.stderr_runs_start(se_path)))}"
+                        f" ({os.path.basename(se_path)}, kept by vela-launch)\n" + se_text)
             meta["stderr"] = os.path.basename(se_path)
             crash = crash_info(se_text, vela_run)
         else:
@@ -1097,8 +1110,14 @@ class Reporter:
             meta["kernel_lines"] = getattr(self, "kernel_total", 0)
         else:
             files["kernel_gpu.txt"] = "# kernel journal not readable (journalctl failed)\n"
+        gsc_parts = []
         if gsc is not None:
-            files["gamescope.txt"] = A("\n".join(gsc)) + "\n"
+            gsc_parts.append(A("\n".join(gsc)))
+        if se_block is not None:
+            # Kept inside gamescope.txt (relay allowlist rejects unknown filenames like game_stderr.txt with 422)
+            gsc_parts.append(se_block)
+        if gsc_parts:
+            files["gamescope.txt"] = "\n\n".join(p for p in gsc_parts if p is not None).rstrip("\n") + "\n"
         if npu_dmn is not None:
             files["npu_daemon.txt"] = A("\n".join(npu_dmn)) + "\n"
         pl = self.plugin_log_lines(appid)
@@ -1122,8 +1141,10 @@ class Reporter:
         if len(data) > MAX_ZIP and "optiscaler.log" in files:
             files["optiscaler.log"] = A(read_text(path, 256 << 10, 1 << 20) or "")
             data = self._zip(files)
-        if len(data) > MAX_ZIP and "game_stderr.txt" in files:
-            files["game_stderr.txt"] = A(read_text(se_path, 64 << 10, 512 << 10) or "")
+        if len(data) > MAX_ZIP and se_block is not None:
+            trim_se = A(read_text(se_path, 64 << 10, 512 << 10) or "")
+            parts = ([A("\n".join(gsc))] if gsc is not None else []) + [trim_se]
+            files["gamescope.txt"] = "\n\n".join(parts).rstrip("\n") + "\n"
             data = self._zip(files)
         if len(data) > MAX_ZIP:
             raise RuntimeError(f"report is {len(data) // 1024} KB, more than {MAX_ZIP // 1024} KB")
@@ -1195,6 +1216,17 @@ class Reporter:
             raise RuntimeError(f"rate_limited:{wait}")
         with open(self._path(local_id + ".zip"), "rb") as f:
             data = f.read()
+        # Compatibility: fold legacy game_stderr.txt into gamescope.txt so already-saved reports pass relay allowlist (no 422)
+        try:
+            with zipfile.ZipFile(io.BytesIO(data), "r") as zin:
+                if "game_stderr.txt" in zin.namelist():
+                    rep = {n: zin.read(n).decode("utf-8", "replace") for n in zin.namelist() if n != "game_stderr.txt"}
+                    se = zin.read("game_stderr.txt").decode("utf-8", "replace")
+                    prev = (rep.get("gamescope.txt") or "").rstrip("\n")
+                    rep["gamescope.txt"] = (prev + "\n\n" + se if prev else se).rstrip("\n") + "\n"
+                    data = self._zip(rep)
+        except zipfile.BadZipFile:
+            pass
         if len(data) > MAX_ZIP:
             raise RuntimeError("too_big")
         body, ctype = multipart({"meta": json.dumps(rec["meta"], ensure_ascii=False)},
@@ -1295,17 +1327,15 @@ Anonymised: home path -> ~, user / host names, Steam ids and account names, e-ma
 Never included: saves, screenshots, .env-like files, tokens, Steam login data.
 
 meta.json          reason, the player's text, flags of the run (no clean exit, GPU hang/faults, FSR 4 fallback, NPU fallback);
-                   crash: where the game crashed (from game_stderr.txt: module, address, whether it is one of Vela's files)
+                   crash: where the game crashed (from game stderr in gamescope.txt: module, address, whether it is one of Vela's files)
 optiscaler.log     the run's OptiScaler.log (or the interceptor's log), head + tail when large
 npu_layer.log      the Vela NPU layer's log of this game
-game_state.json    what the panel showed (scan, model, log summary)
-live.json          live settings (model, NPU)
+game_state.json    what the panel showed (scan, model, log summary, NPU SR/FG status)
+live.json          live settings (model, NPU, FrameGen and Universal NPU SR ini + live status)
 launch_options.txt Steam launch options of the game
-versions.json      plugin / OptiScaler / provider / NPU layer versions + md5, OS build, kernel, Mesa, Proton
+versions.json      plugin / OptiScaler / provider / NPU / SR / FG layer versions + md5, OS build, kernel, Mesa, Proton
 kernel_gpu.txt     kernel lines about the GPU / display in the run window (first line: the window and how many kernel lines it held)
-gamescope.txt      gamescope journal lines in the run window
+gamescope.txt      gamescope, VELA_FSR4FG (FrameGen) and VELA_NPUSR journal lines in the run window, plus game stderr (Proton / Wine errors, crash backtrace)
 plugin.log         Vela's own log lines about this game
-game_stderr.txt    the game's stderr of the run (Proton / Wine errors, crash backtrace), kept by vela-launch; absent when the
-                   launcher kept none for the run (meta.json "stderr" says why)
 OptiScaler.ini     OptiScaler's settings in the game folder
 """
