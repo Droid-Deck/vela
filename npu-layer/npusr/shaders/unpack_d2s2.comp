@@ -1,0 +1,115 @@
+#version 450
+// Unpack HTP-aligned [1, H, W, 16] uint8 (4x RGB0 quads = 1 uvec4 per 2x2 output block) -> 2W x 2H RGBA8 swapchain.
+// Zero bit-repacking + shared-memory 1-pass halo-clamped RCAS (reads every DMA-buf byte ONCE!).
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer SrcD2S2 {
+    uvec4 data[];
+} uSrc;
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D uDst;
+
+layout(push_constant) uniform PC {
+    int inW;    // e.g. 960 (outW = 1920)
+    int inH;    // e.g. 540 (outH = 1080)
+    int swapRB; // 1 for BGRA8 swapchain
+    int rcas;   // 0 = raw exact, 1 = subtle halo-clamped RCAS
+} pc;
+
+// 16x16 threads cover 32x32 output pixels -> shared tile 34x34 packed uint (4,624 bytes on-chip Adreno LM)
+shared uint sTile[34][34];
+
+vec3 unpackRgb(uint p) {
+    const float s = 1.0 / 255.0;
+    return vec3(float(p & 0xFFu), float((p >> 8u) & 0xFFu), float((p >> 16u) & 0xFFu)) * s;
+}
+
+vec3 applyRcas(vec3 e, vec3 b, vec3 d, vec3 f, vec3 h) {
+    vec3 mn4 = min(min(b, d), min(f, h));
+    vec3 mx4 = max(max(b, d), max(f, h));
+    vec3 mn = min(mn4, e);
+    vec3 mx = max(mx4, e);
+    vec3 hitMin = mn / max(4.0 * mx4, vec3(1e-4));
+    vec3 hitMax = (1.0 - mx) / max(4.0 * mn4 - 4.0, vec3(-1e-4));
+    vec3 lobeRGB = max(-hitMin, hitMax);
+    float lobe = clamp(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), -0.18, 0.0) * 0.55;
+    vec3 sharp = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+    return clamp(sharp, mn4 - vec3(0.012), mx4 + vec3(0.012));
+}
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int ix = int(gl_GlobalInvocationID.x);
+    int iy = int(gl_GlobalInvocationID.y);
+    bool inBounds = (ix < pc.inW && iy < pc.inH);
+
+    uvec4 q = uvec4(0u);
+    if (inBounds) {
+        q = uSrc.data[iy * pc.inW + ix];
+    }
+
+    int ox = ix * 2;
+    int oy = iy * 2;
+    if (pc.rcas == 0) {
+        if (!inBounds) return;
+        vec3 p00 = unpackRgb(q.x), p01 = unpackRgb(q.y), p10 = unpackRgb(q.z), p11 = unpackRgb(q.w);
+        if (pc.swapRB != 0) { p00 = p00.bgr; p01 = p01.bgr; p10 = p10.bgr; p11 = p11.bgr; }
+        imageStore(uDst, ivec2(ox + 0, oy + 0), vec4(p00, 1.0));
+        imageStore(uDst, ivec2(ox + 1, oy + 0), vec4(p01, 1.0));
+        imageStore(uDst, ivec2(ox + 0, oy + 1), vec4(p10, 1.0));
+        imageStore(uDst, ivec2(ox + 1, oy + 1), vec4(p11, 1.0));
+        return;
+    }
+
+    int sx = lx * 2 + 1;
+    int sy = ly * 2 + 1;
+    sTile[sy + 0][sx + 0] = q.x;
+    sTile[sy + 0][sx + 1] = q.y;
+    sTile[sy + 1][sx + 0] = q.z;
+    sTile[sy + 1][sx + 1] = q.w;
+
+    int cx = min(ix, pc.inW - 1);
+    int cy = min(iy, pc.inH - 1);
+    if (ly == 0) {
+        uvec4 uq = uSrc.data[max(cy - 1, 0) * pc.inW + cx];
+        sTile[0][sx + 0] = uq.z; // bottom row of block above
+        sTile[0][sx + 1] = uq.w;
+    }
+    if (ly == 15) {
+        uvec4 dq = uSrc.data[min(cy + 1, pc.inH - 1) * pc.inW + cx];
+        sTile[33][sx + 0] = dq.x; // top row of block below
+        sTile[33][sx + 1] = dq.y;
+    }
+    if (lx == 0) {
+        uvec4 lq = uSrc.data[cy * pc.inW + max(cx - 1, 0)];
+        sTile[sy + 0][0] = lq.y; // right col of block left
+        sTile[sy + 1][0] = lq.w;
+    }
+    if (lx == 15) {
+        uvec4 rq = uSrc.data[cy * pc.inW + min(cx + 1, pc.inW - 1)];
+        sTile[sy + 0][33] = rq.x; // left col of block right
+        sTile[sy + 1][33] = rq.z;
+    }
+
+    barrier();
+    if (!inBounds) return;
+
+    int outW = pc.inW * 2;
+    int outH = pc.inH * 2;
+    for (int dy = 0; dy < 2; dy++) {
+        for (int dx = 0; dx < 2; dx++) {
+            int px = ox + dx;
+            int py = oy + dy;
+            vec3 e = unpackRgb(sTile[sy + dy][sx + dx]);
+            if (py > 0 && py < outH - 1 && px > 0 && px < outW - 1) {
+                vec3 b = unpackRgb(sTile[sy + dy - 1][sx + dx]);
+                vec3 h = unpackRgb(sTile[sy + dy + 1][sx + dx]);
+                vec3 d = unpackRgb(sTile[sy + dy][sx + dx - 1]);
+                vec3 f = unpackRgb(sTile[sy + dy][sx + dx + 1]);
+                e = applyRcas(e, b, d, f, h);
+            }
+            if (pc.swapRB != 0) e = e.bgr;
+            imageStore(uDst, ivec2(px, py), vec4(clamp(e, 0.0, 1.0), 1.0));
+        }
+    }
+}

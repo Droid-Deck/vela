@@ -8,7 +8,7 @@ import en from "./i18n/en.json";
 
 export const NAME = "Vela";
 // = package.json "version" (build_zip.py refuses a zip where they differ)
-export const VERSION = "0.12.0";
+export const VERSION = "0.14.0";
 // the public installer of the Vela NPU system part (REL/repo/npu, release asset of the same tag); zrprod9-cmyk = the GitHub
 // account, set by tools/set_release_repo.py before the public build
 export const NPU_INSTALL_CMD = "curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh | sudo sh";
@@ -31,6 +31,15 @@ export type ModelId = "fsr4" | "fsr4fast" | "anf" | "fsr3" | "dittosr" | "sgsr2"
 export const MODEL_IDS: ModelId[] = ["fsr4", "fsr4fast", "anf", "fsr3", "dittosr", "sgsr2"];  // NOFSR (2026-11-11): «FSR 4 · any game» out
 export const MODEL_NAME: Record<string, string> = {
   fsr4: "FSR 4", fsr4fast: "FSR 4 Fast", anf: "ANF", fsr3: "FSR 3", dittosr: "DittoSR", sgsr2: "SGSR 2",
+};
+export const MODEL_TAG: Record<ModelId | "off", string> = {
+  off: "Native",
+  fsr4: "NPU · Best",
+  fsr4fast: "NPU · Fast",
+  anf: "NPU · Light",
+  fsr3: "GPU",
+  dittosr: "GPU",
+  sgsr2: "GPU · Light",
 };
 // one short line under each model card: what it is (the status card says what it does in this game)
 export const modelNote = (m: ModelId | "off") => t(`model.note.${m}` as Key);

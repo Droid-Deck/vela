@@ -1,0 +1,50 @@
+#version 450
+// Unpack 32-bit aligned RGBA8 NHWC uint8 (C_out=4, e.g. qsr_m540_fp16_c4) from fsr4npud dma-buf
+// SSBO -> RGBA8 swapchain image (W x H), with optional subtle halo-free RCAS micro-contrast.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer SrcRgba {
+    uint data[];
+} uSrc;
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D uDst;
+
+layout(push_constant) uniform PC {
+    int W;       // e.g. 1920
+    int H;       // e.g. 1080
+    int swapRB;  // 1 for BGRA8 swapchain
+    int rcas;    // 0 = raw exact, 1 = subtle halo-clamped RCAS (0.22)
+} pc;
+
+vec3 loadPx(int x, int y) {
+    uint p = uSrc.data[y * pc.W + x];
+    return vec3(float(p & 0xFFu), float((p >> 8u) & 0xFFu), float((p >> 16u) & 0xFFu)) * (1.0 / 255.0);
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= pc.W || y >= pc.H) return;
+
+    vec3 e = loadPx(x, y);
+    if (pc.rcas != 0 && x > 0 && x < pc.W - 1 && y > 0 && y < pc.H - 1) {
+        vec3 b = loadPx(x, y - 1);
+        vec3 d = loadPx(x - 1, y);
+        vec3 f = loadPx(x + 1, y);
+        vec3 h = loadPx(x, y + 1);
+        // Subtle FidelityFX RCAS (max sharpness 0.22, strictly clamped to avoid halos/jaggies)
+        vec3 mn4 = min(min(b, d), min(f, h));
+        vec3 mx4 = max(max(b, d), max(f, h));
+        vec3 mn = min(mn4, e);
+        vec3 mx = max(mx4, e);
+        vec3 hitMin = mn / max(4.0 * mx4, vec3(1e-4));
+        vec3 hitMax = (1.0 - mx) / max(4.0 * mn4 - 4.0, vec3(-1e-4));
+        vec3 lobeRGB = max(-hitMin, hitMax);
+        float lobe = clamp(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), -0.18, 0.0) * 0.65;
+        vec3 sharp = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+        // Clamp strictly within local min/max + tiny 2% margin so Pre-AA edges never re-alias
+        e = clamp(sharp, mn4 - vec3(0.015), mx4 + vec3(0.015));
+    }
+
+    if (pc.swapRB != 0) e = e.bgr;
+    imageStore(uDst, ivec2(x, y), vec4(clamp(e, 0.0, 1.0), 1.0));
+}

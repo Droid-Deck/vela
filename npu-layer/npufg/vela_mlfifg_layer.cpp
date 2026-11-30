@@ -89,6 +89,7 @@ struct InstData {
   PFN_vkGetPhysicalDeviceFeatures2 getPhysFeat2;
   PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR getSurfCaps;
   PFN_vkGetPhysicalDeviceSurfacePresentModesKHR getSurfPresentModes;
+  bool isDxvk = false;
 };
 
 struct NpuConn {
@@ -183,10 +184,11 @@ struct FgSwapState {
   VkSampler samp = VK_NULL_HANDLE;
   VkSampler sampNear = VK_NULL_HANDLE;
 
-  /* Dual AMD FSR 4.0.2 ML FG NPU connections (mlfi_s1 + mlfi_s3) + optional fused on-NPU (mlfi_fused) */
+  /* Dual AMD FSR 4.0.2 ML FG NPU connections (mlfi_s1 + mlfi_s3) + optional fused on-NPU (mlfi_fused_320_w8a8 / mlfi_fused) */
   NpuConn s1{}, s3{}, fused{};
   bool hasFusedNpu = false;
   int fusedFlowIdx = -1, fusedWtIdx = -1, fusedCutIdx = -1;
+  uint32_t fusedInW = 320, fusedInH = 180, fusedWtW = 320, fusedWtH = 180;
   bool useMv64 = false;
 
   /* Hold-and-Present zero-copy real frame + Non-blocking T/2 (2x) or T/3+2T/3 (3x) Frame Pacer */
@@ -340,6 +342,12 @@ struct FgSwapState {
   uint64_t jitCnt = 0;
   uint64_t passFrames = 0;
   double passT0 = 0.0;
+
+  /* 1Hz atomic telemetry JSON (<livePath>.status.json) for Decky UI */
+  std::string statusPath;
+  double lastStatusWrite = 0.0;
+  uint64_t statusLastReal = 0, statusLastGen = 0;
+  double statusLastT = 0.0;
 };
 
 struct DevData {
@@ -740,11 +748,100 @@ static double buildMlfiS3Rows(const uint32_t* q0, const uint32_t* q1, const floa
   return sumDy;
 }
 
+static double buildMlfiS3Rows320(const uint32_t* q0, const uint32_t* q1, const float* flowPx,
+                                 __fp16* dst, int yStart, int yEnd) {
+  constexpr int W3 = 320, W8 = 240, H8 = 135;
+  alignas(64) __fp16 rowBuf[W3 * 24];
+  double sumDy = 0.0;
+
+  for (int y = yStart; y < yEnd; y++) {
+    __fp16* out = rowBuf;
+    float v4  = (y + 0.5f) * 1.5f  - 0.5f;
+    float fy8 = (y + 0.5f) * 0.75f - 0.5f;
+    int fy0 = fy8 < 0.0f ? 0 : (int)fy8;
+    int fy1 = fy0 < H8 - 1 ? fy0 + 1 : H8 - 1;
+    float fwy = fy8 < 0.0f ? 0.0f : (fy8 > H8 - 1 ? 0.0f : fy8 - fy0);
+    const float* flRow0 = flowPx + fy0 * W8 * 4;
+    const float* flRow1 = flowPx + fy1 * W8 * 4;
+
+    for (int x = 0; x < W3; x++) {
+      float u4  = (x + 0.5f) * 1.5f  - 0.5f;
+      float fx8 = (x + 0.5f) * 0.75f - 0.5f;
+      int fx0 = fx8 < 0.0f ? 0 : (int)fx8;
+      int fx1 = fx0 < W8 - 1 ? fx0 + 1 : W8 - 1;
+      float fwx = fx8 < 0.0f ? 0.0f : (fx8 > W8 - 1 ? 0.0f : fx8 - fx0);
+      float a00 = (1.0f - fwx) * (1.0f - fwy);
+      float a10 = fwx * (1.0f - fwy);
+      float a01 = (1.0f - fwx) * fwy;
+      float a11 = fwx * fwy;
+
+      const float* k00 = flRow0 + fx0 * 4;
+      const float* k10 = flRow0 + fx1 * 4;
+      const float* k01 = flRow1 + fx0 * 4;
+      const float* k11 = flRow1 + fx1 * 4;
+#if defined(__aarch64__)
+      float32x4_t vf = vmulq_n_f32(vld1q_f32(k00), a00);
+      vf = vfmaq_n_f32(vf, vld1q_f32(k10), a10);
+      vf = vfmaq_n_f32(vf, vld1q_f32(k01), a01);
+      vf = vfmaq_n_f32(vf, vld1q_f32(k11), a11);
+      float f0x = vgetq_lane_f32(vf, 0), f0y = vgetq_lane_f32(vf, 1);
+      float f1x = vgetq_lane_f32(vf, 2), f1y = vgetq_lane_f32(vf, 3);
+#else
+      float f0x = a00 * k00[0] + a10 * k10[0] + a01 * k01[0] + a11 * k11[0];
+      float f0y = a00 * k00[1] + a10 * k10[1] + a01 * k01[1] + a11 * k11[1];
+      float f1x = a00 * k00[2] + a10 * k10[2] + a01 * k01[2] + a11 * k11[2];
+      float f1y = a00 * k00[3] + a10 * k10[3] + a01 * k01[3] + a11 * k11[3];
+#endif
+      if (!std::isfinite(f0x) || !std::isfinite(f0y)) { f0x = 0.0f; f0y = 0.0f; }
+      if (!std::isfinite(f1x) || !std::isfinite(f1y)) { f1x = 0.0f; f1y = 0.0f; }
+
+      float c0r, c0g, c0b, c1r, c1g, c1b, ml0r, ml0g, ml0b, ml1r, ml1g, ml1b;
+      sampleBilinear480x270(q0, u4, v4, c0r, c0g, c0b);
+      sampleBilinear480x270(q1, u4, v4, c1r, c1g, c1b);
+      sampleBilinear480x270(q0, u4 + 2.0f * f0x, v4 + 2.0f * f0y, ml0r, ml0g, ml0b);
+      sampleBilinear480x270(q1, u4 + 2.0f * f1x, v4 + 2.0f * f1y, ml1r, ml1g, ml1b);
+
+      float y0   = 0.299f * c0r  + 0.587f * c0g  + 0.114f * c0b;
+      float y1   = 0.299f * c1r  + 0.587f * c1g  + 0.114f * c1b;
+      float yml0 = 0.299f * ml0r + 0.587f * ml0g + 0.114f * ml0b;
+      float yml1 = 0.299f * ml1r + 0.587f * ml1g + 0.114f * ml1b;
+      float dy01 = fabsf(y0 - y1);
+      sumDy += dy01;
+
+#if defined(__aarch64__)
+      float vbuf[24] = {
+        c0r, c0g, c0b, c1r, c1g, c1b, ml0r, ml0g,
+        ml0b, ml1r, ml1g, ml1b, 0.0f, 0.0f, c0r, c0g,
+        c0b, c1r, c1g, c1b, dy01, dy01, fabsf(y0 - yml0), fabsf(yml0 - yml1)
+      };
+      vst1_f16(out + 0,  vcvt_f16_f32(vld1q_f32(vbuf + 0)));
+      vst1_f16(out + 4,  vcvt_f16_f32(vld1q_f32(vbuf + 4)));
+      vst1_f16(out + 8,  vcvt_f16_f32(vld1q_f32(vbuf + 8)));
+      vst1_f16(out + 12, vcvt_f16_f32(vld1q_f32(vbuf + 12)));
+      vst1_f16(out + 16, vcvt_f16_f32(vld1q_f32(vbuf + 16)));
+      vst1_f16(out + 20, vcvt_f16_f32(vld1q_f32(vbuf + 20)));
+#else
+      out[0] = (__fp16)c0r; out[1] = (__fp16)c0g; out[2] = (__fp16)c0b;
+      out[3] = (__fp16)c1r; out[4] = (__fp16)c1g; out[5] = (__fp16)c1b;
+      out[6] = (__fp16)ml0r; out[7] = (__fp16)ml0g; out[8] = (__fp16)ml0b;
+      out[9] = (__fp16)ml1r; out[10] = (__fp16)ml1g; out[11] = (__fp16)ml1b;
+      out[12] = (__fp16)0.0f; out[13] = (__fp16)0.0f;
+      out[14] = (__fp16)c0r; out[15] = (__fp16)c0g; out[16] = (__fp16)c0b;
+      out[17] = (__fp16)c1r; out[18] = (__fp16)c1g; out[19] = (__fp16)c1b;
+      out[20] = (__fp16)dy01; out[21] = (__fp16)dy01;
+      out[22] = (__fp16)fabsf(y0 - yml0); out[23] = (__fp16)fabsf(yml0 - yml1);
+#endif
+      out += 24;
+    }
+    std::memcpy(dst + y * W3 * 24, rowBuf, sizeof(rowBuf));
+  }
+  return sumDy;
+}
+
 static void bridgeHelperLoop(FgSwapState* s, int idx) {
   uint64_t seen = 0;
-  static const int kBounds[4] = { 68, 136, 203, 270 };
-  int y0 = kBounds[idx];
-  int y1 = kBounds[idx + 1];
+  static const int kBounds480[4] = { 68, 136, 203, 270 };
+  static const int kBounds320[4] = { 45, 90, 135, 180 };
   while (true) {
     std::unique_lock<std::mutex> lk(s->hMu);
     s->hCv.wait(lk, [&] { return s->hStop || s->hGen != seen; });
@@ -756,10 +853,13 @@ static void bridgeHelperLoop(FgSwapState* s, int idx) {
     const uint32_t* spl = s->hSpl;
     bool useGm = s->hUseGameMv;
     bool skipS1 = s->hSkipS1;
+    bool is320 = s->useS3_320;
     __fp16* dst = s->hDst;
     lk.unlock();
 
-    double dy = buildMlfiS3Rows(q0, q1, fl, spl, useGm, skipS1, dst, y0, y1);
+    double dy = is320
+      ? buildMlfiS3Rows320(q0, q1, fl, dst, kBounds320[idx], kBounds320[idx + 1])
+      : buildMlfiS3Rows(q0, q1, fl, spl, useGm, skipS1, dst, kBounds480[idx], kBounds480[idx + 1]);
 
     lk.lock();
     s->hLumaDiff[idx + 1] = dy;
@@ -821,16 +921,21 @@ static float buildMlfiS3Feat24(FgSwapState* s, int a, int b, const __fp16* flowP
     s->hGen++;
   }
   s->hCv.notify_all();
-  double dy0 = buildMlfiS3Rows(q0, q1, fl, spl, useGameMv, skipS1, dst, 0, 68);
+  double dy0 = s->useS3_320
+    ? buildMlfiS3Rows320(q0, q1, fl, dst, 0, 45)
+    : buildMlfiS3Rows(q0, q1, fl, spl, useGameMv, skipS1, dst, 0, 68);
   {
     std::unique_lock<std::mutex> lk(s->hMu);
     s->hDoneCv.wait(lk, [&] { return s->hDoneCount == 3 || s->hStop; });
   }
-  std::memset(dst + H4 * W4 * 24, 0, 2 * W4 * 24 * sizeof(__fp16));
+  if (!s->useS3_320) {
+    std::memset(dst + H4 * W4 * 24, 0, 2 * W4 * 24 * sizeof(__fp16));
+  }
   double tEnd = now_ms();
   s->wLastBrCopyMs = tCopy - t0;
   s->wLastBrNeonMs = tEnd - tCopy;
-  return (float)((dy0 + s->hLumaDiff[1] + s->hLumaDiff[2] + s->hLumaDiff[3]) / (double)(W4 * H4));
+  double denom = s->useS3_320 ? (double)(320 * 180) : (double)(W4 * H4);
+  return (float)((dy0 + s->hLumaDiff[1] + s->hLumaDiff[2] + s->hLumaDiff[3]) / denom);
 }
 
 static bool runGpuBridge(FgSwapState* s, int pair, float* outMeanDy) {
@@ -861,8 +966,9 @@ static bool runGpuBridge(FgSwapState* s, int pair, float* outMeanDy) {
 
   d->cmdBindPipe(s->cbBridge, VK_PIPELINE_BIND_POINT_COMPUTE, s->pBridge);
   d->cmdBindDs(s->cbBridge, VK_PIPELINE_BIND_POINT_COMPUTE, s->plBridge, 0, 1, &s->dsBridge[pair], 0, nullptr);
-  d->cmdPushConst(s->cbBridge, s->plBridge, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &s->isHdrFloat);
-  d->cmdDispatch(s->cbBridge, (480 + 15) / 16, (272 + 15) / 16, 1);
+  struct { int isHdrFloat, s3W, s3H, s3HPad; } pcBr{s->isHdrFloat, (int)s->s3W, (int)s->s3H, (int)s->s3HPad};
+  d->cmdPushConst(s->cbBridge, s->plBridge, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcBr), &pcBr);
+  d->cmdDispatch(s->cbBridge, (s->s3W + 15u) / 16u, (s->s3HPad + 15u) / 16u, 1);
 
   VkBufferMemoryBarrier postBars[2] = {
     {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
@@ -883,7 +989,7 @@ static bool runGpuBridge(FgSwapState* s, int pair, float* outMeanDy) {
   if (sr != VK_SUCCESS) return false;
   if (d->waitFences(d->dev, 1, &s->fenceBridge, VK_TRUE, 1000000000ULL) != VK_SUCCESS) return false;
   uint32_t sum = s->cutPtr ? s->cutPtr[0] : 0u;
-  *outMeanDy = (float)sum / (480.0f * 270.0f * 255.0f);
+  *outMeanDy = (float)sum / ((float)s->s3W * (float)s->s3H * 255.0f);
   return true;
 }
 
@@ -1158,17 +1264,30 @@ static bool connectNpu(DevData* d, const std::string& sockName, uint64_t wantIn,
   return importNpuDmabuf(d, sockName, c);
 }
 
-static bool connectNpuFused(DevData* d, const std::string& sockName, NpuConn* c, int* outFlowIdx, int* outWtIdx, int* outCutIdx) {
+static bool connectNpuFused(DevData* d, const std::string& sockName, NpuConn* c,
+                            int* outFlowIdx, int* outWtIdx, int* outCutIdx,
+                            uint32_t* outInW, uint32_t* outInH, uint32_t* outWtW, uint32_t* outWtH) {
   fsr4npu_info info{};
   if (fsr4npu_connect(sockName.c_str(), 600, &c->h, &info) != 0) return false;
-  constexpr uint64_t kIn = 270ULL * 480 * 6 * 2;
-  constexpr uint64_t kFl = 135ULL * 240 * 4 * 2;
-  constexpr uint64_t kWt = 272ULL * 480 * 5 * 2;
-  if (info.ntensors < 3 || info.bytes[0] != kIn) { fsr4npu_close(c->h); c->h = nullptr; return false; }
+  constexpr uint64_t kIn320 = 180ULL * 320 * 6 * 2;
+  constexpr uint64_t kWt320 = 180ULL * 320 * 5 * 2;
+  constexpr uint64_t kIn480 = 270ULL * 480 * 6 * 2;
+  constexpr uint64_t kWt480 = 272ULL * 480 * 5 * 2;
+  constexpr uint64_t kFl    = 135ULL * 240 * 4 * 2;
+  uint32_t inW = 0, inH = 0, wtW = 0, wtH = 0;
+  uint64_t wantWt = 0;
+  if (info.bytes[0] == kIn320) {
+    inW = 320; inH = 180; wtW = 320; wtH = 180; wantWt = kWt320;
+  } else if (info.bytes[0] == kIn480) {
+    inW = 480; inH = 270; wtW = 480; wtH = 270; wantWt = kWt480;
+  } else {
+    fsr4npu_close(c->h); c->h = nullptr; return false;
+  }
+  if (info.ntensors < 3) { fsr4npu_close(c->h); c->h = nullptr; return false; }
   int fi = -1, wi = -1, ci = -1;
   for (uint32_t k = 1; k < info.ntensors && k < FSR4NPU_MAXT; k++) {
     if (info.bytes[k] == kFl) fi = (int)k;
-    else if (info.bytes[k] == kWt) wi = (int)k;
+    else if (info.bytes[k] == wantWt) wi = (int)k;
     else if (info.bytes[k] == 2) ci = (int)k;
   }
   if (fi < 0 || wi < 0) { fsr4npu_close(c->h); c->h = nullptr; return false; }
@@ -1177,6 +1296,7 @@ static bool connectNpuFused(DevData* d, const std::string& sockName, NpuConn* c,
   for (uint32_t k = 0; k < info.ntensors && k < FSR4NPU_MAXT; k++) c->bytes[k] = info.bytes[k];
   if (!importNpuDmabuf(d, sockName, c)) return false;
   *outFlowIdx = fi; *outWtIdx = wi; *outCutIdx = ci;
+  *outInW = inW; *outInH = inH; *outWtW = wtW; *outWtH = wtH;
   return true;
 }
 
@@ -1188,6 +1308,24 @@ static void destroyNpuConn(DevData* d, NpuConn* c) {
   if (c->fd >= 0) close(c->fd);
   *c = NpuConn{};
   c->fd = -1;
+}
+
+static std::string fgStatusPathFromLive(const std::string& lp) {
+  if (lp.empty()) return "";
+  if (lp.size() > 4 && lp.substr(lp.size() - 4) == ".ini") return lp.substr(0, lp.size() - 4) + ".status.json";
+  return lp + ".status.json";
+}
+
+static void writeFgStatus(const std::string& path, const char* state, uint32_t W, uint32_t H,
+                          int mult, double baseFps, double shownFps, double npuMs, bool fused) {
+  if (path.empty()) return;
+  std::string tmp = path + ".tmp";
+  FILE* f = fopen(tmp.c_str(), "w");
+  if (!f) return;
+  fprintf(f, "{\"state\":\"%s\",\"W\":%u,\"H\":%u,\"mult\":%d,\"baseFps\":%.1f,\"shownFps\":%.1f,\"npuMs\":%.2f,\"fused\":%d,\"ts\":%lld}\n",
+          state, W, H, mult, baseFps, shownFps, npuMs, fused ? 1 : 0, (long long)time(nullptr));
+  fclose(f);
+  rename(tmp.c_str(), path.c_str());
 }
 
 static bool readLiveFgEnabled(const std::string& path, int* optGamemv = nullptr, int* optProf = nullptr, int* optJit = nullptr, int* optPace = nullptr, int* optMult = nullptr) {
@@ -1466,18 +1604,27 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   std::string sockS1 = (s1Env && s1Env[0]) ? s1Env : (pfx + "mlfi_s1");
   std::string sockS3 = (s3Env && s3Env[0]) ? s3Env : (pfx + "mlfi_s3");
   std::string sockS3Fast = pfx + "mlfi_s3_320";
+  std::string sockFused320 = (fusedEnv && fusedEnv[0]) ? fusedEnv : (pfx + "mlfi_fused_320_w8a8");
   std::string sockFused = (fusedEnv && fusedEnv[0]) ? fusedEnv : (pfx + "mlfi_fused");
-  bool wantFused = !(getenv("VELA_NPUFG_FUSED") && atoi(getenv("VELA_NPUFG_FUSED")) == 0);
+  /* Prefer single-call mlfi_fused_320_w8a8 (~7.59ms end-to-end on NPU, 0.00ms GPU/CPU bridge,
+   * 0.00 MB VTCM spill, full 240x144 s1 + 320x180 GridSample + 320x180 s3!).
+   * Fall back to split mlfi_s1 + gpuBridge + mlfi_s3_320 if unavailable or VELA_NPUFG_FUSED=0. */
+  const char* fusedModeEnv = getenv("VELA_NPUFG_FUSED");
+  int fusedMode = fusedModeEnv ? atoi(fusedModeEnv) : 1; // 0=off, 1=fast 320 fused (default), 2=allow legacy 480 fused
+  bool wantFused = (fusedMode != 0);
+  bool wantLegacyFused = (fusedMode >= 2);
   bool wantS3Fast = !(getenv("VELA_NPUFG_S3_320") && atoi(getenv("VELA_NPUFG_S3_320")) == 0);
   if (getenv("VELA_NPUFG_ASYNC") && atoi(getenv("VELA_NPUFG_ASYNC")) == 0) s->asyncMode = false;
   if (const char* ct = getenv("VELA_NPUFG_CUT_THRESH"); ct && ct[0]) s->cutThresh = (float)atof(ct);
   s->lowLatJit = (getenv("VELA_NPUFG_LOWLAT_JIT") && atoi(getenv("VELA_NPUFG_LOWLAT_JIT")) != 0);
-  s->gpuBridge = (getenv("VELA_NPUFG_GPU_BRIDGE") && atoi(getenv("VELA_NPUFG_GPU_BRIDGE")) != 0);
+  s->gpuBridge = !(getenv("VELA_NPUFG_GPU_BRIDGE") && atoi(getenv("VELA_NPUFG_GPU_BRIDGE")) == 0);
   s->gpuBridgeGm = !(getenv("VELA_NPUFG_GPU_BRIDGE_GM") && atoi(getenv("VELA_NPUFG_GPU_BRIDGE_GM")) == 0);
   s->gameMvEnabled = !(getenv("VELA_NPUFG_GAMEMV") && atoi(getenv("VELA_NPUFG_GAMEMV")) == 0);
   s->skipS1OnGameMv = !(getenv("VELA_NPUFG_SKIP_S1") && atoi(getenv("VELA_NPUFG_SKIP_S1")) == 0);
   s->profEnabled = s->profEnabled || (getenv("VELA_NPUFG_PROFILE") && atoi(getenv("VELA_NPUFG_PROFILE")) != 0);
-  bool wantHeld = !(getenv("VELA_NPUFG_HELD_REAL") && atoi(getenv("VELA_NPUFG_HELD_REAL")) == 0);
+  const char* heldEnv = getenv("VELA_NPUFG_HELD_REAL");
+  bool isDxvk = (d && d->id && d->id->isDxvk);
+  bool wantHeld = heldEnv ? (atoi(heldEnv) != 0) : !isDxvk;
   s->useHeldReal = wantHeld && (s->realImgs.size() >= 6);
   s->pacerEnabled = s->useHeldReal && !(getenv("VELA_NPUFG_PACING") && atoi(getenv("VELA_NPUFG_PACING")) == 0);
   s->useMv64 = d->hasInt64Atomics && !(getenv("VELA_NPUFG_MV64") && atoi(getenv("VELA_NPUFG_MV64")) == 0);
@@ -1493,10 +1640,15 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   if (s->gpuBridge || s->useHeldReal) d->useQueueMu = true;
 
   if (wantFused) {
-    s->hasFusedNpu = connectNpuFused(d, sockFused, &s->fused, &s->fusedFlowIdx, &s->fusedWtIdx, &s->fusedCutIdx);
+    s->hasFusedNpu = connectNpuFused(d, sockFused320, &s->fused, &s->fusedFlowIdx, &s->fusedWtIdx, &s->fusedCutIdx,
+                                     &s->fusedInW, &s->fusedInH, &s->fusedWtW, &s->fusedWtH);
+    if (!s->hasFusedNpu && wantLegacyFused && sockFused != sockFused320) {
+      s->hasFusedNpu = connectNpuFused(d, sockFused, &s->fused, &s->fusedFlowIdx, &s->fusedWtIdx, &s->fusedCutIdx,
+                                       &s->fusedInW, &s->fusedInH, &s->fusedWtW, &s->fusedWtH);
+    }
   }
   bool okS3 = false;
-  if (wantS3Fast && s->gpuBridgeGm && s->hasFusedNpu) {
+  if (wantS3Fast) {
     std::string fastSock = (s3Env && s3Env[0]) ? std::string(s3Env) : sockS3Fast;
     if (connectNpu(d, fastSock, 180ULL * 320 * 24 * 2, 180ULL * 320 * 5 * 2, &s->s3)) {
       s->useS3_320 = true;
@@ -1513,6 +1665,10 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   bool okS1 = false;
   if (!(s->hasFusedNpu && s->useS3_320)) {
     okS1 = connectNpu(d, sockS1, 144ULL * 240 * 6 * 2, 144ULL * 240 * 4 * 2, &s->s1);
+  }
+  if (!okS1 && !s->hasFusedNpu) {
+    s->hasFusedNpu = connectNpuFused(d, sockFused, &s->fused, &s->fusedFlowIdx, &s->fusedWtIdx, &s->fusedCutIdx,
+                                     &s->fusedInW, &s->fusedInH, &s->fusedWtW, &s->fusedWtH);
   }
   if (!okS1 && !s->hasFusedNpu) return false;
 
@@ -1633,8 +1789,8 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
     if (!createImg2D(d, s->s3W, s->s3H, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
                      0, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                      &s->weightsImg[i], &s->weightsMem[i], &s->weightsView[i])) return false;
-    if (s->hasFusedNpu && s->useS3_320) {
-      if (!createImg2D(d, 480, 270, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+    if (s->hasFusedNpu && (s->fusedWtW != s->s3W || s->fusedWtH != s->s3H)) {
+      if (!createImg2D(d, s->fusedWtW, s->fusedWtH, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
                        0, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                        &s->weightsFusedImg[i], &s->weightsFusedMem[i], &s->weightsFusedView[i])) return false;
     }
@@ -1837,14 +1993,14 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
     d->createDsl(d->dev, &dMv, nullptr, &s->dslFgMv);
   }
 
-  VkPushConstantRange pcrP{VK_SHADER_STAGE_COMPUTE_BIT, 0, 4};
+  VkPushConstantRange pcrP{VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
   VkPushConstantRange pcrBrGm{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
   VkPushConstantRange pcrDecS3{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
   VkPushConstantRange pcrW{VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
   VkPushConstantRange pcrMv{VK_SHADER_STAGE_COMPUTE_BIT, 0, 48};
   VkPipelineLayoutCreateInfo plPS1{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslPackS1, 1, &pcrP};
   VkPipelineLayoutCreateInfo plPQ{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslPackQrgb, 1, &pcrP};
-  VkPipelineLayoutCreateInfo plBr{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslBridge, 1, &pcrP};
+  VkPipelineLayoutCreateInfo plBr{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslBridge, 1, &pcrBrGm};
   VkPipelineLayoutCreateInfo plBrGm{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslBridgeGm, 1, &pcrBrGm};
   VkPipelineLayoutCreateInfo plDS1{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslDecS1, 0, nullptr};
   VkPipelineLayoutCreateInfo plDS3{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslDecS3, 1, &pcrDecS3};
@@ -2173,7 +2329,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
       if ((caps.supportedUsageFlags & needUsage) == needUsage) {
         modCI.imageUsage |= needUsage;
         if (caps.supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT) {
-          if (fmtNativeStorage) {
+          if (fmtNativeStorage || ((pCI->imageUsage & VK_IMAGE_USAGE_STORAGE_BIT) && (pCI->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR))) {
             modCI.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
             addedStorage = true;
           } else if (fmtMutableStorage && d->hasSwapMutableFmt) {
@@ -2200,7 +2356,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     modCI.imageUsage |= needUsage;
     modCI.minImageCount = wantImgs;
   }
-  if (canRun && getenv("VELA_NPUFG_MAILBOX") && atoi(getenv("VELA_NPUFG_MAILBOX")) != 0) {
+  const char* mbEnv = getenv("VELA_NPUFG_MAILBOX");
+  bool wantMailbox = mbEnv ? (atoi(mbEnv) != 0) : true;
+  if (canRun && wantMailbox) {
     bool mbOk = true;
     if (d->id->getSurfPresentModes) {
       uint32_t pmCnt = 0;
@@ -2243,6 +2401,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     if (liveEnv && liveEnv[0]) {
       s->liveMode = true;
       s->livePath = liveEnv;
+      s->statusPath = fgStatusPathFromLive(s->livePath);
       s->wantActive = pollLiveFg(s, true);
     } else {
       s->liveMode = false;
@@ -2254,18 +2413,31 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
         teardownFgResources(d, s);
         if (s->liveMode) {
           s->retryAfterMs = now_ms() + 2000.0;
+          if (!s->statusPath.empty()) {
+            writeFgStatus(s->statusPath, "standby", s->W, s->H, s->fgMult, 0.0, 0.0, 0.0, false);
+            s->lastStatusWrite = now_ms();
+          }
           std::lock_guard<std::mutex> lk(gMu);
           gSwap[*pSC] = s;
         } else {
           delete s;
         }
       } else {
+        if (!s->statusPath.empty()) {
+          writeFgStatus(s->statusPath, "active", s->W, s->H, s->fgMult, 0.0, 0.0, 0.0, s->hasFusedNpu);
+          s->lastStatusWrite = now_ms();
+          s->statusLastT = s->lastStatusWrite;
+        }
         std::lock_guard<std::mutex> lk(gMu);
         gSwap[*pSC] = s;
       }
     } else {
       LOGF("STANDBY! AMD FSR 4.0.2 ML FrameGen %ux%u (fg=0 in %s) — 0ms passthrough, toggle fg=1 live to activate",
            s->W, s->H, s->livePath.c_str());
+      if (!s->statusPath.empty()) {
+        writeFgStatus(s->statusPath, "standby", s->W, s->H, s->fgMult, 0.0, 0.0, 0.0, false);
+        s->lastStatusWrite = now_ms();
+      }
       std::lock_guard<std::mutex> lk(gMu);
       gSwap[*pSC] = s;
     }
@@ -2274,9 +2446,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
 }
 
 static VKAPI_ATTR void VKAPI_CALL vl_DestroySwapchain(VkDevice dev, VkSwapchainKHR sc, const VkAllocationCallbacks* pA) {
-  DevData* d = nullptr; FgSwapState* s = nullptr;
-  { std::lock_guard<std::mutex> lk(gMu); d = gDev[dispKey(dev)]; auto it = gSwap.find(sc); if (it != gSwap.end()) { s = it->second; gSwap.erase(it); } }
-  if (s) destroyFgState(d, s);
+  DevData* d = nullptr; FgSwapState* s = nullptr; bool noMoreSwaps = false;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    d = gDev[dispKey(dev)];
+    auto it = gSwap.find(sc);
+    if (it != gSwap.end()) { s = it->second; gSwap.erase(it); }
+    noMoreSwaps = gSwap.empty();
+  }
+  if (s) {
+    if (noMoreSwaps && !s->statusPath.empty()) unlink(s->statusPath.c_str());
+    destroyFgState(d, s);
+  }
   d->destroySwapchain(dev, sc, pA);
 }
 
@@ -2303,6 +2484,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       if (now_ms() >= s->retryAfterMs) {
         if (initFgNpu(d, s)) {
           LOGF("LIVE ON! AMD FSR 4.0.2 ML FrameGen enabled live on %ux%u", s->W, s->H);
+          if (!s->statusPath.empty()) {
+            s->lastStatusWrite = now_ms();
+            s->statusLastT = s->lastStatusWrite;
+            s->statusLastReal = 0; s->statusLastGen = 0;
+            writeFgStatus(s->statusPath, "active", s->W, s->H, s->fgMult, 0.0, 0.0, 0.0, s->hasFusedNpu);
+          }
         } else {
           teardownFgResources(d, s);
           s->retryAfterMs = now_ms() + 2000.0;
@@ -2311,10 +2498,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     } else if (!want && s->active) {
       teardownFgResources(d, s);
       LOGF("LIVE OFF! AMD FSR 4.0.2 ML FrameGen disabled live -> 0ms passthrough");
+      if (!s->statusPath.empty()) {
+        s->lastStatusWrite = now_ms();
+        writeFgStatus(s->statusPath, "standby", s->W, s->H, s->fgMult, 0.0, 0.0, 0.0, false);
+      }
     }
   }
 
   if (!s->active) {
+    if (!s->statusPath.empty()) {
+      double nowP = now_ms();
+      if (nowP - s->lastStatusWrite >= 1000.0) {
+        s->lastStatusWrite = nowP;
+        writeFgStatus(s->statusPath, "standby", s->W, s->H, s->fgMult, 0.0, 0.0, 0.0, false);
+      }
+    }
     if (s->profEnabled) {
       if (s->passFrames == 0) s->passT0 = now_ms();
       s->passFrames++;
@@ -2553,8 +2751,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     }
 
     VkImage wtDst = (readyUsedFused && s->weightsFusedImg[p]) ? s->weightsFusedImg[p] : s->weightsImg[p];
-    int decW = readyUsedFused ? 480 : (int)s->s3W;
-    int decH = readyUsedFused ? 270 : (int)s->s3H;
+    int decW = readyUsedFused ? (int)s->fusedWtW : (int)s->s3W;
+    int decH = readyUsedFused ? (int)s->fusedWtH : (int)s->s3H;
     imgBar(d, s->cbPack, wtDst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
            0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
     d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecS3);
@@ -2655,8 +2853,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
   } else if (doFused) {
     d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pPackFused);
     d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plPackS1, 0, 1, &s->dsPackFused[nextPair], 0, nullptr);
-    d->cmdPushConst(s->cbPack, s->plPackS1, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &s->isHdrFloat);
-    d->cmdDispatch(s->cbPack, (480 + 15) / 16, (270 + 15) / 16, 1);
+    struct { int isHdrFloat, inW, inH; } pcPf{s->isHdrFloat, (int)s->fusedInW, (int)s->fusedInH};
+    d->cmdPushConst(s->cbPack, s->plPackS1, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcPf), &pcPf);
+    d->cmdDispatch(s->cbPack, (s->fusedInW + 15u) / 16u, (s->fusedInH + 15u) / 16u, 1);
   } else if (needPackS1) {
     d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pPackS1);
     d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plPackS1, 0, 1, &s->dsPackS1[nextPair], 0, nullptr);
@@ -2828,8 +3027,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
   double p0 = now_ms();
   VkResult presRes = VK_SUCCESS;
   if (haveReadyFlow) {
-    /* Sanitize pPI->pNext: preserve VkPresentIdKHR & VkSwapchainPresentFenceInfoEXT, drop VkPresentRegionsKHR */
+    /* Sanitize pPI->pNext: preserve VkPresentIdKHR, VkPresentId2KHR & VkSwapchainPresentFenceInfoEXT, drop VkPresentRegionsKHR */
+    struct VelaPresentId2Khr { VkStructureType sType; const void* pNext; uint32_t swapchainCount; const uint64_t* pPresentIds; };
+    constexpr VkStructureType kStPresentId2 = (VkStructureType)1000479002;
     VkPresentIdKHR pidCopy{};
+    VelaPresentId2Khr pid2Copy{};
     VkSwapchainPresentFenceInfoEXT pfCopy{};
     const void* safePNext = nullptr;
     if (s->useHeldReal && pPI->pNext) {
@@ -2839,6 +3041,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
           pidCopy = *(const VkPresentIdKHR*)n;
           pidCopy.pNext = tail;
           tail = &pidCopy;
+        } else if (n->sType == kStPresentId2) {
+          pid2Copy = *(const VelaPresentId2Khr*)n;
+          pid2Copy.pNext = tail;
+          tail = &pid2Copy;
         } else if (n->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT) {
           pfCopy = *(const VkSwapchainPresentFenceInfoEXT*)n;
           pfCopy.pNext = tail;
@@ -2947,6 +3153,20 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     s->tWarpTot = s->tWarpSh = s->tWarpGenCp = s->tWarpHistCp = 0;
     s->sumJitSleep = 0; s->jitCnt = 0;
   }
+  if (haveReadyFlow && !s->statusPath.empty()) {
+    double nowSt = now_ms();
+    if (nowSt - s->lastStatusWrite >= 1000.0) {
+      double dtS = (s->statusLastT > 0.0) ? ((nowSt - s->statusLastT) / 1000.0) : 0.0;
+      double bFps = (dtS > 0.1 && s->realFrames >= s->statusLastReal) ? ((s->realFrames - s->statusLastReal) / dtS) : 0.0;
+      double sFps = (dtS > 0.1 && s->genFrames >= s->statusLastGen) ? (((s->realFrames - s->statusLastReal) + (s->genFrames - s->statusLastGen)) / dtS) : 0.0;
+      double nMs = s->wLastUsedFused ? s->wLastS3Ms : (s->wLastS1Ms + s->wLastS3Ms);
+      writeFgStatus(s->statusPath, "active", s->W, s->H, s->fgMult, bFps, sFps, nMs, s->wLastUsedFused);
+      s->lastStatusWrite = nowSt;
+      s->statusLastT = nowSt;
+      s->statusLastReal = s->realFrames;
+      s->statusLastGen = s->genFrames;
+    }
+  }
   if (haveReadyFlow && s->genFrames % 240 == 0) {
     double dt = (now_ms() - s->tFirst) / 1000.0;
     LOGF("FSR4-MLFG gen=%llu real=%llu gm=%llu (%.1f shown FPS) | wait=%.2f acq=%.2f pres=%.2f cpu=%.2f s1=%.2f br=%.2f(%s) s3=%.2f",
@@ -2996,6 +3216,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateInstance(const VkInstanceCreateIn
   id->getPhysFeat2 = (PFN_vkGetPhysicalDeviceFeatures2)gipa(*pI, "vkGetPhysicalDeviceFeatures2");
   id->getSurfCaps = (PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)gipa(*pI, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
   id->getSurfPresentModes = (PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)gipa(*pI, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+  id->isDxvk = (pCI->pApplicationInfo && pCI->pApplicationInfo->pEngineName &&
+                strcmp(pCI->pApplicationInfo->pEngineName, "DXVK") == 0);
   std::lock_guard<std::mutex> lk(gMu);
   gInst[dispKey(*pI)] = id;
   return VK_SUCCESS;

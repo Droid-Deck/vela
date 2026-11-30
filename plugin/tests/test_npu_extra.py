@@ -83,7 +83,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # Enable Quality 1.5x on a game with existing player options
     orig = "MANGOHUD=1 %command% -dx12"
     lo1 = nx.apply("12345", orig, sr="quality")
-    assert "VELA_NPUSR=1" in lo1 and "VELA_NPUSR_15X=1" in lo1 and "MANGOHUD=1" in lo1 and "-dx12" in lo1
+    assert "VELA_NPUSR=1" in lo1 and "VELA_NPUSR_15X=1" in lo1 and "VELA_NPUSR_LIVE_FILE=" in lo1 and "MANGOHUD=1" in lo1 and "-dx12" in lo1
+    assert open(nx.live_sr_path("12345")).read().strip() == "sr=quality"
     assert os.path.isfile(sr_man_path)
     m_sr = json.load(open(sr_man_path))
     assert m_sr["layer"]["library_path"] == os.path.join(os.path.abspath(assets), npu_extra.SR_LIB)
@@ -91,6 +92,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # Enable Ultra 2x (SESR-XL / Large QAT) -> VELA_NPUSR=1 VELA_NPUSR_ULTRA=1
     lo_u = nx.apply("12345", lo1, sr="ultra")
     assert "VELA_NPUSR=1" in lo_u and "VELA_NPUSR_ULTRA=1" in lo_u and "VELA_NPUSR_15X=1" not in lo_u
+    assert open(nx.live_sr_path("12345")).read().strip() == "sr=ultra"
 
     # Also enable 2x NPU FrameGen + switch SR to Performance 2x -> live file written with fg=1 + mult=2
     lo2 = nx.apply("12345", lo_u, sr="performance", fg=True)
@@ -142,12 +144,30 @@ with tempfile.TemporaryDirectory() as tmp:
     st_old_fg = nx.status("12345", running=True)
     assert st_old_fg["fg_loaded"] is True and st_old_fg["fg_live"] is False and st_old_fg["fg_needs_restart"] is True
 
+    # Simulate running game WITH live SR + telemetry JSON -> zero-restart off/performance/ultra!
+    import time as _time
+    open(os.path.join(p1, "environ"), "wb").write(
+        b"SteamAppId=12345\x00VELA_NPUSR=1\x00VELA_NPUSR_LIVE_FILE=/tmp/vela-live/npusr-12345.ini\x00"
+    )
+    json.dump({"state": "active", "mode": "performance", "inW": 960, "inH": 540, "outW": 1920, "outH": 1080, "npuMs": 2.49, "ts": int(_time.time())},
+              open(nx.sr_status_path("12345"), "w"))
+    lo_sr_l = nx.apply("12345", orig, sr="ultra")
+    st_sr_l = nx.status("12345", running=True)
+    assert st_sr_l["sr_live"] is True and st_sr_l["sr_needs_restart"] is False and st_sr_l["sr_running"] == "ultra"
+    assert st_sr_l["sr_telemetry"] and st_sr_l["sr_telemetry"]["state"] == "active" and st_sr_l["sr_telemetry"]["npuMs"] == 2.49
+    lo_sr_q = nx.apply("12345", lo_sr_l, sr="quality")
+    assert nx.status("12345", running=True)["sr_needs_restart"] is True  # 2x -> 1.5x requires restart
+    lo_sr_0 = nx.apply("12345", lo_sr_q, sr="off")
+    assert lo_sr_0 == orig and nx.status("12345", running=True)["sr_needs_restart"] is False
+
     # ensure_live restores missing live file for enabled games
     nx.apply("99999", "", sr="quality", fg=True)
     os.remove(nx.live_fg_path("99999"))
+    os.remove(nx.live_sr_path("99999"))
     assert nx.ensure_live() == ["99999"]
     live99 = open(nx.live_fg_path("99999")).read().strip()
     assert "fg=1" in live99 and "mult=2" in live99, live99
+    assert open(nx.live_sr_path("99999")).read().strip() == "sr=quality"
 
     # Uninstall cleanup removes active manifests
     assert nx.manifest_out() is True

@@ -1,6 +1,8 @@
 #version 450
 // Pack RGBA8 swapchain image (W x H) -> HTP-C64-aligned [1, H/4, W/4, 64] uint8 (4x4 DCR RGB tile + 16 pad).
 // Each thread processes one 4x4 pixel tile and writes 4 x uvec4 (64 bytes, 100% cache-line aligned!).
+// Optional fused FXAA 3.11 luma-edge pre-AA (pc.preAA != 0) smooths 540p/360p geometric stairsteps
+// before NPU SR while preserving thin 1px UI text strokes.
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uSrc;
@@ -9,12 +11,134 @@ layout(set = 0, binding = 1, std430) writeonly buffer DstS2D4 {
 } uDst;
 
 layout(push_constant) uniform PC {
-    int blkW; // W / 4 (e.g. 320 for 1280x720)
-    int blkH; // H / 4 (e.g. 180 for 1280x720)
+    int blkW;  // W / 4 (e.g. 240 for 960x540, 320 for 1280x720)
+    int blkH;  // H / 4 (e.g. 135 for 960x540, 180 for 1280x720)
+    int preAA; // 0 = exact raw fetch, 1 = FXAA 3.11 luma-edge smooth
 } pc;
 
-uvec3 ld(int x, int y) {
-    vec3 c = texelFetch(uSrc, ivec2(x, y), 0).rgb;
+float fxaaLuma(vec3 rgb) {
+    return dot(rgb, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 fetchFxaa(int x, int y, int W, int H, vec2 invSize) {
+    vec3 rgbM = texelFetch(uSrc, ivec2(x, y), 0).rgb;
+    float lumaM = fxaaLuma(rgbM);
+
+    int xm = max(x - 1, 0);
+    int xp = min(x + 1, W - 1);
+    int ym = max(y - 1, 0);
+    int yp = min(y + 1, H - 1);
+
+    float lumaN = fxaaLuma(texelFetch(uSrc, ivec2(x, ym), 0).rgb);
+    float lumaS = fxaaLuma(texelFetch(uSrc, ivec2(x, yp), 0).rgb);
+    float lumaW = fxaaLuma(texelFetch(uSrc, ivec2(xm, y), 0).rgb);
+    float lumaE = fxaaLuma(texelFetch(uSrc, ivec2(xp, y), 0).rgb);
+
+    float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+    float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+    float lumaRange = lumaMax - lumaMin;
+
+    // edgeThresholdMin = 0.05, edgeThreshold = 0.125
+    if (lumaRange < max(0.05, lumaMax * 0.125)) {
+        return rgbM;
+    }
+
+    float lumaNW = fxaaLuma(texelFetch(uSrc, ivec2(xm, ym), 0).rgb);
+    float lumaNE = fxaaLuma(texelFetch(uSrc, ivec2(xp, ym), 0).rgb);
+    float lumaSW = fxaaLuma(texelFetch(uSrc, ivec2(xm, yp), 0).rgb);
+    float lumaSE = fxaaLuma(texelFetch(uSrc, ivec2(xp, yp), 0).rgb);
+
+    float lumaNS = lumaN + lumaS;
+    float lumaWE = lumaW + lumaE;
+    float lumaNWSW = lumaNW + lumaSW;
+    float lumaNESE = lumaNE + lumaSE;
+    float lumaNWNE = lumaNW + lumaNE;
+    float lumaSWSE = lumaSW + lumaSE;
+
+    // FXAA 3.11 edge orientation (horizontal edge has strong vertical second derivative)
+    float edgeHorz = abs(lumaNWSW - 2.0 * lumaW) + 2.0 * abs(lumaNS - 2.0 * lumaM) + abs(lumaNESE - 2.0 * lumaE);
+    float edgeVert = abs(lumaNWNE - 2.0 * lumaN) + 2.0 * abs(lumaWE - 2.0 * lumaM) + abs(lumaSWSE - 2.0 * lumaS);
+    bool isHorz = (edgeHorz >= edgeVert);
+
+    float luma1 = isHorz ? lumaN : lumaW;
+    float luma2 = isHorz ? lumaS : lumaE;
+    float grad1 = abs(luma1 - lumaM);
+    float grad2 = abs(luma2 - lumaM);
+    bool is1Steeper = (grad1 >= grad2);
+    float gradScaled = 0.25 * max(grad1, grad2);
+
+    float stepLen = isHorz ? invSize.y : invSize.x;
+    float lumaLocalAvg;
+    if (is1Steeper) {
+        stepLen = -stepLen;
+        lumaLocalAvg = 0.5 * (luma1 + lumaM);
+    } else {
+        lumaLocalAvg = 0.5 * (luma2 + lumaM);
+    }
+
+    vec2 uv = (vec2(float(x), float(y)) + 0.5) * invSize;
+    vec2 curUv = uv;
+    if (isHorz) curUv.y += stepLen * 0.5;
+    else        curUv.x += stepLen * 0.5;
+
+    // 5-tap edge walk along edge (1.0, +1.5, +2.0, +2.0, +4.0 = 10.5px max reach per side)
+    vec2 off = isHorz ? vec2(invSize.x, 0.0) : vec2(0.0, invSize.y);
+    vec2 uv1 = curUv - off;
+    vec2 uv2 = curUv + off;
+
+    float lumaEnd1 = fxaaLuma(textureLod(uSrc, uv1, 0.0).rgb) - lumaLocalAvg;
+    float lumaEnd2 = fxaaLuma(textureLod(uSrc, uv2, 0.0).rgb) - lumaLocalAvg;
+    bool reached1 = abs(lumaEnd1) >= gradScaled;
+    bool reached2 = abs(lumaEnd2) >= gradScaled;
+
+    const float kSteps[4] = float[4](1.5, 2.0, 2.0, 4.0);
+    for (int i = 0; i < 4 && !(reached1 && reached2); i++) {
+        if (!reached1) {
+            uv1 -= off * kSteps[i];
+            lumaEnd1 = fxaaLuma(textureLod(uSrc, uv1, 0.0).rgb) - lumaLocalAvg;
+            reached1 = abs(lumaEnd1) >= gradScaled;
+        }
+        if (!reached2) {
+            uv2 += off * kSteps[i];
+            lumaEnd2 = fxaaLuma(textureLod(uSrc, uv2, 0.0).rgb) - lumaLocalAvg;
+            reached2 = abs(lumaEnd2) >= gradScaled;
+        }
+    }
+
+    float dist1 = isHorz ? (uv.x - uv1.x) : (uv.y - uv1.y);
+    float dist2 = isHorz ? (uv2.x - uv.x) : (uv2.y - uv.y);
+    bool dir1 = (dist1 < dist2);
+    float distMin = min(dist1, dist2);
+    float spanLen = dist1 + dist2;
+    float pxOff = -distMin / spanLen + 0.5;
+
+    bool isLumaCenterSmaller = (lumaM < lumaLocalAvg);
+    bool correctVar = ((dir1 ? lumaEnd1 : lumaEnd2) < 0.0) != isLumaCenterSmaller;
+    float edgeOff = correctVar ? pxOff : 0.0;
+
+    // Subpixel aliasing blend (subpix = 0.50; attenuated to 0.15 on thin 1px UI text strokes)
+    float dW = lumaW - lumaM;
+    float dE = lumaE - lumaM;
+    float dN = lumaN - lumaM;
+    float dS = lumaS - lumaM;
+    bool isThinStroke = ((dW * dE > 0.0) && (min(abs(dW), abs(dE)) > 0.25 * lumaRange)) ||
+                        ((dN * dS > 0.0) && (min(abs(dN), abs(dS)) > 0.25 * lumaRange));
+
+    float lumaAvg3x3 = (1.0 / 12.0) * (2.0 * (lumaNS + lumaWE) + lumaNWSW + lumaNESE);
+    float subpix1 = clamp(abs(lumaAvg3x3 - lumaM) / lumaRange, 0.0, 1.0);
+    float subpix2 = (-2.0 * subpix1 + 3.0) * subpix1 * subpix1;
+    float subpixOff = subpix2 * subpix2 * (isThinStroke ? 0.15 : 0.50);
+
+    float finalOff = max(edgeOff, subpixOff);
+    vec2 finalUv = uv;
+    if (isHorz) finalUv.y += finalOff * stepLen;
+    else        finalUv.x += finalOff * stepLen;
+
+    return textureLod(uSrc, finalUv, 0.0).rgb;
+}
+
+uvec3 ld(int x, int y, int W, int H, vec2 invSize) {
+    vec3 c = (pc.preAA != 0) ? fetchFxaa(x, y, W, H, invSize) : texelFetch(uSrc, ivec2(x, y), 0).rgb;
     return uvec3(clamp(c * 255.0 + 0.5, 0.0, 255.0));
 }
 
@@ -30,17 +154,24 @@ void main() {
     int by = int(gl_GlobalInvocationID.y);
     if (bx >= pc.blkW || by >= pc.blkH) return;
 
+    int W = pc.blkW * 4;
+    int H = pc.blkH * 4;
+    vec2 invSize = vec2(1.0 / float(W), 1.0 / float(H));
     int x0 = bx * 4;
     int y0 = by * 4;
 
-    uvec3 r0 = pack4(ld(x0+0, y0+0), ld(x0+1, y0+0), ld(x0+2, y0+0), ld(x0+3, y0+0));
-    uvec3 r1 = pack4(ld(x0+0, y0+1), ld(x0+1, y0+1), ld(x0+2, y0+1), ld(x0+3, y0+1));
-    uvec3 r2 = pack4(ld(x0+0, y0+2), ld(x0+1, y0+2), ld(x0+2, y0+2), ld(x0+3, y0+2));
-    uvec3 r3 = pack4(ld(x0+0, y0+3), ld(x0+1, y0+3), ld(x0+2, y0+3), ld(x0+3, y0+3));
+    uvec3 rows[4];
+    for (int dy = 0; dy < 4; dy++) {
+        uvec3 p[4];
+        for (int dx = 0; dx < 4; dx++) {
+            p[dx] = ld(x0 + dx, y0 + dy, W, H, invSize);
+        }
+        rows[dy] = pack4(p[0], p[1], p[2], p[3]);
+    }
 
     int base = (by * pc.blkW + bx) * 4;
-    uDst.data[base + 0] = uvec4(r0.x, r0.y, r0.z, r1.x);
-    uDst.data[base + 1] = uvec4(r1.y, r1.z, r2.x, r2.y);
-    uDst.data[base + 2] = uvec4(r2.z, r3.x, r3.y, r3.z);
+    uDst.data[base + 0] = uvec4(rows[0].x, rows[0].y, rows[0].z, rows[1].x);
+    uDst.data[base + 1] = uvec4(rows[1].y, rows[1].z, rows[2].x, rows[2].y);
+    uDst.data[base + 2] = uvec4(rows[2].z, rows[3].x, rows[3].y, rows[3].z);
     uDst.data[base + 3] = uvec4(0u, 0u, 0u, 0u);
 }

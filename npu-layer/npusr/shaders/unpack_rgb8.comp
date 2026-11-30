@@ -1,6 +1,6 @@
 #version 450
 // Unpack tightly-packed RGB8 NHWC uint8 from fsr4npud dma-buf SSBO -> RGBA8 swapchain image (W x H).
-// v0.13: Added swapRB for direct DMA vkCmdCopyImage to BGRA8/sRGB swapchains (no vkCmdBlitImage).
+// v0.15: Shared-memory 1-pass halo-clamped RCAS — reads each uncached DMA-buf byte ONCE instead of 3.3x!
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer SrcRgb {
@@ -12,34 +12,138 @@ layout(push_constant) uniform PC {
     int W;       // must be multiple of 4 (e.g. 1920, 1280)
     int H;       // e.g. 1080, 720
     int swapRB;  // 1 for BGRA8 swapchain
+    int rcas;    // 0 = raw exact, 1 = subtle halo-clamped RCAS
 } pc;
 
-void main() {
-    int gx = int(gl_GlobalInvocationID.x);
-    int y  = int(gl_GlobalInvocationID.y);
-    int x0 = gx * 4;
-    if (x0 >= pc.W || y >= pc.H) return;
+// 18 rows x 66 cols of packed RGB8 (0x00BBGGRR) = 4,752 bytes on-chip Adreno LM
+shared uint sTile[18][66];
 
-    int base = (y * (pc.W >> 2) + gx) * 3;
+void loadQuadPacked(int gx, int y, int stride, out uint q0, out uint q1, out uint q2, out uint q3) {
+    int base = y * stride + gx * 3;
     uint w0 = uSrc.data[base + 0];
     uint w1 = uSrc.data[base + 1];
     uint w2 = uSrc.data[base + 2];
+    q0 =  w0 & 0x00FFFFFFu;
+    q1 = (w0 >> 24u) | ((w1 & 0x0000FFFFu) << 8u);
+    q2 = (w1 >> 16u) | ((w2 & 0x000000FFu) << 16u);
+    q3 =  w2 >> 8u;
+}
 
+uint fetchPacked(int x, int y, int stride) {
+    int cx = clamp(x, 0, pc.W - 1);
+    int cy = clamp(y, 0, pc.H - 1);
+    int gx = cx >> 2;
+    int lane = cx & 3;
+    int base = cy * stride + gx * 3;
+    uint w0 = uSrc.data[base + 0];
+    uint w1 = uSrc.data[base + 1];
+    uint w2 = uSrc.data[base + 2];
+    if (lane == 0) return  w0 & 0x00FFFFFFu;
+    if (lane == 1) return (w0 >> 24u) | ((w1 & 0x0000FFFFu) << 8u);
+    if (lane == 2) return (w1 >> 16u) | ((w2 & 0x000000FFu) << 16u);
+    return w2 >> 8u;
+}
+
+vec3 unpackRgb(uint p) {
     const float s = 1.0 / 255.0;
-    vec4 p0 = vec4(float(w0 & 0xFFu), float((w0 >> 8u) & 0xFFu), float((w0 >> 16u) & 0xFFu), 255.0) * s;
-    vec4 p1 = vec4(float(w0 >> 24u),  float(w1 & 0xFFu),         float((w1 >> 8u) & 0xFFu),  255.0) * s;
-    vec4 p2 = vec4(float((w1 >> 16u) & 0xFFu), float(w1 >> 24u), float(w2 & 0xFFu),          255.0) * s;
-    vec4 p3 = vec4(float((w2 >> 8u) & 0xFFu),  float((w2 >> 16u) & 0xFFu), float(w2 >> 24u), 255.0) * s;
+    return vec3(float(p & 0xFFu), float((p >> 8u) & 0xFFu), float((p >> 16u) & 0xFFu)) * s;
+}
 
-    if (pc.swapRB != 0) {
-        p0.rgb = p0.bgr;
-        p1.rgb = p1.bgr;
-        p2.rgb = p2.bgr;
-        p3.rgb = p3.bgr;
+vec3 applyRcas(vec3 e, vec3 b, vec3 d, vec3 f, vec3 h) {
+    vec3 mn4 = min(min(b, d), min(f, h));
+    vec3 mx4 = max(max(b, d), max(f, h));
+    vec3 mn = min(mn4, e);
+    vec3 mx = max(mx4, e);
+    vec3 hitMin = mn / max(4.0 * mx4, vec3(1e-4));
+    vec3 hitMax = (1.0 - mx) / max(4.0 * mn4 - 4.0, vec3(-1e-4));
+    vec3 lobeRGB = max(-hitMin, hitMax);
+    float lobe = clamp(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), -0.18, 0.0) * 0.55;
+    vec3 sharp = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+    return clamp(sharp, mn4 - vec3(0.012), mx4 + vec3(0.012));
+}
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int gx = int(gl_GlobalInvocationID.x);
+    int y  = int(gl_GlobalInvocationID.y);
+    int x0 = gx * 4;
+    int stride = (pc.W >> 2) * 3;
+    bool inBounds = (x0 < pc.W && y < pc.H);
+
+    uint c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u;
+    if (inBounds) {
+        loadQuadPacked(gx, y, stride, c0, c1, c2, c3);
     }
 
-    imageStore(uDst, ivec2(x0 + 0, y), p0);
-    imageStore(uDst, ivec2(x0 + 1, y), p1);
-    imageStore(uDst, ivec2(x0 + 2, y), p2);
-    imageStore(uDst, ivec2(x0 + 3, y), p3);
+    if (pc.rcas == 0) {
+        if (!inBounds) return;
+        vec3 p0 = unpackRgb(c0), p1 = unpackRgb(c1), p2 = unpackRgb(c2), p3 = unpackRgb(c3);
+        if (pc.swapRB != 0) { p0 = p0.bgr; p1 = p1.bgr; p2 = p2.bgr; p3 = p3.bgr; }
+        imageStore(uDst, ivec2(x0 + 0, y), vec4(p0, 1.0));
+        imageStore(uDst, ivec2(x0 + 1, y), vec4(p1, 1.0));
+        imageStore(uDst, ivec2(x0 + 2, y), vec4(p2, 1.0));
+        imageStore(uDst, ivec2(x0 + 3, y), vec4(p3, 1.0));
+        return;
+    }
+
+    // Populate shared tile (every thread participates before barrier!)
+    int sx = lx * 4 + 1;
+    int sy = ly + 1;
+    sTile[sy][sx + 0] = c0;
+    sTile[sy][sx + 1] = c1;
+    sTile[sy][sx + 2] = c2;
+    sTile[sy][sx + 3] = c3;
+
+    int clampedGx = min(gx, (pc.W >> 2) - 1);
+    int clampedY  = min(y, pc.H - 1);
+    if (ly == 0) {
+        int yU = max(y - 1, 0);
+        uint u0, u1, u2, u3;
+        loadQuadPacked(clampedGx, yU, stride, u0, u1, u2, u3);
+        sTile[0][sx + 0] = u0; sTile[0][sx + 1] = u1; sTile[0][sx + 2] = u2; sTile[0][sx + 3] = u3;
+    }
+    if (ly == 15) {
+        int yD = min(y + 1, pc.H - 1);
+        uint d0, d1, d2, d3;
+        loadQuadPacked(clampedGx, yD, stride, d0, d1, d2, d3);
+        sTile[17][sx + 0] = d0; sTile[17][sx + 1] = d1; sTile[17][sx + 2] = d2; sTile[17][sx + 3] = d3;
+    }
+    if (lx == 0) {
+        sTile[sy][0] = fetchPacked(x0 - 1, clampedY, stride);
+    }
+    if (lx == 15) {
+        sTile[sy][65] = fetchPacked(x0 + 4, clampedY, stride);
+    }
+
+    barrier();
+    if (!inBounds) return;
+
+    vec3 p0 = unpackRgb(c0), p1 = unpackRgb(c1), p2 = unpackRgb(c2), p3 = unpackRgb(c3);
+    if (y > 0 && y < pc.H - 1) {
+        vec3 b0 = unpackRgb(sTile[sy - 1][sx + 0]);
+        vec3 b1 = unpackRgb(sTile[sy - 1][sx + 1]);
+        vec3 b2 = unpackRgb(sTile[sy - 1][sx + 2]);
+        vec3 b3 = unpackRgb(sTile[sy - 1][sx + 3]);
+        vec3 h0 = unpackRgb(sTile[sy + 1][sx + 0]);
+        vec3 h1 = unpackRgb(sTile[sy + 1][sx + 1]);
+        vec3 h2 = unpackRgb(sTile[sy + 1][sx + 2]);
+        vec3 h3 = unpackRgb(sTile[sy + 1][sx + 3]);
+        vec3 pL = (x0 > 0) ? unpackRgb(sTile[sy][sx - 1]) : p0;
+        vec3 pR = (x0 + 4 < pc.W) ? unpackRgb(sTile[sy][sx + 4]) : p3;
+
+        vec3 q0 = applyRcas(p0, b0, pL, p1, h0);
+        vec3 q1 = applyRcas(p1, b1, p0, p2, h1);
+        vec3 q2 = applyRcas(p2, b2, p1, p3, h2);
+        vec3 q3 = applyRcas(p3, b3, p2, pR, h3);
+        p0 = q0; p1 = q1; p2 = q2; p3 = q3;
+    }
+
+    if (pc.swapRB != 0) {
+        p0 = p0.bgr; p1 = p1.bgr; p2 = p2.bgr; p3 = p3.bgr;
+    }
+    imageStore(uDst, ivec2(x0 + 0, y), vec4(clamp(p0, 0.0, 1.0), 1.0));
+    imageStore(uDst, ivec2(x0 + 1, y), vec4(clamp(p1, 0.0, 1.0), 1.0));
+    imageStore(uDst, ivec2(x0 + 2, y), vec4(clamp(p2, 0.0, 1.0), 1.0));
+    imageStore(uDst, ivec2(x0 + 3, y), vec4(clamp(p3, 0.0, 1.0), 1.0));
 }

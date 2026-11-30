@@ -1007,7 +1007,18 @@ class Plugin:
                 except Exception as e:
                     decky.logger.info(f"npu_extra: auto low-latency OptiScaler.ini skipped for {appid}: {e}")
         self._sync_gamescope(appid, s3_on, ag_on or st["sr"] != "off")
-        return {"launch_options": new_launch, "npu_extra": st}
+        resolution = None
+        if sr is not None and not s3_on:
+            # Auto-Resolution for Universal NPU SR: Steam Gamescope boots the game directly at the
+            # exact target input size (960x540 or 1280x720) while VELA_NPUSR upscales straight to
+            # 1920x1080 full-screen — no manual Windowed-mode dance needed!
+            if st["sr"] in ("performance", "ultra"):
+                resolution = "960x540"
+            elif st["sr"] == "quality":
+                resolution = "1280x720"
+            else:
+                resolution = "Default"
+        return {"launch_options": new_launch, "npu_extra": st, "resolution": resolution}
 
     async def apply_npu_sr(self, appid, mode, launch_options):
         return await self._run(self._apply_npu_extra, str(appid), launch_options, str(mode), None, None)

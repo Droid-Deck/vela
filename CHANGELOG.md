@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.14.0 — 2026-11-30
+
+New
+
+- **Pretrained Official Qualcomm AIMET NPU Super-Resolution Overhaul (`VK_LAYER_VELA_npusr`, Package 24 — 100% official pretrained weights, zero custom training):**
+  - **Performance 2× (`ABPN-28-SEQ`, `qsr_m2x_540_d2s2.bin` & `qsr_m2x_360_d2s2.bin`):** exact algebraic channel repacking of Qualcomm AIMET `ABPN-28` (`28` feature channels + `3` exact RGB anchor highway channels = `31 ≤ 32` HVX tile, `0 B` VTCM spill across `v73 / v79 / v81`). Verified on SM8550: **`2.61 ms` p50** (`540p → 1080p`), **`1.28 ms` p50** (`360p → 720p`), **`RESULT OK`**, **`37.03 dB` / `SSIM 0.9514` (`+0.0104` over v0.13 QuickSRNet-Med)** and **`1.7×` lower striping** (`0.66` vs `1.12`).
+  - **Ultra 2× (`SESR-M11 Fast`, `sesr_m11_540_d2s2_fast.bin`):** official Qualcomm AIMET `SESR-M11` with fused D2S2 output (`8.55 ms` p50, **22% faster** than `10.87 ms` SESR-XL, **`37.07 dB` / `SSIM 0.9527` / `Stripe 0.45`** matching native `0.46`, `RESULT OK`).
+  - **Quality 1.5× v3 (`qsr_m15x_720_v2.bin`):** official AIMET `checkpoint_int8.encodings` + closed-form 9-phase analytical bias equalization with U8 `c_last` (`0 B` VTCM spill, **`3.30 ms` p50**, **`RESULT OK`**). Verified on SM8550: **`+0.52 dB` avg PSNR** (`41.29 → 41.81 dB`, TUNIC `+1.09 dB`, Manor Lords `+0.93 dB`) and **`2.7×` lower 3×3 phase striping** (`0.763 → 0.281`, Manor Lords **`9.4×`** lower).
+  - **Priority-ordered SR + FG 2× pipeline (`vela_npusr_layer.cpp`):** submits `Unpack(N-1)` before `Pack(N)` and defers `kickSrAsync(N)` until after `queuePresent` so FrameGen's NPU job enters `fsr4npud` first. Together with `fsr4npud`'s automatic multi-client boost (`max 0xA0`), live `SR + FG 2×` now reaches **`114.5–120.5 FPS`** on SM8550 (*DREDGE* `118.3–119.9 FPS`, *INSIDE* `114.5 FPS`, *ABZÛ* UE4 10-bit `120.5 FPS`, *Haste Demo* `120.2 FPS`).
+- **Fused 320×180 W8A8 FrameGen (`mlfi_fused_320_w8a8.bin`, Package 24):**
+  - 4-chip (`v73`, `low4`, `v79`, `v81`) `0 B` VTCM spill fused NPU FrameGen (`7.58 ms` p50), verified on real SM8550 triplet benchmarks (`+2.43..+3.42 dB` motion, `58.35 dB` / `SSIM 0.9993` static HUD) and **`120.0 FPS`** solo / **`115–120.5 FPS`** combined with NPU SR.
+- **Zero-Restart Live SR & Auto-Resolution + Redesigned 3-Tab Vela Panel:**
+  - **Auto-Resolution (`SetAppResolutionOverride`):** picking `Performance`/`Ultra` sets Steam's resolution override to `960×540`, `Quality` to `1280×720`, and `Off` back to `Default` — Unity and Unreal Engine 4 games boot directly into the target render resolution while `VELA_NPUSR` upscales full-screen to `1920×1080` with no manual Windowed-mode dance.
+  - **Zero-restart live SR toggle & 1 Hz telemetry:** instant `Off ↔ Performance ↔ Ultra` hot-swap via `VELA_NPUSR_LIVE_FILE`, 1 Hz `/tmp/vela-live/npu{sr,fg}-<appid>.status.json` telemetry (active/bypass/`idle_res` detector + live FPS & NPU ms), and compact 3-tab English UI (`Upscale`, `FrameGen`, `System`).
+  - Byte-reproducible `vela-npu-sysext-24.raw` (`145 489 920` bytes, `REPRO24 IDENTICAL`, `security gate ok`, sha256 `311fb47e8782b6b7860ff57712b2970d8fc2912f0154bf0bae2304822bdf8c12`).
+
 ## 0.13.0 — 2026-11-29
 
 New

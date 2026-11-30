@@ -23,10 +23,10 @@ SR_LAYER = "VK_LAYER_VELA_npusr"
 SR_LIB = "libVkLayer_VELA_npusr.so"
 SR_MANIFEST = "VkLayer_VELA_npusr.json"
 SR_INSTALLED_MANIFEST = "VkLayer_VELA_npu_20_sr.json"
-SR_GRAPHS = ("qsr_m2x_540_qat.bin", "qsr_m2x_360_qat.bin", "qsr_m15x_720_v2.bin", "qsr_m15x_720.bin")
-SR_SOCKETS = ("fsr4npud_qsr_m2x_540_qat", "fsr4npud_qsr_m2x_360_qat", "fsr4npud_qsr_m15x_720_v2", "fsr4npud_qsr_m15x_720")
-SR_ULTRA_GRAPHS = ("sesr_xl_540.bin", "qsr_l2x_360_qat.bin")
-SR_ULTRA_SOCKETS = ("fsr4npud_sesr_xl_540", "fsr4npud_qsr_l2x_360_qat")
+SR_GRAPHS = ("qsr_m2x_540_d2s2.bin", "qsr_m2x_360_d2s2.bin", "qsr_m2x_540_qat.bin", "qsr_m2x_360_qat.bin", "qsr_m15x_720_v2.bin", "qsr_m15x_720.bin")
+SR_SOCKETS = ("fsr4npud_qsr_m2x_540_d2s2", "fsr4npud_qsr_m2x_360_d2s2", "fsr4npud_qsr_m2x_540_qat", "fsr4npud_qsr_m2x_360_qat", "fsr4npud_qsr_m15x_720_v2", "fsr4npud_qsr_m15x_720")
+SR_ULTRA_GRAPHS = ("sesr_m11_540_d2s2_fast.bin", "sesr_xl_540_aimet_c64.bin", "sesr_xl_540.bin", "qsr_l2x_360_qat.bin")
+SR_ULTRA_SOCKETS = ("fsr4npud_sesr_m11_540_d2s2_fast", "fsr4npud_sesr_xl_540_aimet_c64", "fsr4npud_sesr_xl_540", "fsr4npud_qsr_l2x_360_qat")
 SR_MODES = ("off", "quality", "ultra", "performance")
 
 FG_LAYER = "VK_LAYER_VELA_npufg"
@@ -34,11 +34,14 @@ FG_LIB = "libVkLayer_VELA_npufg.so"
 FG_MANIFEST = "VkLayer_VELA_npufg.json"
 FG_INSTALLED_MANIFEST = "VkLayer_VELA_npu_30_fg.json"
 FG_GRAPHS = ("mlfi_s1.bin", "mlfi_s3.bin")
+FG_FUSED_GRAPHS = ("mlfi_fused_320_w8a8.bin", "mlfi_fused.bin")
 FG_FAST_GRAPHS = ("mlfi_fused.bin", "mlfi_s3_320.bin")
 FG_SOCKETS = ("fsr4npud_mlfi_s1", "fsr4npud_mlfi_s3")
+FG_FUSED_SOCKETS = ("fsr4npud_mlfi_fused_320_w8a8", "fsr4npud_mlfi_fused")
 FG_FAST_SOCKETS = ("fsr4npud_mlfi_fused", "fsr4npud_mlfi_s3_320")
 FG_MULTS = (2, 3)
 LIVE_DIR = "/tmp/vela-live"
+TELEMETRY_TTL = 5.0
 
 
 def _env_matches_appid(env, appid):
@@ -55,7 +58,7 @@ def _env_matches_appid(env, appid):
 
 def running_layer_state(appid, proc="/proc"):
     """Inspect /proc/<pid>/environ of running processes for `appid` to see whether the FG / SR Vulkan layers are attached."""
-    out = {"fg_loaded": False, "fg_live": False, "sr_mode": "off"}
+    out = {"fg_loaded": False, "fg_live": False, "sr_mode": "off", "sr_live": False}
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
@@ -75,7 +78,8 @@ def running_layer_state(appid, proc="/proc"):
                 ks = k.decode("utf-8", "ignore")
                 if ks in ("STEAM_COMPAT_APP_ID", "SteamAppId", "SteamGameId", "STEAM_COMPAT_DATA_PATH",
                           "VELA_NPUFG", "DISABLE_VELA_NPUFG", "VELA_NPUFG_LIVE_FILE",
-                          "VELA_NPUSR", "DISABLE_VELA_NPUSR", "VELA_NPUSR_15X", "VELA_NPUSR_ULTRA"):
+                          "VELA_NPUSR", "DISABLE_VELA_NPUSR", "VELA_NPUSR_15X", "VELA_NPUSR_ULTRA",
+                          "VELA_NPUSR_LIVE_FILE"):
                     env[ks] = v.decode("utf-8", "ignore")
         if not _env_matches_appid(env, appid):
             continue
@@ -90,6 +94,8 @@ def running_layer_state(appid, proc="/proc"):
                 out["sr_mode"] = "ultra"
             else:
                 out["sr_mode"] = "performance"
+            if env.get("VELA_NPUSR_LIVE_FILE"):
+                out["sr_live"] = True
     return out
 
 
@@ -131,9 +137,13 @@ class NpuExtra:
         return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_GRAPHS)
 
     def fg_installed(self):
+        if any(npu.socket_listening(self._proc, s) for s in FG_FUSED_SOCKETS):
+            return True
         if all(npu.socket_listening(self._proc, s) for s in FG_SOCKETS):
             return True
         if all(npu.socket_listening(self._proc, s) for s in FG_FAST_SOCKETS):
+            return True
+        if any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in FG_FUSED_GRAPHS):
             return True
         if any(all(os.path.isfile(os.path.join(d, g)) for g in FG_GRAPHS) for d in self._graph_dirs()):
             return True
@@ -153,10 +163,32 @@ class NpuExtra:
     def fg_ready(self):
         return self._chip_ok() and self.fg_layer_found() and self.fg_installed()
 
-    # -- live ON/OFF control file (/tmp/vela-live/npufg-<appid>.ini)
+    # -- live ON/OFF control files & 1Hz telemetry (/tmp/vela-live/npufg-<appid>.ini, npusr-<appid>.ini)
 
     def live_fg_path(self, appid):
         return os.path.join(self._live_dir, f"npufg-{appid}.ini")
+
+    def live_sr_path(self, appid):
+        return os.path.join(self._live_dir, f"npusr-{appid}.ini")
+
+    def fg_status_path(self, appid):
+        return os.path.join(self._live_dir, f"npufg-{appid}.status.json")
+
+    def sr_status_path(self, appid):
+        return os.path.join(self._live_dir, f"npusr-{appid}.status.json")
+
+    def _read_telemetry(self, path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return None
+            ts = float(data.get("ts") or 0)
+            if ts > 0 and (time.time() - ts) > TELEMETRY_TTL:
+                return None
+            return data
+        except (OSError, ValueError, TypeError):
+            return None
 
     def write_live_fg(self, appid, on, mult=2):
         path = self.live_fg_path(appid)
@@ -174,16 +206,38 @@ class NpuExtra:
             self.log(f"npu_extra: live file {path}: {e}")
             return False
 
+    def write_live_sr(self, appid, mode):
+        path = self.live_sr_path(appid)
+        m = str(mode) if str(mode) in SR_MODES else "off"
+        try:
+            os.makedirs(self._live_dir, exist_ok=True)
+            tmp = path + ".new"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(f"sr={m}\n")
+            os.replace(tmp, path)
+            return True
+        except OSError as e:
+            self.log(f"npu_extra: live file {path}: {e}")
+            return False
+
     def ensure_live(self):
-        """Ensure every game with FrameGen enabled has its /tmp/vela-live/npufg-<appid>.ini (e.g. after boot or /tmp cleanup)."""
+        """Ensure every game with FrameGen or SR enabled has its /tmp/vela-live/*.ini (e.g. after boot or /tmp cleanup)."""
         written = []
         for appid, st in self._all_states().items():
-            if not st.get("fg"):
-                continue
-            path = self.live_fg_path(appid)
-            if not os.path.exists(path):
-                if self.write_live_fg(appid, True, st.get("fg_mult", 2)):
-                    written.append(appid)
+            did = False
+            if st.get("fg"):
+                path = self.live_fg_path(appid)
+                if not os.path.exists(path):
+                    if self.write_live_fg(appid, True, st.get("fg_mult", 2)):
+                        did = True
+            sr_m = st.get("sr", "off")
+            if sr_m in SR_MODES and sr_m != "off":
+                sr_path = self.live_sr_path(appid)
+                if not os.path.exists(sr_path):
+                    if self.write_live_sr(appid, sr_m):
+                        did = True
+            if did:
+                written.append(appid)
         return written
 
     # -- manifests in ~/.local/share/vulkan/implicit_layer.d
@@ -286,8 +340,10 @@ class NpuExtra:
             out.extend(["VELA_NPUSR=1", "VELA_NPUSR_ULTRA=1"])
         elif sr == "performance":
             out.append("VELA_NPUSR=1")
+        if sr != "off" and appid is not None:
+            out.append(f"VELA_NPUSR_LIVE_FILE={self.live_sr_path(appid)}")
         if fg:
-            out.extend(["VELA_NPUFG=1", "VELA_NPUFG_ASYNC=1", "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1", "DXVK_MAX_FRAME_LATENCY=1"])
+            out.extend(["VELA_NPUFG=1", "VELA_NPUFG_ASYNC=1", "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1", "DXVK_MAX_FRAME_LATENCY=3"])
             if int(fg_mult or 2) >= 3:
                 out.append("VELA_NPUFG_MULT=3")
             if appid is not None:
@@ -316,9 +372,11 @@ class NpuExtra:
         if new_fg and not self.fg_layer_found():
             raise RuntimeError(f"plugin files assets/npu ({FG_LIB}, {FG_MANIFEST}) are missing")
 
-        # Always update the live FG toggle file so a running game with standby layer reacts immediately
+        # Always update the live control files so a running game reacts immediately
         if fg is not None or fg_mult is not None:
             self.write_live_fg(appid, new_fg, new_mult)
+        if sr is not None:
+            self.write_live_sr(appid, new_sr)
 
         tokens = self.tokens_for(new_sr, new_fg, appid=appid, fg_mult=new_mult)
         had = bool(st.get("tokens"))
@@ -357,13 +415,34 @@ class NpuExtra:
         sr = st.get("sr", "off") if st.get("sr") in SR_MODES else "off"
         fg = bool(st.get("fg"))
         fg_mult = 3 if int(st.get("fg_mult") or 2) >= 3 else 2
-        rt = running_layer_state(appid, self._proc_root) if running else {"fg_loaded": False, "fg_live": False, "sr_mode": "off"}
+        rt = running_layer_state(appid, self._proc_root) if running else {"fg_loaded": False, "fg_live": False, "sr_mode": "off", "sr_live": False}
         fg_live = bool(rt["fg_live"])
         fg_loaded = bool(rt["fg_loaded"])
         fg_running = bool(running and ((fg_live and fg) or (fg_loaded and not fg_live)))
         fg_needs_restart = bool(running and ((fg and not fg_loaded) or (not fg and fg_loaded and not fg_live)))
-        sr_running = rt["sr_mode"] if running else "off"
-        sr_needs_restart = bool(running and sr != sr_running)
+        sr_live = bool(rt.get("sr_live"))
+        sr_loaded = rt["sr_mode"] if running else "off"
+        if not running:
+            sr_running = "off"
+            sr_needs_restart = False
+        elif sr_live and sr_loaded != "off":
+            # Live SR supports instant zero-restart switching:
+            # - off <-> performance <-> ultra (when launched in 2x performance/ultra)
+            # - off <-> quality (when launched in 1.5x quality)
+            if sr == "off":
+                sr_running = "off"
+                sr_needs_restart = False
+            elif sr_loaded == "quality":
+                sr_needs_restart = (sr != "quality")
+                sr_running = "quality" if not sr_needs_restart else sr_loaded
+            else:
+                sr_needs_restart = (sr == "quality")
+                sr_running = sr if not sr_needs_restart else sr_loaded
+        else:
+            sr_running = sr_loaded
+            sr_needs_restart = bool(sr != sr_running)
+        sr_tel = self._read_telemetry(self.sr_status_path(appid)) if running else None
+        fg_tel = self._read_telemetry(self.fg_status_path(appid)) if running else None
         return {
             "sr": sr,
             "fg": fg,
@@ -380,6 +459,9 @@ class NpuExtra:
             "fg_loaded": fg_loaded,
             "fg_running": fg_running,
             "fg_needs_restart": fg_needs_restart,
+            "sr_live": sr_live,
             "sr_running": sr_running,
             "sr_needs_restart": sr_needs_restart,
+            "sr_telemetry": sr_tel,
+            "fg_telemetry": fg_tel,
         }
