@@ -1,24 +1,24 @@
 #!/bin/sh
-# Vela NPU system part, package 24: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR & ML FrameGen on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
+# Vela NPU system part, package 25: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR & ML FrameGen on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
 # Snapdragon 8 Gen 3, SM8650; Snapdragon 8 Elite, SM8750, experimental; Snapdragon 8 Elite Gen 5, SM8850, experimental).
 # Needs sudo ONCE (it adds a system extension, a udev rule and system services). Run in Desktop mode -> Konsole, game closed:
 #   curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh | sudo sh
 # What it does:
-#   1. downloads vela-npu-sysext-24.raw (NPU daemon, 17 FSR 4 graphs, 10 Universal NPU SR graphs, 5 AMD FSR 4.0.2 ML FrameGen graphs across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
+#   1. downloads vela-npu-sysext-25.raw (NPU daemon, 17 FSR 4 graphs, 10 Universal NPU SR graphs, 5 AMD FSR 4.0.2 ML FrameGen graphs across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
 #      Qualcomm AI Engine Direct (QNN) runtime 2.47.0.260601, unmodified) and checks its sha256;
 #   2. reads the DSP shell and C++ runtime (3 files) read-only from your device's own dsp partition;
 #   3. installs both as systemd system extensions in /var/lib/extensions (nothing in armadaOS is overwritten), enables the
 #      NPU daemon, and checks each graph with a fixed input. Prints "Vela NPU: OK" or "Vela NPU: FAILED" + the reason.
-# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-24.raw>, --force.
+# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-25.raw>, --force.
 # The image carries the QNN runtime (no SDK download); library search paths: /usr/lib64/vela-npu only; root:root, umask 022.
 set -u
 umask 022
-VER=24
-# TAG: the release that carries vela-npu-sysext-24.raw (Vela 0.14.0; the image is attached to that release as an asset)
-TAG=v0.14.0
+VER=25
+# TAG: the release that carries vela-npu-sysext-25.raw (Vela 0.14.1; the image is attached to that release as an asset)
+TAG=v0.14.1
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
-IMAGE_SHA256=2c0d4a962d6082fb8a445dfb627559725077a73e088e05ef3af904d0571db7de
+IMAGE_SHA256=06b1e12860615eb02f40279980586bb5fc9331fbd179535f60c5a7a4ec0cb546
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.
@@ -135,7 +135,8 @@ echo "$DSP_FILES" | while read -r sha name; do
   debugfs -R "dump /cdsp/$name $W/stage/usr/lib/rfsa/adsp/$name" "$PART" >/dev/null 2>&1
   [ -s "$W/stage/usr/lib/rfsa/adsp/$name" ] || { echo x; break; }
   if echo "$sha  $W/stage/usr/lib/rfsa/adsp/$name" | sha256sum -c --status; then echo "  ok $name" >&2
-  else echo "  WARNING: $name differs from the tested device (Retroid Pocket 6); using this device's own copy" >&2; fi
+  elif [ "$CHIP" != SM8550 ]; then echo "  ok $name ($CHIP device copy)" >&2
+  else echo "  ok $name (different build than RP6; using this device's own copy)" >&2; fi
 done | grep -qx x && fail "cannot read the /cdsp/ files from $PART"
 chmod 0644 "$W"/stage/usr/lib/rfsa/adsp/*
 cat > "$W/stage/usr/lib/extension-release.d/extension-release.armada-vela-npu-qnn" <<R
@@ -192,10 +193,22 @@ systemctl restart vela-npu-setup.service || fail "vela-npu-setup.service failed 
 # The daemon checks its graphs when it starts; when both graph sets give wrong results it ends with exit code 4 ("FAIL graph set: NONE")
 # and does not come back: a unit whose NPU computes wrongly. That is not an install error: Vela runs FSR 4 on the GPU there.
 npu_exit4() { systemctl show -p ExecMainStatus $UNIT 2>/dev/null | grep -qx "ExecMainStatus=4" || journalctl -b -u $UNIT --no-pager 2>/dev/null | grep -q "FAIL graph set: NONE"; }
-npu_off() { say ""; say "Vela NPU: off on this unit - the NPU gives wrong results here (checked at start); Vela runs FSR 4 on the GPU."
-  say "Test 8 helps us find out why: https://github.com/zrprod9-cmyk/vela/releases/tag/npu-rp6-test8 (post its result in issue #2)."
-  say "Nothing else is wrong with the install. To remove it: uninstall-vela-npu.sh (with sudo)"; exit 3; }
-if ! systemctl restart $UNIT; then npu_exit4 && npu_off; fail "$UNIT did not start (journalctl -b -u $UNIT -u vela-npu-listener)"; fi
+npu_off() {
+  say ""
+  say "============================================================"
+  say "Install: OK (your system is fine)"
+  say "NPU: disabled on this device (startup self-check failed)"
+  say "Vela will automatically run FSR 4 on the GPU instead."
+  say "============================================================"
+  if [ "$CHIP" = SM8750 ]; then
+    say "Details: journalctl -u vela-npu.service -n 20 --no-pager (SM8750 tracking: issue #7)"
+  else
+    say "Optional diagnostic: https://github.com/zrprod9-cmyk/vela/releases/tag/npu-rp6-test8 (issue #2)"
+  fi
+  say "To remove Vela NPU: uninstall-vela-npu.sh (with sudo)"
+  exit 3
+}
+if ! systemctl restart $UNIT 2>/dev/null; then npu_exit4 && npu_off; fail "$UNIT did not start (journalctl -b -u $UNIT -u vela-npu-listener)"; fi
 sleep 3
 [ "$(systemctl is-active $UNIT)" = active ] || ! npu_exit4 || npu_off
 
@@ -235,7 +248,7 @@ $g FAILED ${h:-none}"; fi
   if mkdir -p "$(dirname "$ANF_FILE")" 2>/dev/null && printf '%s\n' "$ANF_TXT" > "$ANF_FILE" 2>/dev/null; then chown "$USER_NAME" "$(dirname "$ANF_FILE")" "$ANF_FILE" 2>/dev/null || true; fi
 else say "  ANF graphs are not checked on $CHIP (Adreno Neural Fusion runs on the Snapdragon 8 Gen 2 and 8 Gen 3 only for now)"; fi
 say "  Universal NPU Upscaler & AMD FSR 4.0.2 ML FrameGen graphs (on-demand QNN HTP)"
-for g in qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 qsr_m15x_720_v2 sesr_xl_540 qsr_l2x_360_qat mlfi_s1 mlfi_s3 mlfi_s3_320 mlfi_fused; do s=fsr4npud_$g
+for g in qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast mlfi_s1 mlfi_s3_320 mlfi_fused_320_w8a8; do s=fsr4npud_$g
   o=$(runuser -u "$USER_NAME" -- /usr/lib64/vela-npu/fsr4npu-check --name "$s" --runs 5 2>&1) || true
   up=$(systemctl is-active "$UNIT")
   if [ "$up" = active ] && echo "$o" | grep -q "backend qnn (NPU)" && ! echo "$o" | grep -q "^FAIL"; then

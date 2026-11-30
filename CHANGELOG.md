@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.1 — 2026-11-30
+
+- **Fixed false NPU disable on Snapdragon 8 Elite (SM8750, NPU Package 25):** healthy SM8750 units have tiny normal rounding differences between runs that previously triggered the new startup self-check and turned the NPU off. The check now allows normal rounding noise while still safely disabling genuinely faulty chips.
+- **Clearer NPU installer output:** removed confusing Retroid Pocket 6 warnings on other Snapdragon devices and simplified the final status summary so it is immediately clear what succeeded and what mode Vela will use.
+
 ## 0.14.0 — 2026-11-30
 
 - **Cleaner & faster Universal NPU Upscaling (NPU Package 24):**
