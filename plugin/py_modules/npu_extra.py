@@ -339,9 +339,10 @@ class NpuExtra:
     def tokens_for(self, sr, fg, appid=None, fg_mult=2):
         out = []
         if sr != "off":
-            out.append("VELA_NPUSR=1")
+            out.extend(["ENABLE_GAMESCOPE_WSI=1", "GAMESCOPE_WSI_FORCE_BYPASS=1", "VELA_NPUSR=1"])
             if appid is not None:
                 out.append(f"VELA_NPUSR_LIVE_FILE={self.live_sr_path(appid)}")
+                out.append(f"VELA_NPUSR_LOG_FILE={os.path.join(self._live_dir, f'npusr-{appid}.log')}")
         if fg:
             out.extend(["VELA_NPUFG=1", "VELA_NPUFG_ASYNC=1", "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2", "DXVK_MAX_FRAME_LATENCY=1"])
             if int(fg_mult or 2) >= 3:
@@ -443,6 +444,7 @@ class NpuExtra:
             sr_needs_restart = bool(sr != sr_running)
         sr_tel = self._read_telemetry(self.sr_status_path(appid)) if running else None
         fg_tel = self._read_telemetry(self.fg_status_path(appid)) if running else None
+        sr_tokens_stale = bool(sr != "off" and "GAMESCOPE_WSI_FORCE_BYPASS=1" not in (st.get("tokens") or []))
         return {
             "sr": sr,
             "fg": fg,
@@ -463,6 +465,7 @@ class NpuExtra:
             "sr_live": sr_live,
             "sr_running": sr_running,
             "sr_needs_restart": sr_needs_restart,
+            "sr_tokens_stale": sr_tokens_stale,
             "sr_telemetry": sr_tel,
             "fg_telemetry": fg_tel,
         }

@@ -14,6 +14,7 @@
 #include "unpack_rgba8_spv.h"
 #include "unpack_d2s2_spv.h"
 #include "unpack_d2s3_spv.h"
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,7 +29,23 @@
 #include <sys/stat.h>
 
 static double now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
-#define LOGF(fmt, ...) do { fprintf(stderr, "[VELA_NPUSR] " fmt "\n", ##__VA_ARGS__); fflush(stderr); } while (0)
+static std::mutex gLogMu;
+static FILE* gLogFp = nullptr;
+static bool gLogInit = false;
+static void logSr(const char* fmt, ...) {
+  std::lock_guard<std::mutex> lk(gLogMu);
+  if (!gLogInit) {
+    gLogInit = true;
+    const char* p = getenv("VELA_NPUSR_LOG_FILE");
+    if (p && p[0]) gLogFp = fopen(p, "a");
+  }
+  FILE* out = gLogFp ? gLogFp : stderr;
+  fprintf(out, "[VELA_NPUSR] ");
+  va_list ap; va_start(ap, fmt); vfprintf(out, fmt, ap); va_end(ap);
+  fputc('\n', out);
+  fflush(out);
+}
+#define LOGF(fmt, ...) logSr(fmt, ##__VA_ARGS__)
 
 struct LiveCfg {
   std::string sr;
@@ -224,6 +241,8 @@ struct DevData {
 
 struct PassSwap {
   uint32_t inW = 0, inH = 0;
+  uint32_t outW = 0, outH = 0;
+  std::string state = "idle_res";
   std::string statusPath;
   double lastStatusWrite = 0.0;
 };
@@ -853,19 +872,39 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
   };
   LOGF("vkCreateSwapchainKHR req %ux%u fmt=%d usage=0x%x (15x=%d surf=%ux%u max=%ux%u gs=%d)",
        inW, inH, (int)pCI->imageFormat, (unsigned)pCI->imageUsage, (int)want15x, surfW, surfH, maxW, maxH, (int)isGamescope);
-  if (((inW == 960 && inH == 540) || (inW == 640 && inH == 360)) && surfFits(inW * 2, inH * 2)) {
-    outW = inW * 2; outH = inH * 2;
-    modCI.imageExtent = {outW, outH};
-    modCI.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    wantUpscale = true;
-  } else if (inW == 1280 && inH == 720 && (want15x || surfIs1080 || isGamescope) && surfFits(1920, 1080)) {
-    outW = 1920; outH = 1080;
-    modCI.imageExtent = {outW, outH};
-    modCI.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    wantUpscale = true;
+  bool isValidInput = false;
+  uint32_t targetOutW = inW, targetOutH = inH;
+  if ((inW == 960 && inH == 540) || (inW == 640 && inH == 360)) {
+    isValidInput = true;
+    targetOutW = inW * 2; targetOutH = inH * 2;
+    if (surfFits(targetOutW, targetOutH)) {
+      outW = targetOutW; outH = targetOutH;
+      modCI.imageExtent = {outW, outH};
+      modCI.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      wantUpscale = true;
+    } else {
+      LOGF("Surface cap prevents %ux%u -> %ux%u (surf=%ux%u max=%ux%u gs=%d)",
+           inW, inH, targetOutW, targetOutH, surfW, surfH, maxW, maxH, (int)isGamescope);
+    }
+  } else if (inW == 1280 && inH == 720 && (want15x || surfIs1080 || isGamescope)) {
+    isValidInput = true;
+    targetOutW = 1920; targetOutH = 1080;
+    if (surfFits(1920, 1080)) {
+      outW = 1920; outH = 1080;
+      modCI.imageExtent = {outW, outH};
+      modCI.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      wantUpscale = true;
+    } else {
+      LOGF("Surface cap prevents %ux%u -> 1920x1080 (surf=%ux%u max=%ux%u gs=%d)",
+           inW, inH, surfW, surfH, maxW, maxH, (int)isGamescope);
+    }
   }
 
   bool addedStorage = false, addedMutable = false;
+  bool hasAppFmtList = false;
+  for (const auto* n = (const VkBaseInStructure*)pCI->pNext; n; n = n->pNext) {
+    if (n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) { hasAppFmtList = true; break; }
+  }
   VkFormat viewFmts[2] = { pCI->imageFormat, VK_FORMAT_R8G8B8A8_UNORM };
   VkImageFormatListCreateInfo fmtList{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, modCI.pNext, 2, viewFmts};
   if (wantUpscale && (surfUsage & VK_IMAGE_USAGE_STORAGE_BIT)) {
@@ -876,7 +915,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     if (fmtNativeStorage) {
       modCI.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
       addedStorage = true;
-    } else if (fmtMutableStorage && d->hasSwapMutableFmt && !(pCI->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)) {
+    } else if (fmtMutableStorage && d->hasSwapMutableFmt && !hasAppFmtList && !(pCI->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)) {
       modCI.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
       modCI.flags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
       modCI.pNext = &fmtList;
@@ -900,6 +939,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     wantUpscale = false;
     r = d->createSwapchain(dev, pCI, pA, pSC);
   }
+  bool npuInitFailed = false;
   if (r == VK_SUCCESS && wantUpscale) {
     SwapState* s = new SwapState();
     s->sc = *pSC; s->surface = pCI->surface; s->isGamescopeUpscaled = isGamescope;
@@ -910,20 +950,39 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     s->realImgs.resize(cnt); d->getSwapchainImages(dev, *pSC, &cnt, s->realImgs.data());
     if (!initSwapNpu(d, s, pCI)) {
       destroySwapState(d, s);
+      npuInitFailed = true;
     } else {
       std::lock_guard<std::mutex> lk(gMu);
       gSwap[*pSC] = s;
     }
-  } else if (r == VK_SUCCESS && !wantUpscale && inW >= 320 && inH >= 180) {
+  }
+  if (r == VK_SUCCESS && (!wantUpscale || npuInitFailed) && inW >= 320 && inH >= 180) {
     const char* lf = getenv("VELA_NPUSR_LIVE_FILE");
     if (lf && lf[0]) {
       auto* ps = new PassSwap();
       ps->inW = inW; ps->inH = inH;
+      if (npuInitFailed) {
+        ps->state = "npu_err";
+        ps->outW = outW; ps->outH = outH;
+      } else if (isValidInput) {
+        ps->state = "surf_cap";
+        ps->outW = (maxW > 0 && maxW < 16384) ? maxW : surfW;
+        ps->outH = (maxH > 0 && maxH < 16384) ? maxH : surfH;
+      } else {
+        ps->state = "idle_res";
+        ps->outW = inW; ps->outH = inH;
+      }
       ps->statusPath = statusPathFromLive(lf);
       ps->lastStatusWrite = now_ms();
-      writeSrStatus(ps->statusPath, "idle_res", "off", inW, inH, inW, inH, 0.0, "");
-      std::lock_guard<std::mutex> lk(gMu);
-      gPassSwap[*pSC] = ps;
+      bool hasActive = false;
+      {
+        std::lock_guard<std::mutex> lk(gMu);
+        gPassSwap[*pSC] = ps;
+        hasActive = !gSwap.empty();
+      }
+      if (!hasActive) {
+        writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
+      }
     }
   }
   return r;
@@ -1000,10 +1059,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_AcquireNextImage2(VkDevice dev, const V
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresentInfoKHR* pPI) {
-  DevData* d = nullptr; SwapState* s = nullptr; PassSwap* ps = nullptr;
+  DevData* d = nullptr; SwapState* s = nullptr; PassSwap* ps = nullptr; bool anyActive = false;
   {
     std::lock_guard<std::mutex> lk(gMu);
     d = gDev[dispKey(q)];
+    anyActive = !gSwap.empty();
     if (pPI->swapchainCount >= 1) {
       auto it = gSwap.find(pPI->pSwapchains[0]);
       if (it != gSwap.end()) s = it->second;
@@ -1014,11 +1074,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     }
   }
   if (!s || !s->active || pPI->swapchainCount != 1) {
-    if (ps && !ps->statusPath.empty()) {
+    if (ps && !anyActive && !ps->statusPath.empty()) {
       double now = now_ms();
       if (now - ps->lastStatusWrite >= 1000.0) {
         ps->lastStatusWrite = now;
-        writeSrStatus(ps->statusPath, "idle_res", "off", ps->inW, ps->inH, ps->inW, ps->inH, 0.0, "");
+        writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
       }
     }
     return d->queuePresent(q, pPI);

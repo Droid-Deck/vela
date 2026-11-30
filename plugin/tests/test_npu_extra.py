@@ -80,14 +80,23 @@ with tempfile.TemporaryDirectory() as tmp:
     env_dis = vela_launch.inject_npufg_standby({**env_in, "DISABLE_VELA_NPUFG": "1"}, home=home, live_dir=live_dir)
     assert "VELA_NPUFG" not in env_dis
 
-    # Enable Quality 1.5x on a game with existing player options (unified VELA_NPUSR=1 + LIVE_FILE tokens)
+    # Enable Quality 1.5x on a game with existing player options (unified VELA_NPUSR=1 + LIVE_FILE + WSI bypass + LOG_FILE)
     orig = "MANGOHUD=1 %command% -dx12"
     lo1 = nx.apply("12345", orig, sr="quality")
-    assert "VELA_NPUSR=1" in lo1 and "VELA_NPUSR_LIVE_FILE=" in lo1 and "MANGOHUD=1" in lo1 and "-dx12" in lo1
+    assert "ENABLE_GAMESCOPE_WSI=1" in lo1 and "GAMESCOPE_WSI_FORCE_BYPASS=1" in lo1
+    assert "VELA_NPUSR=1" in lo1 and "VELA_NPUSR_LIVE_FILE=" in lo1 and "VELA_NPUSR_LOG_FILE=" in lo1
+    assert "MANGOHUD=1" in lo1 and "-dx12" in lo1
+    assert nx.status("12345")["sr_tokens_stale"] is False
     assert open(nx.live_sr_path("12345")).read().strip() == "sr=quality"
     assert os.path.isfile(sr_man_path)
     m_sr = json.load(open(sr_man_path))
     assert m_sr["layer"]["library_path"] == os.path.join(os.path.abspath(assets), npu_extra.SR_LIB)
+
+    # Stale SR tokens from pre-0.15.1 config (missing GAMESCOPE_WSI_FORCE_BYPASS=1) are flagged for silent upgrade
+    st_old = nx.read("12345")
+    st_old["tokens"] = [t for t in st_old["tokens"] if t != "GAMESCOPE_WSI_FORCE_BYPASS=1"]
+    nx._write("12345", st_old)
+    assert nx.status("12345")["sr_tokens_stale"] is True
 
     # Enable Ultra 2x -> unified tokens, live file updated to sr=ultra
     lo_u = nx.apply("12345", lo1, sr="ultra")
@@ -128,7 +137,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # Turn SR off while keeping FG on -> SR now needs restart while game runs, FG stays live
     lo3 = nx.apply("12345", lo2, sr="off")
-    assert "VELA_NPUSR=1" not in lo3 and "VELA_NPUFG=1" in lo3
+    assert "VELA_NPUSR=1" not in lo3 and "GAMESCOPE_WSI_FORCE_BYPASS=1" not in lo3 and "ENABLE_GAMESCOPE_WSI=1" not in lo3 and "VELA_NPUSR_LOG_FILE=" not in lo3
+    assert "VELA_NPUFG=1" in lo3
     assert not os.path.exists(sr_man_path) and os.path.isfile(fg_man_path)
     st_sr_off = nx.status("12345", running=True)
     assert st_sr_off["sr_needs_restart"] is True and st_sr_off["fg_needs_restart"] is False

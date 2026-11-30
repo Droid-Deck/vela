@@ -17,7 +17,7 @@ declare const appStore: any;
 type Res<T> = { ok: true; data: T } | { ok: false; error: string };
 type Hint = { id: string; code?: string; got?: string; res?: string; soc?: string; chip?: string };
 type SrTelemetry = {
-  state: "active" | "bypass" | "idle_res";
+  state: "active" | "bypass" | "idle_res" | "surf_cap" | "npu_err";
   mode: string;
   inW: number;
   inH: number;
@@ -58,6 +58,7 @@ type NpuExtraState = {
   sr_live?: boolean;
   sr_running?: "off" | "quality" | "ultra" | "performance";
   sr_needs_restart?: boolean;
+  sr_tokens_stale?: boolean;
   sr_telemetry?: SrTelemetry | null;
   fg_telemetry?: FgTelemetry | null;
 };
@@ -117,6 +118,7 @@ let launchSeen: string | null = null;
 let launchKept = "";
 let layerFixed = "";
 let windowFixed = "";
+let srTokensFixed = "";
 
 // ---- Steam helpers --------------------------------------------------------------------------------------------------
 const isShortcut = (appid: string) => Number(appid) >= 2 ** 31 || Number(appid) < 0;
@@ -802,6 +804,15 @@ function Content() {
       layerFixed = game.appid;
       setTimeout(() => pick("off", true), 0);
     }
+    if (gs.npu_extra && gs.npu_extra.sr !== "off" && gs.npu_extra.sr_tokens_stale && !busy && srTokensFixed !== game.appid) {
+      srTokensFixed = game.appid;
+      const srMode = gs.npu_extra.sr;
+      setTimeout(() => run(async () => {
+        const launch = await launchOptions(game.appid);
+        const r = await api.applyNpuSr(game.appid, srMode, launch);
+        if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
+      }, true), 0);
+    }
   }
 
   // ---- derived game state ----
@@ -825,8 +836,13 @@ function Content() {
   // Header status pills
   const srTel = nx?.sr_telemetry ?? null;
   const fgTel = nx?.fg_telemetry ?? null;
+  const srWantW = nx?.sr === "quality" ? 1280 : 960;
   const srWantH = nx?.sr === "quality" ? 720 : 540;
-  const srIdleRes = !!(ready && gs?.running && nx && nx.sr !== "off" && !srNeedsRestart && srTel && (
+  const srSurfCap = !!(ready && gs?.running && nx && nx.sr !== "off" && !srNeedsRestart && srTel && (
+    srTel.state === "surf_cap" || (srTel.state === "idle_res" && srTel.inW === srWantW && srTel.inH === srWantH)
+  ));
+  const srNpuErr = !!(ready && gs?.running && nx && nx.sr !== "off" && !srNeedsRestart && srTel && srTel.state === "npu_err");
+  const srIdleRes = !!(ready && gs?.running && nx && nx.sr !== "off" && !srNeedsRestart && srTel && !srSurfCap && !srNpuErr && (
     srTel.state === "idle_res" || (srTel.state === "active" && srTel.inH !== srWantH && !(nx.sr !== "quality" && srTel.inH === 360))
   ));
   let srPillText = "Upscale: Off";
@@ -846,6 +862,12 @@ function Content() {
       const srShort = nx.sr === "quality" ? "Qual" : nx.sr === "ultra" ? "Bal" : "Perf";
       if (srNeedsRestart) {
         srPillText = `${srTitle} ↻`;
+        srPillTone = "amber";
+      } else if (srSurfCap) {
+        srPillText = `${srShort} · Surface cap`;
+        srPillTone = "amber";
+      } else if (srNpuErr) {
+        srPillText = `${srShort} · NPU error`;
         srPillTone = "amber";
       } else if (srIdleRes && srTel) {
         srPillText = `${srShort} · ${srTel.inH}p`;
@@ -903,7 +925,7 @@ function Content() {
     } else if (status?.dot === RED) {
       headerDot = DOT_RED;
       headerStatus = "Check files";
-    } else if (supported && on && status?.dot === YELLOW) {
+    } else if ((supported && on && status?.dot === YELLOW) || srSurfCap || srNpuErr) {
       headerDot = DOT_AMBER;
       headerStatus = "Attention";
     } else if (gs.running) {
@@ -964,9 +986,22 @@ function Content() {
             <div style={AMBER_PILL}>↻ {nx.sr !== "off" ? t("npu_extra.sr.restartOn") : t("npu_extra.sr.restartOff")}</div>
           ) : !nx.sr_ready && nx.sr === "off" ? (
             <div style={AMBER_PILL}>{t("npu_extra.sr.needPkg")}</div>
+          ) : srSurfCap && srTel ? (
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+              <div style={AMBER_PILL}>
+                Display locked to {srTel.inW}×{srTel.inH} (max {srTel.outW}×{srTel.outH}) — could not open 1080p output. Restart game, or reset Steam resolution to Default and pick {srWantW}×{srWantH} in game.
+              </div>
+              <VelaBtn busy={busy} onClick={() => run(async () => { await setOverride("Default"); })}>
+                Reset Steam resolution to Default
+              </VelaBtn>
+            </Focusable>
+          ) : srNpuErr ? (
+            <div style={AMBER_PILL}>
+              NPU upscaler could not connect to the NPU service — check the System tab.
+            </div>
           ) : srIdleRes && srTel ? (
             <div style={AMBER_PILL}>
-              Game at {srTel.inW}×{srTel.inH} — set {nx.sr === "quality" ? "1280×720" : "960×540"} in game (or restart)
+              Game at {srTel.inW}×{srTel.inH} — set {srWantW}×{srWantH} in game (or restart)
             </div>
           ) : gs.running && nx.sr !== "off" && srTel?.state === "active" ? (
             <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>

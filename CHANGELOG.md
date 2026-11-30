@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.1 — 2026-11-30
+
+- **Fixed Universal NPU Upscale getting stuck at 540p/720p in games like *Dragon Quest XI S* and *Metaphor: ReFantazio*:** games with borderless/splash/child windows caused Gamescope WSI to fall back to X11, capping the Vulkan surface to `960×540` (or `1280×720`) so the upscaler couldn't open a `1920×1080` output. Vela now automatically enables `ENABLE_GAMESCOPE_WSI=1 GAMESCOPE_WSI_FORCE_BYPASS=1` (and silently upgrades already-configured games' launch options) so Gamescope exposes a full 1080p surface and NPU upscaling activates cleanly.
+- **Clearer fallback & one-click recovery when a display surface is capped:** instead of showing the confusing `"Game at 960×540 — set 960×540 in game (or restart)"` message, the panel now reports `"Surface cap"` with a one-click **"Reset Steam resolution to Default"** button so you are never stuck at a lowered resolution.
+- **Fixed missing Universal Upscaler logs & Mesa 26.3 format-list safety:** `npusr-*.log` is now written directly to `/tmp/vela-live/` (so problem reports include full upscaler diagnostics), secondary splash windows no longer overwrite live telemetry, and duplicate `VkImageFormatListCreateInfo` structs are avoided on Mesa 26.3 / Adreno 830.
+
 ## 0.15.0 — 2026-11-30
 
 - **Much lower FrameGen input lag & smoother 120 Hz pacing:** redesigned the FrameGen presenter around a decoupled two-stage 1-frame pipeline that cuts ~20–30 ms of extra frame-hold latency while keeping 0% FPS loss (`0.02 ms` game-thread wait), eliminates the redundant real-frame copy, and spreads generated and real frames smoothly on 120 Hz displays.
