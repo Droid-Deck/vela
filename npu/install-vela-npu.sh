@@ -18,7 +18,7 @@ VER=24
 TAG=v0.14.0
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
-IMAGE_SHA256=311fb47e8782b6b7860ff57712b2970d8fc2912f0154bf0bae2304822bdf8c12
+IMAGE_SHA256=2c0d4a962d6082fb8a445dfb627559725077a73e088e05ef3af904d0571db7de
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.

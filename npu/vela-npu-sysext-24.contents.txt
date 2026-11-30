@@ -43,7 +43,7 @@ drwxr-xr-x root/root              1375 2025-11-01 00:00 squashfs-root/usr/lib64/
 -rw-r--r-- root/root           5406720 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/anf720s32.bin
 -rwxr-xr-x root/root             81576 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/cdsprpcd
 -rwxr-xr-x root/root            747752 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/fsr4npu-check
--rwxr-xr-x root/root            271009 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/fsr4npud
+-rwxr-xr-x root/root            270457 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/fsr4npud
 -rwxr-xr-x root/root           4267144 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libQnnHtp.so
 -rwxr-xr-x root/root            481352 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libQnnHtpV73Stub.so
 -rwxr-xr-x root/root            481352 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libQnnHtpV75Stub.so

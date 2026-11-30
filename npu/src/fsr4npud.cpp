@@ -1142,7 +1142,8 @@ static int selfCheckRun(const string& path, uint64_t want, uint64_t* got, double
         const double t0 = now_ms(); e = Q.graphExecute(G, &T[0], 1, &T[1], o.nt - 1, nullptr, nullptr); ex.push_back(now_ms() - t0);
         if (e != QNN_SUCCESS) { snprintf(b, sizeof b, "graphExecute rc 0x%lx", (unsigned long)e); *why = b; res = -1; break; }
         uint64_t hh = 1469598103934665603ULL; for (uint32_t k = 1; k < o.nt; k++) hh ^= fnv64(buf[k].data(), buf[k].size()) + k;   // as fsr4npu-check
-        *got = hh; if (hh != want) res = 0; }
+        if (want == 0) { if (r == 0) *got = hh; else if (hh != *got) { *got = hh; res = 0; } }
+        else { *got = hh; if (hh != want) res = 0; } }
       sort(ex.begin(), ex.end()); *exMs = ex[ex.size() / 2]; }
     if (ctx) Q.contextFree(ctx, nullptr); }
   parsedFree(o); return res; }
@@ -1154,7 +1155,20 @@ static int graphSetChoose() {
   string gname; uint64_t want = 0;
   { FILE* f = fopen((low + "/SELFCHECK").c_str(), "r"); char n[64], h[32];
     if (f) { if (fscanf(f, "%63s %31s", n, h) == 2 && strlen(h) == 16 && strspn(h, "0123456789abcdef") == 16) { gname = n; want = strtoull(h, nullptr, 16); } fclose(f); } }
-  if (gname.empty()) { logf("graph set: released, no self-check (no %s/SELFCHECK)", low.c_str()); return 0; }
+  if (gname.empty()) {
+    // Even when low4/SELFCHECK is empty (e.g. SM8750 v79 where v73 low4/ fallback is masked), run a 3-run
+    // repeatability check on nf4_k1h_360 so unstable NPU units fail safely (exit 4 -> GPU FSR 4) instead of silently corrupting frames.
+    string probe;
+    for (Graph* g : graphs) if (g->name == "nf4_k1h_360") { probe = g->name; break; }
+    if (probe.empty()) { logf("graph set: released, no self-check (no %s/SELFCHECK)", low.c_str()); return 0; }
+    uint64_t got = 0; double ex = 0; string why; const double t0 = now_ms();
+    const int r = selfCheckRun(optGraphDir + "/" + probe + ".bin", 0, &got, &ex, &why);
+    if (r == 1) { gSetTxt = "released (repeatability ok)";
+      logf("graph set: released. Repeatability self-check ok: %s identical hash %016llx in 3 of 3 runs, execute %.2f ms, %.0f ms in all", probe.c_str(), (unsigned long long)got, ex, now_ms() - t0); return 0; }
+    if (r < 0) { logf("graph set: released. Repeatability self-check could not run (%s %s)", probe.c_str(), why.c_str()); return 0; }
+    logf("FAIL graph set: NONE. REPEATABILITY SELF-CHECK FAILED for %s (outputs differed across 3 identical runs, last hash %016llx). "
+         "The NPU of this unit is unstable: exit 4, no restart; Vela runs FSR 4 on the GPU", probe.c_str(), (unsigned long long)got);
+    sdNotify("STATUS=FAIL NPU repeatability self-check: unstable output, NPU off"); return 4; }
   uint64_t got = 0, gotL = 0; double ex = 0, exL = 0; string why, whyL; const double t0 = now_ms();
   const int r = selfCheckRun(optGraphDir + "/" + gname + ".bin", want, &got, &ex, &why);
   if (r == 1) { gSetTxt = "released (self-check ok)";
