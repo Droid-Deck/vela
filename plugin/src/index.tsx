@@ -869,11 +869,11 @@ function Content() {
     }
     const renderUniversalSr = (compact: boolean): ReactNode => {
       if (!nx) return null;
-      const srModes: readonly { id: "off" | "quality" | "performance" | "ultra"; name: string; tag: string }[] = [
+      const srModes: readonly { id: "off" | "quality" | "ultra" | "performance"; name: string; tag: string }[] = [
         { id: "off", name: t("npu_extra.sr.off"), tag: "Native" },
         { id: "quality", name: t("npu_extra.sr.quality"), tag: t("npu_extra.sr.qualityNote") },
-        { id: "performance", name: t("npu_extra.sr.perf"), tag: t("npu_extra.sr.perfNote") },
         { id: "ultra", name: t("npu_extra.sr.ultra"), tag: t("npu_extra.sr.ultraNote") },
+        { id: "performance", name: t("npu_extra.sr.perf"), tag: t("npu_extra.sr.perfNote") },
       ];
       return (
         <Focusable style={{ display: "flex", flexDirection: "column", gap: compact ? 6 : 7 }} flow-children="column">

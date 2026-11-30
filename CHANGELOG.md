@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.14.7 — 2026-11-30
+
+- **Clearer Universal NPU Upscale preset names:** renamed the three presets from *Quality / Ultra / Performance* to **Quality (`720p · Best`)**, **Balanced (`540p · Sharp`)**, and **Performance (`540p · Fast`)**, ordered from highest quality to highest FPS.
+
 ## 0.14.6 — 2026-11-30
 
 - **Fixed Gamepad / D-pad navigation & focus highlight in the panel:** every tab, upscaler tile, multiplier, Base FPS Cap button, and System button now shows a crisp high-contrast focus highlight as you move with the D-pad, uses proper SteamOS row/column focus flow, and keeps focus when switching options.
