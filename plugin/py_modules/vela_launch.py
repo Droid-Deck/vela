@@ -507,7 +507,7 @@ def inject_npufg_standby(env, home=None, live_dir=NPUFG_LIVE_DIR):
     out.setdefault("VELA_NPUFG", "1")
     out.setdefault("VELA_NPUFG_ASYNC", "1")
     out.setdefault("VKD3D_SWAPCHAIN_LATENCY_FRAMES", "2")
-    out.setdefault("DXVK_MAX_FRAME_LATENCY", "2")
+    out.setdefault("DXVK_MAX_FRAME_LATENCY", "1")
     out.setdefault("VELA_NPUFG_LIVE_FILE", os.path.join(live_dir, f"npufg-{aid}.ini"))
     out.setdefault("VELA_NPUFG_LOG_FILE", os.path.join(live_dir, f"npufg-{aid}.log"))
     out.setdefault("VELA_NPU_SLOW_MS", "45")

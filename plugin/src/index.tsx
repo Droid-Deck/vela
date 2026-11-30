@@ -467,6 +467,7 @@ function ReportBox({ game, rp, onDone }: { game: { appid: string; name: string }
   const [phase, setPhase] = useState<"form" | "collecting" | "preview" | "sending" | "done">("form");
   const [pv, setPv] = useState<Preview | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const [dismissedKey, setDismissedKey] = useState<string | null>(null);
   const reset = () => { setOpen(false); setTarget(null); setPhase("form"); setPv(null); setMsg(null); setText(""); };
   const start = (tg: Target, r: ReportReason) => {
     setTarget(tg); setReason(r); setPhase("form"); setPv(null); setMsg(null); setOpen(true);
@@ -494,10 +495,15 @@ function ReportBox({ game, rp, onDone }: { game: { appid: string; name: string }
     }
   };
   const p = rp?.pending;
-  if (!open && p) {
+  if (!open && p && p.key !== dismissedKey) {
     const name = appName(p.appid);
     const answer = async (never: boolean) => {
-      try { await api.reportDismiss(p.key, never); } catch { /* next refresh shows it again */ }
+      setDismissedKey(p.key);
+      try {
+        await api.reportDismiss(p.key, never);
+      } catch {
+        setDismissedKey(null);
+      }
       onDone();
     };
     const crashy = p.why.some((w) => w === "gpu_hang" || w === "short_run");
@@ -827,7 +833,13 @@ function Content() {
   let srPillTone: PillTone = "muted";
   if (ready && gs) {
     if (supported && model !== "off") {
-      srPillText = `${MODEL_NAME[model] ?? model}${kitNeedsRestart ? " ↻" : ""}`;
+      const mName = MODEL_NAME[model] ?? model;
+      const npuSt = s3?.log?.npu?.state;
+      const isF4 = model === "fsr4" || model === "fsr4fast" || model === "anf";
+      const onNpu = !!(gs.running && s3?.log?.sgsr3 && (status?.text?.includes(t("st.onNpu")) || (isF4 && npuSt === "on" && status?.dot !== YELLOW)));
+      const onGpu = !!(gs.running && s3?.log?.sgsr3 && !onNpu && (status?.text?.includes(t("st.onGpu")) || npuSt === "fallback"));
+      const tag = kitNeedsRestart ? " ↻" : onNpu ? " · NPU" : onGpu ? " · GPU" : "";
+      srPillText = `${mName}${tag}`;
       srPillTone = kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? "amber" : "green";
     } else if (nx && nx.sr !== "off") {
       const srTitle = nx.sr === "quality" ? t("npu_extra.sr.quality") : nx.sr === "ultra" ? t("npu_extra.sr.ultra") : t("npu_extra.sr.perf");
@@ -986,7 +998,15 @@ function Content() {
       } else if (gs.learned && !gs.learned.confirmed && !on) {
         foot = <div style={AMBER_PILL}>{t("learned.folder", { folder: gs.learned.folder })}</div>;
       } else if (on && status && (status.dot === YELLOW || status.dot === RED)) {
-        foot = <div style={AMBER_PILL}>{status.text}{status.sub && (s3?.intact === false || s3?.log?.fsr4_fallback) ? ` · ${status.sub}` : ""}</div>;
+        const extra = status.why ? ` · ${status.why}` : (status.sub && (s3?.intact === false || s3?.log?.fsr4_fallback) ? ` · ${status.sub}` : "");
+        foot = <div style={AMBER_PILL}>{status.text}{extra}</div>;
+      } else if (on && gs.running && s3?.log?.sgsr3 && status) {
+        const htpMs = s3.npu?.layer?.htp_ms;
+        const onNpu = status.text.includes(t("st.onNpu"));
+        const parts = [status.text];
+        if (status.sub) parts.push(status.sub);
+        if (onNpu && typeof htpMs === "number" && htpMs > 0) parts.push(`${htpMs.toFixed(1)} ms`);
+        foot = <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>● {parts.join(" · ")}</div>;
       } else if (on && gs.vk_dlss) {
         foot = <div style={HINT_LINE}>Select <strong style={{ color: "#e2e8f0" }}>DLSS</strong> in game settings.</div>;
       } else if (gs.check.dx11_only && gs.dx12_choice) {

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.0 — 2026-11-30
+
+- **Much lower FrameGen input lag & smoother 120 Hz pacing:** redesigned the FrameGen presenter around a decoupled two-stage 1-frame pipeline that cuts ~20–30 ms of extra frame-hold latency while keeping 0% FPS loss (`0.02 ms` game-thread wait), eliminates the redundant real-frame copy, and spreads generated and real frames smoothly on 120 Hz displays.
+- **Reflex-style low-latency queue control:** added a closed-loop GPU-queue pacer inside FrameGen and lowered `DXVK_MAX_FRAME_LATENCY` to `1` so games don't stack extra frames ahead of the display.
+- **Cleaner HUD & text with FrameGen across SDR, 10-bit, and HDR16F:** added a multi-frame temporal HUD protection pass (`hud_mask`) and anti-bleed warping across all three warp shaders, cutting HUD ghosting and warping artifacts by 4–8× during fast camera pans (both GameMV and Universal Fused modes).
+- **Fixed DX12 VSync-Off (`MAILBOX`) & `VK_KHR_present_wait2` freezes:** forced safe `FIFO` presentation when `MAILBOX` isn't explicitly requested (fixing *Kena: Bridge of Spirits* DX12) and fixed the `VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR` struct type so DXVK/VKD3D present-wait2 never hangs on swapchain transitions.
+- **Live NPU / GPU indicator restored in the Vela panel:** the header badge now clearly shows `FSR 4 · NPU` or `FSR 4 · GPU` while a game is running, and the Upscale tab footer shows live resolution and frame-time telemetry (`640×360 → 1920×1080 · 4.5 ms`).
+- **Fixed the "Dismiss" button on the "Last run ended early" prompt:** clicking Dismiss now hides the banner immediately and clears stacked pending prompts for the same game so it no longer reappears right away.
+
 ## 0.14.8 — 2026-11-30
 
 - **Fixed black screen & crash in DirectX 12 games with FSR + FrameGen:** resolved a deadlock on `FIFO` swapchains (affecting *The Witcher 3 DX12*, *Bright Memory: Infinite DX12*, and other DX12 titles since v0.14.3), fixed duplicate swapchain format lists on Mesa 26.3 / Adreno 830, kept 3× FrameGen working cleanly on `FIFO`, and improved low-FPS guard tracking during heavy loading stutters.

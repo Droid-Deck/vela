@@ -292,8 +292,18 @@ try:
     raise AssertionError
 except ValueError:
     pass
-# "Don't ask again"
-R2.dismiss("x", never=True)
-assert not R2.auto_prompt() and R2.on_run_end("870780", kept) is None
+# Dismissing one stacked pending prompt for a game clears ALL pending prompts for that game (not others)
+R2._write("pending.json", [
+    {"key": "1178830-20261102-110000.log", "appid": "1178830", "at": int(clock[0]) - 300, "why": ["short_run"], "state": "ask"},
+    {"key": "1178830-20261102-115000.log", "appid": "1178830", "at": int(clock[0]) - 60, "why": ["short_run"], "state": "ask"},
+    {"key": "548430-20261102-115500.log", "appid": "548430", "at": int(clock[0]) - 30, "why": ["short_run"], "state": "ask"},
+])
+assert R2.panel("1178830")["pending"]["key"] == "1178830-20261102-115000.log"
+R2.dismiss("1178830-20261102-115000.log", never=False)
+assert R2.panel("1178830")["pending"] is None, R2.panel("1178830")
+assert R2.panel("548430")["pending"]["key"] == "548430-20261102-115500.log"
+# "Don't ask again" clears all remaining prompts across all games
+R2.dismiss("548430-20261102-115500.log", never=True)
+assert not R2.auto_prompt() and R2.panel()["pending"] is None and R2.on_run_end("870780", kept) is None
 srv.shutdown()
 print("test_report: OK")

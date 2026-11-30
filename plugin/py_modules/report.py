@@ -737,10 +737,11 @@ class Reporter:
     def panel(self, appid=None):
         """What the panel needs every refresh: set up or not, the uploads left this hour, the run waiting for an answer.
         UPX1: only a run of this game (appid; None = any, the old call) that ended within PENDING_MAX_AGE_S."""
+        auto = self.auto_prompt()
         t = self.now()
-        pend = [p for p in self._read("pending.json", []) if p.get("state") == "ask"
+        pend = [p for p in self._read("pending.json", []) if auto and p.get("state") == "ask"
                 and (appid is None or str(p.get("appid")) == str(appid)) and t - (p.get("at") or 0) <= PENDING_MAX_AGE_S]
-        return {"configured": bool(self.relay()), "rate_left": self.rate_left(), "auto_prompt": self.auto_prompt(),
+        return {"configured": bool(self.relay()), "rate_left": self.rate_left(), "auto_prompt": auto,
                 "pending": pend[-1] if pend else None}
 
     def auto_prompt(self):
@@ -1288,7 +1289,7 @@ class Reporter:
             raise RuntimeError(f"relay:bad answer:{str(ans.get('error') or '')[:80]}")
         rec.update(status="sent", report_id=rid, sent_at=int(self.now()))
         self._write(local_id + ".json", rec)
-        self._mark(rec["meta"].get("log"), "sent")
+        self._mark(rec["meta"].get("log"), "sent", appid=rec["meta"].get("appid"))
         self.log(f"report: {local_id} sent as {rid}")
         return {"report_id": rid}
 
@@ -1325,25 +1326,43 @@ class Reporter:
         fl = assess(text, summary, kernel, layer, intercept, run_s)
         if not fl["bad"]:
             return None
+        for p in pend:
+            if str(p.get("appid")) == str(appid) and p.get("state") == "ask":
+                p["state"] = "superseded"
         entry = {"key": key, "appid": str(appid), "at": int(self.now()), "why": fl["why"], "flags": fl, "state": "ask"}
         self._write("pending.json", (pend + [entry])[-KEEP_PENDING:])
         self.log(f"report: {appid} run {key} looks bad ({', '.join(fl['why'])}): the panel asks")
         return entry
 
-    def _mark(self, key, state):
-        if not key:
+    def _mark(self, key, state, appid=None, all_games=False):
+        if not key and not appid and not all_games:
             return
         pend = self._read("pending.json", [])
+        target_app = str(appid) if appid is not None else None
+        if target_app is None and key:
+            for p in pend:
+                if p.get("key") == key and p.get("appid") is not None:
+                    target_app = str(p.get("appid"))
+                    break
+            if target_app is None:
+                m = re.match(r"^(\d+)-", str(key))
+                if m:
+                    target_app = m.group(1)
         hit = False
         for p in pend:
-            if p.get("key") == key and p.get("state") == "ask":
+            if p.get("state") != "ask":
+                continue
+            if p.get("key") == key:
                 p["state"] = state
+                hit = True
+            elif all_games or (target_app is not None and str(p.get("appid")) == target_app):
+                p["state"] = "dismissed"
                 hit = True
         if hit:
             self._write("pending.json", pend)
 
     def dismiss(self, key, never=False):
-        self._mark(key, "dismissed")
+        self._mark(key, "dismissed", all_games=bool(never))
         if never:
             self.set_cfg(auto_prompt=False)
         return self.panel()
