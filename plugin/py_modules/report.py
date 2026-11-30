@@ -1127,6 +1127,10 @@ class Reporter:
         gsc_parts = []
         if gsc is not None:
             gsc_parts.append(A("\n".join(gsc)))
+        for tag, fname in (("vela-npufg log", f"npufg-{appid}.log"), ("vela-npusr log", f"npusr-{appid}.log")):
+            lt = read_text(os.path.join(self.live_tmp, fname), 0, 64 << 10)
+            if lt and lt.strip():
+                gsc_parts.append(f"# === {tag} ({fname}) ===\n" + A(lt).rstrip("\n"))
         if se_block is not None:
             # Kept inside gamescope.txt (relay allowlist rejects unknown filenames like game_stderr.txt with 422)
             gsc_parts.append(se_block)

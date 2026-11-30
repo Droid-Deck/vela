@@ -1,6 +1,6 @@
 import { addEventListener, callable, definePlugin, removeEventListener, toaster, useQuickAccessVisible } from "@decky/api";
 import {
-  DialogButton, Focusable, GamepadButton, GamepadEvent, PanelSection, PanelSectionRow, Router, staticClasses, TextField, ToggleField,
+  DialogButton, Focusable, GamepadButton, GamepadEvent, PanelSection, PanelSectionRow, Router, staticClasses, TextField,
 } from "@decky/ui";
 import { CSSProperties, ReactNode, useEffect, useState } from "react";
 import { LuScanEye } from "react-icons/lu";
@@ -202,44 +202,38 @@ const CARD: CSSProperties = {
   background: "rgba(255,255,255,0.045)",
   border: "1px solid rgba(255,255,255,0.09)",
   borderRadius: 9,
-  padding: "9px 11px",
+  padding: "8px 10px",
+  boxSizing: "border-box",
+  overflow: "hidden",
 };
 const AMBER_PILL: CSSProperties = {
   borderRadius: 8,
-  padding: "7px 10px",
+  padding: "6px 9px",
   background: "rgba(245,158,11,0.15)",
   border: "1px solid rgba(245,158,11,0.32)",
-  fontSize: 12,
+  fontSize: 11.5,
   fontWeight: 500,
   color: "#fcd34d",
   lineHeight: 1.35,
+  boxSizing: "border-box",
+  wordBreak: "break-word",
 };
 const HINT_LINE: CSSProperties = {
-  fontSize: 11.5,
+  fontSize: 11,
   color: "#94a3b8",
-  lineHeight: 1.35,
-  padding: "2px 2px 0",
+  lineHeight: 1.3,
+  padding: "1px 2px 0",
+  wordBreak: "break-word",
 };
-const SMALL: CSSProperties = { fontSize: 11.5, lineHeight: 1.35, color: "#94a3b8" };
+const SMALL: CSSProperties = { fontSize: 11, lineHeight: 1.35, color: "#94a3b8", wordBreak: "break-word" };
+const ELLIPSIS: CSSProperties = { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" };
 const SECTION_LABEL: CSSProperties = {
-  fontSize: 10.5,
+  fontSize: 10,
   fontWeight: 700,
   letterSpacing: "0.05em",
   textTransform: "uppercase",
   color: "#94a3b8",
   padding: "2px 2px 0",
-};
-const BUMPER: CSSProperties = {
-  fontSize: 10,
-  fontWeight: 700,
-  padding: "2px 5px",
-  borderRadius: 5,
-  background: "rgba(255,255,255,0.09)",
-  color: "#a9b5cc",
-  border: "1px solid rgba(255,255,255,0.12)",
-  cursor: "pointer",
-  userSelect: "none",
-  flexShrink: 0,
 };
 
 // Scoped GamepadUI focus styles: ensures Steam's .gpfocus class and our focus state ALWAYS stand out clearly.
@@ -247,6 +241,7 @@ const VELA_CSS = `
 .vela-btn {
   transition: transform 90ms ease, box-shadow 90ms ease, background 90ms ease, border-color 90ms ease !important;
   outline: none !important;
+  overflow: hidden !important;
 }
 .vela-tile.gpfocus, .vela-tile:focus, .vela-tile.vela-focused {
   background: rgba(255, 255, 255, 0.24) !important;
@@ -270,9 +265,6 @@ const VELA_CSS = `
   color: #0b1220 !important;
   border-color: #ffffff !important;
   box-shadow: inset 0 0 0 1.5px #38bdf8, 0 2px 10px rgba(255, 255, 255, 0.3) !important;
-}
-.vela-toggle-card .Panel {
-  padding: 0 !important;
 }
 `;
 
@@ -387,6 +379,60 @@ function VelaBtn({
   );
 }
 
+function VelaToggleRow({
+  label,
+  description,
+  checked,
+  disabled = false,
+  busy = false,
+  preferredFocus,
+  onChange,
+}: {
+  label: string;
+  description?: string;
+  checked: boolean;
+  disabled?: boolean;
+  busy?: boolean;
+  preferredFocus?: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <VelaBtn
+      variant="tile"
+      active={checked}
+      disabled={disabled}
+      busy={busy}
+      preferredFocus={preferredFocus}
+      onClick={() => onChange(!checked)}
+      style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, padding: "8px 10px" }}
+    >
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 12.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{label}</div>
+        {description && (
+          <div style={{ fontSize: 11, color: checked ? "#e0f2fe" : "#94a3b8", marginTop: 2, ...ELLIPSIS }}>{description}</div>
+        )}
+      </div>
+      <div
+        style={{
+          width: 36,
+          height: 20,
+          borderRadius: 10,
+          flexShrink: 0,
+          padding: 2,
+          boxSizing: "border-box",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: checked ? "flex-end" : "flex-start",
+          background: checked ? "#38bdf8" : "rgba(255,255,255,0.18)",
+          border: checked ? "1px solid rgba(255,255,255,0.45)" : "1px solid rgba(255,255,255,0.16)",
+        }}
+      >
+        <div style={{ width: 14, height: 14, borderRadius: "50%", background: "#ffffff", boxShadow: "0 1px 2px rgba(0,0,0,0.35)" }} />
+      </div>
+    </VelaBtn>
+  );
+}
+
 function chunkPairs<T>(items: readonly T[]): T[][] {
   const rows: T[][] = [];
   for (let i = 0; i < items.length; i += 2) rows.push(items.slice(i, i + 2));
@@ -395,14 +441,14 @@ function chunkPairs<T>(items: readonly T[]): T[][] {
 
 function StatusPill({ text, tone }: { text: string; tone: PillTone }) {
   return (
-    <span style={{ fontSize: 11, fontWeight: 600, padding: "2px 7px", borderRadius: 5, lineHeight: 1.35, ...PILL_STYLES[tone] }}>
+    <span style={{ fontSize: 10.5, fontWeight: 600, padding: "2px 6px", borderRadius: 5, lineHeight: 1.3, ...ELLIPSIS, ...PILL_STYLES[tone] }}>
       {text}
     </span>
   );
 }
 
 function TabDot({ color }: { color: string }) {
-  return <span style={{ width: 6, height: 6, borderRadius: "50%", background: color, display: "inline-block", flexShrink: 0 }} />;
+  return <span style={{ width: 5, height: 5, borderRadius: "50%", background: color, display: "inline-block", flexShrink: 0 }} />;
 }
 
 // ---- ReportBox (compact, inside System tab) -------------------------------------------------------------------------
@@ -483,24 +529,22 @@ function ReportBox({ game, rp, onDone }: { game: { appid: string; name: string }
   }
   if (!open) {
     return (
-      <div style={CARD}>
-        <VelaBtn onClick={() => start({ appid: game.appid, name: game.name, log: null }, "crash")}>
-          {t("rp.button")}
-        </VelaBtn>
-      </div>
+      <VelaBtn onClick={() => start({ appid: game.appid, name: game.name, log: null }, "crash")}>
+        {t("rp.button")}
+      </VelaBtn>
     );
   }
   const busy = phase === "collecting" || phase === "sending";
   return (
     <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 7 }}>
-      <div style={{ fontSize: 11.5, fontWeight: 600, color: "#cbd5e1" }}>{t("rp.title")} · {target?.name ?? game.name}</div>
+      <div style={{ fontSize: 11.5, fontWeight: 600, color: "#cbd5e1", ...ELLIPSIS }}>{t("rp.title")} · {target?.name ?? game.name}</div>
       {phase === "form" || phase === "collecting" ? (<>
         <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
           {chunkPairs(REPORT_REASONS).map((pair, idx) => (
             <Focusable key={idx} style={{ display: "flex", gap: 5 }} flow-children="row">
               {pair.map((r) => (
                 <VelaBtn key={r} busy={busy} active={reason === r} onClick={() => setReason(r)}
-                  style={{ flex: 1, padding: "6px 8px", textAlign: "left", fontSize: 11.5 }}>
+                  style={{ flex: 1, padding: "6px 7px", textAlign: "left", fontSize: 11, ...ELLIPSIS }}>
                   {reason === r ? "✓ " : ""}{t(`rp.reason.${r}` as Key)}
                 </VelaBtn>
               ))}
@@ -601,13 +645,12 @@ function UpdateSection({ up }: { up: Updates }) {
   const err = up.manual === "done" && st?.error ? updateError(st.error) : null;
   const upToDate = up.manual === "done" && !st?.available && !err && !up.msg;
   return (
-    <div className="vela-toggle-card" style={{ ...CARD, display: "flex", flexDirection: "column", gap: 8 }}>
+    <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
       <UpdateBanner up={up} />
-      <ToggleField
+      <VelaToggleRow
         label={t("up.auto")}
         checked={st?.enabled ?? true}
         disabled={!st}
-        bottomSeparator="none"
         onChange={(on: boolean) => up.enable(on)}
       />
       <VelaBtn busy={up.manual === "checking"} onClick={up.checkNow}>
@@ -615,7 +658,7 @@ function UpdateSection({ up }: { up: Updates }) {
       </VelaBtn>
       {err && <div style={{ ...SMALL, color: "#fcd34d" }}>{err}</div>}
       {!st?.available && up.msg && <div style={{ ...SMALL, color: "#fcd34d" }}>{up.msg}</div>}
-    </div>
+    </Focusable>
   );
 }
 
@@ -788,14 +831,15 @@ function Content() {
       srPillTone = kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? "amber" : "green";
     } else if (nx && nx.sr !== "off") {
       const srTitle = nx.sr === "quality" ? t("npu_extra.sr.quality") : nx.sr === "ultra" ? t("npu_extra.sr.ultra") : t("npu_extra.sr.perf");
+      const srShort = nx.sr === "quality" ? "Qual" : nx.sr === "ultra" ? "Bal" : "Perf";
       if (srNeedsRestart) {
         srPillText = `${srTitle} ↻`;
         srPillTone = "amber";
       } else if (srIdleRes && srTel) {
-        srPillText = `${srTitle} · ${srTel.inH}p`;
+        srPillText = `${srShort} · ${srTel.inH}p`;
         srPillTone = "amber";
       } else if (gs.running && srTel?.state === "active") {
-        srPillText = `${srTitle} · ${srTel.inH}p→${srTel.outH}p`;
+        srPillText = `${srShort} · ${srTel.inH}→${srTel.outH}p`;
         srPillTone = "green";
       } else {
         srPillText = srTitle;
@@ -893,10 +937,10 @@ function Content() {
                     onClick={() => !lit && pickNpuSr(m.id)}
                     style={{ padding: compact ? "7px 9px" : "9px 10px" }}>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
-                      <span style={{ fontSize: compact ? 12 : 13, fontWeight: 700, color: "#fff" }}>{m.name}</span>
-                      {lit && <span style={{ fontSize: 11.5, fontWeight: 700, color: "#7dd3fc" }}>✓</span>}
+                      <span style={{ fontSize: compact ? 12 : 12.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{m.name}</span>
+                      {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
                     </div>
-                    <div style={{ fontSize: 11, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2 }}>{m.tag}</div>
+                    <div style={{ fontSize: 10.5, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2, ...ELLIPSIS }}>{m.tag}</div>
                   </VelaBtn>
                 );
               })}
@@ -970,12 +1014,12 @@ function Content() {
                   <VelaBtn key={m} variant="tile" active={lit} disabled={!ok} busy={busy} preferredFocus={lit}
                     onClick={() => !lit && pick(m)}>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
-                      <span style={{ fontSize: 12.5, fontWeight: 700, color: "#fff", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>
                         {MODEL_NAME[m]}
                       </span>
-                      {lit && <span style={{ fontSize: 11.5, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
+                      {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
                     </div>
-                    <div style={{ fontSize: 11, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2 }}>{sub}</div>
+                    <div style={{ fontSize: 10.5, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2, ...ELLIPSIS }}>{sub}</div>
                   </VelaBtn>
                 );
               })}
@@ -1043,17 +1087,16 @@ function Content() {
     const curCap = nx.fg_cap ?? 0;
     const capOpts: readonly number[] = [0, 30, 40, 45, 60];
     return (
-      <Focusable style={{ display: "flex", flexDirection: "column", gap: 8 }} flow-children="column">
-        <div className="vela-toggle-card" style={{ ...CARD, padding: "2px 10px" }}>
-          <ToggleField
-            label={t("npu_extra.fg.label")}
-            description={fgDesc}
-            checked={nx.fg}
-            disabled={!nx.fg_ready && !nx.fg}
-            bottomSeparator="none"
-            onChange={(v: boolean) => { if (!busy) toggleNpuFg(v); }}
-          />
-        </div>
+      <Focusable style={{ display: "flex", flexDirection: "column", gap: 7 }} flow-children="column">
+        <VelaToggleRow
+          label={t("npu_extra.fg.label")}
+          description={fgDesc}
+          checked={nx.fg}
+          disabled={!nx.fg_ready && !nx.fg}
+          busy={busy}
+          preferredFocus={true}
+          onChange={(v: boolean) => toggleNpuFg(v)}
+        />
         {nx.fg && (
           <Focusable style={{ display: "flex", gap: 6 }} flow-children="row">
             {([2, 3] as const).map((m) => {
@@ -1061,12 +1104,12 @@ function Content() {
               return (
                 <VelaBtn key={m} variant="tile" active={lit} busy={busy}
                   onClick={() => !lit && toggleNpuFg(true, m)}
-                  style={{ padding: "9px 10px" }}>
+                  style={{ padding: "7px 10px" }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                    <span style={{ fontSize: 13.5, fontWeight: 700, color: "#fff" }}>{m}×</span>
-                    {lit && <span style={{ fontSize: 11.5, fontWeight: 700, color: "#7dd3fc" }}>✓</span>}
+                    <span style={{ fontSize: 13, fontWeight: 700, color: "#fff" }}>{m}×</span>
+                    {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc" }}>✓</span>}
                   </div>
-                  <div style={{ fontSize: 11, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2 }}>
+                  <div style={{ fontSize: 10.5, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>
                     {m === 2 ? t("npu_extra.fg.mult2") : t("npu_extra.fg.mult3")}
                   </div>
                 </VelaBtn>
@@ -1075,8 +1118,8 @@ function Content() {
           </Focusable>
         )}
         {nx.fg && (
-          <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "2px 2px 0" }}>
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
               <span style={SECTION_LABEL}>Base FPS Cap</span>
               <span style={{ fontSize: 11, color: curCap > 0 ? "#7dd3fc" : "#94a3b8", fontWeight: curCap > 0 ? 600 : 400 }}>
                 {curCap > 0 ? `${curCap} → ${curCap * curMult} FPS` : "Uncapped"}
@@ -1088,14 +1131,14 @@ function Content() {
                 return (
                   <VelaBtn key={c} variant="tile" active={lit} busy={busy}
                     onClick={() => !lit && toggleNpuFg(true, curMult, c)}
-                    style={{ padding: "7px 2px", textAlign: "center", fontSize: 12, fontWeight: lit ? 700 : 600 }}>
+                    style={{ padding: "6px 2px", textAlign: "center", fontSize: 11.5, fontWeight: lit ? 700 : 600 }}>
                     {c === 0 ? "Off" : String(c)}
                   </VelaBtn>
                 );
               })}
             </Focusable>
             <div style={HINT_LINE}>
-              Keep Steam FPS limit at 120 / Off and cap base FPS here.
+              Set Steam FPS limit to 120/Off and cap here.
             </div>
           </Focusable>
         )}
@@ -1148,27 +1191,27 @@ function Content() {
   };
 
   return (
-    <Focusable onButtonDown={onButtonDown} flow-children="column">
+    <Focusable onButtonDown={onButtonDown} flow-children="column" style={{ paddingBottom: 36 }}>
       <style>{VELA_CSS}</style>
       <PanelSection>
         {/* Compact Persistent Header */}
         <PanelSectionRow>
-          <div style={{ ...CARD, padding: "8px 10px", marginBottom: 6 }}>
+          <div style={{ ...CARD, padding: "7px 9px", marginBottom: 6 }}>
             {!game ? (
-              <div style={{ fontSize: 13, fontWeight: 600, color: "#fff" }}>No game open</div>
+              <div style={{ fontSize: 12.5, fontWeight: 600, color: "#fff" }}>No game open</div>
             ) : (
               <>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <div style={{ fontSize: 13, fontWeight: 700, color: "#fff", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>
                     {game.name}
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, flexShrink: 0, color: needRestart ? "#fcd34d" : "#cbd5e1" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 10.5, flexShrink: 0, color: needRestart ? "#fcd34d" : "#cbd5e1" }}>
                     <TabDot color={ready ? headerDot : DOT_MUTED} />
                     <span>{ready ? headerStatus : "Loading"}</span>
                   </div>
                 </div>
                 {ready && (
-                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, marginTop: 6 }}>
+                  <div style={{ display: "flex", flexWrap: "nowrap", alignItems: "center", gap: 5, marginTop: 5, overflow: "hidden" }}>
                     <StatusPill text={srPillText} tone={srPillTone} />
                     <StatusPill text={fgPillText} tone={fgPillTone} />
                   </div>
@@ -1178,33 +1221,30 @@ function Content() {
           </div>
         </PanelSectionRow>
 
-        {/* Top 3-Tab Bar (D-pad Left/Right + A, or LB / RB from anywhere) */}
+        {/* Top 3-Tab Bar (full width so labels never clip; LB / RB shortcuts still active) */}
         <PanelSectionRow>
-          <div style={{ display: "flex", alignItems: "center", gap: 5, marginBottom: 8 }}>
-            <span style={BUMPER} onClick={() => stepTab(-1)}>LB</span>
-            <Focusable style={{ display: "flex", gap: 4, flex: 1 }} flow-children="row">
-              {TABS.map((tb) => {
-                const act = tab === tb.id;
-                let dotColor: string | null = null;
-                if (tb.id === "upscale" && srTabOn) dotColor = srNeedsRestart || kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? DOT_AMBER : DOT_GREEN;
-                if (tb.id === "fg" && fgTabOn) dotColor = fgNeedsRestart ? DOT_AMBER : DOT_BLUE;
-                if (tb.id === "system" && sysBadge) dotColor = DOT_AMBER;
-                return (
-                  <VelaBtn
-                    key={tb.id}
-                    variant="tab"
-                    active={act}
-                    preferredFocus={act}
-                    onClick={() => setTab(tb.id)}
-                  >
-                    <span>{tb.label}</span>
-                    {dotColor && <TabDot color={dotColor} />}
-                  </VelaBtn>
-                );
-              })}
-            </Focusable>
-            <span style={BUMPER} onClick={() => stepTab(1)}>RB</span>
-          </div>
+          <Focusable style={{ display: "flex", gap: 5, marginBottom: 7 }} flow-children="row">
+            {TABS.map((tb) => {
+              const act = tab === tb.id;
+              let dotColor: string | null = null;
+              if (tb.id === "upscale" && srTabOn) dotColor = srNeedsRestart || kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? DOT_AMBER : DOT_GREEN;
+              if (tb.id === "fg" && fgTabOn) dotColor = fgNeedsRestart ? DOT_AMBER : DOT_BLUE;
+              if (tb.id === "system" && sysBadge) dotColor = DOT_AMBER;
+              return (
+                <VelaBtn
+                  key={tb.id}
+                  variant="tab"
+                  active={act}
+                  preferredFocus={act}
+                  onClick={() => setTab(tb.id)}
+                  style={{ padding: "6px 6px", gap: 4 }}
+                >
+                  <span style={ELLIPSIS}>{tb.label}</span>
+                  {dotColor && <TabDot color={dotColor} />}
+                </VelaBtn>
+              );
+            })}
+          </Focusable>
         </PanelSectionRow>
 
         {/* Active Tab Body */}

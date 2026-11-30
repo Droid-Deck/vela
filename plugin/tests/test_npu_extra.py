@@ -74,7 +74,7 @@ with tempfile.TemporaryDirectory() as tmp:
     env_in = {"HOME": home, "SteamAppId": "1091500"}
     env_out = vela_launch.inject_npufg_standby(env_in, home=home, live_dir=live_dir)
     assert env_out["VELA_NPUFG"] == "1" and env_out["VELA_NPUFG_ASYNC"] == "1"
-    assert env_out["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] == "1" and env_out["DXVK_MAX_FRAME_LATENCY"] == "1"
+    assert env_out["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] == "2" and env_out["DXVK_MAX_FRAME_LATENCY"] == "2"
     assert env_out["VELA_NPUFG_LIVE_FILE"] == os.path.join(live_dir, "npufg-1091500.ini")
     # Respects DISABLE_VELA_NPUFG=1
     env_dis = vela_launch.inject_npufg_standby({**env_in, "DISABLE_VELA_NPUFG": "1"}, home=home, live_dir=live_dir)

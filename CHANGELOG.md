@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.14.8 — 2026-11-30
+
+- **Fixed black screen & crash in DirectX 12 games with FSR + FrameGen:** resolved a deadlock on `FIFO` swapchains (affecting *The Witcher 3 DX12*, *Bright Memory: Infinite DX12*, and other DX12 titles since v0.14.3), fixed duplicate swapchain format lists on Mesa 26.3 / Adreno 830, kept 3× FrameGen working cleanly on `FIFO`, and improved low-FPS guard tracking during heavy loading stutters.
+- **Refined Vela Quick Access Menu layout:** wider tab buttons with no text clipping, custom-fitted toggle switches that stay cleanly inside card borders, single-row header status pills, full ellipsis protection across all tiles and report buttons, and bottom scroll padding so hints are never hidden behind Steam's footer bar.
+- **Complete FrameGen & Universal Upscaler logs in problem reports:** `npufg-*.log` and `npusr-*.log` are now automatically bundled inside `gamescope.txt` when sending a report.
+
 ## 0.14.7 — 2026-11-30
 
 - **Clearer Universal NPU Upscale preset names:** renamed the three presets from *Quality / Ultra / Performance* to **Quality (`720p · Best`)**, **Balanced (`540p · Sharp`)**, and **Performance (`540p · Fast`)**, ordered from highest quality to highest FPS.
