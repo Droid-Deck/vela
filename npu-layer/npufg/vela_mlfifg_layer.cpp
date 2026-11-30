@@ -124,6 +124,12 @@ struct FgSwapState {
   bool ddPValid = false;
   uint32_t lastGmRW = 0, lastGmRH = 0;
   int fgMult = 2; // 2 = 2x FG, 3 = 3x MFG (1x NPU @ t=0.5 + 2x warp @ t=1/3, 2/3)
+  int baseFpsCap = 0; // Pre-FG base FPS cap (0 = off, 30/40/45/60 = lock game render FPS BEFORE FrameGen)
+  double lastCapWakeMs = 0.0;
+  bool lowFpsBypass = false;
+  bool lowFpsLatched = false;
+  double lowFpsResumeAfterMs = 0.0;
+  double lowFpsLastTripMs = 0.0;
   std::vector<VkImage> realImgs;
   std::vector<VkImageView> realViews;
 
@@ -1328,7 +1334,7 @@ static void writeFgStatus(const std::string& path, const char* state, uint32_t W
   rename(tmp.c_str(), path.c_str());
 }
 
-static bool readLiveFgEnabled(const std::string& path, int* optGamemv = nullptr, int* optProf = nullptr, int* optJit = nullptr, int* optPace = nullptr, int* optMult = nullptr) {
+static bool readLiveFgEnabled(const std::string& path, int* optGamemv = nullptr, int* optProf = nullptr, int* optJit = nullptr, int* optPace = nullptr, int* optMult = nullptr, int* optCap = nullptr) {
   FILE* f = fopen(path.c_str(), "r");
   if (!f) return false;
   bool on = false;
@@ -1351,6 +1357,9 @@ static bool readLiveFgEnabled(const std::string& path, int* optGamemv = nullptr,
     } else if (optMult && strncmp(p, "mult=", 5) == 0) {
       int m = atoi(p + 5);
       *optMult = (m >= 3) ? 3 : 2;
+    } else if (optCap && strncmp(p, "cap=", 4) == 0) {
+      int c = atoi(p + 4);
+      *optCap = (c >= 20 && c <= 120) ? c : 0;
     }
   }
   fclose(f);
@@ -1377,8 +1386,8 @@ static bool pollLiveFg(FgSwapState* s, bool force) {
     s->liveHasStat = true;
     s->liveMtime = st.st_mtim;
     s->liveSize = st.st_size;
-    int gm = -1, pr = -1, jt = -1, pc = -1, ml = -1;
-    s->wantActive = readLiveFgEnabled(s->livePath, &gm, &pr, &jt, &pc, &ml);
+    int gm = -1, pr = -1, jt = -1, pc = -1, ml = -1, cp = 0;
+    s->wantActive = readLiveFgEnabled(s->livePath, &gm, &pr, &jt, &pc, &ml, &cp);
     if (gm >= 0) {
       s->gameMvEnabled = (gm != 0);
       if (s->d) { std::lock_guard<std::mutex> mlk(s->d->fgMeta.mu); s->d->fgMeta.enabled = s->gameMvEnabled; }
@@ -1387,6 +1396,14 @@ static bool pollLiveFg(FgSwapState* s, bool force) {
     if (jt >= 0) s->lowLatJit = (jt != 0);
     if (pc >= 0) s->pacerEnabled = (pc != 0);
     if (ml >= 2) s->fgMult = (ml >= 3) ? 3 : 2;
+    if (cp != s->baseFpsCap) {
+      s->baseFpsCap = cp;
+      s->lastCapWakeMs = 0.0;
+      LOGF("LIVE BASE FPS CAP = %d (target shown: %d FPS)", cp, cp > 0 ? cp * s->fgMult : 0);
+    }
+    /* User touched live config -> clear low-FPS latch so they can test new settings immediately */
+    s->lowFpsBypass = false;
+    s->lowFpsLatched = false;
   }
   return s->wantActive;
 }
@@ -1628,14 +1645,19 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   s->useHeldReal = wantHeld && (s->realImgs.size() >= 6);
   s->pacerEnabled = s->useHeldReal && !(getenv("VELA_NPUFG_PACING") && atoi(getenv("VELA_NPUFG_PACING")) == 0);
   s->useMv64 = d->hasInt64Atomics && !(getenv("VELA_NPUFG_MV64") && atoi(getenv("VELA_NPUFG_MV64")) == 0);
+  if (const char* capEnv = getenv("VELA_NPUFG_BASE_CAP")) {
+    int c = atoi(capEnv);
+    s->baseFpsCap = (c >= 20 && c <= 120) ? c : 0;
+  }
   if (s->liveMode) {
-    int gm = -1, pr = -1, jt = -1, pc = -1, ml = -1;
-    readLiveFgEnabled(s->livePath, &gm, &pr, &jt, &pc, &ml);
+    int gm = -1, pr = -1, jt = -1, pc = -1, ml = -1, cp = 0;
+    readLiveFgEnabled(s->livePath, &gm, &pr, &jt, &pc, &ml, &cp);
     if (gm >= 0) s->gameMvEnabled = (gm != 0);
     if (pr >= 0) s->profEnabled = (pr != 0);
     if (jt >= 0) s->lowLatJit = (jt != 0);
     if (pc >= 0) s->pacerEnabled = s->useHeldReal && (pc != 0);
     if (ml >= 2) s->fgMult = (ml >= 3) ? 3 : 2;
+    s->baseFpsCap = cp;
   }
   if (s->gpuBridge || s->useHeldReal) d->useQueueMu = true;
 
@@ -2544,6 +2566,28 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     if (dtC > 0.5 && dtC < 100.0) s->emaCpuMs = s->emaCpuMs * 0.85 + dtC * 0.15;
   }
   s->lastPresEntryMs = c0;
+  /* Low-base-FPS auto-guard: if Gamescope cap (e.g. 30/40 FPS) crushes real base FPS below ~22 FPS
+   * (emaFrameMs > 46 ms), optical flow would smear badly — pause interpolation cleanly without oscillating! */
+  if (s->realFrames > 25) {
+    if (!s->lowFpsBypass && s->emaFrameMs > 46.0) {
+      s->lowFpsBypass = true;
+      if (s->lowFpsLastTripMs > 0.0 && (c0 - s->lowFpsLastTripMs) < 6000.0) {
+        s->lowFpsLatched = true;
+      }
+      s->lowFpsLastTripMs = c0;
+      s->lowFpsResumeAfterMs = c0 + 2000.0;
+      LOGF("LOW BASE FPS GUARD ON (emaF=%.1fms ~%.1f base FPS < 22, latched=%d) -> bypassing interpolation",
+           s->emaFrameMs, 1000.0 / s->emaFrameMs, (int)s->lowFpsLatched);
+    } else if (s->lowFpsBypass && c0 >= s->lowFpsResumeAfterMs) {
+      double resumeThresh = s->lowFpsLatched ? (42.0 / (double)s->fgMult) : 40.0;
+      if (s->emaFrameMs < resumeThresh) {
+        s->lowFpsBypass = false;
+        s->lowFpsLatched = false;
+        LOGF("LOW BASE FPS GUARD OFF (emaF=%.1fms ~%.1f FPS) -> resuming FrameGen",
+             s->emaFrameMs, 1000.0 / s->emaFrameMs);
+      }
+    }
+  }
   uint32_t realIdx = pPI->pImageIndices[0];
   VkImage realImg = s->realImgs[realIdx];
   int cur = s->curSlot;
@@ -2614,6 +2658,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
   uint32_t genIdx2 = UINT32_MAX;
   bool do3x = false;
   double acqMs = 0.0;
+  if (s->lowFpsBypass) haveReadyFlow = false;
   if (haveReadyFlow) {
     double a0 = now_ms();
     VkResult ar = d->acquireNextImage(d->dev, s->sc, 5000000ULL, s->semAcq[p], VK_NULL_HANDLE, &genIdx);
@@ -2628,7 +2673,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     }
   }
 
-  bool kickNext = (s->realFrames >= 1);
+  bool kickNext = (s->realFrames >= 1) && !s->lowFpsBypass;
   int nextPair = prev1;
 
   /* Snapshot VELAFGM1 GameMV + Depth metadata if a fresh FSR4/DittoSR dispatch arrived before this Present */
@@ -3155,14 +3200,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     s->tWarpTot = s->tWarpSh = s->tWarpGenCp = s->tWarpHistCp = 0;
     s->sumJitSleep = 0; s->jitCnt = 0;
   }
-  if (haveReadyFlow && !s->statusPath.empty()) {
+  if ((haveReadyFlow || s->lowFpsBypass) && !s->statusPath.empty()) {
     double nowSt = now_ms();
     if (nowSt - s->lastStatusWrite >= 1000.0) {
       double dtS = (s->statusLastT > 0.0) ? ((nowSt - s->statusLastT) / 1000.0) : 0.0;
       double bFps = (dtS > 0.1 && s->realFrames >= s->statusLastReal) ? ((s->realFrames - s->statusLastReal) / dtS) : 0.0;
       double sFps = (dtS > 0.1 && s->genFrames >= s->statusLastGen) ? (((s->realFrames - s->statusLastReal) + (s->genFrames - s->statusLastGen)) / dtS) : 0.0;
-      double nMs = s->wLastUsedFused ? s->wLastS3Ms : (s->wLastS1Ms + s->wLastS3Ms);
-      writeFgStatus(s->statusPath, "active", s->W, s->H, s->fgMult, bFps, sFps, nMs, s->wLastUsedFused);
+      double nMs = s->lowFpsBypass ? 0.0 : (s->wLastUsedFused ? s->wLastS3Ms : (s->wLastS1Ms + s->wLastS3Ms));
+      writeFgStatus(s->statusPath, s->lowFpsBypass ? "low_fps" : "active", s->W, s->H, s->fgMult, bFps, sFps, nMs, s->wLastUsedFused);
       s->lastStatusWrite = nowSt;
       s->statusLastT = nowSt;
       s->statusLastReal = s->realFrames;
@@ -3180,18 +3225,44 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
          s->sumS3 / s->genFrames);
   }
 
-  /* Stage-1 Input Lag Reduction: JIT post-Present sleep keeps CPU from queueing frames ahead of GPU */
   double jitSlept = 0.0;
-  if (s->lowLatJit && s->realFrames > 30 && wMs < 1.0) {
-    double spent = now_ms() - c0;
-    double slack = s->emaFrameMs - s->emaCpuMs - spent - 3.0;
-    if (slack > 1.5) {
-      if (slack > 10.0) slack = 10.0;
-      struct timespec ts{};
-      ts.tv_sec = 0;
-      ts.tv_nsec = (long)(slack * 1e6);
-      nanosleep(&ts, nullptr);
-      jitSlept = slack;
+  /* Pre-FG Base FPS Cap (cap=30|40|45|60): locks game render FPS BEFORE FrameGen (e.g. 30->60, 40->80, 40->120) */
+  if (s->baseFpsCap > 0) {
+    double targetMs = 1000.0 / (double)s->baseFpsCap;
+    double nowC = now_ms();
+    if (s->lastCapWakeMs <= 0.0 || (nowC - s->lastCapWakeMs) > targetMs * 2.5) {
+      s->lastCapWakeMs = nowC;
+    } else {
+      double deadline = s->lastCapWakeMs + targetMs;
+      double rem = deadline - nowC;
+      if (rem > 1.2) {
+        struct timespec ts{};
+        double sleepMs = rem - 0.8;
+        ts.tv_sec = (time_t)(sleepMs / 1000.0);
+        ts.tv_nsec = (long)((sleepMs - (double)ts.tv_sec * 1000.0) * 1e6);
+        nanosleep(&ts, nullptr);
+      }
+      while (now_ms() < deadline) {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+      }
+      s->lastCapWakeMs = deadline;
+    }
+  } else {
+    s->lastCapWakeMs = 0.0;
+    /* Stage-1 Input Lag Reduction: JIT post-Present sleep keeps CPU from queueing frames ahead of GPU */
+    if (s->lowLatJit && s->realFrames > 30 && wMs < 1.0) {
+      double spent = now_ms() - c0;
+      double slack = s->emaFrameMs - s->emaCpuMs - spent - 3.0;
+      if (slack > 1.5) {
+        if (slack > 10.0) slack = 10.0;
+        struct timespec ts{};
+        ts.tv_sec = 0;
+        ts.tv_nsec = (long)(slack * 1e6);
+        nanosleep(&ts, nullptr);
+        jitSlept = slack;
+      }
     }
   }
   s->sumJitSleep += jitSlept;

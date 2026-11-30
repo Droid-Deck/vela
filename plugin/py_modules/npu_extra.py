@@ -190,9 +190,12 @@ class NpuExtra:
         except (OSError, ValueError, TypeError):
             return None
 
-    def write_live_fg(self, appid, on, mult=2):
+    def write_live_fg(self, appid, on, mult=2, cap=0):
         path = self.live_fg_path(appid)
         m = 3 if int(mult or 2) >= 3 else 2
+        c = int(cap or 0)
+        if c not in (0, 30, 40, 45, 60):
+            c = 0
         try:
             os.makedirs(self._live_dir, exist_ok=True)
             tmp = path + ".new"
@@ -200,6 +203,7 @@ class NpuExtra:
                 f.write(f"fg={1 if on else 0}\n")
                 if on:
                     f.write(f"mult={m}\n")
+                    f.write(f"cap={c}\n")
             os.replace(tmp, path)
             return True
         except OSError as e:
@@ -228,7 +232,7 @@ class NpuExtra:
             if st.get("fg"):
                 path = self.live_fg_path(appid)
                 if not os.path.exists(path):
-                    if self.write_live_fg(appid, True, st.get("fg_mult", 2)):
+                    if self.write_live_fg(appid, True, st.get("fg_mult", 2), st.get("fg_cap", 0)):
                         did = True
             sr_m = st.get("sr", "off")
             if sr_m in SR_MODES and sr_m != "off":
@@ -353,14 +357,18 @@ class NpuExtra:
             return {**launchopts.empty_record(), **st["added"]}
         return launchopts.empty_record()
 
-    def apply(self, appid, launch_options, sr=None, fg=None, fg_mult=None):
-        """Update per-game Universal NPU Upscaler (sr) and/or NPU FrameGen (fg, fg_mult=2|3) and return new launch options."""
+    def apply(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None):
+        """Update per-game Universal NPU Upscaler (sr) and/or NPU FrameGen (fg, fg_mult=2|3, fg_cap=0|30|40|45|60)."""
         appid = str(appid)
         st = self.read(appid) or {}
         new_sr = st.get("sr", "off") if sr is None else str(sr)
         new_fg = bool(st.get("fg")) if fg is None else bool(fg)
         cur_mult = 3 if int(st.get("fg_mult") or 2) >= 3 else 2
         new_mult = cur_mult if fg_mult is None else (3 if int(fg_mult) >= 3 else 2)
+        cur_cap = int(st.get("fg_cap") or 0)
+        new_cap = cur_cap if fg_cap is None else int(fg_cap or 0)
+        if new_cap not in (0, 30, 40, 45, 60):
+            new_cap = 0
         if new_sr not in SR_MODES:
             raise ValueError(f"unknown npu_sr mode {new_sr}")
         if new_sr != "off" and not self.sr_layer_found():
@@ -369,8 +377,8 @@ class NpuExtra:
             raise RuntimeError(f"plugin files assets/npu ({FG_LIB}, {FG_MANIFEST}) are missing")
 
         # Always update the live control files so a running game reacts immediately
-        if fg is not None or fg_mult is not None:
-            self.write_live_fg(appid, new_fg, new_mult)
+        if fg is not None or fg_mult is not None or fg_cap is not None:
+            self.write_live_fg(appid, new_fg, new_mult, new_cap)
         if sr is not None:
             self.write_live_sr(appid, new_sr)
 
@@ -399,10 +407,10 @@ class NpuExtra:
             st = {"launch_prev": launch_options, "installed_at": time.time()}
             new, rec = launchopts.add(launch_options or "", tokens)
 
-        st.update({"sr": new_sr, "fg": new_fg, "fg_mult": new_mult, "tokens": tokens, "added": rec, "launch_set": new, "updated_at": time.time()})
+        st.update({"sr": new_sr, "fg": new_fg, "fg_mult": new_mult, "fg_cap": new_cap, "tokens": tokens, "added": rec, "launch_set": new, "updated_at": time.time()})
         self._write(appid, st)
         self.sync_manifests()
-        self.log(f"npu_extra: {appid} sr={new_sr} fg={int(new_fg)} mult={new_mult}x, launch: {new}")
+        self.log(f"npu_extra: {appid} sr={new_sr} fg={int(new_fg)} mult={new_mult}x cap={new_cap}, launch: {new}")
         return new
 
     def status(self, appid, running=False):
@@ -411,6 +419,9 @@ class NpuExtra:
         sr = st.get("sr", "off") if st.get("sr") in SR_MODES else "off"
         fg = bool(st.get("fg"))
         fg_mult = 3 if int(st.get("fg_mult") or 2) >= 3 else 2
+        fg_cap = int(st.get("fg_cap") or 0)
+        if fg_cap not in (0, 30, 40, 45, 60):
+            fg_cap = 0
         rt = running_layer_state(appid, self._proc_root) if running else {"fg_loaded": False, "fg_live": False, "sr_mode": "off", "sr_live": False}
         fg_live = bool(rt["fg_live"])
         fg_loaded = bool(rt["fg_loaded"])
@@ -435,6 +446,7 @@ class NpuExtra:
             "sr": sr,
             "fg": fg,
             "fg_mult": fg_mult,
+            "fg_cap": fg_cap,
             "sr_layer": self.sr_layer_found(),
             "fg_layer": self.fg_layer_found(),
             "sr_installed": self.sr_installed(),

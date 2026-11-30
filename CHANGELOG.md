@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.5 — 2026-11-30
+
+- **Built-in Base FPS Cap for FrameGen (`Off / 30 / 40 / 45 / 60`):** limits the game's render FPS *before* Frame Generation directly on the `FrameGen` tab (live, no restart). Lock base FPS to `30` for smooth `60` (2×) / `90` (3×), or `40` for `80` (2×) / `120` (3×) with lower power draw while keeping Steam's own FPS limiter at 120 / Off.
+- **Low-FPS artifact guard:** if base FPS drops below ~22 FPS (for example when Steam's system limiter is set to 30 or 40 FPS with FrameGen on), FrameGen automatically pauses interpolation to avoid smearing and shows a hint in the panel.
+
 ## 0.14.4 — 2026-11-30
 
 - **No forced restarts when switching Universal NPU Upscale modes:** the layer now auto-detects `720p` (Quality 1.5×) vs `540p` (Performance / Ultra 2×) dynamically when you change resolution in game settings, while keeping Steam auto-resolution for games without those options in-game.

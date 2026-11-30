@@ -101,13 +101,14 @@ with tempfile.TemporaryDirectory() as tmp:
     live_txt = open(nx.live_fg_path("12345")).read().strip()
     assert "fg=1" in live_txt and "mult=2" in live_txt
 
-    # Switch to 3x MFG live -> live file has mult=3 and launch options have VELA_NPUFG_MULT=3
-    lo2_3x = nx.apply("12345", lo2, fg=True, fg_mult=3)
+    # Switch to 3x MFG + Base FPS Cap 40 live -> live file has mult=3 & cap=40
+    lo2_3x = nx.apply("12345", lo2, fg=True, fg_mult=3, fg_cap=40)
     assert "VELA_NPUFG_MULT=3" in lo2_3x
     live_txt3 = open(nx.live_fg_path("12345")).read().strip()
-    assert "fg=1" in live_txt3 and "mult=3" in live_txt3
-    lo2 = nx.apply("12345", lo2_3x, fg=True, fg_mult=2)
-    assert "VELA_NPUFG_MULT=3" not in lo2
+    assert "fg=1" in live_txt3 and "mult=3" in live_txt3 and "cap=40" in live_txt3
+    assert nx.status("12345")["fg_cap"] == 40
+    lo2 = nx.apply("12345", lo2_3x, fg=True, fg_mult=2, fg_cap=0)
+    assert "VELA_NPUFG_MULT=3" not in lo2 and nx.status("12345")["fg_cap"] == 0
 
     # Simulate running game WITHOUT layer attached -> fg_needs_restart=True, sr_needs_restart=True
     p1 = os.path.join(proc_root, "4201")

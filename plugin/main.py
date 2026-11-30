@@ -986,13 +986,13 @@ class Plugin:
             self.s3.cache.pop(str(appid), None)
         return res
 
-    def _apply_npu_extra(self, appid, launch_options, sr=None, fg=None, fg_mult=None):
+    def _apply_npu_extra(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None):
         if launch_options is None:
             raise RuntimeError(sgsr3.NOT_READ)
         nx = getattr(self, "npu_extra", None)
         if nx is None:
             raise RuntimeError("npu_extra is not initialized")
-        new_launch = nx.apply(appid, launch_options, sr=sr, fg=fg, fg_mult=fg_mult)
+        new_launch = nx.apply(appid, launch_options, sr=sr, fg=fg, fg_mult=fg_mult, fg_cap=fg_cap)
         running = appid in gameutil.running_appids()
         st = nx.status(appid, running=running)
         scan = self.s3.scan(appid)
@@ -1027,8 +1027,12 @@ class Plugin:
     async def apply_npu_sr(self, appid, mode, launch_options):
         return await self._run(self._apply_npu_extra, str(appid), launch_options, str(mode), None, None)
 
-    async def apply_npu_fg(self, appid, on, launch_options, mult=None):
-        return await self._run(self._apply_npu_extra, str(appid), launch_options, None, bool(on), None if mult is None else int(mult))
+    async def apply_npu_fg(self, appid, on, launch_options, mult=None, cap=None):
+        return await self._run(
+            self._apply_npu_extra, str(appid), launch_options, None, bool(on),
+            None if mult is None else int(mult),
+            None if cap is None else int(cap),
+        )
 
     def _window_fix(self, appid):
         """0.8.15: the panel puts Steam's window of a set-up game back to the full screen (an old window pick of 720p / 900p

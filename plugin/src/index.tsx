@@ -28,7 +28,7 @@ type SrTelemetry = {
   ts: number;
 };
 type FgTelemetry = {
-  state: "active" | "standby";
+  state: "active" | "standby" | "low_fps";
   W: number;
   H: number;
   mult: number;
@@ -42,6 +42,7 @@ type NpuExtraState = {
   sr: "off" | "quality" | "ultra" | "performance";
   fg: boolean;
   fg_mult?: number;
+  fg_cap?: number;
   sr_layer: boolean;
   fg_layer: boolean;
   sr_installed: boolean;
@@ -96,7 +97,7 @@ const api = {
   game: wrap<[appid: string, window: string | null, launch: string | null], GameState>("game_state"),
   applyModel: wrap<[appid: string, model: string, launch: string | null, resolution: string | null], Switched>("apply_model"),
   applyNpuSr: wrap<[appid: string, mode: string, launch: string | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_npu_sr"),
-  applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: number | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
+  applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: number | null, cap?: number | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
   llfgOff: wrap<[appid: string, launch: string | null], Switched>("llfg_off"),
   launchFix: wrap<[appid: string, launch: string | null], { launch_options: string | null }>("launch_fix"),
   windowFix: wrap<[appid: string], { resolution: string | null }>("window_fix"),
@@ -591,10 +592,10 @@ function Content() {
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
     if (r.resolution) await setOverride(r.resolution);
   });
-  const toggleNpuFg = (fgOn: boolean, mult?: number) => run(async () => {
+  const toggleNpuFg = (fgOn: boolean, mult?: number, cap?: number) => run(async () => {
     if (!game) return;
     const launch = await launchOptions(game.appid);
-    const r = await api.applyNpuFg(game.appid, fgOn, launch, mult ?? null);
+    const r = await api.applyNpuFg(game.appid, fgOn, launch, mult ?? null, cap ?? null);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
   });
 
@@ -685,6 +686,9 @@ function Content() {
       const mult = (nx.fg_mult ?? 2) >= 3 ? 3 : 2;
       if (fgNeedsRestart) {
         fgPillText = `FG ${mult}× ↻`;
+        fgPillTone = "amber";
+      } else if (gs.running && fgTel?.state === "low_fps") {
+        fgPillText = `FG · Low FPS`;
         fgPillTone = "amber";
       } else if (gs.running && fgTel?.state === "active" && fgTel.shownFps > 0) {
         fgPillText = `FG ${mult}× · ${Math.round(fgTel.shownFps)} FPS`;
@@ -896,11 +900,15 @@ function Content() {
       : fgNeedsRestart
         ? "Pending restart"
         : nx.fg
-          ? (gs.running && fgTel?.state === "active" && fgTel.shownFps > 0
-            ? `${Math.round(fgTel.baseFps)} → ${Math.round(fgTel.shownFps)} FPS · ${fgTel.npuMs.toFixed(1)} ms`
-            : (gs.running ? "Active" : "Ready"))
+          ? (gs.running && fgTel?.state === "low_fps"
+            ? `Paused (${Math.round(fgTel.baseFps)} base FPS)`
+            : gs.running && fgTel?.state === "active" && fgTel.shownFps > 0
+              ? `${Math.round(fgTel.baseFps)} → ${Math.round(fgTel.shownFps)} FPS · ${fgTel.npuMs.toFixed(1)} ms`
+              : (gs.running ? "Active" : "Ready"))
           : "Off";
     const curMult = (nx.fg_mult ?? 2) >= 3 ? 3 : 2;
+    const curCap = nx.fg_cap ?? 0;
+    const capOpts: readonly number[] = [0, 30, 40, 45, 60];
     return (
       <Focusable style={{ display: "flex", flexDirection: "column", gap: 8 }} flow-children="vertical">
         <div style={{ ...CARD, padding: "2px 10px" }}>
@@ -930,6 +938,35 @@ function Content() {
               );
             })}
           </Focusable>
+        )}
+        {nx.fg && (
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="vertical">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11, color: "#94a3b8", padding: "0 2px" }}>
+              <span style={{ fontWeight: 600 }}>Base FPS Cap (pre-FG)</span>
+              <span style={{ color: curCap > 0 ? "#7dd3fc" : "#94a3b8", fontWeight: curCap > 0 ? 600 : 400 }}>
+                {curCap > 0 ? `${curCap} → ${curCap * curMult} FPS` : "Uncapped"}
+              </span>
+            </div>
+            <Focusable style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 4 }} flow-children="horizontal">
+              {capOpts.map((c) => {
+                const lit = curCap === c;
+                return (
+                  <DialogButton key={c} disabled={busy} onClick={() => !lit && toggleNpuFg(true, curMult, c)}
+                    style={{ ...tileStyle(lit), padding: "6px 2px", textAlign: "center", fontSize: 11.5, fontWeight: lit ? 700 : 500 }}>
+                    {c === 0 ? "Off" : String(c)}
+                  </DialogButton>
+                );
+              })}
+            </Focusable>
+            <div style={HINT_LINE}>
+              Keep Steam FPS limit at 120 / Off and cap base FPS here.
+            </div>
+          </Focusable>
+        )}
+        {gs.running && nx.fg && fgTel?.state === "low_fps" && (
+          <div style={AMBER_PILL}>
+            Paused ({Math.round(fgTel.baseFps)} base FPS) — set Steam FPS limit to 60–120
+          </div>
         )}
         {busy && <div style={HINT_LINE}>{t("t.busy")}</div>}
         {fgNeedsRestart && (
