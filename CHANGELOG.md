@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.2 — 2026-12-01
+
+- **Fixed shifted colours with FrameGen on DXVK `BGRA8` games (such as *GTA IV*):** when FrameGen uses its indirect warp path (`dir=0`, e.g. when DXVK supplies its own swapchain format list), the staging image now uses native `R8G8B8A8` with a hardware 1:1 blit instead of a mutable `B8G8R8A8` storage view and manual channel swap, eliminating R/B colour-shift artifacts on Turnip.
+- **Automatic conflict detection & one-click removal in the Vela panel:** Vela now detects conflicting launch options and external frame limiters and shows a clear `Conflict` status badge with actionable hints:
+  - Stacking another frame generator (**`RP6FG=1`** / **Lossless Scaling `lsfg`**) alongside Vela FrameGen (which cuts base FPS in half, e.g. 15 FPS on 60 Hz) or Universal NPU Upscale (which blocks Gamescope WSI and causes `Surface cap`) — with a one-click **"Remove from launch options"** button.
+  - Launch options that disable Gamescope WSI (`DISABLE_GAMESCOPE_WSI=1` / `ENABLE_GAMESCOPE_WSI=0`) while Universal NPU Upscale is enabled — with one-click removal.
+  - External **MangoHud / Aparejo** FPS limits (`fps_limit < 60`) in `MANGOHUD_CONFIG` or `MANGOHUD_CONFIGFILE` that cap output after FrameGen.
+
 ## 0.15.1 — 2026-11-30
 
 - **Fixed Universal NPU Upscale getting stuck at 540p/720p in games like *Dragon Quest XI S* and *Metaphor: ReFantazio*:** games with borderless/splash/child windows caused Gamescope WSI to fall back to X11, capping the Vulkan surface to `960×540` (or `1280×720`) so the upscaler couldn't open a `1920×1080` output. Vela now automatically enables `ENABLE_GAMESCOPE_WSI=1 GAMESCOPE_WSI_FORCE_BYPASS=1` (and silently upgrades already-configured games' launch options) so Gamescope exposes a full 1080p surface and NPU upscaling activates cleanly.

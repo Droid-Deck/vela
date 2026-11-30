@@ -180,6 +180,32 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "fg=1" in live99 and "mult=2" in live99, live99
     assert open(nx.live_sr_path("99999")).read().strip() == "sr=quality"
 
+    # Conflict detection + one-click removal (RP6FG=1, ~/lsfg, DISABLE_GAMESCOPE_WSI=1, MangoHud fps_limit)
+    mh_dir = os.path.join(home, "homebrew", "settings", "Aparejo", "mangohud")
+    os.makedirs(mh_dir, exist_ok=True)
+    mh_cfg = os.path.join(mh_dir, "77777.conf")
+    open(mh_cfg, "w").write("# Aparejo\nfps_limit=30\nvsync=1\n")
+
+    lo_bad = "MANGOHUD=1 MANGOHUD_CONFIGFILE=~/homebrew/settings/Aparejo/mangohud/77777.conf RP6FG=1 ~/lsfg DISABLE_GAMESCOPE_WSI=1 /usr/libexec/armada/armada-game-launch %command% --play"
+    lo_bad_on = nx.apply("77777", lo_bad, sr="performance", fg=True)
+    st_bad = nx.status("77777", launch_options=lo_bad_on)
+    cids = {c["id"]: c for c in st_bad["conflicts"]}
+    assert set(cids.keys()) == {"rp6fg", "lsfg", "wsi_disabled", "mangohud_fps_cap"}, cids
+    assert cids["rp6fg"]["tokens"] == ["RP6FG=1"]
+    assert cids["lsfg"]["scope"] == "both" and cids["lsfg"]["tokens"] == ["~/lsfg"]
+    assert cids["wsi_disabled"]["tokens"] == ["DISABLE_GAMESCOPE_WSI=1"]
+    assert cids["mangohud_fps_cap"]["tokens"] == [] and "30 FPS" in cids["mangohud_fps_cap"]["title"]
+
+    # Removing conflict tokens strips ONLY those tokens and also cleans launch_prev so turning Vela Off won't resurrect them
+    lo_clean1 = nx.remove_conflict("77777", lo_bad_on, cids["rp6fg"]["tokens"])
+    assert "RP6FG=1" not in lo_clean1 and "~/lsfg" in lo_clean1 and "--play" in lo_clean1
+    lo_clean2 = nx.remove_conflict("77777", lo_clean1, cids["lsfg"]["tokens"])
+    lo_clean3 = nx.remove_conflict("77777", lo_clean2, cids["wsi_disabled"]["tokens"])
+    assert set(c["id"] for c in nx.status("77777", launch_options=lo_clean3)["conflicts"]) == {"mangohud_fps_cap"}
+    lo_restored = nx.apply("77777", lo_clean3, sr="off", fg=False)
+    assert "RP6FG=1" not in lo_restored and "~/lsfg" not in lo_restored and "DISABLE_GAMESCOPE_WSI=1" not in lo_restored
+    assert "MANGOHUD=1" in lo_restored and "--play" in lo_restored
+
     # Uninstall cleanup removes active manifests
     assert nx.manifest_out() is True
     assert not os.path.exists(sr_man_path)

@@ -441,7 +441,7 @@ class Plugin:
         lat = self.lat.status(appid, scan, appid in running)
         # the game folder is the truth (the game may have been reinstalled or verified); keep Gamescope in step
         nx = getattr(self, "npu_extra", None)
-        nx_st = nx.status(appid, running=(appid in running)) if nx is not None else None
+        nx_st = nx.status(appid, running=(appid in running), launch_options=getattr(self, "_launch_seen", {}).get(appid)) if nx is not None else None
         self._sync_gamescope(appid, s3["installed"], ag["installed"] or bool(nx_st and nx_st.get("sr") != "off"))
         if s3["installed"]:
             kept = self.s3.keep_runs(appid, appid in running)
@@ -993,8 +993,10 @@ class Plugin:
         if nx is None:
             raise RuntimeError("npu_extra is not initialized")
         new_launch = nx.apply(appid, launch_options, sr=sr, fg=fg, fg_mult=fg_mult, fg_cap=fg_cap)
+        if isinstance(new_launch, str):
+            self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
         running = appid in gameutil.running_appids()
-        st = nx.status(appid, running=running)
+        st = nx.status(appid, running=running, launch_options=new_launch)
         scan = self.s3.scan(appid)
         s3_st = self.s3.status(appid)
         s3_on = bool(s3_st.get("installed"))
@@ -1033,6 +1035,16 @@ class Plugin:
             None if mult is None else int(mult),
             None if cap is None else int(cap),
         )
+
+    def _fix_conflict(self, appid, tokens, launch_options):
+        appid = str(appid)
+        cleaned = self.npu_extra.remove_conflict(appid, launch_options, tokens)
+        if isinstance(cleaned, str):
+            self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: cleaned}
+        return {"launch_options": cleaned}
+
+    async def fix_conflict(self, appid, tokens, launch_options):
+        return await self._run(self._fix_conflict, str(appid), list(tokens or []), launch_options)
 
     def _window_fix(self, appid):
         """0.8.15: the panel puts Steam's window of a set-up game back to the full screen (an old window pick of 720p / 900p

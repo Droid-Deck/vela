@@ -38,6 +38,13 @@ type FgTelemetry = {
   fused?: number;
   ts: number;
 };
+type NpuConflict = {
+  id: string;
+  scope: "fg" | "sr" | "both";
+  title: string;
+  detail: string;
+  tokens: string[];
+};
 type NpuExtraState = {
   sr: "off" | "quality" | "ultra" | "performance";
   fg: boolean;
@@ -59,6 +66,7 @@ type NpuExtraState = {
   sr_running?: "off" | "quality" | "ultra" | "performance";
   sr_needs_restart?: boolean;
   sr_tokens_stale?: boolean;
+  conflicts?: NpuConflict[];
   sr_telemetry?: SrTelemetry | null;
   fg_telemetry?: FgTelemetry | null;
 };
@@ -99,6 +107,7 @@ const api = {
   applyModel: wrap<[appid: string, model: string, launch: string | null, resolution: string | null], Switched>("apply_model"),
   applyNpuSr: wrap<[appid: string, mode: string, launch: string | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_npu_sr"),
   applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: number | null, cap?: number | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
+  fixConflict: wrap<[appid: string, tokens: string[], launch: string | null], { launch_options: string | null }>("fix_conflict"),
   llfgOff: wrap<[appid: string, launch: string | null], Switched>("llfg_off"),
   launchFix: wrap<[appid: string, launch: string | null], { launch_options: string | null }>("launch_fix"),
   windowFix: wrap<[appid: string], { resolution: string | null }>("window_fix"),
@@ -777,6 +786,12 @@ function Content() {
     const r = await api.applyNpuFg(game.appid, fgOn, launch, mult ?? null, cap ?? null);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
   });
+  const fixConflictTokens = (tokens: string[]) => run(async () => {
+    if (!game || !tokens.length) return;
+    const launch = await launchOptions(game.appid);
+    const r = await api.fixConflict(game.appid, tokens, launch);
+    if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
+  });
 
   // ---- silent one-time fixes of what an older Vela left (only when state matches current game) ----
   if (ready && game && gs) {
@@ -836,6 +851,10 @@ function Content() {
   // Header status pills
   const srTel = nx?.sr_telemetry ?? null;
   const fgTel = nx?.fg_telemetry ?? null;
+  const allConflicts = nx?.conflicts ?? [];
+  const srConflicts = allConflicts.filter((c) => c.scope === "sr" || c.scope === "both");
+  const fgConflicts = allConflicts.filter((c) => c.scope === "fg" || c.scope === "both");
+  const hasConflict = allConflicts.length > 0;
   const srWantW = nx?.sr === "quality" ? 1280 : 960;
   const srWantH = nx?.sr === "quality" ? 720 : 540;
   const srSurfCap = !!(ready && gs?.running && nx && nx.sr !== "off" && !srNeedsRestart && srTel && (
@@ -862,6 +881,9 @@ function Content() {
       const srShort = nx.sr === "quality" ? "Qual" : nx.sr === "ultra" ? "Bal" : "Perf";
       if (srNeedsRestart) {
         srPillText = `${srTitle} ↻`;
+        srPillTone = "amber";
+      } else if (srConflicts.length > 0) {
+        srPillText = `${srShort} · Conflict`;
         srPillTone = "amber";
       } else if (srSurfCap) {
         srPillText = `${srShort} · Surface cap`;
@@ -892,6 +914,9 @@ function Content() {
       const mult = (nx.fg_mult ?? 2) >= 3 ? 3 : 2;
       if (fgNeedsRestart) {
         fgPillText = `FG ${mult}× ↻`;
+        fgPillTone = "amber";
+      } else if (fgConflicts.length > 0) {
+        fgPillText = `FG · Conflict`;
         fgPillTone = "amber";
       } else if (gs.running && fgTel?.state === "low_fps") {
         fgPillText = `FG · Low FPS`;
@@ -925,6 +950,9 @@ function Content() {
     } else if (status?.dot === RED) {
       headerDot = DOT_RED;
       headerStatus = "Check files";
+    } else if (hasConflict) {
+      headerDot = DOT_AMBER;
+      headerStatus = "Conflict";
     } else if ((supported && on && status?.dot === YELLOW) || srSurfCap || srNpuErr) {
       headerDot = DOT_AMBER;
       headerStatus = "Attention";
@@ -936,6 +964,30 @@ function Content() {
       headerStatus = "Ready";
     }
   }
+
+  const renderConflicts = (list: NpuConflict[]): ReactNode => {
+    if (!list.length) return null;
+    return (
+      <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+        {list.map((c) => (
+          <Focusable key={c.id} style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
+            <div style={AMBER_PILL}>
+              <div style={{ fontWeight: 700, marginBottom: 2 }}>Conflict: {c.title}</div>
+              <div>{c.detail}</div>
+              {gs?.running && c.tokens.length > 0 && (
+                <div style={{ marginTop: 3, opacity: 0.9 }}>Restart the game after removing it.</div>
+              )}
+            </div>
+            {c.tokens.length > 0 && (
+              <VelaBtn busy={busy} onClick={() => fixConflictTokens(c.tokens)}>
+                Remove {c.title} from launch options
+              </VelaBtn>
+            )}
+          </Focusable>
+        ))}
+      </Focusable>
+    );
+  };
 
   // ---- Tab 1: Upscale ----
   const renderUpscaleTab = (): ReactNode => {
@@ -1014,6 +1066,7 @@ function Content() {
               {nx.sr === "ultra" && nx.fg ? " Tip: Performance + FG is faster (~115–120 FPS)." : ""}
             </div>
           ) : null}
+          {renderConflicts(srConflicts)}
         </Focusable>
       );
     };
@@ -1202,6 +1255,7 @@ function Content() {
             Paused ({Math.round(fgTel.baseFps)} base FPS) — set Steam FPS limit to 60–120
           </div>
         )}
+        {renderConflicts(fgConflicts)}
         {busy && <div style={HINT_LINE}>{t("t.busy")}</div>}
         {fgNeedsRestart && (
           <div style={AMBER_PILL}>↻ {nx.fg ? t("npu_extra.fg.restartOn") : t("npu_extra.fg.restartOff")}</div>

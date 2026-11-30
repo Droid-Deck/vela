@@ -14,6 +14,7 @@ Steam launch options are edited with launchopts (exact restore on Off).
 """
 import json
 import os
+import re
 import time
 
 import launchopts
@@ -96,6 +97,141 @@ def running_layer_state(appid, proc="/proc"):
                 out["sr_mode"] = "performance"
             if env.get("VELA_NPUSR_LIVE_FILE"):
                 out["sr_live"] = True
+    return out
+
+
+_LSFG_ENVS = {"ENABLE_LSFG", "LSFG_PROCESS", "LSFG_MULTIPLIER", "LSFG_FLOW_SCALE"}
+_LSFG_BINS = {"lsfg", "lsfg-vk"}
+_RX_MH_FPS = re.compile(r"(?:^|[,\s])fps_limit\s*=\s*([0-9]+)")
+
+
+def _before_cmd_words(launch_options):
+    words = launchopts.words(launch_options or "")
+    for i, w in enumerate(words):
+        if w == launchopts.CMD or launchopts.CMD in w:
+            return words[:i]
+    return words
+
+
+def _env_val(tok):
+    name = launchopts.env_name(tok)
+    if not name:
+        return None, None
+    val = tok.split("=", 1)[1].strip().strip('"').strip("'")
+    return name, val
+
+
+def _read_mangohud_fps_limit(before_words, home=None):
+    """Return external MangoHud fps_limit (1..59) if configured inline or via MANGOHUD_CONFIGFILE, else 0."""
+    for tok in before_words:
+        name, val = _env_val(tok)
+        if name == "MANGOHUD_CONFIG" and val:
+            m = _RX_MH_FPS.search(val)
+            if m:
+                cap = int(m.group(1))
+                if 0 < cap < 60:
+                    return cap
+        elif name == "MANGOHUD_CONFIGFILE" and val:
+            path = val
+            if path.startswith("~/") and home:
+                path = os.path.join(home, path[2:])
+            elif path.startswith("~"):
+                path = os.path.expanduser(path)
+            try:
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    raw = f.read(16384)
+            except OSError:
+                continue
+            for line in raw.splitlines():
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                m = _RX_MH_FPS.search(s)
+                if m:
+                    cap = int(m.group(1))
+                    if 0 < cap < 60:
+                        return cap
+    return 0
+
+
+def detect_conflicts(launch_options, sr="off", fg=False, home=None):
+    """Detect known conflicting launch options / external FPS limiters for Universal NPU Upscale (sr) and FrameGen (fg)."""
+    if not launch_options or (sr == "off" and not fg):
+        return []
+    before = _before_cmd_words(launch_options)
+    out = []
+
+    if fg:
+        rp6 = []
+        for tok in before:
+            name, val = _env_val(tok)
+            if name == "RP6FG" and val not in ("", "0", "false", "False"):
+                rp6.append(tok)
+        if rp6:
+            out.append({
+                "id": "rp6fg",
+                "scope": "fg",
+                "title": "RP6FG=1",
+                "detail": "Armada FrameGen (RP6FG=1) is in launch options — stacking two frame generators halves base FPS (e.g. 15 FPS on 60 Hz).",
+                "tokens": rp6,
+            })
+
+    lsfg_toks = []
+    for tok in before:
+        name, val = _env_val(tok)
+        if name in _LSFG_ENVS:
+            if val not in ("", "0", "false", "False"):
+                lsfg_toks.append(tok)
+        elif name is None:
+            base = os.path.basename(tok.strip('"').strip("'"))
+            if base in _LSFG_BINS:
+                lsfg_toks.append(tok)
+    if lsfg_toks:
+        if fg and sr != "off":
+            scope = "both"
+            detail = "Lossless Scaling (lsfg) is in launch options — it conflicts with Vela FrameGen and causes Universal Upscale Surface cap."
+        elif fg:
+            scope = "fg"
+            detail = "Lossless Scaling (lsfg) is in launch options — stacking two frame generators breaks pacing and cuts base FPS."
+        else:
+            scope = "sr"
+            detail = "Lossless Scaling (lsfg) is in launch options — it blocks Gamescope WSI and causes Universal Upscale Surface cap."
+        out.append({
+            "id": "lsfg",
+            "scope": scope,
+            "title": "Lossless Scaling (lsfg)",
+            "detail": detail,
+            "tokens": lsfg_toks,
+        })
+
+    if sr != "off":
+        wsi_toks = []
+        for tok in before:
+            name, val = _env_val(tok)
+            if name == "DISABLE_GAMESCOPE_WSI" and val not in ("", "0", "false", "False"):
+                wsi_toks.append(tok)
+            elif name in ("ENABLE_GAMESCOPE_WSI", "GAMESCOPE_WSI_FORCE_BYPASS") and val in ("0", "false", "False"):
+                wsi_toks.append(tok)
+        if wsi_toks:
+            out.append({
+                "id": "wsi_disabled",
+                "scope": "sr",
+                "title": "Gamescope WSI disabled",
+                "detail": "Launch options disable Gamescope WSI — Universal NPU Upscale needs Gamescope WSI to open a 1080p surface.",
+                "tokens": wsi_toks,
+            })
+
+    if fg:
+        mh_cap = _read_mangohud_fps_limit(before, home=home)
+        if mh_cap > 0:
+            out.append({
+                "id": "mangohud_fps_cap",
+                "scope": "fg",
+                "title": f"MangoHud {mh_cap} FPS cap",
+                "detail": f"External MangoHud / Aparejo limit ({mh_cap} FPS) caps output after FrameGen (cutting base FPS to ~{mh_cap // 2}). Disable it and use Vela's Base FPS Cap.",
+                "tokens": [],
+            })
+
     return out
 
 
@@ -415,7 +551,34 @@ class NpuExtra:
         self.log(f"npu_extra: {appid} sr={new_sr} fg={int(new_fg)} mult={new_mult}x cap={new_cap}, launch: {new}")
         return new
 
-    def status(self, appid, running=False):
+    def remove_conflict(self, appid, launch_options, tokens):
+        """Remove player-confirmed conflicting launch tokens cleanly without touching any other option."""
+        appid = str(appid)
+        toks = [str(t) for t in (tokens or ()) if isinstance(t, str) and t.strip()]
+        if not toks or launch_options is None:
+            return launch_options
+        rec = {"env": toks, "args": [], "cmd": False}
+        cleaned = launchopts.remove(launch_options, rec)
+        st = self.read(appid)
+        if isinstance(st, dict):
+            changed = False
+            if isinstance(st.get("launch_prev"), str):
+                prev_clean = launchopts.remove(st["launch_prev"], rec)
+                if prev_clean != st["launch_prev"]:
+                    st["launch_prev"] = prev_clean
+                    changed = True
+            if isinstance(st.get("launch_set"), str):
+                set_clean = launchopts.remove(st["launch_set"], rec)
+                if set_clean != st["launch_set"]:
+                    st["launch_set"] = set_clean
+                    changed = True
+            if changed:
+                st["updated_at"] = time.time()
+                self._write(appid, st)
+        self.log(f"npu_extra: {appid} removed conflict tokens {toks}, launch: {cleaned}")
+        return cleaned
+
+    def status(self, appid, running=False, launch_options=None):
         appid = str(appid)
         st = self.read(appid) or {}
         sr = st.get("sr", "off") if st.get("sr") in SR_MODES else "off"
@@ -445,6 +608,8 @@ class NpuExtra:
         sr_tel = self._read_telemetry(self.sr_status_path(appid)) if running else None
         fg_tel = self._read_telemetry(self.fg_status_path(appid)) if running else None
         sr_tokens_stale = bool(sr != "off" and "GAMESCOPE_WSI_FORCE_BYPASS=1" not in (st.get("tokens") or []))
+        lo_check = launch_options if isinstance(launch_options, str) else st.get("launch_set")
+        conflicts = detect_conflicts(lo_check, sr=sr, fg=fg, home=self.home)
         return {
             "sr": sr,
             "fg": fg,
@@ -466,6 +631,7 @@ class NpuExtra:
             "sr_running": sr_running,
             "sr_needs_restart": sr_needs_restart,
             "sr_tokens_stale": sr_tokens_stale,
+            "conflicts": conflicts,
             "sr_telemetry": sr_tel,
             "fg_telemetry": fg_tel,
         }
