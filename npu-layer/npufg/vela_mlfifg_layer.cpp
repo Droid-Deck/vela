@@ -2357,7 +2357,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     modCI.minImageCount = wantImgs;
   }
   const char* mbEnv = getenv("VELA_NPUFG_MAILBOX");
-  bool wantMailbox = mbEnv ? (atoi(mbEnv) != 0) : true;
+  // Default false: preserve the game's native presentMode (FIFO on Gamescope) so SteamOS / Gamescope FPS limiters
+  // work properly instead of letting games run uncapped to 180+ FPS. Opt-in via VELA_NPUFG_MAILBOX=1.
+  bool wantMailbox = mbEnv ? (atoi(mbEnv) != 0) : false;
   if (canRun && wantMailbox) {
     bool mbOk = true;
     if (d->id->getSurfPresentModes) {

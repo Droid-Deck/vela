@@ -943,6 +943,10 @@ class Plugin:
             raise RuntimeError(f"{model} is not available for this game")
         override = None
         if not s3["installed"]:
+            # If Universal NPU SR was active (e.g. Control DX11 fallback), disable it cleanly before enabling built-in FSR/DLSS
+            nx = getattr(self, "npu_extra", None)
+            if nx is not None and (nx.read(appid) or {}).get("sr", "off") != "off":
+                launch_options = nx.apply(appid, launch_options, sr="off")
             # 0.8.15: no ratio override: the game's own DLSS / FSR preset sets the render
             opts = {**s3["opts"], "mode": "custom", "model": "auto", "res": "auto", "algo": "student", "ratio": "game"}
             res = self._s3_enable(appid, opts, launch_options, resolution, mode)

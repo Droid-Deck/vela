@@ -651,11 +651,9 @@ function Content() {
   let srPillText = "Upscale: Off";
   let srPillTone: PillTone = "muted";
   if (ready && gs) {
-    if (supported) {
-      if (model !== "off") {
-        srPillText = `${MODEL_NAME[model] ?? model}${kitNeedsRestart ? " ↻" : ""}`;
-        srPillTone = kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? "amber" : "green";
-      }
+    if (supported && model !== "off") {
+      srPillText = `${MODEL_NAME[model] ?? model}${kitNeedsRestart ? " ↻" : ""}`;
+      srPillTone = kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? "amber" : "green";
     } else if (nx && nx.sr !== "off") {
       const srTitle = nx.sr === "quality" ? t("npu_extra.sr.quality") : nx.sr === "ultra" ? t("npu_extra.sr.ultra") : t("npu_extra.sr.perf");
       if (srNeedsRestart) {
@@ -734,6 +732,61 @@ function Content() {
     if (!ready || !gs) {
       return <div style={{ ...CARD, fontSize: 12, color: "#94a3b8" }}>{err ?? t("t.loading")}</div>;
     }
+    const renderUniversalSr = (compact: boolean): ReactNode => {
+      if (!nx) return null;
+      const srModes: readonly { id: "off" | "quality" | "performance" | "ultra"; name: string; tag: string }[] = [
+        { id: "off", name: t("npu_extra.sr.off"), tag: "Native" },
+        { id: "quality", name: t("npu_extra.sr.quality"), tag: t("npu_extra.sr.qualityNote") },
+        { id: "performance", name: t("npu_extra.sr.perf"), tag: t("npu_extra.sr.perfNote") },
+        { id: "ultra", name: t("npu_extra.sr.ultra"), tag: t("npu_extra.sr.ultraNote") },
+      ];
+      return (
+        <Focusable style={{ display: "flex", flexDirection: "column", gap: compact ? 5 : 7 }} flow-children="vertical">
+          {compact && (
+            <div style={{ fontSize: 11, fontWeight: 600, color: "#94a3b8", paddingTop: 4, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
+              Universal NPU Upscale (DX11 / fallback)
+            </div>
+          )}
+          {chunkPairs(srModes).map((pair, idx) => (
+            <Focusable key={idx} style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }} flow-children="horizontal">
+              {pair.map((m) => {
+                const lit = nx.sr === m.id;
+                const ok = m.id === "off" || (m.id === "ultra" ? !!(nx.sr_ultra_ready ?? nx.sr_ready) : !!nx.sr_ready);
+                return (
+                  <DialogButton key={m.id} disabled={busy || !ok} onClick={() => !lit && pickNpuSr(m.id)} style={{ ...tileStyle(lit, !ok), padding: compact ? "7px 9px" : "9px 10px" }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                      <span style={{ fontSize: compact ? 12 : 13, fontWeight: 700, color: "#fff" }}>{m.name}</span>
+                      {lit && <span style={{ fontSize: 11.5, fontWeight: 700, color: "#7dd3fc" }}>✓</span>}
+                    </div>
+                    <div style={{ fontSize: 11, color: lit ? "#bae6fd" : "#94a3b8", marginTop: 2 }}>{m.tag}</div>
+                  </DialogButton>
+                );
+              })}
+            </Focusable>
+          ))}
+          {busy ? (
+            <div style={HINT_LINE}>{t("t.busy")}</div>
+          ) : srNeedsRestart ? (
+            <div style={AMBER_PILL}>↻ {nx.sr !== "off" ? t("npu_extra.sr.restartOn") : t("npu_extra.sr.restartOff")}</div>
+          ) : !nx.sr_ready && nx.sr === "off" ? (
+            <div style={AMBER_PILL}>{t("npu_extra.sr.needPkg")}</div>
+          ) : srIdleRes && srTel ? (
+            <div style={AMBER_PILL}>
+              Game at {srTel.inW}×{srTel.inH} — set {nx.sr === "quality" ? "1280×720" : "960×540"} Windowed
+            </div>
+          ) : gs.running && nx.sr !== "off" && srTel?.state === "active" ? (
+            <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>
+              ● {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
+            </div>
+          ) : nx.sr !== "off" ? (
+            <div style={HINT_LINE}>
+              Auto resolution: <strong style={{ color: "#e2e8f0" }}>{nx.sr === "quality" ? "1280×720" : "960×540"}</strong> → 1080p.
+            </div>
+          ) : null}
+        </Focusable>
+      );
+    };
+
     if (supported) {
       const offAct = model === "off";
       const offeredModels = MODEL_IDS.filter((m) => offered.has(m));
@@ -787,7 +840,8 @@ function Content() {
             </Focusable>
           ))}
           {foot}
-          {nx && nx.sr !== "off" && (
+          {model === "off" && nx && !blocked && (nx.sr_layer || nx.sr !== "off") && renderUniversalSr(true)}
+          {model !== "off" && nx && nx.sr !== "off" && (
             <DialogButton disabled={busy} onClick={() => pickNpuSr("off")} style={COMPACT_BTN}>
               Disable Universal Upscale
             </DialogButton>
@@ -813,52 +867,7 @@ function Content() {
     }
 
     // Any-Game Universal NPU Upscaler (2x2 grid)
-    const srModes: readonly { id: "off" | "quality" | "performance" | "ultra"; name: string; tag: string }[] = [
-      { id: "off", name: t("npu_extra.sr.off"), tag: "Native" },
-      { id: "quality", name: t("npu_extra.sr.quality"), tag: t("npu_extra.sr.qualityNote") },
-      { id: "performance", name: t("npu_extra.sr.perf"), tag: t("npu_extra.sr.perfNote") },
-      { id: "ultra", name: t("npu_extra.sr.ultra"), tag: t("npu_extra.sr.ultraNote") },
-    ];
-    return (
-      <Focusable style={{ display: "flex", flexDirection: "column", gap: 7 }} flow-children="vertical">
-        {chunkPairs(srModes).map((pair, idx) => (
-          <Focusable key={idx} style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }} flow-children="horizontal">
-            {pair.map((m) => {
-              const lit = nx.sr === m.id;
-              const ok = m.id === "off" || (m.id === "ultra" ? !!(nx.sr_ultra_ready ?? nx.sr_ready) : !!nx.sr_ready);
-              return (
-                <DialogButton key={m.id} disabled={busy || !ok} onClick={() => !lit && pickNpuSr(m.id)} style={{ ...tileStyle(lit, !ok), padding: "9px 10px" }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
-                    <span style={{ fontSize: 13, fontWeight: 700, color: "#fff" }}>{m.name}</span>
-                    {lit && <span style={{ fontSize: 11.5, fontWeight: 700, color: "#7dd3fc" }}>✓</span>}
-                  </div>
-                  <div style={{ fontSize: 11, color: lit ? "#bae6fd" : "#94a3b8", marginTop: 2 }}>{m.tag}</div>
-                </DialogButton>
-              );
-            })}
-          </Focusable>
-        ))}
-        {busy ? (
-          <div style={HINT_LINE}>{t("t.busy")}</div>
-        ) : srNeedsRestart ? (
-          <div style={AMBER_PILL}>↻ {nx.sr !== "off" ? t("npu_extra.sr.restartOn") : t("npu_extra.sr.restartOff")}</div>
-        ) : !nx.sr_ready && nx.sr === "off" ? (
-          <div style={AMBER_PILL}>{t("npu_extra.sr.needPkg")}</div>
-        ) : srIdleRes && srTel ? (
-          <div style={AMBER_PILL}>
-            Game at {srTel.inW}×{srTel.inH} — set {nx.sr === "quality" ? "1280×720" : "960×540"} Windowed
-          </div>
-        ) : gs.running && nx.sr !== "off" && srTel?.state === "active" ? (
-          <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>
-            ● {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
-          </div>
-        ) : nx.sr !== "off" ? (
-          <div style={HINT_LINE}>
-            Set game resolution to <strong style={{ color: "#e2e8f0" }}>{nx.sr === "quality" ? "1280×720" : "960×540"}</strong> Windowed.
-          </div>
-        ) : null}
-      </Focusable>
-    );
+    return renderUniversalSr(false);
   };
 
   // ---- Tab 2: FrameGen ----

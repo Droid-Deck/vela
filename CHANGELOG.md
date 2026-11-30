@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.3 — 2026-11-30
+
+- **Fixed FPS limiter with FrameGen:** FrameGen no longer forces `MAILBOX` mode over `FIFO`, so SteamOS / Gamescope FPS limits work properly instead of letting games run uncapped to 180+ FPS. (Power users can still opt into `MAILBOX` via `VELA_NPUFG_MAILBOX=1`.)
+- **Universal NPU Upscaler available as a DX11 / fallback option in supported games:** when built-in upscaling is set to `Off` (for example, running *Control* in DX11 to avoid DX12 out-of-memory), the `Upscale` tab now lets you enable Universal NPU Upscaling (`Performance / Quality / Ultra`) directly. Switching back to FSR 4 / FSR 3 / SGSR 2 disables it automatically.
+
 ## 0.14.2 — 2026-11-30
 
 - **Fixed "Report a problem" upload error (422):** reports no longer fail with `file not allowed: "game_stderr.txt"` — game crash logs are now bundled inside `gamescope.txt`, and already-saved reports can be resent cleanly with "Send again".
