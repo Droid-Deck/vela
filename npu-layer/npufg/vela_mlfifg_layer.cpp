@@ -106,6 +106,9 @@ struct NpuConn {
 struct FgSwapState {
   DevData* d = nullptr;
   VkSwapchainKHR sc = VK_NULL_HANDLE;
+  VkSurfaceKHR surface = VK_NULL_HANDLE;
+  bool isUpscaledSwap = false;
+  uint32_t initSurfW = 0, initSurfH = 0;
   VkFormat fmt = VK_FORMAT_B8G8R8A8_UNORM;
   VkFormat histFmt = VK_FORMAT_R8G8B8A8_UNORM;
   VkFormat histViewFmt = VK_FORMAT_R8G8B8A8_UNORM;
@@ -1295,6 +1298,20 @@ static double waitNpuAsync(FgSwapState* s) {
   return now_ms() - t0;
 }
 
+/* Gamescope WSI commits upscaled 1080p swapchains (created by VELA_NPUSR above us on a 540p/720p XWayland surface)
+ * cleanly, then returns VK_ERROR_OUT_OF_DATE_KHR on every present solely because swapchain extent != surface extent.
+ * Never let that harmless status poison lastPresErr and skip every other frame in 1F mode — only propagate real resizes! */
+static bool isHarmlessUpscaledOod(DevData* d, FgSwapState* s, VkResult r) {
+  if (r != VK_ERROR_OUT_OF_DATE_KHR || !s || !s->isUpscaledSwap || !s->surface || !d || !d->id || !d->id->getSurfCaps)
+    return false;
+  VkSurfaceCapabilitiesKHR caps{};
+  if (d->id->getSurfCaps(d->pdev, s->surface, &caps) == VK_SUCCESS &&
+      caps.currentExtent.width == s->initSurfW && caps.currentExtent.height == s->initSurfH) {
+    return true;
+  }
+  return false;
+}
+
 static void presenterLoop(FgSwapState* s) {
   DevData* d = s->d;
   while (true) {
@@ -1333,7 +1350,8 @@ static void presenterLoop(FgSwapState* s) {
       double a0 = now_ms();
       VkResult ar = d->acquireNextImage(d->dev, s->sc, 4000000ULL, s->semAcq[p], VK_NULL_HANDLE, &genIdx);
       acqMs = now_ms() - a0;
-      if (ar == VK_ERROR_OUT_OF_DATE_KHR || ar == VK_ERROR_SURFACE_LOST_KHR || ar == VK_ERROR_DEVICE_LOST) {
+      if ((ar == VK_ERROR_OUT_OF_DATE_KHR && !isHarmlessUpscaledOod(d, s, ar)) ||
+          ar == VK_ERROR_SURFACE_LOST_KHR || ar == VK_ERROR_DEVICE_LOST) {
         s->lastPresErr.store((int)ar, std::memory_order_relaxed);
         canWarp = false;
       } else if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
@@ -1592,7 +1610,7 @@ static void outPresenterLoop(FgSwapState* s) {
         std::lock_guard<std::mutex> qlk(d->queueMu);
         gr = d->queuePresent(q, &piG);
       }
-      if (gr != VK_SUCCESS && gr != VK_SUBOPTIMAL_KHR) {
+      if (gr != VK_SUCCESS && gr != VK_SUBOPTIMAL_KHR && !isHarmlessUpscaledOod(d, s, gr)) {
         s->lastPresErr.store((int)gr, std::memory_order_relaxed);
       }
 
@@ -1654,7 +1672,7 @@ static void outPresenterLoop(FgSwapState* s) {
         std::lock_guard<std::mutex> qlk(d->queueMu);
         rr = d->queuePresent(q, &piR);
       }
-      if (rr != VK_SUCCESS) {
+      if (rr != VK_SUCCESS && !isHarmlessUpscaledOod(d, s, rr)) {
         s->lastPresErr.store((int)rr, std::memory_order_relaxed);
       }
     }
@@ -3018,9 +3036,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
   }
   VkFormat viewFmts[2] = { pCI->imageFormat, VK_FORMAT_R8G8B8A8_UNORM };
   VkImageFormatListCreateInfo fmtList{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, modCI.pNext, 2, viewFmts};
+  bool isUpscaledSwap = false;
+  uint32_t initSurfW = 0, initSurfH = 0;
   if (d->id->getSurfCaps) {
     VkSurfaceCapabilitiesKHR caps{};
     if (d->id->getSurfCaps(d->pdev, pCI->surface, &caps) == VK_SUCCESS) {
+      if (caps.currentExtent.width > 0 && caps.currentExtent.width != UINT32_MAX &&
+          caps.currentExtent.height > 0 && caps.currentExtent.height != UINT32_MAX &&
+          (caps.currentExtent.width != pCI->imageExtent.width || caps.currentExtent.height != pCI->imageExtent.height)) {
+        isUpscaledSwap = true;
+        initSurfW = caps.currentExtent.width;
+        initSurfH = caps.currentExtent.height;
+      }
       if ((caps.supportedUsageFlags & needUsage) == needUsage) {
         modCI.imageUsage |= needUsage;
         if (caps.supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT) {
@@ -3094,7 +3121,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
   if (r == VK_SUCCESS && canRun && pCI->imageExtent.width >= 640 && pCI->imageExtent.height >= 360) {
     auto* s = new FgSwapState();
     s->d = d;
-    s->sc = *pSC; s->fmt = pCI->imageFormat; s->W = pCI->imageExtent.width; s->H = pCI->imageExtent.height;
+    s->sc = *pSC; s->surface = pCI->surface;
+    s->isUpscaledSwap = isUpscaledSwap; s->initSurfW = initSurfW; s->initSurfH = initSurfH;
+    s->fmt = pCI->imageFormat; s->W = pCI->imageExtent.width; s->H = pCI->imageExtent.height;
     s->presentMode = modCI.presentMode;
     s->swapHasStorage = addedStorage || ((pCI->imageUsage & VK_IMAGE_USAGE_STORAGE_BIT) != 0);
     s->swapHasMutable = addedMutable || ((pCI->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) != 0);

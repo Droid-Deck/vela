@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.3 — 2026-12-01
+
+- **Fixed FrameGen running at half base FPS (e.g. 15 → 30 FPS instead of 30 → 60 FPS) when combined with Universal NPU Upscale:** in v0.15.0's 1-frame decoupled presenter, Gamescope WSI returns a harmless `VK_ERROR_OUT_OF_DATE_KHR` after committing an upscaled `1920×1080` frame on a `960×540` / `1280×720` surface. The FrameGen background thread treated that as a real resize and skipped FrameGen on every even frame (halving effective base FPS and interpolating across 2-frame gaps). FrameGen now ignores this harmless upscaled-surface status while still propagating real window resizes cleanly, restoring full `30 → 60 FPS` (and `60 → 120 FPS`) when combining Universal NPU Upscale + FrameGen.
+
 ## 0.15.2 — 2026-12-01
 
 - **Fixed shifted colours with FrameGen on DXVK `BGRA8` games (such as *GTA IV*):** when FrameGen uses its indirect warp path (`dir=0`, e.g. when DXVK supplies its own swapchain format list), the staging image now uses native `R8G8B8A8` with a hardware 1:1 blit instead of a mutable `B8G8R8A8` storage view and manual channel swap, eliminating R/B colour-shift artifacts on Turnip.
