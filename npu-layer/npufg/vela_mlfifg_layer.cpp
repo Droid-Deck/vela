@@ -134,9 +134,13 @@ struct FgSwapState {
   int baseFpsCap = 0; // Pre-FG base FPS cap (0 = off, 30/40/45/60 = lock game render FPS BEFORE FrameGen)
   double lastCapWakeMs = 0.0;
   bool lowFpsBypass = false;
-  bool lowFpsLatched = false;
+  int lowFpsConsecSlow = 0;
+  int lowFpsConsecFast = 0;
+  int lowFpsBackoff = 0;
+  double guardEmaMs = 33.3;
   double lowFpsResumeAfterMs = 0.0;
   double lowFpsLastTripMs = 0.0;
+  double lowFpsLastResumeMs = 0.0;
   std::vector<VkImage> realImgs;
   std::vector<VkImageView> realViews;
 
@@ -1973,9 +1977,12 @@ static bool pollLiveFg(FgSwapState* s, bool force) {
       s->lastCapWakeMs = 0.0;
       LOGF("LIVE BASE FPS CAP = %d (target shown: %d FPS)", cp, cp > 0 ? cp * s->fgMult : 0);
     }
-    /* User touched live config -> clear low-FPS latch so they can test new settings immediately */
+    /* User touched live config -> clear low-FPS guard state so they can test new settings immediately */
     s->lowFpsBypass = false;
-    s->lowFpsLatched = false;
+    s->lowFpsConsecSlow = 0;
+    s->lowFpsConsecFast = 0;
+    s->lowFpsBackoff = 0;
+    s->guardEmaMs = 33.3;
   }
   return s->wantActive;
 }
@@ -3420,6 +3427,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     if (dtF > 4.0) {
       double cdt = (dtF > 250.0) ? 250.0 : dtF;
       s->emaFrameMs = s->emaFrameMs * 0.85 + cdt * 0.15;
+      /* Hitch-clamped EMA for low-base-FPS guard: a single 250ms shader/menu hitch at 30 FPS
+       * only nudges guardEmaMs from 33.3 -> 38.5ms instead of false-tripping the guard. */
+      double gdt = (dtF > 85.0) ? 85.0 : dtF;
+      s->guardEmaMs = s->guardEmaMs * 0.90 + gdt * 0.10;
     }
   }
   if (s->lastPresExitMs > 0.0) {
@@ -3427,25 +3438,43 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     if (dtC > 0.5 && dtC < 100.0) s->emaCpuMs = s->emaCpuMs * 0.85 + dtC * 0.15;
   }
   s->lastPresEntryMs = c0;
-  /* Low-base-FPS auto-guard: if Gamescope cap (e.g. 30/40 FPS) crushes real base FPS below ~22 FPS
-   * (emaFrameMs > 46 ms), optical flow would smear badly — pause interpolation cleanly without oscillating! */
+  /* Low-base-FPS auto-guard: if an external Gamescope cap (e.g. 30 FPS limit) or heavy drop
+   * holds real base FPS below ~19 FPS (guardEmaMs > 52 ms) for 10+ consecutive frames (~1s),
+   * pause interpolation cleanly. Resume automatically once base FPS recovers above ~24 FPS
+   * (guardEmaMs < 41.5 ms) — never latch at 47+ FPS, which locked out 30 FPS capped games! */
   if (s->realFrames > 25) {
-    if (!s->lowFpsBypass && s->emaFrameMs > 46.0) {
-      s->lowFpsBypass = true;
-      if (s->lowFpsLastTripMs > 0.0 && (c0 - s->lowFpsLastTripMs) < 6000.0) {
-        s->lowFpsLatched = true;
+    if (!s->lowFpsBypass) {
+      if (s->guardEmaMs > 52.0) s->lowFpsConsecSlow++;
+      else s->lowFpsConsecSlow = 0;
+      if (s->lowFpsBackoff > 0 && s->lowFpsLastResumeMs > 0.0 && (c0 - s->lowFpsLastResumeMs) > 15000.0) {
+        s->lowFpsBackoff = 0;
       }
-      s->lowFpsLastTripMs = c0;
-      s->lowFpsResumeAfterMs = c0 + 2000.0;
-      LOGF("LOW BASE FPS GUARD ON (emaF=%.1fms ~%.1f base FPS < 22, latched=%d) -> bypassing interpolation",
-           s->emaFrameMs, 1000.0 / s->emaFrameMs, (int)s->lowFpsLatched);
-    } else if (s->lowFpsBypass && c0 >= s->lowFpsResumeAfterMs) {
-      double resumeThresh = s->lowFpsLatched ? (42.0 / (double)s->fgMult) : 40.0;
-      if (s->emaFrameMs < resumeThresh) {
+      if (s->lowFpsConsecSlow >= 10) {
+        s->lowFpsBypass = true;
+        s->lowFpsConsecSlow = 0;
+        s->lowFpsConsecFast = 0;
+        if (s->lowFpsLastResumeMs > 0.0 && (c0 - s->lowFpsLastResumeMs) < 8000.0) {
+          if (s->lowFpsBackoff < 2) s->lowFpsBackoff++;
+        } else {
+          s->lowFpsBackoff = 0;
+        }
+        static const double kBackoffMs[3] = {2000.0, 5000.0, 10000.0};
+        s->lowFpsLastTripMs = c0;
+        s->lowFpsResumeAfterMs = c0 + kBackoffMs[s->lowFpsBackoff];
+        LOGF("LOW BASE FPS GUARD ON (guardEma=%.1fms ~%.1f base FPS < 19, backoff=%ds) -> bypassing interpolation",
+             s->guardEmaMs, 1000.0 / s->guardEmaMs, (int)(kBackoffMs[s->lowFpsBackoff] / 1000.0));
+      }
+    } else {
+      if (s->guardEmaMs < 41.5) s->lowFpsConsecFast++;
+      else s->lowFpsConsecFast = 0;
+      bool fastRecover = (s->guardEmaMs < 26.0 && c0 >= s->lowFpsLastTripMs + 2000.0);
+      if ((c0 >= s->lowFpsResumeAfterMs || fastRecover) && s->lowFpsConsecFast >= 8) {
         s->lowFpsBypass = false;
-        s->lowFpsLatched = false;
-        LOGF("LOW BASE FPS GUARD OFF (emaF=%.1fms ~%.1f FPS) -> resuming FrameGen",
-             s->emaFrameMs, 1000.0 / s->emaFrameMs);
+        s->lowFpsConsecSlow = 0;
+        s->lowFpsConsecFast = 0;
+        s->lowFpsLastResumeMs = c0;
+        LOGF("LOW BASE FPS GUARD OFF (guardEma=%.1fms ~%.1f FPS) -> resuming FrameGen",
+             s->guardEmaMs, 1000.0 / s->guardEmaMs);
       }
     }
   }

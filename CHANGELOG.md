@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.5 — 2026-12-01
+
+- **Fixed FrameGen randomly getting stuck paused ("Low FPS" / ~29 base FPS) in 30 FPS capped games (such as *Cyberpunk 2077*):** two bugs in the low-base-FPS auto-guard caused it to permanently lock out 30 FPS games — a single ~120 ms shader/streaming hitch at 30 FPS could trip the guard (`emaFrameMs > 46 ms`), and a second trip within 6 seconds latched the resume threshold to `42 / mult` ms (**47.6 base FPS** at 2× or **71.4 base FPS** at 3×), which a 30 FPS capped game could never reach until the user manually toggled Base FPS Cap. The guard now uses a hitch-clamped EMA requiring sustained `< 19 FPS` for 10 consecutive frames (~1 s) before pausing, removes the impossible 47+ FPS latch completely, and always resumes automatically once base FPS returns above `24 FPS` (with gentle 2 s → 5 s → 10 s backoff if an external FPS limit is active).
+
 ## 0.15.4 — 2026-12-01
 
 - **Fixed crashes after several minutes of gameplay with FrameGen on (`acquireNextImage rc=-2` / `VK_ERROR_OUT_OF_DEVICE_MEMORY`):** in v0.15.0's 1-frame decoupled presenter, the game thread and FrameGen's background presenter threads could call `vkAcquireNextImageKHR` and `vkQueuePresentKHR` concurrently on the same `VkSwapchainKHR`, violating Vulkan's external synchronization rule and eventually corrupting Gamescope/Mesa WSI state. FrameGen now intercepts `vkAcquireNextImageKHR` / `vkAcquireNextImage2KHR` and serializes all swapchain acquire and present calls with a deadlock-free per-swapchain lock.
