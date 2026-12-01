@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.15.7 — 2026-12-01 (with NPU Package 26)
+
+- **Nearly 2× faster FSR 4 on the NPU (NPU Package 26, zero quality loss):** rebuilt all 17 FSR 4.1.1 graphs across all 4 HTP targets (`v73`, `low4`, `v79`, `v81`) using One-View v3 (`a1_no16`) and per-chip optimal QAIRT 2.47 `finalize_config` P-Points — cutting 1080p Full/Exact NPU execute time from **6.93 ms → 3.55–3.78 ms** (**−45%**, 4.10–4.17 ms RTT) and 720p Full from **3.21 ms → 1.84 ms** (**−43%**, 2.29 ms RTT) at identical PSNR (`39.63 dB`, 17/17 bit-exact self-check).
+- **2.3× faster GameMV FrameGen on NPU & −25% lighter GPU synthesis:**
+  - Upgraded `mlfi_s3_320` to W8A8 (`vtcm_mb=8`, `P4/P2`, 0 B spill) cutting NPU execute time from **2.20 ms → 0.95 ms** (1.14 ms RTT), and tuned `mlfi_fused_320_w8a8` (`vtcm_mb=8`, `P2`, **7.89 → 7.48 ms**).
+  - Fused the full-res temporal HUD-mask update directly into FP16 `16×8` `warp_mlfi`, `warp_mlfi_hdr`, and `warp_mlfi_10bit` shaders (plus FP16 `bridge_gamemv`), removing the separate full-res `hud_mask` pass and barrier (**1.00 → 0.75 ms** at 1080p, **0.46 → 0.34 ms** at 720p).
+- **Smoother frame pacing & faster CPU↔NPU runtime (`fsr4npud` + `VK_LAYER_VELA_npu`):**
+  - Added 2-core parallel `dc civac` cache invalidation (`0.59 → 0.06–0.17 ms`), `bus=max` + `sleep=0` at `turbo+`, multi-client collision floor (`nom_plus` when FSR 4 + FrameGen run concurrently), and `power_gov` sawtooth prevention against >14.5 ms spikes.
+  - Pinned `ipcc_0` IRQ to CPU 4–5 in `vela-npu-setup.service`, added SM8750 `soc_id` `639`/`706`, set `PR_SET_TIMERSLACK` on the NPU layer worker thread, and moved `vkResetEvent` after `fsr4npu_kick`.
+- **Faster GPU FSR 4 pre/post shaders (`amd_fidelityfx_upscaler_vk.dll`):** Karis scalar `max3` + FP16 in `u15c_v2` (**−14.2%**), halved `exp2`/div + MV dedup + FP16 `frontpix` in `q1mkb_v2`, 4× `rep` prefetch in `k2lu_v3`, and optimized `head_kick` barriers (0 dB PSNR change).
+- **Plugin fixes:** conflict detector now also catches Lossless Scaling's `.lsfg-arm64` / `lsfg-arm64` wrapper binaries, and the low-base-FPS FrameGen pause hint clarifies why interpolation pauses below 25 base FPS.
+
 ## 0.15.6 — 2026-12-01
 
 - **DeckyHub repository identity:** added `"repository": "https://github.com/zrprod9-cmyk/vela"` to `package.json` inside the release ZIP so DeckyHub can match installed copies and offer updates ([#11](https://github.com/zrprod9-cmyk/vela/issues/11)).

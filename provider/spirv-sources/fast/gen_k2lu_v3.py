@@ -104,7 +104,7 @@ float q4(float v)
 
 void doPixel(
     uvec2 coord, float cx, float cy, int ix, int iy,
-    float thetaRaw, float sx, float sy, float blend, vec4 rec4,
+    float thetaRaw, float sx, float sy, float blend, vec4 rec4, f16vec3 repH,
     vec4 cb0, float invExpVal, bool doInvLog,
     f16vec3 c00, f16vec3 c10, f16vec3 c20,
     f16vec3 c01, f16vec3 c11, f16vec3 c21,
@@ -164,7 +164,7 @@ void doPixel(
     float invSumW = 1.0 / (1.0 + w00 + w10 + w20 + w01 + w21 + w02 + w12 + w22);
     vec3 filt = acc * invSumW;
 
-    vec3 rep = vec3(f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(coord), 0).xyz));
+    vec3 rep = vec3(repH);
     vec3 histC = rep * blend + filt * (1.0 - blend);
     imageStore(gImg32[pc.uavBase + 1u], ivec2(coord), vec4(histC, histC.x));
 
@@ -205,6 +205,12 @@ void main()
 
     uint ox0 = bx << 1u;
     uint oy0 = by << 1u;
+
+    // Prefetch all 4 reprojected history pixels upfront to hide texture latency
+    f16vec3 rep0 = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0,      oy0),      0).xyz);
+    f16vec3 rep1 = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0 | 1u, oy0),      0).xyz);
+    f16vec3 rep2 = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0,      oy0 | 1u), 0).xyz);
+    f16vec3 rep3 = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0 | 1u, oy0 | 1u), 0).xyz);
 
     float cx0 = (cb1.z - 0.5) + cb1.x * (float(ox0) + 0.5);
     float cx1 = cx0 + cb1.x;
@@ -295,7 +301,7 @@ void main()
         float sxf = 2.0 * sigm(xw, {sx[0]}u, {sx[1]}u, {sx[2]}u, {sx[3]}u, {sx[4]}u);
         float syf = 2.0 * sigm(xw, {sy[0]}u, {sy[1]}u, {sy[2]}u, {sy[3]}u, {sy[4]}u);
         float blf = sigm(xw, {bl[0]}u, {bl[1]}u, {bl[2]}u, {bl[3]}u, {bl[4]}u);
-        doPixel(uvec2({ox}, {oy}), {cx}, {cy}, {ix}, {iy}, thetaRaw, sxf, syf, blf, rec4,
+        doPixel(uvec2({ox}, {oy}), {cx}, {cy}, {ix}, {iy}, thetaRaw, sxf, syf, blf, rec4, rep{p},
                 cb0, invExpVal, doInvLog,
                 {c9[0]}, {c9[1]}, {c9[2]},
                 {c9[3]}, {c9[4]}, {c9[5]},

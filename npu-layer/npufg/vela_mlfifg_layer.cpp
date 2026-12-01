@@ -1455,33 +1455,19 @@ static void presenterLoop(FgSwapState* s) {
       imgBar(d, cb, wtDst, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
              VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-      /* 4) Multi-frame temporal HUD / static-UI mask */
-      if (s->hudGuardEnabled || !s->hudMaskValid) {
-        imgBar(d, cb, s->hudMaskImg[p], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-               VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pHudMask);
-        VkDescriptorSet hDs = hasGm ? s->dsHudMaskGm[pair][p] : s->dsHudMask[pair][p];
-        d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plHudMask, 0, 1, &hDs, 0, nullptr);
-        struct { int outW, outH, flags, pad; } pcHud{
-          (int)s->W, (int)s->H,
-          ((isCut || !s->hudMaskValid) ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (s->hudGuardEnabled ? 4 : 0),
-          0
-        };
-        d->cmdPushConst(cb, s->plHudMask, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcHud), &pcHud);
-        d->cmdDispatch(cb, (s->W + 15) / 16, (s->H + 15) / 16, 1);
-        imgBar(d, cb, s->hudMaskImg[p], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        s->hudMaskValid = true;
-      }
+      /* 4+5) Fused temporal HUD mask + full-res FP16 warp -> genIdx (and genIdx2 if 3x MFG) */
+      bool doUpdHud = (s->hudGuardEnabled || !s->hudMaskValid);
+      bool doResetHud = !s->hudMaskValid;
+      imgBar(d, cb, s->hudMaskImg[p], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+             VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-      /* 5) Full-res warp -> genIdx (and genIdx2 if 3x MFG) */
-      auto recordPresWarpTarget = [&](uint32_t dstIdx, float tFrac, bool markProf) {
+      auto recordPresWarpTarget = [&](uint32_t dstIdx, float tFrac, bool markProf, bool updHud) {
         bool doDir = s->canDirectWarp && dstIdx < s->realViews.size();
         struct { int outW, outH, swapRB, flags; float t; } pcW{
           (int)s->W, (int)s->H, doDir ? s->swapRB : s->swapRBGen,
-          (isCut ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (hasGm ? 4 : 0) | (s->hudGuardEnabled ? 8 : 0),
+          (isCut ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (hasGm ? 4 : 0) | (s->hudGuardEnabled ? 8 : 0) |
+          (updHud ? 16 : 0) | (doResetHud ? 32 : 0),
           tFrac
         };
         if (doDir) {
@@ -1491,7 +1477,7 @@ static void presenterLoop(FgSwapState* s) {
           VkDescriptorSet wDs = hasGm ? s->dsWarpGmDir[pair][p][dstIdx] : s->dsWarpDir[pair][p][dstIdx];
           d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plWarp, 0, 1, &wDs, 0, nullptr);
           d->cmdPushConst(cb, s->plWarp, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcW), &pcW);
-          d->cmdDispatch(cb, (s->W + 15) / 16, (s->H + 15) / 16, 1);
+          d->cmdDispatch(cb, (s->W + 15) / 16, (s->H + 7) / 8, 1);
           if (markProf && doProfWarp) d->cmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qpool, qb + 1);
           imgBar(d, cb, s->realImgs[dstIdx], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                  VK_ACCESS_SHADER_WRITE_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
@@ -1503,7 +1489,7 @@ static void presenterLoop(FgSwapState* s) {
           VkDescriptorSet wDs = hasGm ? s->dsWarpGm[pair][p] : s->dsWarp[pair][p];
           d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plWarp, 0, 1, &wDs, 0, nullptr);
           d->cmdPushConst(cb, s->plWarp, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcW), &pcW);
-          d->cmdDispatch(cb, (s->W + 15) / 16, (s->H + 15) / 16, 1);
+          d->cmdDispatch(cb, (s->W + 15) / 16, (s->H + 7) / 8, 1);
           if (markProf && doProfWarp) d->cmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qpool, qb + 1);
           imgBar(d, cb, s->genImg[p], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                  VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -1518,15 +1504,19 @@ static void presenterLoop(FgSwapState* s) {
 
       bool doDirect = s->canDirectWarp && genIdx < s->realViews.size();
       if (do3x) {
-        recordPresWarpTarget(genIdx, 1.0f / 3.0f, true);
+        recordPresWarpTarget(genIdx, 1.0f / 3.0f, true, doUpdHud);
         if (!doDirect) {
           imgBar(d, cb, s->genImg[p], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                  VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         }
-        recordPresWarpTarget(genIdx2, 2.0f / 3.0f, false);
+        recordPresWarpTarget(genIdx2, 2.0f / 3.0f, false, false);
       } else {
-        recordPresWarpTarget(genIdx, 0.5f, true);
+        recordPresWarpTarget(genIdx, 0.5f, true, doUpdHud);
       }
+      imgBar(d, cb, s->hudMaskImg[p], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+      if (doUpdHud) s->hudMaskValid = true;
       if (doProfWarp) d->cmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qpool, qb + 3);
       d->endCb(cb);
 
@@ -2570,9 +2560,9 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   VkDescriptorPoolSize dps[] = {
     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1792},
     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256},
-    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 320},
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 512},
   };
-  VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 448, 3, dps};
+  VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 512, 3, dps};
   d->createDescPool(d->dev, &dpci, nullptr, &s->dpool);
 
   /* Cut stats 16-byte host-coherent buffer for GPU bridge */
@@ -2647,7 +2637,7 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   VkDescriptorSetLayoutCreateInfo dHud{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 5, bHud};
   d->createDsl(d->dev, &dHud, nullptr, &s->dslHudMask);
 
-  VkDescriptorSetLayoutBinding bWarp[7] = {
+  VkDescriptorSetLayoutBinding bWarp[8] = {
     {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -2655,8 +2645,9 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
     {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
   };
-  VkDescriptorSetLayoutCreateInfo d4{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 7, bWarp};
+  VkDescriptorSetLayoutCreateInfo d4{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 8, bWarp};
   d->createDsl(d->dev, &d4, nullptr, &s->dslWarp);
 
   VkDescriptorSetLayoutBinding bFgMv[17]{};
@@ -2865,7 +2856,6 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
       VkDescriptorImageInfo diGen{VK_NULL_HANDLE, s->genView[p], VK_IMAGE_LAYOUT_GENERAL};
       VkDescriptorImageInfo diHudPrev{s->samp, s->hudMaskView[p ^ 1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
       VkDescriptorImageInfo diHudOut{VK_NULL_HANDLE, s->hudMaskView[p], VK_IMAGE_LAYOUT_GENERAL};
-      VkDescriptorImageInfo diHudSamp{s->samp, s->hudMaskView[p], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
       VkDescriptorSetAllocateInfo daHud{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslHudMask};
       d->allocDs(d->dev, &daHud, &s->dsHudMask[i][p]);
@@ -2890,28 +2880,30 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
 
       VkDescriptorSetAllocateInfo daW{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslWarp};
       d->allocDs(d->dev, &daW, &s->dsWarp[i][p]);
-      VkWriteDescriptorSet wW[7] = {
+      VkWriteDescriptorSet wW[8] = {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarp[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarp[i][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarp[i][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diFl, nullptr, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarp[i][p], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diWtFused, nullptr, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarp[i][p], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diGen, nullptr, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarp[i][p], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diDummyVal, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarp[i][p], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diHudSamp, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarp[i][p], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diHudPrev, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarp[i][p], 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diHudOut, nullptr, nullptr},
       };
-      d->updateDs(d->dev, 7, wW, 0, nullptr);
+      d->updateDs(d->dev, 8, wW, 0, nullptr);
 
       d->allocDs(d->dev, &daW, &s->dsWarpGm[i][p]);
-      VkWriteDescriptorSet wWg[7] = {
+      VkWriteDescriptorSet wWg[8] = {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGm[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGm[i][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGm[i][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diGmSamp, nullptr, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGm[i][p], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diWt, nullptr, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGm[i][p], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diGen, nullptr, nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGm[i][p], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diGvSamp, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGm[i][p], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diHudSamp, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGm[i][p], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diHudPrev, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGm[i][p], 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diHudOut, nullptr, nullptr},
       };
-      d->updateDs(d->dev, 7, wWg, 0, nullptr);
+      d->updateDs(d->dev, 8, wWg, 0, nullptr);
 
       if (s->canDirectWarp) {
         size_t nImg = s->realViews.size();
@@ -2920,28 +2912,30 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
         for (size_t k = 0; k < nImg; k++) {
           VkDescriptorImageInfo diDir{VK_NULL_HANDLE, s->realViews[k], VK_IMAGE_LAYOUT_GENERAL};
           d->allocDs(d->dev, &daW, &s->dsWarpDir[i][p][k]);
-          VkWriteDescriptorSet wD[7] = {
+          VkWriteDescriptorSet wD[8] = {
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpDir[i][p][k], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpDir[i][p][k], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpDir[i][p][k], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diFl, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpDir[i][p][k], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diWtFused, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpDir[i][p][k], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diDir, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpDir[i][p][k], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diDummyVal, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpDir[i][p][k], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diHudSamp, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpDir[i][p][k], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diHudPrev, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpDir[i][p][k], 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diHudOut, nullptr, nullptr},
           };
-          d->updateDs(d->dev, 7, wD, 0, nullptr);
+          d->updateDs(d->dev, 8, wD, 0, nullptr);
 
           d->allocDs(d->dev, &daW, &s->dsWarpGmDir[i][p][k]);
-          VkWriteDescriptorSet wDg[7] = {
+          VkWriteDescriptorSet wDg[8] = {
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGmDir[i][p][k], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGmDir[i][p][k], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGmDir[i][p][k], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diGmSamp, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGmDir[i][p][k], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diWt, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGmDir[i][p][k], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diDir, nullptr, nullptr},
             {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGmDir[i][p][k], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diGvSamp, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGmDir[i][p][k], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diHudSamp, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGmDir[i][p][k], 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diHudPrev, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsWarpGmDir[i][p][k], 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diHudOut, nullptr, nullptr},
           };
-          d->updateDs(d->dev, 7, wDg, 0, nullptr);
+          d->updateDs(d->dev, 8, wDg, 0, nullptr);
         }
       }
     }
@@ -4304,32 +4298,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       d->cmdWriteTimestamp(s->cbWarp[p], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qpool, qb + 0);
     }
 
-    /* Multi-frame temporal HUD / static-UI mask pass (~0.25ms GPU, 100% async in cbWarp) */
-    if (s->hudGuardEnabled || !s->hudMaskValid) {
-      imgBar(d, s->cbWarp[p], s->hudMaskImg[p], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-             VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-      d->cmdBindPipe(s->cbWarp[p], VK_PIPELINE_BIND_POINT_COMPUTE, s->pHudMask);
-      VkDescriptorSet hDs = readyHasGameMv ? s->dsHudMaskGm[readyPair][p] : s->dsHudMask[readyPair][p];
-      d->cmdBindDs(s->cbWarp[p], VK_PIPELINE_BIND_POINT_COMPUTE, s->plHudMask, 0, 1, &hDs, 0, nullptr);
-      struct { int outW, outH, flags, pad; } pcHud{
-        (int)s->W, (int)s->H,
-        ((readyCut || !s->hudMaskValid) ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (s->hudGuardEnabled ? 4 : 0),
-        0
-      };
-      d->cmdPushConst(s->cbWarp[p], s->plHudMask, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcHud), &pcHud);
-      d->cmdDispatch(s->cbWarp[p], (s->W + 15) / 16, (s->H + 15) / 16, 1);
-      imgBar(d, s->cbWarp[p], s->hudMaskImg[p], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-      s->hudMaskValid = true;
-    }
+    /* Fused multi-frame temporal HUD mask + full-res FP16 warp (~0.25ms saved, 100% async in cbWarp) */
+    bool doUpdHud = (s->hudGuardEnabled || !s->hudMaskValid);
+    bool doResetHud = !s->hudMaskValid;
+    imgBar(d, s->cbWarp[p], s->hudMaskImg[p], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+           VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-    auto recordWarpTarget = [&](uint32_t dstIdx, float tFrac, bool markProf) {
+    auto recordWarpTarget = [&](uint32_t dstIdx, float tFrac, bool markProf, bool updHud) {
       bool doDir = s->canDirectWarp && dstIdx < s->realViews.size();
       struct { int outW, outH, swapRB, flags; float t; } pcW{
         (int)s->W, (int)s->H, doDir ? s->swapRB : s->swapRBGen,
-        (readyCut ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (readyHasGameMv ? 4 : 0) | (s->hudGuardEnabled ? 8 : 0),
+        (readyCut ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (readyHasGameMv ? 4 : 0) | (s->hudGuardEnabled ? 8 : 0) |
+        (updHud ? 16 : 0) | (doResetHud ? 32 : 0),
         tFrac
       };
       if (doDir) {
@@ -4339,7 +4320,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         VkDescriptorSet wDs = readyHasGameMv ? s->dsWarpGmDir[readyPair][p][dstIdx] : s->dsWarpDir[readyPair][p][dstIdx];
         d->cmdBindDs(s->cbWarp[p], VK_PIPELINE_BIND_POINT_COMPUTE, s->plWarp, 0, 1, &wDs, 0, nullptr);
         d->cmdPushConst(s->cbWarp[p], s->plWarp, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcW, &pcW);
-        d->cmdDispatch(s->cbWarp[p], (s->W + 15) / 16, (s->H + 15) / 16, 1);
+        d->cmdDispatch(s->cbWarp[p], (s->W + 15) / 16, (s->H + 7) / 8, 1);
         if (markProf && doProfWarp) d->cmdWriteTimestamp(s->cbWarp[p], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qpool, qb + 1);
 
         imgBar(d, s->cbWarp[p], s->realImgs[dstIdx], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
@@ -4352,7 +4333,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         VkDescriptorSet wDs = readyHasGameMv ? s->dsWarpGm[readyPair][p] : s->dsWarp[readyPair][p];
         d->cmdBindDs(s->cbWarp[p], VK_PIPELINE_BIND_POINT_COMPUTE, s->plWarp, 0, 1, &wDs, 0, nullptr);
         d->cmdPushConst(s->cbWarp[p], s->plWarp, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pcW, &pcW);
-        d->cmdDispatch(s->cbWarp[p], (s->W + 15) / 16, (s->H + 15) / 16, 1);
+        d->cmdDispatch(s->cbWarp[p], (s->W + 15) / 16, (s->H + 7) / 8, 1);
         if (markProf && doProfWarp) d->cmdWriteTimestamp(s->cbWarp[p], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qpool, qb + 1);
 
         imgBar(d, s->cbWarp[p], s->genImg[p], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -4368,15 +4349,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
 
     bool doDirect = s->canDirectWarp && genIdx < s->realViews.size();
     if (do3x) {
-      recordWarpTarget(genIdx, 1.0f / 3.0f, true);
+      recordWarpTarget(genIdx, 1.0f / 3.0f, true, doUpdHud);
       if (!doDirect) {
         imgBar(d, s->cbWarp[p], s->genImg[p], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
       }
-      recordWarpTarget(genIdx2, 2.0f / 3.0f, false);
+      recordWarpTarget(genIdx2, 2.0f / 3.0f, false, false);
     } else {
-      recordWarpTarget(genIdx, 0.5f, true);
+      recordWarpTarget(genIdx, 0.5f, true, doUpdHud);
     }
+    imgBar(d, s->cbWarp[p], s->hudMaskImg[p], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+           VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    if (doUpdHud) s->hudMaskValid = true;
 
     if (!s->useHeldReal) {
       imgBar(d, s->cbWarp[p], s->histImg[prev1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,

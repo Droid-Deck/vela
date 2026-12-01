@@ -16,4 +16,5 @@ ExecStart=/usr/bin/udevadm wait --timeout=90 /dev/fastrpc-cdsp /dev/fastrpc-cdsp
 ExecStart=/usr/bin/udevadm trigger --action=change --settle --subsystem-match=misc --sysname-match=fastrpc-cdsp
 ExecStart=/usr/bin/udevadm trigger --action=change --settle --subsystem-match=dma_heap --sysname-match=system
 ExecStart=/usr/bin/install -d -m 0755 -o 1000 -g 1000 /run/vela-npu/power
+ExecStart=-/usr/bin/sh -c 'for f in /proc/irq/*/ipcc_0; do [ -e "$f" ] || continue; irq=$(basename "$(dirname "$f")"); echo 4-5 > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true; done'
 TimeoutStartSec=120

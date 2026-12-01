@@ -555,7 +555,9 @@ static void put_done(Dev* d, int slot) { if (d->bw) put_x(d, slot, 0); }
 static void put_arm(Dev* d, int slot) { if (d->bw) { put_status(d, slot, VELA_NPU_ACK_ERROR_TIMEOUT, 0); put_x(d, slot, 1); } }   // before the driver submit
 // final status TIMEOUT (the GPU network runs for that frame), then the GPU's wait ends: x = 0 and E2
 static void put_release(Dev* d, int slot) { put_status(d, slot, VELA_NPU_ACK_ERROR_TIMEOUT, 0); put_done(d, slot); d->SetEvent(d->dev, d->slots[slot].e2); }
+#include <sys/prctl.h>
 static void worker_main(Dev* d) {
+  prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0);
   const double e1Tmo = env_int("VELA_NPU_E1_TIMEOUT_MS", 200); const int npuTmo = std::max(1, env_int("VELA_NPU_NPU_TIMEOUT_MS", 400));
   const int slowMs = std::min(npuTmo, std::max(1, env_int("VELA_NPU_SLOW_MS", 20)));
   std::unique_lock<std::mutex> lk(d->mtx);
@@ -592,10 +594,11 @@ static void worker_main(Dev* d) {
     }
     double tE1 = now_ms(); int st = S_OK; uint32_t ack; bool slow = false;
     if (jl_seq(j.seq) || (!seen && jl_bad())) vlog("job seq %llu slot %d: worker got it, E1 %s after %.2f ms (submit->E1), %ld polls", (unsigned long long)j.seq, j.slot, seen ? "seen" : "NOT seen", tE1 - j.tSubmit, polls);
-    if (seen) d->ResetEvent(d->dev, s.e1);
-    if (!seen || j.released) ack = VELA_NPU_ACK_ERROR_TIMEOUT;
-    else if (!npu) ack = VELA_NPU_ACK_NODAEMON;
-    else { st = j.phase >= 0 ? fsr4npu_kick_phase(npu, j.in, j.out, j.phase) : (j.in || j.out) ? fsr4npu_kick_slots(npu, j.in, j.out) : fsr4npu_kick(npu); if (st == S_OK) st = fsr4npu_wait(npu, slowMs);
+    if (!seen || j.released) { if (seen) d->ResetEvent(d->dev, s.e1); ack = VELA_NPU_ACK_ERROR_TIMEOUT; }
+    else if (!npu) { d->ResetEvent(d->dev, s.e1); ack = VELA_NPU_ACK_NODAEMON; }
+    else { st = j.phase >= 0 ? fsr4npu_kick_phase(npu, j.in, j.out, j.phase) : (j.in || j.out) ? fsr4npu_kick_slots(npu, j.in, j.out) : fsr4npu_kick(npu);
+           d->ResetEvent(d->dev, s.e1);   // reset while HTP runs in parallel (hides Turnip ResetEvent latency!)
+           if (st == S_OK) st = fsr4npu_wait(npu, slowMs);
            // the poll ran out (the daemon's own E_TIMEOUT comes earlier): slow execute. Its frame and every queued one go to the GPU
            // network now; the wait for this execute goes on up to npuTmo on the same connection, so its "done" pairs with this kick.
            if (st == E_TIMEOUT && slowMs < npuTmo && now_ms() - tE1 >= slowMs - 0.5) {

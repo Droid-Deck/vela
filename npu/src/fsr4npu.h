@@ -45,8 +45,11 @@ int  fsr4npu_kick_slot(fsr4npu* h, int slot);
 int  fsr4npu_alloc_pp2(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT], uint64_t* in1, uint64_t* out1);
 /* eventfd kick on input slot in_slot and output slot out_slot (0/1 each). */
 int  fsr4npu_kick_slots(fsr4npu* h, int in_slot, int out_slot);
+int  fsr4npu_kick_phase(fsr4npu* h, int in_slot, int out_slot, int phase);
 /* One frame, blocking. sync_fd >= 0: a sync_file the daemon waits on before executing (not closed here). */
 int  fsr4npu_run(fsr4npu* h, int sync_fd, int timeout_ms, fsr4npu_stats* st);
+/* ANF graph family: the jitter phase of the following runs (-1 = none, the default). */
+void fsr4npu_set_phase(fsr4npu* h, int phase);
 /* eventfd fast path (setup/alloc with use_efd=1): kick, then wait for done. */
 int  fsr4npu_kick(fsr4npu* h);
 int  fsr4npu_wait(fsr4npu* h, int timeout_ms);

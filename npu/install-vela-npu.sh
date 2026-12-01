@@ -1,24 +1,24 @@
 #!/bin/sh
-# Vela NPU system part, package 25: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR & ML FrameGen on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
+# Vela NPU system part, package 26: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR & ML FrameGen on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
 # Snapdragon 8 Gen 3, SM8650; Snapdragon 8 Elite, SM8750, experimental; Snapdragon 8 Elite Gen 5, SM8850, experimental).
 # Needs sudo ONCE (it adds a system extension, a udev rule and system services). Run in Desktop mode -> Konsole, game closed:
 #   curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh | sudo sh
 # What it does:
-#   1. downloads vela-npu-sysext-25.raw (NPU daemon, 17 FSR 4 graphs, 10 Universal NPU SR graphs, 5 AMD FSR 4.0.2 ML FrameGen graphs across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
+#   1. downloads vela-npu-sysext-26.raw (NPU daemon, 17 One-View v3 FSR 4 graphs, 10 Universal NPU SR graphs, 5 AMD FSR 4.0.2 ML FrameGen graphs across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
 #      Qualcomm AI Engine Direct (QNN) runtime 2.47.0.260601, unmodified) and checks its sha256;
 #   2. reads the DSP shell and C++ runtime (3 files) read-only from your device's own dsp partition;
 #   3. installs both as systemd system extensions in /var/lib/extensions (nothing in armadaOS is overwritten), enables the
 #      NPU daemon, and checks each graph with a fixed input. Prints "Vela NPU: OK" or "Vela NPU: FAILED" + the reason.
-# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-25.raw>, --force.
+# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-26.raw>, --force.
 # The image carries the QNN runtime (no SDK download); library search paths: /usr/lib64/vela-npu only; root:root, umask 022.
 set -u
 umask 022
-VER=25
-# TAG: the release that carries vela-npu-sysext-25.raw (Vela 0.14.1; the image is attached to that release as an asset)
-TAG=v0.14.1
+VER=26
+# TAG: the release that carries vela-npu-sysext-26.raw (Vela 0.15.7; the image is attached to that release as an asset)
+TAG=v0.15.7
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
-IMAGE_SHA256=06b1e12860615eb02f40279980586bb5fc9331fbd179535f60c5a7a4ec0cb546
+IMAGE_SHA256=8eea45f428f5ac886ad7f87e7e73c578dfdb0923fefcbcf6e978d8771427e8db
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.
@@ -36,38 +36,38 @@ DSP_FILES="cb2a0a8ed448bd6e0fea0a81bd0c3892b93373f3eff5c43ca577c7a0628d7251 fast
 WANT="fsr4npud_nf4up_k1h 4a698e9a5ff430c6
 fsr4npud_nf4up_k1h_450 4245eee8f41031e3
 fsr4npud_nf4up_k1h_360 9b759df72ebb413d
-fsr4npud_nf4_k1h ae7bd25fedce46a2
-fsr4npud_nf4_k1h_450 3f63d68b7877a9ea
-fsr4npud_nf4_k1h_360 a17dd958ead38b3e
-fsr4npud_nf4_exact 9a1488392ee2950d
-fsr4npud_nf4_k1h_452 7b6ea0b2e2d64a86
+fsr4npud_nf4_k1h 370782b6d3428e19
+fsr4npud_nf4_k1h_450 e91eb5f5625fae46
+fsr4npud_nf4_k1h_360 80543bbaf9b5666d
+fsr4npud_nf4_exact a7d569c86baff36c
+fsr4npud_nf4_k1h_452 98d315fe3108ba8c
 fsr4npud_nf4up_k1h_452 ec386e537f6783b8
-fsr4npud_nf4_k1h_405 08f343f5277617a2
+fsr4npud_nf4_k1h_405 fbaf8cc8c8e5b5df
 fsr4npud_nf4up_k1h_405 580c493e07c9d412
-fsr4npud_nf4_k1h_400 bb3b47af6522d5d8
+fsr4npud_nf4_k1h_400 bb20577c5ead0152
 fsr4npud_nf4up_k1h_400 69f1dabc545fdf37
-fsr4npud_nf4_k1h_324 9b3aeeff7cff4b03
+fsr4npud_nf4_k1h_324 dec923ebae7a35f5
 fsr4npud_nf4up_k1h_324 15ca7785a6ee6948
-fsr4npud_nf4_k1h_270 b7b29e030867b97e
+fsr4npud_nf4_k1h_270 5a76587576c92b85
 fsr4npud_nf4up_k1h_270 5476224eea85c06c"
 # SM8750: the HTP v79 graphs, from the x86 HTP simulator of the QNN SDK (it reproduces the 17 SM8550 hashes above);
 # on the device a daemon also passes when it runs on the NPU without a bit-exact hash (see step 6)
 WANT_SM8750="fsr4npud_nf4up_k1h 4a698e9a5ff430c6
 fsr4npud_nf4up_k1h_450 4245eee8f41031e3
 fsr4npud_nf4up_k1h_360 9b759df72ebb413d
-fsr4npud_nf4_k1h ae7bd25fedce46a2
-fsr4npud_nf4_k1h_450 3f63d68b7877a9ea
-fsr4npud_nf4_k1h_360 a17dd958ead38b3e
-fsr4npud_nf4_exact 9a1488392ee2950d
-fsr4npud_nf4_k1h_452 7b6ea0b2e2d64a86
+fsr4npud_nf4_k1h 370782b6d3428e19
+fsr4npud_nf4_k1h_450 e91eb5f5625fae46
+fsr4npud_nf4_k1h_360 80543bbaf9b5666d
+fsr4npud_nf4_exact a7d569c86baff36c
+fsr4npud_nf4_k1h_452 98d315fe3108ba8c
 fsr4npud_nf4up_k1h_452 ec386e537f6783b8
-fsr4npud_nf4_k1h_405 08f343f5277617a2
+fsr4npud_nf4_k1h_405 fbaf8cc8c8e5b5df
 fsr4npud_nf4up_k1h_405 580c493e07c9d412
-fsr4npud_nf4_k1h_400 bb3b47af6522d5d8
+fsr4npud_nf4_k1h_400 bb20577c5ead0152
 fsr4npud_nf4up_k1h_400 69f1dabc545fdf37
-fsr4npud_nf4_k1h_324 9b3aeeff7cff4b03
+fsr4npud_nf4_k1h_324 dec923ebae7a35f5
 fsr4npud_nf4up_k1h_324 15ca7785a6ee6948
-fsr4npud_nf4_k1h_270 b7b29e030867b97e
+fsr4npud_nf4_k1h_270 5a76587576c92b85
 fsr4npud_nf4up_k1h_270 5476224eea85c06c"
 # ANF (package 18), HTP v73 graphs, checked on the Snapdragon 8 Gen 2 and 8 Gen 3 (the v73 graphs on the HTP v75 runtime): the output hash of phase 0 of each graph family on the
 # fixed ramp input (fsr4npu-check, no --phases). These are the x86 HTP simulator's hashes; the 8 Gen 2 device gave the same hash in

@@ -79,7 +79,7 @@ float q4(float v)
 
 void doPixel(
     uvec2 coord, float cx, float cy, int ix, int iy,
-    float thetaRaw, float sx, float sy, float blend, vec4 rec4,
+    float thetaRaw, float sx, float sy, float blend, vec4 rec4, f16vec3 repH,
     vec4 cb0, float invExpVal, bool doInvLog,
     f16vec3 c00, f16vec3 c10, f16vec3 c20,
     f16vec3 c01, f16vec3 c11, f16vec3 c21,
@@ -139,7 +139,7 @@ void doPixel(
     float invSumW = 1.0 / (1.0 + w00 + w10 + w20 + w01 + w21 + w02 + w12 + w22);
     vec3 filt = acc * invSumW;
 
-    vec3 rep = vec3(f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(coord), 0).xyz));
+    vec3 rep = vec3(repH);
     vec3 histC = rep * blend + filt * (1.0 - blend);
     imageStore(gImg32[pc.uavBase + 1u], ivec2(coord), vec4(histC, histC.x));
 
@@ -180,6 +180,12 @@ void main()
 
     uint ox0 = bx << 1u;
     uint oy0 = by << 1u;
+
+    // Prefetch all 4 reprojected history pixels upfront to hide texture latency
+    f16vec3 rep0 = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0,      oy0),      0).xyz);
+    f16vec3 rep1 = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0 | 1u, oy0),      0).xyz);
+    f16vec3 rep2 = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0,      oy0 | 1u), 0).xyz);
+    f16vec3 rep3 = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0 | 1u, oy0 | 1u), 0).xyz);
 
     float cx0 = (cb1.z - 0.5) + cb1.x * (float(ox0) + 0.5);
     float cx1 = cx0 + cb1.x;
@@ -238,7 +244,7 @@ void main()
         float sxf = 2.0 * sigm(xw, 4294963218u, 484450800u, 571471337u, 3672961521u, 33107756u);
         float syf = 2.0 * sigm(xw, 1547u, 433916658u, 620227561u, 218820826u, 3995140127u);
         float blf = sigm(xw, 26031u, 739642589u, 2447388427u, 3457802983u, 4015050658u);
-        doPixel(uvec2(ox0, oy0), cx0, cy0, ix0, iy0, thetaRaw, sxf, syf, blf, rec4,
+        doPixel(uvec2(ox0, oy0), cx0, cy0, ix0, iy0, thetaRaw, sxf, syf, blf, rec4, rep0,
                 cb0, invExpVal, doInvLog,
                 p00, p10, p20,
                 p01, p11, p21,
@@ -254,7 +260,7 @@ void main()
         float sxf = 2.0 * sigm(xw, 4294967058u, 100076519u, 704771042u, 3706650618u, 255136500u);
         float syf = 2.0 * sigm(xw, 7691u, 82444525u, 535227874u, 101316829u, 4232572668u);
         float blf = sigm(xw, 44079u, 854003165u, 2834892542u, 3292192784u, 2831992537u);
-        doPixel(uvec2(ox0 | 1u, oy0), cx1, cy0, ix1, iy0, thetaRaw, sxf, syf, blf, rec4,
+        doPixel(uvec2(ox0 | 1u, oy0), cx1, cy0, ix1, iy0, thetaRaw, sxf, syf, blf, rec4, rep1,
                 cb0, invExpVal, doInvLog,
                 shiftX ? p10 : p00, shiftX ? p20 : p10, shiftX ? p30 : p20,
                 shiftX ? p11 : p01, shiftX ? p21 : p11, shiftX ? p31 : p21,
@@ -270,7 +276,7 @@ void main()
         float sxf = 2.0 * sigm(xw, 2706u, 82000116u, 67568597u, 3706646509u, 435886618u);
         float syf = 2.0 * sigm(xw, 4235u, 4225251584u, 4210425300u, 403631319u, 504165129u);
         float blf = sigm(xw, 4294944687u, 2132404176u, 335151977u, 219214022u, 4044113365u);
-        doPixel(uvec2(ox0, oy0 | 1u), cx0, cy1, ix0, iy1, thetaRaw, sxf, syf, blf, rec4,
+        doPixel(uvec2(ox0, oy0 | 1u), cx0, cy1, ix0, iy1, thetaRaw, sxf, syf, blf, rec4, rep2,
                 cb0, invExpVal, doInvLog,
                 shiftY ? p01 : p00, shiftY ? p11 : p10, shiftY ? p21 : p20,
                 shiftY ? p02 : p01, shiftY ? p12 : p11, shiftY ? p22 : p21,
@@ -286,7 +292,7 @@ void main()
         float sxf = 2.0 * sigm(xw, 4294960530u, 183574763u, 655487199u, 3924427524u, 405083382u);
         float syf = 2.0 * sigm(xw, 4294965131u, 64696313u, 251522015u, 571144163u, 455340541u);
         float blf = sigm(xw, 20911u, 989003236u, 4006483742u, 3678458846u, 4274259915u);
-        doPixel(uvec2(ox0 | 1u, oy0 | 1u), cx1, cy1, ix1, iy1, thetaRaw, sxf, syf, blf, rec4,
+        doPixel(uvec2(ox0 | 1u, oy0 | 1u), cx1, cy1, ix1, iy1, thetaRaw, sxf, syf, blf, rec4, rep3,
                 cb0, invExpVal, doInvLog,
                 shiftY ? (shiftX ? p11 : p01) : (shiftX ? p10 : p00), shiftY ? (shiftX ? p21 : p11) : (shiftX ? p20 : p10), shiftY ? (shiftX ? p31 : p21) : (shiftX ? p30 : p20),
                 shiftY ? (shiftX ? p12 : p02) : (shiftX ? p11 : p01), shiftY ? (shiftX ? p22 : p12) : (shiftX ? p21 : p11), shiftY ? (shiftX ? p32 : p22) : (shiftX ? p31 : p21),

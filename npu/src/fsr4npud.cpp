@@ -203,7 +203,7 @@ static string psParse(const string& txt, PowerSet& o) {
     if (ki == 17) {
       if (v == "auto") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 1; s.sleepLat = 1000; s.dcvs = 0; s.gov = 1; s.govMin = DCVS_VOLTAGE_VCORNER_SVS; s.govRails = 1; }
       else if (v == "eco") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 1; s.sleepLat = 1000; s.dcvs = 0; s.gov = 1; s.govMin = DCVS_VOLTAGE_VCORNER_SVS; s.govRails = 1; s.govDown = 300; }
-      else if (v == "perf") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 0; s.dcvs = 0; s.gov = 0; }
+      else if (v == "perf") { s.core = s.coreMin = DCVS_VOLTAGE_VCORNER_TURBO; s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER; s.sleep = 0; s.dcvs = 0; s.gov = 0; }
       else if (v == "max" || v == "burst") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER; s.sleep = 0; s.dcvs = 0; s.gov = 0; }
       else return "preset=" + v.substr(0, 40) + ": must be auto, eco, perf or max";
     }
@@ -287,6 +287,12 @@ static PowerSet psEff() {
   e.core = e.coreMin = kGovLadder[gGov.k];
   if (gPS.govRails && e.bus != DCVS_VOLTAGE_CORNER_DISABLE && e.bus > e.core) { e.bus = e.core; if (e.busMin > e.bus) e.busMin = e.bus; }
   if (e.bus != DCVS_VOLTAGE_CORNER_DISABLE && e.bus < e.core) { e.bus = e.busMin = e.core; }
+  // At top turbo+ corner, keep bus=max & sleep=0 (-0.36..-0.41 ms NPU latency without raising core voltage);
+  // eco/lower corners keep bus=core & sleep=1 for minimal battery draw.
+  if (e.core >= DCVS_VOLTAGE_VCORNER_TURBO && e.bus != DCVS_VOLTAGE_CORNER_DISABLE) {
+    e.bus = e.busMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+    e.sleep = 0;
+  }
   return e; }
 static void govLogCfg(const char* src);
 // stub backend only: the stub's execute delay scales with the effective core corner, so the governor can be tested off-device.
@@ -609,7 +615,7 @@ static void govJob(int clientId, int activeClients, double tKick, double tDone, 
       char why[160]; snprintf(why, sizeof why, "multi-client pressure (%d clients, duty %.0f%%, crit %.2f ms): top corner", activeClients, totalDuty * 100.0, critMs);
       govApply(g.hi, why); return;
     }
-    const int mcLo = (tDone < g.emFloorUntil) ? max(g.lo, g.emFloor) : g.lo;
+    const int mcLo = max((tDone < g.emFloorUntil) ? max(g.lo, g.emFloor) : g.lo, critMs > 3.5 ? 3 : 0);
     if (g.k > mcLo && tDone >= g.holdUntil && totalDuty > 0.01 && totalDuty < 0.34 &&
         totalDuty * kGovRatio[g.k] <= 0.44 && critMs * kGovRatio[g.k] <= 11.5) {
       if (++g.mcDownCnt >= 40 && tDone - g.mcLastT >= 1000.0) {
@@ -859,8 +865,49 @@ static void dtHashOut(Client* c, uint64_t* h) { const uint8_t* b = (const uint8_
 // pages) wins over memory. dc civac by VA on our read-only mapping acts on the physical line, so every such copy is gone
 // before QnnGraph_execute; lines filled after it come from memory (the GPU has finished writing). The CPU never writes the
 // buffer after cleanFd, so civac never writes back data.
-static int gStInv = -1, gStDiag = 0; static vector<uint8_t> gStA;
-static void civac(const uint8_t* p, uint64_t n) { for (uintptr_t x = (uintptr_t)p & ~63ul, e = (uintptr_t)p + n; x < e; x += 64) asm volatile("dc civac, %0" ::"r"(x) : "memory"); asm volatile("dsb sy" ::: "memory"); }
+static int gStInv = -1, gStDiag = 0, gCivacThreads = -1; static vector<uint8_t> gStA;
+static void civacRange(const uint8_t* p, uint64_t n) {
+  for (uintptr_t x = (uintptr_t)p & ~63ul, e = (uintptr_t)p + n; x < e; x += 64)
+    asm volatile("dc civac, %0" ::"r"(x) : "memory");
+  asm volatile("dsb sy" ::: "memory");
+}
+// Persistent 1-helper worker on the daemon's 2-core affinity mask (CPU 4-5): cuts 1080p 8.3 MB civac 0.59 -> 0.17 ms.
+struct CivacPool {
+  std::mutex mu; std::condition_variable cv, doneCv;
+  std::thread th; bool started = false, busy = false, quit = false;
+  const uint8_t* ptr = nullptr; uint64_t len = 0;
+  void start() {
+    if (started) return; started = true;
+    th = std::thread([this]() {
+      for (;;) {
+        const uint8_t* p; uint64_t l;
+        { std::unique_lock<std::mutex> lk(mu); cv.wait(lk, [&] { return busy || quit; }); if (quit) return; p = ptr; l = len; }
+        civacRange(p, l);
+        { std::lock_guard<std::mutex> lk(mu); busy = false; }
+        doneCv.notify_one();
+      }
+    });
+    th.detach();
+  }
+  void run(const uint8_t* p, uint64_t n) {
+    start();
+    const uint64_t half = (n / 2) & ~63ull;
+    { std::lock_guard<std::mutex> lk(mu); ptr = p + half; len = n - half; busy = true; }
+    cv.notify_one();
+    civacRange(p, half);
+    std::unique_lock<std::mutex> lk(mu);
+    doneCv.wait(lk, [&] { return !busy; });
+  }
+};
+static CivacPool gCivacPool;
+static void civac(const uint8_t* p, uint64_t n) {
+  if (gCivacThreads < 0) {
+    const char* e = getenv("FSR4NPUD_CIVAC_THREADS");
+    gCivacThreads = e ? max(1, min(2, atoi(e))) : 2;
+  }
+  if (gCivacThreads >= 2 && n >= 262144) gCivacPool.run(p, n);
+  else civacRange(p, n);
+}
 static long gPhaseBad = 0;
 static int execute(Client* c, double* exMs, int slot = 0, int phase = 0) {
   const Qnn_Tensor_t* qin = ((slot & 1) && c->alt) ? &c->qtAlt : &c->qt[0];   // ping-pong input (slot bit 0)

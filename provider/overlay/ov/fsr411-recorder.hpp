@@ -194,7 +194,7 @@ inline void record_fsr411_frame(
     if(part==1 || part==4) {
         if(fp_hs) vts(10);
         if(timestamps && part==4) for(uint32_t q=4;q<56;++q) write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,timestamps,timestamp_base+q);
-        if(fvb) fvb->head_kick(command_buffer,fv_sadr,false);
+        if(fvb) fvb->head_kick(command_buffer,fv_sadr,opt_barriers);
         vts(11);
         if(fvb) fvb->end_frame();
         return;

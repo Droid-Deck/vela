@@ -101,7 +101,7 @@ def running_layer_state(appid, proc="/proc"):
 
 
 _LSFG_ENVS = {"ENABLE_LSFG", "LSFG_PROCESS", "LSFG_MULTIPLIER", "LSFG_FLOW_SCALE"}
-_LSFG_BINS = {"lsfg", "lsfg-vk"}
+_LSFG_BINS = {"lsfg", "lsfg-vk", ".lsfg-arm64", "lsfg-arm64"}
 _RX_MH_FPS = re.compile(r"(?:^|[,\s])fps_limit\s*=\s*([0-9]+)")
 
 

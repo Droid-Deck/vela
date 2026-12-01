@@ -36,7 +36,7 @@ static __thread uint64_t tl_out1;   /* v[5] of the last ALLOC on this thread */
 
 struct fsr4npu {
   int sock, kick, done; char name[96]; uint64_t seq;
-  int alloc_mode, use_efd; uint32_t nt, xflags, verify; fsr4npu_tensor t[FSR4NPU_MAXT]; /* t[].fd = our dup, for reconnect */
+  int alloc_mode, use_efd, phase1; uint32_t nt, xflags, verify; fsr4npu_tensor t[FSR4NPU_MAXT]; /* t[].fd = our dup, for reconnect */
 };
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
 
@@ -136,11 +136,12 @@ static int alloc_impl(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_
   for (uint32_t k = 0; k < FSR4NPU_MAXT; k++) if (off) off[k] = k < m.ntensors ? m.t[k].off : 0;
   return 0;
 }
+void fsr4npu_set_phase(fsr4npu* h, int phase) { h->phase1 = phase < 0 ? 0 : phase + 1; }
 int fsr4npu_run(fsr4npu* h, int sync_fd, int timeout_ms, fsr4npu_stats* st) {
   uint64_t t0 = now_ns();
-  if (h->use_efd && sync_fd < 0) { int r = fsr4npu_kick(h); if (r) return r; r = fsr4npu_wait(h, timeout_ms); if (st) { memset(st, 0, sizeof *st); st->rtt_ns = now_ns() - t0; } return r; }
+  if (h->use_efd && sync_fd < 0) { if (h->phase1) { uint64_t kv = FSR4NPU_KICK_PHASE(h->phase1 - 1); if (write(h->kick, &kv, 8) != 8) return E_SYS; } int r = h->phase1 ? 0 : fsr4npu_kick(h); if (r) return r; r = fsr4npu_wait(h, timeout_ms); if (st) { memset(st, 0, sizeof *st); st->rtt_ns = now_ns() - t0; } return r; }
   struct fsr4npu_msg m; msg_init(&m, M_RUN); m.seq = ++h->seq; int fds[1] = {sync_fd};
-  if (sync_fd >= 0) m.flags |= F_SYNCFD; if (h->verify) m.flags |= F_VERIFY;
+  if (sync_fd >= 0) m.flags |= F_SYNCFD; if (h->verify) m.flags |= F_VERIFY; if (h->phase1) { m.flags |= F_PHASE; m.v[1] = (uint64_t)(h->phase1 - 1); }
   int r = fsr4npu_raw_send(h, &m, fds, sync_fd >= 0 ? 1 : 0); if (r) return r;
   r = fsr4npu_raw_recv(h, &m, NULL, NULL, timeout_ms); if (r) return r;
   if (m.type != M_DONE && m.type != M_ERROR) return E_PROTO;
@@ -155,6 +156,8 @@ int fsr4npu_alloc_pp2(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_
   tl_out1 = 0; int r = alloc_impl(h, use_efd, fd, total, off, F_PINGPONG | F_PINGPONG_OUT, in1); if (out1) *out1 = r ? 0 : tl_out1; return r; }
 int fsr4npu_kick_slots(fsr4npu* h, int in_slot, int out_slot) { if (h->kick < 0) return E_STATE;
   uint64_t v = 1ull | (in_slot ? (1ull << 32) : 0) | (out_slot ? (1ull << 33) : 0); return write(h->kick, &v, 8) == 8 ? 0 : E_SYS; }
+int fsr4npu_kick_phase(fsr4npu* h, int in_slot, int out_slot, int phase) { if (h->kick < 0) return E_STATE;
+  uint64_t v = FSR4NPU_KICK_PHASE(phase) | (in_slot ? (1ull << 32) : 0) | (out_slot ? (1ull << 33) : 0); return write(h->kick, &v, 8) == 8 ? 0 : E_SYS; }
 int fsr4npu_kick(fsr4npu* h) { if (h->kick < 0) return E_STATE; uint64_t one = 1; return write(h->kick, &one, 8) == 8 ? 0 : E_SYS; }
 int fsr4npu_wait(fsr4npu* h, int timeout_ms) {
   if (h->done < 0) return E_STATE;

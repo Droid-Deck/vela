@@ -45,86 +45,72 @@ float gScale150, gCurExp, gPrevExp;
 bool gSameExp;
 vec2 gInvRender, gInvOut;
 
-void mvpart(uint ma, uint mb, out bool valid, out float mvx, out float mvy)
+const float kLogScale = 0.08137547969818115234375;
+const float kExpScale = 12.28870391845703125;
+const float kInv150   = 0.006666666828095912933349609375;
+const float kGaussK   = -3.2654933929443359375;
+
+void mvpart(uint ma, uint mb, out bool valid, out float mvpx, out float mvpy)
 {
     vec2 mv = texelFetch(gTex32[pc.srvBase + 1u], ivec2(ma, mb), 0).xy * cb2.xy;
     bool bad = isnan(mv.x) || isnan(mv.y) || isinf(mv.x) || isinf(mv.y) || (mv.x > 1000000.0) || (mv.y > 1000000.0);
     valid = !bad;
-    mvx = bad ? 0.0 : mv.x;
-    mvy = bad ? 0.0 : mv.y;
+    float mx = bad ? 0.0 : mv.x;
+    float my = bad ? 0.0 : mv.y;
+    mvpx = ((abs(mx) <= (cb0.x * 0.03125)) ? 0.0 : mx) * float(cb4u.x);
+    mvpy = ((abs(my) <= (cb0.y * 0.03125)) ? 0.0 : my) * float(cb4u.y);
 }
 
-void frontpix(uint px, uint py, bool mvValid, float mvx, float mvy,
+void frontpix(uint px, uint py, float uC, float vC, float16_t maxW,
+              bool mvValid, float mvpx, float mvpy,
               out f16vec4 fA, out f16vec3 fB)
 {
-    float fx = float(px);
-    float fy = float(py);
-    float sx = (cb1.x * 0.5 - 0.5) + cb1.x * fx + cb1.z;
-    float sy = (cb1.y * 0.5 - 0.5) + cb1.y * fy + cb1.w;
-    int ix0 = int(floor(sx));
-    int iy0 = int(floor(sy));
-
-    float dx0 = abs(float(ix0) - sx) * cb0.z;
-    float dx1 = abs(float(ix0 + 1) - sx) * cb0.z;
-    float dy0 = abs(float(iy0) - sy) * cb0.w;
-    float dy1 = abs(float(iy0 + 1) - sy) * cb0.w;
-
-    float wx0 = exp2((dx0 * dx0) * (-3.2654933929443359375));
-    float wx1 = exp2((dx1 * dx1) * (-3.2654933929443359375));
-    float wy0 = exp2((dy0 * dy0) * (-3.2654933929443359375));
-    float wy1 = exp2((dy1 * dy1) * (-3.2654933929443359375));
-
-    vec2 uvC = (vec2(float(ix0), float(iy0)) + 0.5 + vec2(wx1 / (wx0 + wx1), wy1 / (wy0 + wy1))) * gInvRender;
-    vec3 ltb = textureLod(sampler2D(gTex32[pc.srvBase + 3u], gSamp), uvC, 0.0).xyz;
-    vec3 curLog = max(log2(ltb * gScale150 + 1.0) * 0.08137547969818115234375, vec3(0.0));
-
-    float maxW = max(max(wy0 * wx0, wy0 * wx1), max(wy1 * wx0, wy1 * wx1)) * 0.100000001490116119384765625;
+    vec3 ltb = textureLod(sampler2D(gTex32[pc.srvBase + 3u], gSamp), vec2(uC, vC), 0.0).xyz;
+    f16vec3 curLog = f16vec3(max(log2(ltb * gScale150 + 1.0) * kLogScale, vec3(0.0)));
 
     bool isReset = (cb4u.z != 0u);
-    vec3 fbLog = isReset ? curLog : vec3(0.0);
-    vec3 repLog = fbLog;
-    vec4 recVal = vec4(0.0);
+    f16vec3 fbLog = isReset ? curLog : f16vec3(0.0);
+    f16vec3 repLog = fbLog;
+    f16vec4 recVal = f16vec4(0.0);
 
     if (mvValid && !isReset)
     {
-        float rx = ((abs(mvx) <= (cb0.x * 0.03125)) ? 0.0 : mvx) * float(cb4u.x) + fx;
-        float ry = ((abs(mvy) <= (cb0.y * 0.03125)) ? 0.0 : mvy) * float(cb4u.y) + fy;
-        vec3 hLog = fbLog;
+        float rx = mvpx + float(px);
+        float ry = mvpy + float(py);
+        f16vec3 hLog = fbLog;
         if (rx >= 0.0 && rx <= float(cb4u.x - 1u) && ry >= 0.0 && ry <= float(cb4u.y - 1u))
         {
             vec2 uvH = vec2(rx + 0.5, ry + 0.5) * gInvOut;
-            hLog = vec3(f16vec3(textureLod(sampler2D(gTex16[pc.srvBase], gSamp), uvH, 0.0).xyz));
-            recVal = vec4(f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), uvH, 0.0)));
+            hLog = f16vec3(textureLod(sampler2D(gTex16[pc.srvBase], gSamp), uvH, 0.0).xyz);
+            recVal = f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), uvH, 0.0));
         }
-        vec3 adjLog;
+        f16vec3 adjLog;
         if (gSameExp)
         {
-            adjLog = max(hLog, vec3(0.0));
+            adjLog = max(hLog, f16vec3(0.0));
         }
         else
         {
-            vec3 lin = max((exp2(max(hLog, vec3(0.0)) * 12.28870391845703125) - 1.0) * 0.006666666828095912933349609375, vec3(0.0));
-            adjLog = max(log2((lin / gPrevExp) * gScale150 + 1.0) * 0.08137547969818115234375, vec3(0.0));
+            vec3 lin = max((exp2(max(vec3(hLog), vec3(0.0)) * kExpScale) - 1.0) * kInv150, vec3(0.0));
+            adjLog = f16vec3(max(log2((lin / gPrevExp) * gScale150 + 1.0) * kLogScale, vec3(0.0)));
         }
-        repLog = adjLog * (1.0 - maxW) + curLog * maxW;
+        repLog = mix(adjLog, curLog, maxW);
     }
 
-    imageStore(gImg16[pc.uavBase + 3u], ivec2(px, py), vec4(f16vec4(float16_t(repLog.x), float16_t(repLog.y), float16_t(repLog.z), float16_t(repLog.x))));
+    imageStore(gImg16[pc.uavBase + 3u], ivec2(px, py), vec4(f16vec4(repLog.x, repLog.y, repLog.z, repLog.x)));
 
-    float lumC = curLog.x * 0.2125999927520751953125 + curLog.y * 0.715200006961822509765625 + curLog.z * 0.072200000286102294921875;
-    float lumR = repLog.x * 0.2125999927520751953125 + repLog.y * 0.715200006961822509765625 + repLog.z * 0.072200000286102294921875;
-    float cb = ((curLog.z - lumC) - (repLog.z - lumR)) * 0.538909256458282470703125;
-    float cr = ((curLog.x - lumC) - (repLog.x - lumR)) * 0.635001242160797119140625;
+    const f16vec3 kLuma = f16vec3(float16_t(0.2126), float16_t(0.7152), float16_t(0.0722));
+    float16_t lumC = dot(curLog, kLuma);
+    float16_t lumR = dot(repLog, kLuma);
+    float cb = float((curLog.z - lumC) - (repLog.z - lumR)) * 0.538909256458282470703125;
+    float cr = float((curLog.x - lumC) - (repLog.x - lumR)) * 0.635001242160797119140625;
 
-    float16_t o0 = float16_t(lumC) * float16_t(2.0) - float16_t(1.0);
-    float16_t o1 = float16_t(lumR) * float16_t(2.0) - float16_t(1.0);
+    float16_t o0 = lumC * float16_t(2.0) - float16_t(1.0);
+    float16_t o1 = lumR * float16_t(2.0) - float16_t(1.0);
     float16_t o2 = float16_t(sqrt(cr * cr + cb * cb + 9.9999999747524270787835121154785e-07));
-    float16_t o3 = float16_t(recVal.x) * float16_t(2.0) - float16_t(1.0);
-    float16_t o4 = float16_t(recVal.y) * float16_t(2.0) - float16_t(1.0);
-    float16_t o5 = float16_t(recVal.z) * float16_t(2.0) - float16_t(1.0);
-    float16_t o6 = float16_t(recVal.w) * float16_t(2.0) - float16_t(1.0);
-    fA = f16vec4(o0, o1, o2, o3);
-    fB = f16vec3(o4, o5, o6);
+    f16vec4 r2 = recVal * float16_t(2.0) - float16_t(1.0);
+    fA = f16vec4(o0, o1, o2, r2.x);
+    fB = r2.yzw;
 }
 
 void main()
@@ -173,17 +159,48 @@ void main()
     {
         uint ma1 = uint(int(roundEven(s116 + cb1.x * float(x0 + 1u))));
         uint mb2 = uint(int(roundEven(s118 + cb1.y * float(y0 + 1u))));
-        mvpart(ma1, mb0, mvV1, mvX1, mvY1);
-        mvpart(ma0, mb2, mvV2, mvX2, mvY2);
-        mvpart(ma1, mb2, mvV3, mvX3, mvY3);
+        if (ma1 == ma0) { mvV1 = mvV0; mvX1 = mvX0; mvY1 = mvY0; } else mvpart(ma1, mb0, mvV1, mvX1, mvY1);
+        if (mb2 == mb0) { mvV2 = mvV0; mvX2 = mvX0; mvY2 = mvY0; mvV3 = mvV1; mvX3 = mvX1; mvY3 = mvY1; }
+        else {
+            mvpart(ma0, mb2, mvV2, mvX2, mvY2);
+            if (ma1 == ma0) { mvV3 = mvV2; mvX3 = mvX2; mvY3 = mvY2; } else mvpart(ma1, mb2, mvV3, mvX3, mvY3);
+        }
     }
+
+    // Deduplicated 1D Gaussian weights & bilinear UVs: 8 exp2 + 4 divs (vs 16 exp2 + 8 divs)
+    float sx0 = s116 + cb1.x * float(x0) + cb1.z;
+    float sx1 = sx0 + cb1.x;
+    float sy0 = s118 + cb1.y * float(y0) + cb1.w;
+    float sy1 = sy0 + cb1.y;
+    int ix0 = int(floor(sx0)), ix1 = int(floor(sx1));
+    int iy0 = int(floor(sy0)), iy1 = int(floor(sy1));
+
+    float dx0_0 = (float(ix0) - sx0) * cb0.z, dx1_0 = (float(ix0 + 1) - sx0) * cb0.z;
+    float dx0_1 = (float(ix1) - sx1) * cb0.z, dx1_1 = (float(ix1 + 1) - sx1) * cb0.z;
+    float dy0_0 = (float(iy0) - sy0) * cb0.w, dy1_0 = (float(iy0 + 1) - sy0) * cb0.w;
+    float dy0_1 = (float(iy1) - sy1) * cb0.w, dy1_1 = (float(iy1 + 1) - sy1) * cb0.w;
+
+    float wx0_0 = exp2((dx0_0 * dx0_0) * kGaussK), wx1_0 = exp2((dx1_0 * dx1_0) * kGaussK);
+    float wx0_1 = exp2((dx0_1 * dx0_1) * kGaussK), wx1_1 = exp2((dx1_1 * dx1_1) * kGaussK);
+    float wy0_0 = exp2((dy0_0 * dy0_0) * kGaussK), wy1_0 = exp2((dy1_0 * dy1_0) * kGaussK);
+    float wy0_1 = exp2((dy0_1 * dy0_1) * kGaussK), wy1_1 = exp2((dy1_1 * dy1_1) * kGaussK);
+
+    float uC0 = (float(ix0) + 0.5 + wx1_0 / (wx0_0 + wx1_0)) * gInvRender.x;
+    float uC1 = (float(ix1) + 0.5 + wx1_1 / (wx0_1 + wx1_1)) * gInvRender.x;
+    float vC0 = (float(iy0) + 0.5 + wy1_0 / (wy0_0 + wy1_0)) * gInvRender.y;
+    float vC1 = (float(iy1) + 0.5 + wy1_1 / (wy0_1 + wy1_1)) * gInvRender.y;
+
+    float16_t mxX0 = float16_t(max(wx0_0, wx1_0));
+    float16_t mxX1 = float16_t(max(wx0_1, wx1_1));
+    float16_t mxY0 = float16_t(max(wy0_0, wy1_0)) * float16_t(0.1);
+    float16_t mxY1 = float16_t(max(wy0_1, wy1_1)) * float16_t(0.1);
 
     f16vec4 f0A, f1A, f2A, f3A;
     f16vec3 f0B, f1B, f2B, f3B;
-    frontpix(x0,      y0,      mvV0, mvX0, mvY0, f0A, f0B);
-    frontpix(x0 + 1u, y0,      mvV1, mvX1, mvY1, f1A, f1B);
-    frontpix(x0,      y0 + 1u, mvV2, mvX2, mvY2, f2A, f2B);
-    frontpix(x0 + 1u, y0 + 1u, mvV3, mvX3, mvY3, f3A, f3B);
+    frontpix(x0,      y0,      uC0, vC0, mxX0 * mxY0, mvV0, mvX0, mvY0, f0A, f0B);
+    frontpix(x0 + 1u, y0,      uC1, vC0, mxX1 * mxY0, mvV1, mvX1, mvY1, f1A, f1B);
+    frontpix(x0,      y0 + 1u, uC0, vC1, mxX0 * mxY1, mvV2, mvX2, mvY2, f2A, f2B);
+    frontpix(x0 + 1u, y0 + 1u, uC1, vC1, mxX1 * mxY1, mvV3, mvX3, mvY3, f3A, f3B);
 
     // Pack 28 FP16 features into 14 f16vec2 for dual-issue Adreno FP16 FMA!
     f16vec2 x00 = f0A.xy, x01 = f0A.zw, x02 = f0B.xy, x03 = f16vec2(f0B.z, f1A.x);
