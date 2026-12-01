@@ -1255,7 +1255,7 @@ function Content() {
         )}
         {gs.running && nx.fg && fgTel?.state === "low_fps" && (
           <div style={AMBER_PILL}>
-            Paused ({Math.round(fgTel.baseFps)} base FPS) — set Steam FPS limit to 60–120
+            Paused ({Math.round(fgTel.baseFps)} base FPS) — needs 25+ base FPS (lower graphics or raise Steam FPS limit)
           </div>
         )}
         {renderConflicts(fgConflicts)}
