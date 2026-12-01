@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.4 — 2026-12-01
+
+- **Fixed crashes after several minutes of gameplay with FrameGen on (`acquireNextImage rc=-2` / `VK_ERROR_OUT_OF_DEVICE_MEMORY`):** in v0.15.0's 1-frame decoupled presenter, the game thread and FrameGen's background presenter threads could call `vkAcquireNextImageKHR` and `vkQueuePresentKHR` concurrently on the same `VkSwapchainKHR`, violating Vulkan's external synchronization rule and eventually corrupting Gamescope/Mesa WSI state. FrameGen now intercepts `vkAcquireNextImageKHR` / `vkAcquireNextImage2KHR` and serializes all swapchain acquire and present calls with a deadlock-free per-swapchain lock.
+
 ## 0.15.3 — 2026-12-01
 
 - **Fixed FrameGen running at half base FPS (e.g. 15 → 30 FPS instead of 30 → 60 FPS) when combined with Universal NPU Upscale:** in v0.15.0's 1-frame decoupled presenter, Gamescope WSI returns a harmless `VK_ERROR_OUT_OF_DATE_KHR` after committing an upscaled `1920×1080` frame on a `960×540` / `1280×720` surface. The FrameGen background thread treated that as a real resize and skipped FrameGen on every even frame (halving effective base FPS and interpolating across 2-frame gaps). FrameGen now ignores this harmless upscaled-surface status while still propagating real window resizes cleanly, restoring full `30 → 60 FPS` (and `60 → 120 FPS`) when combining Universal NPU Upscale + FrameGen.

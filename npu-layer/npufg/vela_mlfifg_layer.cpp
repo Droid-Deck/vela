@@ -56,6 +56,7 @@
 #include <time.h>
 
 static double now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+static uint64_t now_ns() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec; }
 static std::mutex gLogMu;
 static FILE* gLogFp = nullptr;
 static bool gLogInit = false;
@@ -292,6 +293,7 @@ struct FgSwapState {
   int outHead = 0, outCnt = 0;
 
   std::atomic<int> lastPresErr{(int)VK_SUCCESS};
+  std::mutex swapMu; // External synchronization of VkSwapchainKHR across acquireNextImage & queuePresent (Vulkan VUID-01285/01292)
   double sumHoldMs = 0.0;
   uint64_t holdCnt = 0;
   double sumPresWait = 0.0;
@@ -458,6 +460,7 @@ struct DevData {
   PFN_vkDestroySwapchainKHR destroySwapchain;
   PFN_vkGetSwapchainImagesKHR getSwapchainImages;
   PFN_vkAcquireNextImageKHR acquireNextImage;
+  PFN_vkAcquireNextImage2KHR acquireNextImage2;
   PFN_vkQueuePresentKHR queuePresent;
   PFN_vkGetMemoryFdPropertiesKHR getMemFdProps;
   PFN_vkCreateImage createImage; PFN_vkDestroyImage destroyImage;
@@ -1301,6 +1304,22 @@ static double waitNpuAsync(FgSwapState* s) {
 /* Gamescope WSI commits upscaled 1080p swapchains (created by VELA_NPUSR above us on a 540p/720p XWayland surface)
  * cleanly, then returns VK_ERROR_OUT_OF_DATE_KHR on every present solely because swapchain extent != surface extent.
  * Never let that harmless status poison lastPresErr and skip every other frame in 1F mode — only propagate real resizes! */
+static VkResult lockedPresent(DevData* d, FgSwapState* s, VkQueue q, const VkPresentInfoKHR* pi) {
+  if (s) {
+    std::lock_guard<std::mutex> slk(s->swapMu);
+    if (d->useQueueMu) {
+      std::lock_guard<std::mutex> qlk(d->queueMu);
+      return d->queuePresent(q, pi);
+    }
+    return d->queuePresent(q, pi);
+  }
+  if (d->useQueueMu) {
+    std::lock_guard<std::mutex> qlk(d->queueMu);
+    return d->queuePresent(q, pi);
+  }
+  return d->queuePresent(q, pi);
+}
+
 static bool isHarmlessUpscaledOod(DevData* d, FgSwapState* s, VkResult r) {
   if (r != VK_ERROR_OUT_OF_DATE_KHR || !s || !s->isUpscaledSwap || !s->surface || !d || !d->id || !d->id->getSurfCaps)
     return false;
@@ -1348,7 +1367,11 @@ static void presenterLoop(FgSwapState* s) {
     double acqMs = 0.0;
     if (canWarp) {
       double a0 = now_ms();
-      VkResult ar = d->acquireNextImage(d->dev, s->sc, 4000000ULL, s->semAcq[p], VK_NULL_HANDLE, &genIdx);
+      VkResult ar;
+      {
+        std::lock_guard<std::mutex> slk(s->swapMu);
+        ar = d->acquireNextImage(d->dev, s->sc, 2000000ULL, s->semAcq[p], VK_NULL_HANDLE, &genIdx);
+      }
       acqMs = now_ms() - a0;
       if ((ar == VK_ERROR_OUT_OF_DATE_KHR && !isHarmlessUpscaledOod(d, s, ar)) ||
           ar == VK_ERROR_SURFACE_LOST_KHR || ar == VK_ERROR_DEVICE_LOST) {
@@ -1357,7 +1380,11 @@ static void presenterLoop(FgSwapState* s) {
       } else if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
         canWarp = false;
       } else if (job.do3x && s->realImgs.size() >= 7) {
-        VkResult ar2 = d->acquireNextImage(d->dev, s->sc, 2000000ULL, s->semAcq2[p], VK_NULL_HANDLE, &genIdx2);
+        VkResult ar2;
+        {
+          std::lock_guard<std::mutex> slk(s->swapMu);
+          ar2 = d->acquireNextImage(d->dev, s->sc, 2000000ULL, s->semAcq2[p], VK_NULL_HANDLE, &genIdx2);
+        }
         if (ar2 == VK_SUCCESS || ar2 == VK_SUBOPTIMAL_KHR) do3x = true;
       }
     }
@@ -1605,11 +1632,7 @@ static void outPresenterLoop(FgSwapState* s) {
     double p0 = now_ms();
     if (genReady) {
       VkPresentInfoKHR piG{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 0, nullptr, 1, &s->sc, &job.genIdx, nullptr};
-      VkResult gr;
-      {
-        std::lock_guard<std::mutex> qlk(d->queueMu);
-        gr = d->queuePresent(q, &piG);
-      }
+      VkResult gr = lockedPresent(d, s, q, &piG);
       if (gr != VK_SUCCESS && gr != VK_SUBOPTIMAL_KHR && !isHarmlessUpscaledOod(d, s, gr)) {
         s->lastPresErr.store((int)gr, std::memory_order_relaxed);
       }
@@ -1628,10 +1651,7 @@ static void outPresenterLoop(FgSwapState* s) {
           }
         }
         VkPresentInfoKHR piG2{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 0, nullptr, 1, &s->sc, &job.genIdx2, nullptr};
-        {
-          std::lock_guard<std::mutex> qlk(d->queueMu);
-          d->queuePresent(q, &piG2);
-        }
+        lockedPresent(d, s, q, &piG2);
       } else if (s->pacerEnabled && job.emaFrameMs > 24.0) {
         double elapsed = now_ms() - job.frameEntryMs;
         double targetGap = std::min(10.0, job.emaFrameMs * 0.35);
@@ -1667,11 +1687,7 @@ static void outPresenterLoop(FgSwapState* s) {
         tail = &pfCopy;
       }
       VkPresentInfoKHR piR{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, tail, 0, nullptr, 1, &s->sc, &job.realIdx, nullptr};
-      VkResult rr;
-      {
-        std::lock_guard<std::mutex> qlk(d->queueMu);
-        rr = d->queuePresent(q, &piR);
-      }
+      VkResult rr = lockedPresent(d, s, q, &piR);
       if (rr != VK_SUCCESS && !isHarmlessUpscaledOod(d, s, rr)) {
         s->lastPresErr.store((int)rr, std::memory_order_relaxed);
       }
@@ -3254,6 +3270,73 @@ static void applyBaseCapOrJit(FgSwapState* s, double wMs) {
   s->lastPresExitMs = now_ms();
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL vl_AcquireNextImage(VkDevice dev, VkSwapchainKHR sc, uint64_t timeout,
+                                                          VkSemaphore sem, VkFence fence, uint32_t* pIdx) {
+  DevData* d = nullptr; FgSwapState* s = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    d = gDev[dispKey(dev)];
+    auto it = gSwap.find(sc);
+    if (it != gSwap.end()) s = it->second;
+  }
+  if (!d || !d->acquireNextImage) return VK_ERROR_DEVICE_LOST;
+  if (!s || !s->use1Frame) return d->acquireNextImage(dev, sc, timeout, sem, fence, pIdx);
+  uint64_t tStart = now_ns();
+  uint64_t rem = timeout;
+  while (true) {
+    uint64_t slice = (rem > 2000000ULL) ? 2000000ULL : rem;
+    VkResult r;
+    {
+      std::lock_guard<std::mutex> slk(s->swapMu);
+      r = d->acquireNextImage(dev, sc, slice, sem, fence, pIdx);
+    }
+    if (r != VK_TIMEOUT && r != VK_NOT_READY) return r;
+    if (timeout == 0) return r;
+    if (timeout != UINT64_MAX) {
+      uint64_t elapsed = now_ns() - tStart;
+      if (elapsed >= timeout) return VK_TIMEOUT;
+      rem = timeout - elapsed;
+    }
+    struct timespec ts{0, 200000}; // 0.2 ms yield so outThread can interleave queuePresent without deadlock
+    nanosleep(&ts, nullptr);
+  }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vl_AcquireNextImage2(VkDevice dev, const VkAcquireNextImageInfoKHR* pInfo, uint32_t* pIdx) {
+  DevData* d = nullptr; FgSwapState* s = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    d = gDev[dispKey(dev)];
+    if (pInfo) {
+      auto it = gSwap.find(pInfo->swapchain);
+      if (it != gSwap.end()) s = it->second;
+    }
+  }
+  if (!d || !d->acquireNextImage2) return VK_ERROR_DEVICE_LOST;
+  if (!pInfo || !s || !s->use1Frame) return d->acquireNextImage2(dev, pInfo, pIdx);
+  uint64_t timeout = pInfo->timeout;
+  uint64_t tStart = now_ns();
+  uint64_t rem = timeout;
+  while (true) {
+    VkAcquireNextImageInfoKHR info = *pInfo;
+    info.timeout = (rem > 2000000ULL) ? 2000000ULL : rem;
+    VkResult r;
+    {
+      std::lock_guard<std::mutex> slk(s->swapMu);
+      r = d->acquireNextImage2(dev, &info, pIdx);
+    }
+    if (r != VK_TIMEOUT && r != VK_NOT_READY) return r;
+    if (timeout == 0) return r;
+    if (timeout != UINT64_MAX) {
+      uint64_t elapsed = now_ns() - tStart;
+      if (elapsed >= timeout) return VK_TIMEOUT;
+      rem = timeout - elapsed;
+    }
+    struct timespec ts{0, 200000};
+    nanosleep(&ts, nullptr);
+  }
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresentInfoKHR* pPI) {
   DevData* d = nullptr; FgSwapState* s = nullptr;
   {
@@ -3326,9 +3409,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     } else {
       s->passFrames = 0;
     }
-    if (!d->useQueueMu) return d->queuePresent(q, pPI);
-    std::lock_guard<std::mutex> qlk(d->queueMu);
-    return d->queuePresent(q, pPI);
+    return lockedPresent(d, s, q, pPI);
   }
   s->presentQ = q;
   if (s->useHeldReal) flushPacer(s);
@@ -3386,8 +3467,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     VkResult prevErr = (VkResult)s->lastPresErr.exchange((int)VK_SUCCESS, std::memory_order_relaxed);
     if (prevErr == VK_ERROR_OUT_OF_DATE_KHR || prevErr == VK_ERROR_SURFACE_LOST_KHR || prevErr == VK_ERROR_DEVICE_LOST) {
       drainPresenter(s);
-      std::lock_guard<std::mutex> qlk(d->queueMu);
-      return d->queuePresent(q, pPI);
+      return lockedPresent(d, s, q, pPI);
     }
 
     /* cbPack & fencePack are 100% idle after waitNpuStage -> collect cbPack timestamps & gpuQ EMA */
@@ -3485,11 +3565,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       drainPresenter(s);
       s->needSeedHist = true;
       s->hudMaskValid = false;
-      VkResult pr;
-      {
-        std::lock_guard<std::mutex> qlk(d->queueMu);
-        pr = d->queuePresent(q, pPI);
-      }
+      VkResult pr = lockedPresent(d, s, q, pPI);
       s->realFrames++;
       applyBaseCapOrJit(s, 0.0);
       return pr;
@@ -3753,11 +3829,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       VkPresentInfoKHR piR = *pPI;
       piR.waitSemaphoreCount = 1;
       piR.pWaitSemaphores = &s->semReal[p];
-      VkResult pr;
-      {
-        std::lock_guard<std::mutex> qlk(d->queueMu);
-        pr = d->queuePresent(q, &piR);
-      }
+      VkResult pr = lockedPresent(d, s, q, &piR);
       d->waitFences(d->dev, 1, &s->fencePack, VK_TRUE, 1000000000ULL);
       s->realFrames++;
       s->curSlot = (cur + 1) % 4;
@@ -4647,6 +4719,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateDevice(VkPhysicalDevice pdev, con
   LD(destroySwapchain, "vkDestroySwapchainKHR");
   LD(getSwapchainImages, "vkGetSwapchainImagesKHR");
   LD(acquireNextImage, "vkAcquireNextImageKHR");
+  LD(acquireNextImage2, "vkAcquireNextImage2KHR");
   LD(queuePresent, "vkQueuePresentKHR");
   LD(getMemFdProps, "vkGetMemoryFdPropertiesKHR");
   LD(createImage, "vkCreateImage"); LD(destroyImage, "vkDestroyImage");
@@ -5036,6 +5109,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL npufg_GetDeviceProcAddr(VkDevice dev, c
   if (!strcmp(name, "vkCmdUpdateBuffer")) return (PFN_vkVoidFunction)vl_CmdUpdateBuffer;
   if (!strcmp(name, "vkCreateSwapchainKHR")) return (PFN_vkVoidFunction)vl_CreateSwapchain;
   if (!strcmp(name, "vkDestroySwapchainKHR")) return (PFN_vkVoidFunction)vl_DestroySwapchain;
+  if (!strcmp(name, "vkAcquireNextImageKHR")) return (PFN_vkVoidFunction)vl_AcquireNextImage;
   if (!strcmp(name, "vkQueuePresentKHR")) return (PFN_vkVoidFunction)vl_QueuePresent;
   if (!strcmp(name, "vkQueueSubmit")) return (PFN_vkVoidFunction)vl_QueueSubmit;
   if (!strcmp(name, "vkQueueBindSparse")) return (PFN_vkVoidFunction)vl_QueueBindSparse;
@@ -5045,6 +5119,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL npufg_GetDeviceProcAddr(VkDevice dev, c
   DevData* d = nullptr;
   { std::lock_guard<std::mutex> lk(gMu); d = gDev[dispKey(dev)]; }
   if (!d) return nullptr;
+  if (!strcmp(name, "vkAcquireNextImage2KHR")) return d->acquireNextImage2 ? (PFN_vkVoidFunction)vl_AcquireNextImage2 : nullptr;
   if (!strcmp(name, "vkGetDeviceQueue2")) return d->getDeviceQueue2 ? (PFN_vkVoidFunction)vl_GetDeviceQueue2 : nullptr;
   if (!strcmp(name, "vkQueueSubmit2")) return d->queueSubmit2 ? (PFN_vkVoidFunction)vl_QueueSubmit2 : nullptr;
   if (!strcmp(name, "vkQueueSubmit2KHR")) return d->queueSubmit2KHR ? (PFN_vkVoidFunction)vl_QueueSubmit2KHR : nullptr;
