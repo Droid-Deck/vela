@@ -1100,7 +1100,10 @@ function Content() {
       } else if (gs.check.dx11_only && gs.dx12_choice) {
         foot = <div style={HINT_LINE}>Choose DirectX 12 at launch if available.</div>;
       } else if (on) {
-        foot = <div style={HINT_LINE}>Select <strong style={{ color: "#e2e8f0" }}>DLSS</strong> or <strong style={{ color: "#e2e8f0" }}>FSR</strong> in game settings.</div>;
+        const hasXess = (gs.scan?.inputs ?? []).includes("XeSS");
+        foot = hasXess
+          ? <div style={HINT_LINE}>Select <strong style={{ color: "#e2e8f0" }}>DLSS</strong>, <strong style={{ color: "#e2e8f0" }}>XeSS</strong> or <strong style={{ color: "#e2e8f0" }}>FSR</strong> in game settings.</div>
+          : <div style={HINT_LINE}>Select <strong style={{ color: "#e2e8f0" }}>DLSS</strong> or <strong style={{ color: "#e2e8f0" }}>FSR</strong> in game settings.</div>;
       }
       return (
         <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
