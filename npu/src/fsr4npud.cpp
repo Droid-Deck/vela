@@ -271,6 +271,7 @@ struct Gov {
   double upProbeAt = 0, upBackoffMs = 4000;                   // after an up probe that found no stall
   int probe = 0; double pP = 0, pPm = 0, pH = 0, pG = 0, pGlo = 0;               // -1 / +1: the last step is checked in the next window against these
   int mcDownCnt = 0, spikeCnt = 0; double mcLastT = 0;                          // multi-client Auto-Eco & instant spike guard
+  int emFloor = 0; double emFloorUntil = 0;                                     // avoid re-entering a corner that triggered >14.5 ms spike
   unsigned nStep = 0, nWin = 0; };
 static Gov gGov;
 static void govReset() {   // new settings, a new ON vote, a new client: top corner, nothing learned
@@ -566,23 +567,30 @@ static void govWindow(double now) {
     if (!learned && Gq - lowG < up && !seenFree && now >= g.upProbeAt) {
       snprintf(why, sizeof why, "up probe: gap p%d %.2f ms at its low %.2f, floor not known; period p50 %.2f exec p50 %.2f ms", gPS.govQ, Gq, lowG, P50, H50);
       g.pP = P50; g.pPm = Pm; g.pH = H50; g.pG = G50; g.pGlo = G10; if (govApply(g.k + 1, why)) g.probe = 1; return; } }
-  // 4. down
-  if (g.k > g.lo && now >= g.holdUntil && S - dHp >= down) {
+  // 4. down (respect emergency spike floor and never step down into predicted > 11.5 ms exec)
+  const int effLo = (now < g.emFloorUntil) ? max(g.lo, g.emFloor) : g.lo;
+  if (g.k > effLo && now >= g.holdUntil && S - dHp >= down && (H50 + dHp) <= 11.5) {
     if (++g.okWins >= optGovDownWins) {
       snprintf(why, sizeof why, "slack %.2f ms (gap p%d %.2f - floor %.2f %s) - step %.2f >= %.2f in %d windows; period p50 %.2f exec p50 %.2f ms", S, gPS.govQ, Gq, fl, src, dHp, down, optGovDownWins, P50, H50);
       g.pP = P50; g.pPm = Pm; g.pH = H50; g.pG = G50; g.pGlo = G10; if (govApply(g.k - 1, why)) g.probe = -1; } }
   else g.okWins = 0; }
 // A job that is not part of a frame chain (RUN message): the governor goes back to the top and forgets its window.
 static void govNotChain() {
-  Gov& g = gGov; if (!g.active) return; g.client = -1; govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18;
+  Gov& g = gGov; if (!g.active) return; g.client = -1; govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0;
   if (g.k != g.hi) govApply(g.hi, "a RUN message (not a frame chain): top corner"); }
 // Called after every good execute: tKick = when the daemon read the kick/run, tDone = after done was signalled.
 static void govJob(int clientId, int activeClients, double tKick, double tDone, double exMs, double totalDuty, double critMs, double dtEma) {
   Gov& g = gGov; if (!g.active) return;
   // 1. Instant emergency step-up (zero-window delay): never approach VELA_NPU_SLOW_MS=20ms or starve concurrent clients!
   if (g.k < g.hi && (exMs > 14.5 || (dtEma > 4.0 && exMs > 0.62 * dtEma && ++g.spikeCnt >= 2))) {
+    const int badK = g.k;
     g.spikeCnt = 0; g.mcDownCnt = 0; g.holdUntil = tDone + 4000;
-    char why[160]; snprintf(why, sizeof why, "emergency step-up: exec %.2f ms (dt %.1f ms duty %.0f%%)", exMs, dtEma, totalDuty * 100.0);
+    if (exMs > 14.5 && badK + 1 <= g.hi) {
+      g.emFloor = max(g.emFloor, badK + 1);
+      g.emFloorUntil = tDone + 120000.0;
+    }
+    char why[160]; snprintf(why, sizeof why, "emergency step-up: exec %.2f ms (dt %.1f ms duty %.0f%%, floor %s)",
+                            exMs, dtEma, totalDuty * 100.0, cName(kGovLadder[max(g.lo, g.emFloor)]));
     govApply(g.hi, why); return;
   }
   if (exMs <= 14.5 && !(dtEma > 4.0 && exMs > 0.62 * dtEma)) g.spikeCnt = 0;
@@ -601,8 +609,9 @@ static void govJob(int clientId, int activeClients, double tKick, double tDone, 
       char why[160]; snprintf(why, sizeof why, "multi-client pressure (%d clients, duty %.0f%%, crit %.2f ms): top corner", activeClients, totalDuty * 100.0, critMs);
       govApply(g.hi, why); return;
     }
-    if (g.k > g.lo && tDone >= g.holdUntil && totalDuty > 0.01 && totalDuty < 0.34 &&
-        totalDuty * kGovRatio[g.k] <= 0.44 && critMs * kGovRatio[g.k] <= 14.0) {
+    const int mcLo = (tDone < g.emFloorUntil) ? max(g.lo, g.emFloor) : g.lo;
+    if (g.k > mcLo && tDone >= g.holdUntil && totalDuty > 0.01 && totalDuty < 0.34 &&
+        totalDuty * kGovRatio[g.k] <= 0.44 && critMs * kGovRatio[g.k] <= 11.5) {
       if (++g.mcDownCnt >= 40 && tDone - g.mcLastT >= 1000.0) {
         g.mcDownCnt = 0; g.mcLastT = tDone;
         char why[160]; snprintf(why, sizeof why, "multi-client eco (%d clients, duty %.0f%% -> %.0f%%, crit %.2f ms)",
@@ -618,10 +627,10 @@ static void govJob(int clientId, int activeClients, double tKick, double tDone, 
   if (g.k > g.hi) { govApply(g.hi, "back to single active client: restore top corner"); return; }
 
   if (clientId != g.client) {   // new single client: top corner, start again
-    const bool had = g.client >= 0; g.client = clientId; g.lastKick = tKick; g.lastDone = tDone; govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18;
+    const bool had = g.client >= 0; g.client = clientId; g.lastKick = tKick; g.lastDone = tDone; govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0;
     if (g.k != g.hi) govApply(g.hi, had ? "another client: top corner" : "first client: top corner"); return; }
   const double P = tKick - g.lastKick, G = tKick - g.lastDone; g.lastKick = tKick; g.lastDone = tDone;
-  if (P > 2000) { govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; if (g.k != g.hi) govApply(g.hi, "first job after a pause > 2 s: top corner"); return; }
+  if (P > 2000) { govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0; if (g.k != g.hi) govApply(g.hi, "first job after a pause > 2 s: top corner"); return; }
   if (P > 100) { govClearWin(); g.probe = 0; return; }   // a menu or a hitch: not a frame cadence
   if (g.skip > 0) { g.skip--; return; }
   if (g.vG.empty()) g.winT0 = tKick;
