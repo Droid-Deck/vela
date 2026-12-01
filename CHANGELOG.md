@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.15.6 — 2026-12-01
+
+- **DeckyHub repository identity:** added `"repository": "https://github.com/zrprod9-cmyk/vela"` to `package.json` inside the release ZIP so DeckyHub can match installed copies and offer updates ([#11](https://github.com/zrprod9-cmyk/vela/issues/11)).
+- **Clearer upscaler input hint:** games that ship `XeSS` (such as *The Witcher 3*) now show `Select DLSS, XeSS or FSR in game settings.` instead of omitting XeSS.
+
 ## 0.15.5 — 2026-12-01
 
 - **Fixed FrameGen randomly getting stuck paused ("Low FPS" / ~29 base FPS) in 30 FPS capped games (such as *Cyberpunk 2077*):** two bugs in the low-base-FPS auto-guard caused it to permanently lock out 30 FPS games — a single ~120 ms shader/streaming hitch at 30 FPS could trip the guard (`emaFrameMs > 46 ms`), and a second trip within 6 seconds latched the resume threshold to `42 / mult` ms (**47.6 base FPS** at 2× or **71.4 base FPS** at 3×), which a 30 FPS capped game could never reach until the user manually toggled Base FPS Cap. The guard now uses a hitch-clamped EMA requiring sustained `< 19 FPS` for 10 consecutive frames (~1 s) before pausing, removes the impossible 47+ FPS latch completely, and always resumes automatically once base FPS returns above `24 FPS` (with gentle 2 s → 5 s → 10 s backoff if an external FPS limit is active).
