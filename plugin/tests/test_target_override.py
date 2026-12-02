@@ -73,12 +73,14 @@ with tempfile.TemporaryDirectory() as tmp:
             raise AssertionError(f"should reject {bad_exe}")
         except ValueError:
             pass
-    for bad_dll in ("kernel32.dll", "../dxgi.dll", "evil.dll"):
+    for bad_dll in ("kernel32.dll", "../dxgi.dll", "evil.dll", "dinput8.dll"):
         try:
             s3.set_override("555001", proxy_dll=bad_dll)
             raise AssertionError(f"should reject {bad_dll}")
         except ValueError:
             pass
+    assert "d3d12.dll" in sgsr3.PROXY_DLLS and "dinput8.dll" not in sgsr3.PROXY_DLLS
+    assert 'WINEDLLOVERRIDES="dinput8=n,b"' in sgsr3.OUR_TOKENS
 
     # 3. Override to bin/RealGame.exe + version.dll -> scan & gamecheck flip to supported (fsr4)!
     ov = s3.set_override("555001", exe="bin/RealGame.exe", proxy_dll="version.dll")

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.16.3 — 2026-12-02 (uses NPU Package 29)
+
+- **Removed unsupported `dinput8.dll` from the manual Proxy DLL selector:** OptiScaler does not support `dinput8.dll` (`Unsupported dll name: DINPUT8.dll`), which caused crashes on startup when selected (for example in *Monster Hunter: World*). Replaced it with `d3d12.dll` so every option in the selector (`dxgi.dll`, `version.dll`, `winmm.dll`, `dbghelp.dll`, `wininet.dll`, `winhttp.dll`, `d3d12.dll`) matches OptiScaler's supported proxy DLLs, and kept automatic cleanup of any leftover `dinput8=n,b` launch overrides.
+
 ## 0.16.2 — 2026-12-02 (with NPU Package 29)
 
 - **CuNNy now also covers `720p → 1080p` (`1.5×` SSAA, NPU Package 29):** added `cunny_m15x_720_d2s3` across Snapdragon 8 Gen 2, 8 Gen 3, 8 Elite, and 8 Elite Gen 5 (`0 B` VTCM spill on 8 MB chips) — runs **CuNNy 2× (`720p → 1440p`) + folded Lanczos-2 supersampling downsample (`1440p → 1080p`)** inside a single NPU graph at **`~3.6 ms` NPU / `~4.1 ms` round-trip** (matching `QuickSRNet 1.5×` speed with tighter tail latency, cleaner diagonals/UI text without ringing, and **2.4× less temporal shimmer** in motion).

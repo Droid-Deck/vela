@@ -295,7 +295,10 @@ def static_log_summary(path, since=0.0):
             "low_latency": None, "errors": len(re.findall(r"failed|error", text, re.I))}
 
 DEFAULT_PROXY_DLL = "dxgi.dll"
-PROXY_DLLS = ("dxgi.dll", "version.dll", "winmm.dll", "dinput8.dll", "dbghelp.dll", "wininet.dll", "winhttp.dll")
+# Exact proxy DLL names supported by OptiScaler's CheckWorkingMode() (dllmain.cpp).
+PROXY_DLLS = ("dxgi.dll", "version.dll", "winmm.dll", "dbghelp.dll", "wininet.dll", "winhttp.dll", "d3d12.dll")
+# 0.16.0..0.16.2 offered dinput8.dll, which OptiScaler does not support: keep its token in OUR_TOKENS for clean removal.
+_LEGACY_PROXY_OVERRIDE_TOKENS = ('WINEDLLOVERRIDES="dinput8=n,b"',)
 
 
 def dll_override_token(proxy_dll=DEFAULT_PROXY_DLL):
@@ -316,7 +319,7 @@ V1_ENV = "OPTI_SGSR3_V1CS=1"
 FG_ENV = "OPTI_SGSRFG=1"
 FG_TU_ENV = "TU_AUTOTUNE_FLAGS=preempt_optimize"
 ALGO_ENV = {"v1f": None, "v1": V1_ENV, "student": STUDENT_ENV}
-OUR_TOKENS = PROXY_OVERRIDE_TOKENS + (STUDENT_ENV, V1_ENV, FG_ENV, FG_TU_ENV) + profiles.ENV_TOKENS + profiles.EXTRA_ENV_TOKENS
+OUR_TOKENS = PROXY_OVERRIDE_TOKENS + _LEGACY_PROXY_OVERRIDE_TOKENS + (STUDENT_ENV, V1_ENV, FG_ENV, FG_TU_ENV) + profiles.ENV_TOKENS + profiles.EXTRA_ENV_TOKENS
 DX12_ARG = "-dx12"
 # 0.8.17: the panel could not read Steam's launch options: nothing is set up or undone on a guess
 NOT_READ = "Steam did not give this game's launch options, nothing was changed: try again"
