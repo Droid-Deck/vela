@@ -45,11 +45,11 @@ type NpuConflict = {
   detail: string;
   tokens: string[];
 };
-type SrModelId = "off" | "qsr" | "sesr";
+type SrModelId = "off" | "cunny" | "qsr";
 type SrResId = "game" | "480p" | "540p" | "648p" | "720p";
-type SrModelInfo = { id: "qsr" | "sesr"; name: string; tag: string; ready: boolean };
+type SrModelInfo = { id: "cunny" | "qsr"; name: string; tag: string; ready: boolean };
 type NpuExtraState = {
-  sr: SrModelId | "quality" | "ultra" | "performance";
+  sr: SrModelId | "sesr" | "quality" | "ultra" | "performance";
   sr_res?: SrResId;
   sr_models?: SrModelInfo[];
   fg: boolean;
@@ -62,6 +62,7 @@ type NpuExtraState = {
   sr_installed: boolean;
   fg_installed: boolean;
   sr_ready: boolean;
+  sr_cunny_ready?: boolean;
   sr_ultra_ready?: boolean;
   fg_ready: boolean;
   active: boolean;
@@ -908,7 +909,7 @@ function Content() {
   const srConflicts = allConflicts.filter((c) => c.scope === "sr" || c.scope === "both");
   const fgConflicts = allConflicts.filter((c) => c.scope === "fg" || c.scope === "both");
   const hasConflict = allConflicts.length > 0;
-  const srModel: SrModelId = nx?.sr === "sesr" || nx?.sr === "ultra" ? "sesr"
+  const srModel: SrModelId = nx?.sr === "cunny" || nx?.sr === "sesr" || nx?.sr === "ultra" ? "cunny"
     : nx?.sr && nx.sr !== "off" ? "qsr" : "off";
   const srRes: SrResId = (nx?.sr_res && nx.sr_res !== ("auto" as any)) ? nx.sr_res : "game";
   const srSurfCap = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "surf_cap");
@@ -928,8 +929,8 @@ function Content() {
       srPillText = `${mName}${tag}`;
       srPillTone = kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? "amber" : "green";
     } else if (nx && srModel !== "off") {
-      const srTitle = srModel === "sesr" ? "SESR-M11" : "QuickSRNet";
-      const srShort = srModel === "sesr" ? "SESR" : "QSR";
+      const srTitle = srModel === "cunny" ? "CuNNy" : "QuickSRNet";
+      const srShort = srModel === "cunny" ? "CuNNy" : "QSR";
       if (srNeedsRestart) {
         srPillText = `${srTitle} ↻`;
         srPillTone = "amber";
@@ -1053,8 +1054,8 @@ function Content() {
       const availModels: SrModelInfo[] = nx.sr_models && nx.sr_models.length > 0
         ? nx.sr_models
         : [
-            { id: "qsr", name: "QuickSRNet", tag: "Fast · ~2.3 ms", ready: !!nx.sr_ready },
-            ...(nx.sr_ultra_ready ? [{ id: "sesr" as const, name: "SESR-M11", tag: "High detail · ~4.5 ms", ready: true }] : []),
+            ...(nx.sr_cunny_ready ? [{ id: "cunny" as const, name: "CuNNy", tag: "Recommended · ~1.6 ms", ready: true }] : []),
+            { id: "qsr", name: "QuickSRNet", tag: "Extra sharp · ~2.4 ms", ready: !!nx.sr_ready },
           ];
       const modelTiles: { id: SrModelId; name: string; tag: string; ok: boolean }[] = [
         { id: "off", name: "Off", tag: "Native", ok: true },
@@ -1114,7 +1115,6 @@ function Content() {
           ) : gs.running && srModel !== "off" && srTel?.state === "active" ? (
             <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>
               ● Active · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
-              {srModel === "sesr" && nx.fg ? " · Tip: QuickSRNet + FG is faster" : ""}
             </div>
           ) : srModel !== "off" ? (
             <div style={HINT_LINE}>

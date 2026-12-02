@@ -106,8 +106,9 @@ struct LiveCfg {
 
 static std::string normalizeSrModel(const std::string& m) {
   if (m == "off" || m == "0" || m == "false") return "off";
+  if (m == "cunny" || m == "1" || m == "on") return "cunny";
   if (m == "sesr" || m == "ultra") return "sesr";
-  if (m == "qsr" || m == "performance" || m == "quality" || m == "1" || m == "on") return "qsr";
+  if (m == "qsr" || m == "performance" || m == "quality") return "qsr";
   return "";
 }
 
@@ -266,7 +267,7 @@ struct SwapState {
   uint64_t liveStamp = 0;
   double lastLivePoll = 0.0;
   bool srEnabled = true;
-  std::string srModel = "qsr";
+  std::string srModel = "cunny";
   bool wantUltra = false;
   int preAA = 0;
   std::string activeSock;
@@ -1050,11 +1051,14 @@ static bool inferGraphDims(uint64_t b0, uint64_t b1, const std::string& sock,
 }
 
 static bool connectSrNpuBuf(DevData* d, SwapState* s, const std::string& model, std::string& outSock) {
+  bool wantCunny = (model == "cunny");
   bool wantUltra = (model == "sesr");
   const char* sockEnv = getenv("VELA_NPUSR_SOCK");
   std::vector<SrGraphCand> candidates;
   auto add540 = [&]() {
-    if (wantUltra) {
+    if (wantCunny) {
+      candidates.push_back({"fsr4npud_cunny_m2x_540_d2s2",    960, 540, 1920, 1080});
+    } else if (wantUltra) {
       candidates.push_back({"fsr4npud_sesr_m11_540_d2s2_fast", 960, 540, 1920, 1080});
       candidates.push_back({"fsr4npud_sesr_xl_540_aimet_c64",  960, 540, 1920, 1080});
       candidates.push_back({"fsr4npud_sesr_xl_540",            960, 540, 1920, 1080});
@@ -1074,7 +1078,9 @@ static bool connectSrNpuBuf(DevData* d, SwapState* s, const std::string& model, 
     candidates.push_back({"fsr4npud_qsr_m15x_720",        1280, 720, 1920, 1080});
   };
   auto add360 = [&]() {
-    if (wantUltra) {
+    if (wantCunny) {
+      candidates.push_back({"fsr4npud_cunny_m2x_360_d2s2",    640, 360, 1280, 720});
+    } else if (wantUltra) {
       candidates.push_back({"fsr4npud_qsr_l2x_360_qat", 640, 360, 1280, 720});
     }
     candidates.push_back({"fsr4npud_qsr_m2x_360_d2s2",      640, 360, 1280, 720});
@@ -1249,7 +1255,7 @@ static void rebindSrDescriptors(DevData* d, SwapState* s) {
 }
 
 static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR* origCI) {
-  std::string wantModel = "qsr";
+  std::string wantModel = "cunny";
   if (const char* me = getenv("VELA_NPUSR_MODEL"); me && me[0]) {
     std::string nm = normalizeSrModel(me);
     if (!nm.empty() && nm != "off") wantModel = nm;

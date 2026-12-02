@@ -35,7 +35,7 @@ export type S3State = {
 };
 export type Check = { kind: string; reason: string | null; pending?: string | null; dx11_only?: boolean };
 export type NpuExtraBrief = {
-  sr: "off" | "qsr" | "sesr" | "quality" | "ultra" | "performance";
+  sr: "off" | "cunny" | "qsr" | "sesr" | "quality" | "ultra" | "performance";
   fg: boolean;
   fg_mult?: number;
   sr_ready?: boolean;

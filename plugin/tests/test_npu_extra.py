@@ -110,10 +110,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert nx.status("12345", window=None)["sr_res_stale"] is False
     assert nx.status("99998", window="960x540")["sr_res_stale"] is False  # sr=off -> never touch player's own Steam override
 
-    # Enable SESR-M11 (ultra) -> unified tokens, live file updated to sr=sesr
+    # Legacy ultra/sesr migrates cleanly to CuNNy -> unified tokens, live file updated to sr=cunny
     lo_u = nx.apply("12345", lo1, sr="ultra")
-    assert "VELA_NPUSR=1" in lo_u and "VELA_NPUSR_LIVE_FILE=" in lo_u
-    assert "sr=sesr" in open(nx.live_sr_path("12345")).read().strip()
+    assert "VELA_NPUSR=1" in lo_u and "VELA_NPUSR_LIVE_FILE=" in lo_u and "VELA_NPUSR_MODEL=cunny" in lo_u
+    assert "sr=cunny" in open(nx.live_sr_path("12345")).read().strip()
+    lo_c = nx.apply("12345", lo_u, sr="cunny")
+    assert "VELA_NPUSR_MODEL=cunny" in lo_c and nx.status("12345")["sr"] == "cunny"
+    assert npu_extra.normalize_sr_state("sesr") == ("cunny", "game")
 
     # Also enable 2x NPU FrameGen + switch SR to Performance 2x -> live file written with fg=1 + mult=2
     lo2 = nx.apply("12345", lo_u, sr="performance", fg=True)
@@ -188,8 +191,13 @@ with tempfile.TemporaryDirectory() as tmp:
               open(nx.sr_status_path("12345"), "w"))
     lo_sr_l = nx.apply("12345", orig, sr="ultra")
     st_sr_l = nx.status("12345", running=True)
-    assert st_sr_l["sr_live"] is True and st_sr_l["sr_needs_restart"] is False and st_sr_l["sr_running"] == "sesr"
+    assert st_sr_l["sr_live"] is True and st_sr_l["sr_needs_restart"] is False and st_sr_l["sr_running"] == "cunny"
     assert st_sr_l["sr_telemetry"] and st_sr_l["sr_telemetry"]["state"] == "active" and st_sr_l["sr_telemetry"]["npuMs"] == 2.49
+    # Verify sr_models() puts CuNNy first when cunny_m2x_540_d2s2.bin is present, and hides SESR-M11
+    open(os.path.join(gdir, "cunny_m2x_540_d2s2.bin"), "wb").write(b"CUNNY")
+    mods = nx.sr_models()
+    assert [m["id"] for m in mods] == ["cunny", "qsr"], mods
+    assert mods[0]["name"] == "CuNNy" and mods[0]["ready"] is True
     lo_sr_q = nx.apply("12345", lo_sr_l, sr="quality")
     assert nx.status("12345", running=True)["sr_needs_restart"] is False
     lo_sr_0 = nx.apply("12345", lo_sr_q, sr="off")

@@ -25,13 +25,15 @@ SR_LAYER = "VK_LAYER_VELA_npusr"
 SR_LIB = "libVkLayer_VELA_npusr.so"
 SR_MANIFEST = "VkLayer_VELA_npusr.json"
 SR_INSTALLED_MANIFEST = "VkLayer_VELA_npu_20_sr.json"
-SR_GRAPHS = ("qsr_m2x_540_d2s2.bin", "qsr_m2x_360_d2s2.bin", "qsr_m2x_540_qat.bin", "qsr_m2x_360_qat.bin", "qsr_m15x_720_v2.bin", "qsr_m15x_720.bin")
-SR_SOCKETS = ("fsr4npud_qsr_m2x_540_d2s2", "fsr4npud_qsr_m2x_360_d2s2", "fsr4npud_qsr_m2x_540_qat", "fsr4npud_qsr_m2x_360_qat", "fsr4npud_qsr_m15x_720_v2", "fsr4npud_qsr_m15x_720")
+SR_CUNNY_GRAPHS = ("cunny_m2x_540_d2s2.bin", "cunny_m2x_360_d2s2.bin")
+SR_CUNNY_SOCKETS = ("fsr4npud_cunny_m2x_540_d2s2", "fsr4npud_cunny_m2x_360_d2s2")
+SR_GRAPHS = ("cunny_m2x_540_d2s2.bin", "cunny_m2x_360_d2s2.bin", "qsr_m2x_540_d2s2.bin", "qsr_m2x_360_d2s2.bin", "qsr_m2x_540_qat.bin", "qsr_m2x_360_qat.bin", "qsr_m15x_720_v2.bin", "qsr_m15x_720.bin")
+SR_SOCKETS = ("fsr4npud_cunny_m2x_540_d2s2", "fsr4npud_cunny_m2x_360_d2s2", "fsr4npud_qsr_m2x_540_d2s2", "fsr4npud_qsr_m2x_360_d2s2", "fsr4npud_qsr_m2x_540_qat", "fsr4npud_qsr_m2x_360_qat", "fsr4npud_qsr_m15x_720_v2", "fsr4npud_qsr_m15x_720")
 SR_ULTRA_GRAPHS = ("sesr_m11_540_d2s2_fast.bin", "sesr_xl_540_aimet_c64.bin", "sesr_xl_540.bin", "qsr_l2x_360_qat.bin")
 SR_ULTRA_SOCKETS = ("fsr4npud_sesr_m11_540_d2s2_fast", "fsr4npud_sesr_xl_540_aimet_c64", "fsr4npud_sesr_xl_540", "fsr4npud_qsr_l2x_360_qat")
-SR_MODELS = ("off", "qsr", "sesr")
-SR_LEGACY_MODES = ("off", "quality", "ultra", "performance")
-SR_MODES = ("off", "qsr", "sesr", "quality", "ultra", "performance")
+SR_MODELS = ("off", "cunny", "qsr")
+SR_LEGACY_MODES = ("off", "quality", "ultra", "performance", "sesr")
+SR_MODES = ("off", "cunny", "qsr", "sesr", "quality", "ultra", "performance")
 SR_RESOLUTIONS = ("game", "480p", "540p", "648p", "720p")
 SR_RES_TO_STEAM = {
     "game": "Default",
@@ -44,15 +46,13 @@ V015_STEAM_RESES = frozenset(v for k, v in SR_RES_TO_STEAM.items() if k != "game
 
 
 def normalize_sr_state(sr, sr_res=None):
-    """Normalize legacy modes (performance/quality/ultra) into (model, sr_res). Default sr_res='game' (do not alter Steam resolution)."""
+    """Normalize legacy modes (performance/quality/ultra/sesr) into (model, sr_res). Default sr_res='game' (do not alter Steam resolution)."""
     raw = str(sr or "off").strip().lower()
     res = str(sr_res or "").strip().lower()
-    if raw == "quality":
+    if raw in ("quality", "performance"):
         model = "qsr"
-    elif raw == "performance":
-        model = "qsr"
-    elif raw == "ultra":
-        model = "sesr"
+    elif raw in ("ultra", "sesr"):
+        model = "cunny"
     elif raw in SR_MODELS:
         model = raw
     else:
@@ -162,7 +162,7 @@ def running_layer_state(appid, proc="/proc"):
                 if env.get("VELA_NPUSR_MODEL"):
                     out["sr_mode"], _ = normalize_sr_state(env.get("VELA_NPUSR_MODEL"))
                 elif env.get("VELA_NPUSR_ULTRA") == "1":
-                    out["sr_mode"] = "sesr"
+                    out["sr_mode"] = "cunny"
                 else:
                     out["sr_mode"] = "qsr"
                 if env.get("VELA_NPUSR_LIVE_FILE"):
@@ -363,6 +363,11 @@ class NpuExtra:
             return True
         return any(all(os.path.isfile(os.path.join(d, g)) for g in FG_FAST_GRAPHS) for d in self._graph_dirs())
 
+    def sr_cunny_installed(self):
+        if any(npu.socket_listening(self._proc, s) for s in SR_CUNNY_SOCKETS):
+            return True
+        return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_CUNNY_GRAPHS)
+
     def sr_ultra_installed(self):
         if any(npu.socket_listening(self._proc, s) for s in SR_ULTRA_SOCKETS):
             return True
@@ -371,16 +376,18 @@ class NpuExtra:
     def sr_ready(self):
         return self._chip_ok() and self.sr_layer_found() and self.sr_installed()
 
+    def sr_cunny_ready(self):
+        return self._chip_ok() and self.sr_layer_found() and self.sr_cunny_installed()
+
     def sr_ultra_ready(self):
         return self._chip_ok() and self.sr_layer_found() and self.sr_ultra_installed()
 
     def sr_models(self):
         """Return list of Universal NPU SR neural models available for selection on this device."""
-        models = [
-            {"id": "qsr", "name": "QuickSRNet", "tag": "Fast · ~2.3 ms", "ready": self.sr_ready()},
-        ]
-        if self.sr_ultra_ready():
-            models.append({"id": "sesr", "name": "SESR-M11", "tag": "High detail · ~4.5 ms", "ready": True})
+        models = []
+        if self.sr_cunny_ready():
+            models.append({"id": "cunny", "name": "CuNNy", "tag": "Recommended · ~1.6 ms", "ready": True})
+        models.append({"id": "qsr", "name": "QuickSRNet", "tag": "Extra sharp · ~2.4 ms", "ready": self.sr_ready()})
         return models
 
     def fg_ready(self):
@@ -734,6 +741,7 @@ class NpuExtra:
             "sr_installed": self.sr_installed(),
             "fg_installed": self.fg_installed(),
             "sr_ready": self.sr_ready(),
+            "sr_cunny_ready": self.sr_cunny_ready(),
             "sr_ultra_ready": self.sr_ultra_ready(),
             "fg_ready": self.fg_ready(),
             "active": sr != "off" or fg,

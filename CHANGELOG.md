@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.16.1 — 2026-12-02 (with NPU Package 28)
+
+- **New Universal NPU Upscaler model — CuNNy (`~1.6 ms` on NPU, Package 28):** added `CuNNy-4x24-NVL` (`540p → 1080p` and `360p → 720p`) across Snapdragon 8 Gen 2, 8 Gen 3, 8 Elite, and 8 Elite Gen 5 with zero NPU memory spill on 8 MB VTCM chips. Compared to `QuickSRNet` (`~2.4 ms`) and `SESR-M11` (`~4.4 ms`), **CuNNy** runs **47%–2.7× faster** while delivering noticeably cleaner UI text, smoother diagonal edges without staircasing, and **~2.7× less temporal shimmer** in motion.
+- **Cleaner Universal NPU SR presets (`CuNNy` + `QuickSRNet`):** **CuNNy** is now the recommended default preset for Universal NPU Upscaling, with **QuickSRNet** kept alongside as an `Extra sharp` option (and for `720p → 1080p` 1.5× upscaling). Legacy `SESR-M11` (`ultra`/`sesr`) per-game configs automatically migrate to **CuNNy**, and live zero-restart switching (`Off ↔ CuNNy ↔ QuickSRNet`) works mid-game.
+
 ## 0.16.0 — 2026-12-02 (with NPU Package 27)
 
 - **Smoother FrameGen in 30 FPS & DXVK games (such as *DREDGE*):** fixed FrameGen dropping to half speed on games that wait for display presentation, and added a VSync-locked frame pacer so `30 → 60 FPS` runs evenly on 120 Hz screens with smooth motion and no judder.

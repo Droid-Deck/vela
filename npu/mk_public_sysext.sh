@@ -1,14 +1,13 @@
 #!/bin/sh
-# Builds the Vela NPU system part, package 27: the systemd system extension vela-npu-sysext-27.raw.
-# Changes vs package 26:
-#   - Upgrades sesr_m11_540_d2s2_fast.bin across all 4 HTP targets (v73, low4, v79, v81) to 0 B VTCM spill
-#     (down from 83.56 MB spill, 22-30x less DDR read, 100% bit-exact output).
-#   - Upgrades fsr4npud (RPC_CONTROL_LATENCY / ADAPTIVE_POLLING_TIME / HMX_TIMEOUT, auto HMX_V2 on v75+,
-#     SHARE_RESOURCES, epoll_wait).
+# Builds the Vela NPU system part, package 28: the systemd system extension vela-npu-sysext-28.raw.
+# Changes vs package 27:
+#   - Adds CuNNy-4x24-NVL (LGPL-3.0, funnyplanter/CuNNy) 2x Universal NPU SR graphs
+#     (cunny_m2x_540_d2s2.bin & cunny_m2x_360_d2s2.bin) with embedded 3ch RGB highway and d2s2 output
+#     across all 4 HTP targets (v73, low4, v79, v81): 0 B VTCM spill on v73/v79/v81, 1.61 ms NPU on SM8550.
 # Reproducible: fixed SOURCE_DATE_EPOCH, all-root, no xattrs, 1 thread (two builds give the same sha256).
 set -e
 umask 022
-VER=27
+VER=28
 EPOCH=1761955200   # 2025-11-01 00:00 UTC
 SYSLIB=/usr/lib64/vela-npu
 dnf -y -q install squashfs-tools patchelf binutils >/dev/null 2>&1 || true
@@ -50,7 +49,7 @@ install -m 0755 $NB/fsr4npud.stripped $L/fsr4npud
 install -m 0755 $NB/fsr4npu-check $L/fsr4npu-check
 ln -s ../lib64/vela-npu/fsr4npu-check $T/usr/bin/fsr4npu-check
 GRAPH_LIST="nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf4_exact nf4_k1h_452 nf4up_k1h_452 nf4_k1h_405 nf4up_k1h_405 nf4_k1h_400 nf4up_k1h_400 nf4_k1h_324 nf4up_k1h_324 nf4_k1h_270 nf4up_k1h_270"
-SR_LIST="qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast sesr_xl_540_aimet_c64 sesr_xl_540 qsr_l2x_360_qat"
+SR_LIST="cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast sesr_xl_540_aimet_c64 sesr_xl_540 qsr_l2x_360_qat"
 FG_LIST="mlfi_s1 mlfi_s3 mlfi_s3_320 mlfi_fused mlfi_fused_320_w8a8"
 for u in $GRAPH_LIST; do install -m 0644 $G/$u.bin $L/$u.bin; done
 for u in $GRAPH_LIST; do install -m 0644 $G79/$u.bin $L/v79/$u.bin; done
@@ -94,7 +93,7 @@ SM8850_DESC="SM8850 (HTP v73 graphs, HTP v81 runtime)"
 cat > $D/README.txt <<R
 Vela NPU system part, package $VER (public image).
 Ours: fsr4npud, fsr4npu-check (the NPU daemon and its checker), the 17 One-View FSR 4.1.1 graphs nf4*.bin,
-the 6 Universal Any-Game NPU Upscaler graphs (qsr_m2x_540_qat, qsr_m2x_360_qat, qsr_m15x_720, qsr_m15x_720_v2, sesr_xl_540, qsr_l2x_360_qat; AIMET QuickSRNet & SESR-XL QAT INT8, BSD-3-Clause Qualcomm),
+the Universal Any-Game NPU Upscaler graphs (cunny_m2x_540_d2s2, cunny_m2x_360_d2s2: CuNNy-4x24-NVL, LGPL-3.0 https://github.com/funnyplanter/CuNNy; qsr_m2x_*, qsr_m15x_*, sesr_*: AIMET QuickSRNet & SESR QAT INT8, BSD-3-Clause Qualcomm),
 the AMD FSR 4.0.2 ML Frame Generation graphs (mlfi_s1, mlfi_s3, mlfi_s3_320, mlfi_fused; W8A16, MIT FidelityFX SDK v2.4.0),
 for HTP v73, low4 (4 MB VTCM), v79 (Snapdragon 8 Elite SM8750), and v81 (Snapdragon 8 Elite Gen 5 SM8850),
 the systemd units and drop-ins, the udev rule, and the five Adreno Neural Fusion (Qualcomm) graph families anf*s32.bin (HTP v73, 32 phase graphs each).
@@ -111,7 +110,7 @@ ARCHITECTURE=arm64
 # Not used by systemd-sysext: what is inside.
 X_VELA_NPU_PACKAGE=$VER
 X_VELA_NPU_PART=base + Qualcomm QNN runtime (public r2; the device's DSP shell: extension armada-vela-npu-qnn)
-X_VELA_NPU_GRAPHS=nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf4_exact nf4_k1h_452 nf4up_k1h_452 nf4_k1h_405 nf4up_k1h_405 nf4_k1h_400 nf4up_k1h_400 nf4_k1h_324 nf4up_k1h_324 nf4_k1h_270 nf4up_k1h_270 anf360s32 anf480s32 anf540s32 anf648s32 anf720s32 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast sesr_xl_540_aimet_c64 sesr_xl_540 qsr_l2x_360_qat mlfi_s1 mlfi_s3 mlfi_s3_320 mlfi_fused mlfi_fused_320_w8a8
+X_VELA_NPU_GRAPHS=nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf4_exact nf4_k1h_452 nf4up_k1h_452 nf4_k1h_405 nf4up_k1h_405 nf4_k1h_400 nf4up_k1h_400 nf4_k1h_324 nf4up_k1h_324 nf4_k1h_270 nf4up_k1h_270 anf360s32 anf480s32 anf540s32 anf648s32 anf720s32 cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast sesr_xl_540_aimet_c64 sesr_xl_540 qsr_l2x_360_qat mlfi_s1 mlfi_s3 mlfi_s3_320 mlfi_fused mlfi_fused_320_w8a8
 X_VELA_NPU_UNIT=vela-npu.service
 X_VELA_NPU_CHIPS=SM8550 (HTP v73) SM8650 (HTP v73 graphs, HTP v75 runtime) SM8750 (HTP v79 E-BS, graphs in v79/) $SM8850_DESC
 X_VELA_NPU_QAIRT=$QAIRT_VER
