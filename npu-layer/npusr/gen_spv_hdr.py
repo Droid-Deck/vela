@@ -5,11 +5,15 @@ out_dir = root / "layer"
 out_dir.mkdir(parents=True, exist_ok=True)
 
 SPECS = [
-    ("pack_s2d4",   "kPackS2d4Spv"),
-    ("pack_rgb8",   "pack_rgb8_spv"),
-    ("unpack_rgb8", "unpack_rgb8_spv"),
-    ("unpack_d2s2", "unpack_d2s2_spv"),
-    ("unpack_d2s3", "unpack_d2s3_spv"),
+    ("pack_s2d4",          "kPackS2d4Spv"),
+    ("pack_rgb8",          "pack_rgb8_spv"),
+    ("unpack_rgb8",        "unpack_rgb8_spv"),
+    ("unpack_rgba8",       "unpack_rgba8_spv"),
+    ("unpack_d2s2",        "unpack_d2s2_spv"),
+    ("unpack_d2s3",        "unpack_d2s3_spv"),
+    ("pack_tnpusr_flow",   "kPackTnpusrFlowSpv"),
+    ("decode_tnpusr_flow", "kDecodeTnpusrFlowSpv"),
+    ("temporal_resolve",   "kTemporalResolveSpv"),
 ]
 
 for name, sym in SPECS:

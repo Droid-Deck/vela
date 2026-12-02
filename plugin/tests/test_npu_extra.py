@@ -63,12 +63,15 @@ with tempfile.TemporaryDirectory() as tmp:
                                 chip={"npu": True, "graph_dir": v81_dir}, live_dir=live_dir, proc_root=proc_root)
     assert nx_v81.sr_ready() and nx_v81.fg_ready()
 
-    # sync_manifests installs FG manifest when fg_ready so vela-launch can inject 0ms standby live FG
+    # sync_manifests installs both FG and zero-restart SR manifests when ready
     nx.sync_manifests()
     fg_man_path = os.path.join(home, ".local", "share", "vulkan", "implicit_layer.d", npu_extra.FG_INSTALLED_MANIFEST)
     sr_man_path = os.path.join(home, ".local", "share", "vulkan", "implicit_layer.d", npu_extra.SR_INSTALLED_MANIFEST)
     assert npu_extra.SR_INSTALLED_MANIFEST < npu_extra.FG_INSTALLED_MANIFEST
-    assert os.path.isfile(fg_man_path) and not os.path.exists(sr_man_path)
+    assert os.path.isfile(fg_man_path) and os.path.isfile(sr_man_path)
+    m_sr0 = json.load(open(sr_man_path))
+    assert "enable_environment" not in m_sr0["layer"]
+    assert m_sr0["layer"]["disable_environment"] == {"DISABLE_VELA_NPUSR": "1"}
 
     # vela_launch.inject_npufg_standby attaches standby env when FG manifest is present
     env_in = {"HOME": home, "SteamAppId": "1091500"}
@@ -87,7 +90,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "VELA_NPUSR=1" in lo1 and "VELA_NPUSR_LIVE_FILE=" in lo1 and "VELA_NPUSR_LOG_FILE=" in lo1
     assert "MANGOHUD=1" in lo1 and "-dx12" in lo1
     assert nx.status("12345")["sr_tokens_stale"] is False
-    assert open(nx.live_sr_path("12345")).read().strip() == "sr=quality"
+    assert "sr=qsr" in open(nx.live_sr_path("12345")).read().strip()
     assert os.path.isfile(sr_man_path)
     m_sr = json.load(open(sr_man_path))
     assert m_sr["layer"]["library_path"] == os.path.join(os.path.abspath(assets), npu_extra.SR_LIB)
@@ -98,10 +101,19 @@ with tempfile.TemporaryDirectory() as tmp:
     nx._write("12345", st_old)
     assert nx.status("12345")["sr_tokens_stale"] is True
 
-    # Enable Ultra 2x -> unified tokens, live file updated to sr=ultra
+    # Stale v0.15.7 Steam resolution override (960x540 / 1280x720) is flagged when sr != off and sr_res == game
+    assert nx.status("12345", window="960x540")["sr_res_stale"] is True
+    assert nx.status("12345", window="1280x720")["sr_res_stale"] is True
+    assert nx.status("12345", window="854x480")["sr_res_stale"] is True
+    assert nx.status("12345", window="Default")["sr_res_stale"] is False
+    assert nx.status("12345", window="1920x1080")["sr_res_stale"] is False
+    assert nx.status("12345", window=None)["sr_res_stale"] is False
+    assert nx.status("99998", window="960x540")["sr_res_stale"] is False  # sr=off -> never touch player's own Steam override
+
+    # Enable SESR-M11 (ultra) -> unified tokens, live file updated to sr=sesr
     lo_u = nx.apply("12345", lo1, sr="ultra")
     assert "VELA_NPUSR=1" in lo_u and "VELA_NPUSR_LIVE_FILE=" in lo_u
-    assert open(nx.live_sr_path("12345")).read().strip() == "sr=ultra"
+    assert "sr=sesr" in open(nx.live_sr_path("12345")).read().strip()
 
     # Also enable 2x NPU FrameGen + switch SR to Performance 2x -> live file written with fg=1 + mult=2
     lo2 = nx.apply("12345", lo_u, sr="performance", fg=True)
@@ -127,23 +139,35 @@ with tempfile.TemporaryDirectory() as tmp:
     assert st_un["fg_needs_restart"] is True and st_un["fg_live"] is False and st_un["fg_running"] is False
     assert st_un["sr_needs_restart"] is True and st_un["sr_running"] == "off"
 
-    # Simulate running game WITH standby live FG + performance SR attached -> no restart needed!
+    # Simulate running game WITH standby live FG + qsr SR attached -> no restart needed!
     open(os.path.join(p1, "environ"), "wb").write(
         b"SteamAppId=12345\x00VELA_NPUFG=1\x00VELA_NPUFG_LIVE_FILE=/tmp/vela-live/npufg-12345.ini\x00VELA_NPUSR=1\x00"
     )
     st_live = nx.status("12345", running=True)
     assert st_live["fg_live"] is True and st_live["fg_running"] is True and st_live["fg_needs_restart"] is False
-    assert st_live["sr_running"] == "performance" and st_live["sr_needs_restart"] is False
+    assert st_live["sr_running"] == "qsr" and st_live["sr_needs_restart"] is False
 
-    # Turn SR off while keeping FG on -> SR now needs restart while game runs, FG stays live
+    # Turn SR off while keeping FG on -> SR manifest remains in zero-restart standby, static SR without LIVE_FILE asks restart
     lo3 = nx.apply("12345", lo2, sr="off")
     assert "VELA_NPUSR=1" not in lo3 and "GAMESCOPE_WSI_FORCE_BYPASS=1" not in lo3 and "ENABLE_GAMESCOPE_WSI=1" not in lo3 and "VELA_NPUSR_LOG_FILE=" not in lo3
     assert "VELA_NPUFG=1" in lo3
-    assert not os.path.exists(sr_man_path) and os.path.isfile(fg_man_path)
+    assert os.path.isfile(sr_man_path) and os.path.isfile(fg_man_path)
     st_sr_off = nx.status("12345", running=True)
     assert st_sr_off["sr_needs_restart"] is True and st_sr_off["fg_needs_restart"] is False
 
+    # Simulate zero-restart standby game (NO VELA_NPUSR=1 in environ, but libVkLayer_VELA_npusr.so mapped in /proc/pid/maps)
+    open(os.path.join(p1, "environ"), "wb").write(b"SteamAppId=12345\x00PATH=/usr/bin\x00")
+    open(os.path.join(p1, "maps"), "w").write(f"7f000000-7f080000 r-xp 00000000 00:00 1 /var/home/armada/homebrew/plugins/upscale/assets/npu/{npu_extra.SR_LIB}\n")
+    lo_zr = nx.apply("12345", orig, sr="qsr")
+    st_zr = nx.status("12345", running=True)
+    assert st_zr["sr_live"] is True and st_zr["sr_needs_restart"] is False and st_zr["sr_running"] == "qsr"
+    os.remove(os.path.join(p1, "maps"))
+    lo3 = nx.apply("12345", lo_zr, sr="off", fg=True)
+
     # Turn FG off -> live file becomes fg=0 (instant live OFF!), launch options restored byte-for-byte
+    open(os.path.join(p1, "environ"), "wb").write(
+        b"SteamAppId=12345\x00VELA_NPUFG=1\x00VELA_NPUFG_LIVE_FILE=/tmp/vela-live/npufg-12345.ini\x00"
+    )
     lo4 = nx.apply("12345", lo3, fg=False)
     assert lo4 == orig, (lo4, orig)
     assert open(nx.live_fg_path("12345")).read().strip() == "fg=0"
@@ -155,19 +179,19 @@ with tempfile.TemporaryDirectory() as tmp:
     st_old_fg = nx.status("12345", running=True)
     assert st_old_fg["fg_loaded"] is True and st_old_fg["fg_live"] is False and st_old_fg["fg_needs_restart"] is True
 
-    # Simulate running game WITH live SR + telemetry JSON -> zero-restart off/performance/ultra!
+    # Simulate running game WITH live SR + telemetry JSON -> zero-restart off/qsr/sesr!
     import time as _time
     open(os.path.join(p1, "environ"), "wb").write(
         b"SteamAppId=12345\x00VELA_NPUSR=1\x00VELA_NPUSR_LIVE_FILE=/tmp/vela-live/npusr-12345.ini\x00"
     )
-    json.dump({"state": "active", "mode": "performance", "inW": 960, "inH": 540, "outW": 1920, "outH": 1080, "npuMs": 2.49, "ts": int(_time.time())},
+    json.dump({"state": "active", "mode": "qsr", "inW": 960, "inH": 540, "outW": 1920, "outH": 1080, "npuMs": 2.49, "ts": int(_time.time())},
               open(nx.sr_status_path("12345"), "w"))
     lo_sr_l = nx.apply("12345", orig, sr="ultra")
     st_sr_l = nx.status("12345", running=True)
-    assert st_sr_l["sr_live"] is True and st_sr_l["sr_needs_restart"] is False and st_sr_l["sr_running"] == "ultra"
+    assert st_sr_l["sr_live"] is True and st_sr_l["sr_needs_restart"] is False and st_sr_l["sr_running"] == "sesr"
     assert st_sr_l["sr_telemetry"] and st_sr_l["sr_telemetry"]["state"] == "active" and st_sr_l["sr_telemetry"]["npuMs"] == 2.49
     lo_sr_q = nx.apply("12345", lo_sr_l, sr="quality")
-    assert nx.status("12345", running=True)["sr_needs_restart"] is False  # layer auto-detects 720p/540p on resize without forced restart
+    assert nx.status("12345", running=True)["sr_needs_restart"] is False
     lo_sr_0 = nx.apply("12345", lo_sr_q, sr="off")
     assert lo_sr_0 == orig and nx.status("12345", running=True)["sr_needs_restart"] is False
 
@@ -178,7 +202,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert nx.ensure_live() == ["99999"]
     live99 = open(nx.live_fg_path("99999")).read().strip()
     assert "fg=1" in live99 and "mult=2" in live99, live99
-    assert open(nx.live_sr_path("99999")).read().strip() == "sr=quality"
+    assert "sr=qsr" in open(nx.live_sr_path("99999")).read().strip()
 
     # Conflict detection + one-click removal (RP6FG=1, ~/lsfg, DISABLE_GAMESCOPE_WSI=1, MangoHud fps_limit)
     mh_dir = os.path.join(home, "homebrew", "settings", "Aparejo", "mangohud")

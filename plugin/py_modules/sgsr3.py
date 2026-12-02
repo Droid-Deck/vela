@@ -294,7 +294,21 @@ def static_log_summary(path, since=0.0):
             "hp": False, "lines2": False, "student_fallback": False, "v1f_fallback": False,
             "low_latency": None, "errors": len(re.findall(r"failed|error", text, re.I))}
 
-DLL_OVERRIDE = 'WINEDLLOVERRIDES="dxgi=n,b"'
+DEFAULT_PROXY_DLL = "dxgi.dll"
+PROXY_DLLS = ("dxgi.dll", "version.dll", "winmm.dll", "dinput8.dll", "dbghelp.dll", "wininet.dll", "winhttp.dll")
+
+
+def dll_override_token(proxy_dll=DEFAULT_PROXY_DLL):
+    """WINEDLLOVERRIDES token for the chosen OptiScaler proxy DLL (default: dxgi.dll)."""
+    name = str(proxy_dll or DEFAULT_PROXY_DLL).strip().lower()
+    if name not in PROXY_DLLS:
+        name = DEFAULT_PROXY_DLL
+    stem = name[:-4] if name.endswith(".dll") else name
+    return f'WINEDLLOVERRIDES="{stem}=n,b"'
+
+
+DLL_OVERRIDE = dll_override_token(DEFAULT_PROXY_DLL)
+PROXY_OVERRIDE_TOKENS = tuple(dll_override_token(d) for d in PROXY_DLLS)
 STUDENT_ENV = "OPTI_SGSR3_STUDENT=1"
 V1_ENV = "OPTI_SGSR3_V1CS=1"
 # NOFG: SGSR-FG's token (0.4.x .. 0.8.8) and Turnip's preemption flag that came with it (0.4.11 .. 0.4.15): never written, still
@@ -302,7 +316,7 @@ V1_ENV = "OPTI_SGSR3_V1CS=1"
 FG_ENV = "OPTI_SGSRFG=1"
 FG_TU_ENV = "TU_AUTOTUNE_FLAGS=preempt_optimize"
 ALGO_ENV = {"v1f": None, "v1": V1_ENV, "student": STUDENT_ENV}
-OUR_TOKENS = (DLL_OVERRIDE, STUDENT_ENV, V1_ENV, FG_ENV, FG_TU_ENV) + profiles.ENV_TOKENS + profiles.EXTRA_ENV_TOKENS
+OUR_TOKENS = PROXY_OVERRIDE_TOKENS + (STUDENT_ENV, V1_ENV, FG_ENV, FG_TU_ENV) + profiles.ENV_TOKENS + profiles.EXTRA_ENV_TOKENS
 DX12_ARG = "-dx12"
 # 0.8.17: the panel could not read Steam's launch options: nothing is set up or undone on a guess
 NOT_READ = "Steam did not give this game's launch options, nothing was changed: try again"
@@ -845,8 +859,40 @@ def shortcut_install(home, appid):
 
 # ---- game folder ----------------------------------------------------------------------------------------------
 
-def scan_dir(root, appid=""):
-    """One bounded walk: where the game's exe is, which upscaler inputs it ships, anti-cheat, our own install."""
+def _rel_posix(path, root):
+    return os.path.relpath(path, root).replace(os.sep, "/")
+
+
+def _resolve_override_exe(root, override_exe):
+    """Validate and resolve a user-chosen relative .exe path strictly inside root; returns (dir, name, rel_posix) or None."""
+    if not root or not isinstance(override_exe, str):
+        return None
+    raw = override_exe.strip().replace("\\", "/").lstrip("/")
+    if not raw or not raw.lower().endswith(".exe"):
+        return None
+    parts = [p for p in raw.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    full = os.path.normpath(os.path.join(root, *parts))
+    if not _inside(full, root) or not os.path.isfile(full):
+        return None
+    return os.path.dirname(full), os.path.basename(full), _rel_posix(full, root)
+
+
+def _infer_engine(exe_dir, exe_name, unity_dirs):
+    if re.search(r"-(win64|wingdk)-shipping\.exe$", exe_name, re.I):
+        return "Unreal"
+    norm_d = os.path.normcase(os.path.normpath(exe_dir))
+    if any(os.path.normcase(os.path.normpath(u)) == norm_d for u in unity_dirs) or \
+            os.path.isfile(os.path.join(exe_dir, "UnityPlayer.dll")):
+        return "Unity"
+    if godot_signs(exe_dir, exe_name):
+        return "Godot"
+    return ""
+
+
+def scan_dir(root, appid="", override_exe=None):
+    """One bounded walk: where the game's exe is, candidate exes, which upscaler inputs it ships, anti-cheat."""
     exes, inputs, anticheat, unity_dirs = [], [], [], []
     budget = MAX_ENTRIES
     errors = []  # R822 (BG3 report AKG5XB: exe null, inputs [] and no word why): what the walk could not read goes into the scan
@@ -873,12 +919,44 @@ def scan_dir(root, appid=""):
                 except OSError:
                     size = 0
                 exes.append((current, name, size))
-    engine, exe = pick_exe(exes, unity_dirs)
-    if exe and not engine and godot_signs(exe[0], exe[1]):
-        engine = "Godot"
+    auto_engine, auto_exe = pick_exe(exes, unity_dirs)
+    if auto_exe and not auto_engine and godot_signs(auto_exe[0], auto_exe[1]):
+        auto_engine = "Godot"
+    engine, exe = auto_engine, auto_exe
+    ov = _resolve_override_exe(root, override_exe)
+    if ov:
+        ov_dir, ov_name, _ = ov
+        try:
+            ov_size = os.path.getsize(os.path.join(ov_dir, ov_name))
+        except OSError:
+            ov_size = 0
+        exe = (ov_dir, ov_name, ov_size)
+        engine = _infer_engine(ov_dir, ov_name, unity_dirs)
+    unity_norm = {os.path.normcase(os.path.normpath(u)) for u in unity_dirs}
+    seen_rel = set()
+    candidates = []
+    for cur_d, cur_name, cur_size in exes:
+        c_rel = _rel_posix(os.path.join(cur_d, cur_name), root)
+        if c_rel in seen_rel:
+            continue
+        seen_rel.add(c_rel)
+        is_auto = auto_exe is not None and cur_d == auto_exe[0] and cur_name == auto_exe[1]
+        is_ue = bool(re.search(r"-(win64|wingdk)-shipping\.exe$", cur_name, re.I))
+        is_unity = os.path.normcase(os.path.normpath(cur_d)) in unity_norm
+        candidates.append((0 if is_auto else 1, 0 if is_ue else 1 if is_unity else 2, -cur_size, c_rel,
+                           {"rel": c_rel, "name": cur_name, "size": cur_size, "auto": is_auto}))
+    if ov:
+        ov_dir, ov_name, ov_rel = ov
+        if ov_rel not in seen_rel:
+            candidates.append((1, 2, -exe[2], ov_rel,
+                               {"rel": ov_rel, "name": ov_name, "size": exe[2], "auto": False}))
+    candidates.sort(key=lambda item: item[:4])
+    cand_out = [item[4] for item in candidates[:24]]
     if appid in ANTICHEAT_APPIDS and not anticheat:
         anticheat.append(ANTICHEAT_APPIDS[appid])
     out = {"engine": engine, "exe_dir": exe[0] if exe else None, "exe": exe[1] if exe else None,
+           "exe_rel": _rel_posix(os.path.join(exe[0], exe[1]), root) if exe else None,
+           "candidates": cand_out,
            "inputs": inputs, "anticheat": sorted(set(anticheat))[:4]}
     if not exe:
         # R822: no game exe found -> the report says why: the walk's errors, whether the folder is there, and the names (only
@@ -1139,7 +1217,7 @@ def legacy_record(before, set_by_us, dx12_added):
     return launchopts.derive(before, set_by_us, ours_token, [DX12_ARG] if dx12_added else [])
 
 
-def launch_build(options, record, algo, unreal, extra_env=(), own_api=False):
+def launch_build(options, record, algo, unreal, extra_env=(), own_api=False, proxy_dll=DEFAULT_PROXY_DLL):
     """0.8.17: Steam's options with SGSR 3: (new options, the record of what Vela added). record: what Vela added before
     (taken out first, exactly); every other token stays as it is, where it is. extra_env: the game profile's. A variable
     the player sets himself (same NAME=) is not added: his value wins (WINEDLLOVERRIDES as before). -dx12 only for Unreal
@@ -1147,7 +1225,7 @@ def launch_build(options, record, algo, unreal, extra_env=(), own_api=False):
     appinfo_api_args; 0.8.15: -dx12 on top of the DX11 entry's -dx11 is a fatal UE error); the player's own flag is his."""
     base = launchopts.remove(options or "", record)
     add_dx = unreal and not own_api and not _RX_API_TOKEN.search(base)
-    env = [DLL_OVERRIDE]
+    env = [dll_override_token(proxy_dll)]
     if ALGO_ENV.get(algo):
         env.append(ALGO_ENV[algo])
     env += list(extra_env)
@@ -1424,6 +1502,8 @@ class Sgsr3:
         self.log_cache = {}  # path -> ((size, mtime, since), summary); the UI polls status every few seconds
         # 0.8.20: kits per game in the settings folder (<kits>/<appid>), shown to the game by vela-launch's overlay
         self.kits_dir = os.path.join(settings_dir, "kits")
+        self.overrides_path = os.path.join(settings_dir, "sgsr3-overrides.json")
+        self._overrides = None
         self.new_mode = "copy"  # how a new setup gets its files: "wrapper", "launcher" or "copy" (main sets it)
         self.probe = None       # fn(exe_dir, work, scratch) -> (ok, why); None: velakit.probe_game
         self._probes = {}       # appid -> (time, overlay works)
@@ -1433,6 +1513,92 @@ class Sgsr3:
                 self.version = json.load(f)
         except (OSError, ValueError):
             self.version = {}
+
+    # -- per-game target .exe and proxy DLL overrides (optional power-user control)
+
+    def _load_overrides(self):
+        cur = getattr(self, "_overrides", None)
+        if cur is None:
+            path = getattr(self, "overrides_path", None)
+            data = self._read_json(path) if path else None
+            cur = self._overrides = data if isinstance(data, dict) else {}
+        return cur
+
+    def _save_overrides(self):
+        path = getattr(self, "overrides_path", None)
+        if not path:
+            return
+        data = self._load_overrides()
+        _atomic_write(path, json.dumps(data, indent=2, sort_keys=True).encode("utf-8"))
+
+    def get_override(self, appid):
+        """Per-game manual override: {"exe": str | None, "proxy_dll": str | None}. None = Auto."""
+        raw = self._load_overrides().get(str(appid))
+        if not isinstance(raw, dict):
+            return {"exe": None, "proxy_dll": None}
+        exe = raw.get("exe") if isinstance(raw.get("exe"), str) and raw.get("exe").strip() else None
+        proxy = raw.get("proxy_dll") if isinstance(raw.get("proxy_dll"), str) else None
+        if proxy:
+            proxy = proxy.strip().lower()
+            if proxy not in PROXY_DLLS:
+                proxy = None
+        return {"exe": exe, "proxy_dll": proxy}
+
+    def proxy_dll(self, appid, st=None):
+        """Active proxy DLL filename for appid (static_fsr2 always uses dxgi.dll)."""
+        if profiles.static_fsr2(appid):
+            return DEFAULT_PROXY_DLL
+        if isinstance(st, dict):
+            p = str(st.get("proxy_dll") or "").strip().lower()
+            if p in PROXY_DLLS:
+                return p
+        return self.get_override(appid).get("proxy_dll") or DEFAULT_PROXY_DLL
+
+    def validate_override(self, appid, exe=None, proxy_dll=None):
+        """Validate and normalize (exe, proxy_dll) override without mutating state."""
+        appid = str(appid)
+        norm_proxy = None
+        if proxy_dll is not None:
+            p = str(proxy_dll).strip().lower()
+            if p and p != "auto":
+                if p not in PROXY_DLLS:
+                    raise ValueError(f"unsupported proxy DLL {proxy_dll}")
+                if profiles.static_fsr2(appid) and p != DEFAULT_PROXY_DLL:
+                    raise ValueError("this game uses the built-in FSR 2 interceptor and only supports dxgi.dll")
+                norm_proxy = p
+        norm_exe = None
+        if exe is not None:
+            e = str(exe).strip().replace("\\", "/")
+            if e and e.lower() != "auto":
+                sc = self.scan(appid)
+                root = sc.get("install_dir")
+                if not root:
+                    raise RuntimeError("the game is not installed")
+                resolved = _resolve_override_exe(root, e)
+                if not resolved:
+                    raise ValueError(f"target exe not found inside the game folder: {exe}")
+                norm_exe = resolved[2]
+        return {"exe": norm_exe, "proxy_dll": norm_proxy}
+
+    def set_override(self, appid, exe=None, proxy_dll=None):
+        """Persist per-game target .exe / proxy DLL override and invalidate scan caches."""
+        appid = str(appid)
+        norm = self.validate_override(appid, exe=exe, proxy_dll=proxy_dll)
+        data = self._load_overrides()
+        entry = {}
+        if norm["exe"]:
+            entry["exe"] = norm["exe"]
+        if norm["proxy_dll"]:
+            entry["proxy_dll"] = norm["proxy_dll"]
+        if entry:
+            data[appid] = entry
+        else:
+            data.pop(appid, None)
+        self._save_overrides()
+        self.cache.pop(appid, None)
+        self._probes.pop(appid, None)
+        self._stamps.pop(appid, None)
+        return self.get_override(appid)
 
     # -- what is where
 
@@ -1468,17 +1634,21 @@ class Sgsr3:
                     elif kind == "launcher":
                         pending = "start_once"  # the game has not run yet with the panel open: start it once
         res = {"appid": appid, "install_dir": root or native, "name": name, "engine": "", "exe_dir": None, "exe": None,
+               "exe_rel": None, "candidates": [],
                "inputs": [], "anticheat": [ANTICHEAT_APPIDS[appid]] if appid in ANTICHEAT_APPIDS else []}
         if game:
             # NONSTEAM: the launcher that starts the game (None: the shortcut runs the game itself), its Wine prefix
             res.update({"launcher": game["launcher"], "prefix": game["prefix"], "compat_tool": game["compat_tool"]})
+        ov_exe = self.get_override(appid).get("exe")
         if root:
-            res.update(scan_dir(root, appid))
+            res.update(scan_dir(root, appid, override_exe=ov_exe))
         if learned:
             entry, sc_rec, kind = learned
-            exe = os.path.join(root, entry["exe"])  # the exe that ran, not the biggest one in the folder
-            res.update({"exe_dir": os.path.dirname(exe), "exe": os.path.basename(exe),
-                        "launcher": res.get("launcher") or "learned", "prefix": entry.get("prefix") or res.get("prefix"),
+            if not (ov_exe and root and _resolve_override_exe(root, ov_exe)):
+                exe = os.path.join(root, entry["exe"])  # the exe that ran, not the biggest one in the folder
+                res.update({"exe_dir": os.path.dirname(exe), "exe": os.path.basename(exe),
+                            "exe_rel": _rel_posix(exe, root)})
+            res.update({"launcher": res.get("launcher") or "learned", "prefix": entry.get("prefix") or res.get("prefix"),
                         "learned": {"folder": os.path.basename(root), "confirmed": bool(entry.get("confirmed")),
                                     "prefix": entry.get("prefix"), "markers": entry.get("markers"),
                                     "run_id": entry.get("run_id"), "kind": kind}})
@@ -1795,19 +1965,26 @@ class Sgsr3:
             return None
         return m.group(1).strip().replace("\\", "/") if m else None
 
-    def kit(self, appid):
-        """What goes into the game folder: OptiScaler (files, assets) or, for a static_fsr2 profile, the
+    def kit(self, appid, proxy_dll=None):
+        """What goes into the game folder: OptiScaler (files, assets, under proxy_dll) or, for a static_fsr2 profile, the
         interceptor DLL alone."""
         cfg = profiles.static_fsr2(appid)
         if cfg:
-            return {"static": cfg, "installed": STATIC_INSTALLED, "runtime": STATIC_RUNTIME,
+            return {"static": cfg, "proxy_dll": DEFAULT_PROXY_DLL, "installed": STATIC_INSTALLED, "runtime": STATIC_RUNTIME,
                     "src": {"dxgi.dll": os.path.join(os.path.dirname(self.assets), STATIC_ASSETS, "dxgi.dll"),
                             FSR4VK: os.path.join(self.assets, FSR4VK), FFX_DLL: os.path.join(self.assets, FFX_DLL)},
                     "log": "sgsr3intercept.log"}
-        src = {rel: os.path.join(self.assets, *a.split("/")) for rel, a in ASSET_OF.items()}
+        proxy = str(proxy_dll or "").strip().lower()
+        if proxy not in PROXY_DLLS:
+            proxy = self.proxy_dll(appid)
+        installed = [proxy] + [rel for rel in INSTALLED if rel != DEFAULT_PROXY_DLL]
+        src = {proxy: os.path.join(self.assets, "OptiScaler.dll")}
+        for rel, a in ASSET_OF.items():
+            if rel != DEFAULT_PROXY_DLL:
+                src[rel] = os.path.join(self.assets, *a.split("/"))
         src[AMDXC] = os.path.join(self.home, AMDXC_DIR, AMDXC)
         src[FSR4VK] = os.path.join(self.assets, FSR4VK)
-        return {"static": None, "installed": INSTALLED, "runtime": RUNTIME, "src": src, "log": "OptiScaler.log"}
+        return {"static": None, "proxy_dll": proxy, "installed": installed, "runtime": RUNTIME, "src": src, "log": "OptiScaler.log"}
 
     def static_ratio(self, appid, exe_dir):
         """The upscale ratio of the interceptor's last calibration: its log in the game folder, else the one kept when
@@ -2000,22 +2177,24 @@ class Sgsr3:
         return "old" if written <= float(st.get("updated_at") or st.get("installed_at") or 0) + 2 else "foreign"
 
     def kit_dxgi(self, d, st):
-        """V20 (audit 2026-11-09): the OptiScaler kit's dxgi.dll, told apart like static_dxgi does for the static kit:
+        """V20 (audit 2026-11-09): the OptiScaler kit's proxy DLL (dxgi.dll by default, or user-selected proxy_dll),
+        told apart like static_dxgi does for the static kit:
         "ours" (the plugin's build), "old" (an older build of ours: the hash Vela recorded when it wrote the file; a setup
         made before this fix recorded none: then a file not written since Vela's last write), "foreign" (anything else: the
-        game's own file back after a verify, another mod), "missing"; None: the plugin's own DLL is not there to compare.
-        status() called every file that was not the CURRENT build "changed": a plugin update while a game ran (the kit is
-        refreshed only while the game is closed) left the card red until the game exited, with nothing wrong."""
+        game's own file back after a verify, another mod), "missing"; None: the plugin's own DLL is not there to compare."""
         ours = self.dll_md5()
         if not ours:
             return None
-        target = os.path.join(d, "dxgi.dll")
+        proxy = str((st or {}).get("proxy_dll") or DEFAULT_PROXY_DLL).strip().lower()
+        if proxy not in PROXY_DLLS:
+            proxy = DEFAULT_PROXY_DLL
+        target = os.path.join(d, proxy)
         cur = self._md5(target)
         if not cur:
             return "missing"
         if cur == ours:
             return "ours"
-        orig = (st.get("files") or {}).get("dxgi.dll") or {}
+        orig = (st.get("files") or {}).get(proxy) or {}
         if orig.get("existed") and cur == orig.get("md5"):
             return "foreign"  # the game's own file is back (verify)
         if st.get("dxgi_md5"):
@@ -2149,7 +2328,7 @@ class Sgsr3:
         sc = self.scan(appid)
         d = self.where(appid, sc)
         st = self.read_state(d) if d else None
-        kit = self.kit(appid)
+        kit = self.kit(appid, proxy_dll=st.get("proxy_dll") if st else None)
         moved = st is not None and self._is_kit(d) and self._launch_follow(appid, sc)  # V03: the game folder moved
         if st is not None and kit["static"] and st.get("kind") == "static_fsr2":
             return self._refresh_static(appid, d, st, kit) or moved
@@ -2204,11 +2383,13 @@ class Sgsr3:
                 fixed.append("OptiScaler.ini")
         if not fixed:
             return bool(moved)
+        proxy = kit["proxy_dll"]
         st.update({"version": self.version.get("dll", ""), "updated_at": time.time(),
-                   "dxgi_md5": self._md5(kit["src"]["dxgi.dll"])})  # V20: the build in the kit now (kit_dxgi)
+                   "proxy_dll": proxy,
+                   "dxgi_md5": self._md5(kit["src"][proxy])})  # V20: the build in the kit now (kit_dxgi)
         self._write_state(d, st)
         self.log(f"sgsr3: {appid} kit repaired (game closed): {', '.join(fixed)}"
-                 + (f"; dxgi.dll updated to {self.version.get('dll', '')}" if "dxgi.dll" in fixed else ""))
+                 + (f"; {proxy} updated to {self.version.get('dll', '')}" if proxy in fixed else ""))
         return True
 
     def status(self, appid, run_since=None):
@@ -2227,7 +2408,17 @@ class Sgsr3:
         out["opts"] = resolve_mode({**DEFAULT_OPTS, **profiles.defaults(sc["appid"])}, sc["appid"])
         out["modes"] = {m: dict(zip(("algo", "ratio"), profiles.mode_config(sc["appid"], m, MODE_CONFIG[m])))
                         for m in MODE_CONFIG}
-        kit = self.kit(sc["appid"])
+        kit = self.kit(sc["appid"], proxy_dll=st.get("proxy_dll") if st else None)
+        ov = self.get_override(sc["appid"])
+        out["target"] = {
+            "exe": sc.get("exe_rel"),
+            "exe_override": ov.get("exe"),
+            "proxy_dll": kit["proxy_dll"],
+            "proxy_override": None if kit["static"] else ov.get("proxy_dll"),
+            "proxy_options": [DEFAULT_PROXY_DLL] if kit["static"] else list(PROXY_DLLS),
+            "candidates": sc.get("candidates") or [],
+            "static_fsr2": bool(kit["static"]),
+        }
         out["static_fsr2"] = kit["static"]
         if kit["static"]:
             out["opts"] = {**out["opts"], "algo": "student" if kit["static"].get("algo", "ai") == "ai" else "v1f"}
@@ -2305,7 +2496,10 @@ class Sgsr3:
             raise RuntimeError(f"anti-cheat in the game ({', '.join(sc['anticheat'])}), SGSR 3 is not installed")
         if not sc["exe_dir"]:
             raise RuntimeError("the game's Windows exe was not found" if sc["install_dir"] else "the game is not installed")
-        kit = self.kit(appid)
+        d = self.where(appid, sc)
+        st = self.read_state(d)
+        kit = self.kit(appid, proxy_dll=st.get("proxy_dll") if st else None)
+        proxy = kit["proxy_dll"]
         if kit["static"]:
             if not os.path.isfile(kit["src"]["dxgi.dll"]):
                 raise RuntimeError(f"plugin file assets/{STATIC_ASSETS}/dxgi.dll is missing")
@@ -2313,8 +2507,6 @@ class Sgsr3:
             for asset in REQUIRED_ASSETS:
                 if not os.path.isfile(os.path.join(self.assets, asset)):
                     raise RuntimeError(f"plugin file assets/sgsr3/{asset} is missing")
-        d = self.where(appid, sc)
-        st = self.read_state(d)
         if st is None:
             # 0.8.20: a new setup goes into the kit when the overlay works (mode: what main planned with Steam's options)
             mode = mode or self._new_mode(appid)
@@ -2350,7 +2542,8 @@ class Sgsr3:
                                            sc["engine"] == "Unreal" and not sc.get("launcher"),
                                            profiles.env_tokens(appid) + amax +
                                            (smooth_env(clean["smooth"]) if clean["algo"] == "v1f" else []),
-                                           bool(self.api_args(appid)))
+                                           bool(self.api_args(appid)),
+                                           proxy_dll=proxy)
         if launch_options is not None:
             dx12_added = DX12_ARG in rec["args"]
         ini = None
@@ -2374,7 +2567,8 @@ class Sgsr3:
                 elif os.path.isfile(target):
                     os.remove(target)
         # 0.8.11 (static kit), V20 (every kit): the build Vela wrote, to tell an older build of ours from a foreign file
-        st["dxgi_md5"] = self._md5(kit["src"]["dxgi.dll"])
+        st["proxy_dll"] = proxy
+        st["dxgi_md5"] = self._md5(kit["src"][proxy])
         st.update({"opts": clean, "version": "static-fsr2" if kit["static"] else self.version.get("dll", ""),
                    "launch_set": new_launch, "kind": "static_fsr2" if kit["static"] else "optiscaler",
                    "dx12_added": dx12_added, "added": rec, "updated_at": time.time()})
@@ -2458,7 +2652,7 @@ class Sgsr3:
         if st is None:
             raise RuntimeError("SGSR 3 is not installed in this game")
         bdir = self._bdir(d)
-        kit = self.kit(appid)
+        kit = self.kit(appid, proxy_dll=st.get("proxy_dll"))
         self._keep_log(d, appid, st, kit["log"], self._log_path(d, kit))
         # every file the state lists (an install of the other kind before a profile change is undone as well)
         for rel in list(dict.fromkeys(kit["installed"] + kit["runtime"] + list(st["files"]))):

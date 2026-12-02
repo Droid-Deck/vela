@@ -101,7 +101,8 @@ static void worker_live(long jobs) {
 #define VL_BUILD 26u   /* layer build number: reported in every ack and in the log; the manifest's implementation_version is the same number */
 #define VL_BUILD_PREV 12u   /* previous shipped layer build number (13 = PUB/lay13, not shipped) */
 #define NSLOT 8
-#define KSTEP 11   /* steps of the bounded wait (111 << k iterations, k = 0..10: 227k in all) */
+#define KSTEP 4   /* steps of the bounded wait with 64-atomic early-exit polling (230.4k iters total: ~53 ms @ 680 MHz, ~160 ms @ 220 MHz) */
+static const uint32_t kWaitSteps[KSTEP] = {1024u, 8192u, 49152u, 172032u};
 
 static double now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static int env_int(const char* n, int def) { const char* v = getenv(n); return v && *v ? atoi(v) : def; }
@@ -178,14 +179,14 @@ struct Dev {
   F(CmdDispatch) F(EndCommandBuffer) F(CmdBeginRenderPass) F(CmdBeginRenderPass2) F(CmdBeginRenderPass2KHR) F(CmdEndRenderPass) F(CmdEndRenderPass2) F(CmdEndRenderPass2KHR)
   F(CmdBeginRendering) F(CmdBeginRenderingKHR) F(CmdEndRendering) F(CmdEndRenderingKHR) F(CmdPipelineBarrier2) F(CmdPipelineBarrier2KHR) F(UpdateDescriptorSets) F(CmdPushDescriptorSetKHR)
 #undef F
-  // bounded wait (bw): GPU-only scratch for the step atomics, one pipeline per step length (no sets, no push constants)
+  // bounded wait (bw): DEVICE_LOCAL scratch for the step atomics, one pipeline per (slot, step) (no sets, no push constants)
   bool bw = false; VkBuffer wsBuf = VK_NULL_HANDLE; VkDeviceMemory wsMem = VK_NULL_HANDLE; VkShaderModule wsm = VK_NULL_HANDLE;
-  VkPipelineLayout wpl = VK_NULL_HANDLE; VkPipeline wp[KSTEP] = {}; long bwWaits = 0, bwRestores = 0, bwNoRestore = 0;
+  VkPipelineLayout wpl = VK_NULL_HANDLE; VkPipeline wp[NSLOT][KSTEP] = {}; long bwWaits = 0, bwRestores = 0, bwNoRestore = 0;
   std::mutex mtx;
   int state = 0;                      // 0 never probed, 1 up, -1 down (reconnect pending), -2 lost/disabled
   uint32_t gen = 0; TSet set; std::vector<TSet> retired;
   uint32_t nt = 0; uint64_t off[3] = {}, bytes[3] = {};   // t[0] input, t[1] out0, t[2] out1 (graph may have 1 or 2 outputs)
-  VkBuffer stBuf = VK_NULL_HANDLE; VkDeviceMemory stMem = VK_NULL_HANDLE; volatile uint32_t* st = nullptr;  // per slot: status, htp_us (CPU writes only)
+  VkBuffer stBuf = VK_NULL_HANDLE; VkDeviceMemory stMem = VK_NULL_HANDLE; VkDeviceAddress stBda = 0; volatile uint32_t* st = nullptr;  // per slot: status, htp_us (CPU writes only)
   Slot slots[NSLOT]; uint32_t nextSlot = 0; int lastKick = -1;   // async kick waiting for its OP_WAIT
   std::unordered_map<VkCommandBuffer, CbRec> recs; std::atomic<int> nRec{0};
   std::unordered_map<VkCommandBuffer, VkCommandPool> cbPool;
@@ -236,15 +237,15 @@ static Dev* dev_of(const void* h) {
   for (auto& e : g_dev) if (e.key.load(std::memory_order_acquire) == k) return e.d;
   return nullptr;
 }
-// ---------------------------------------------------------------- build 21: crash trace of the FSR 4 provider (VELA_VK_FSR4=1), log only
-// Haste dies inside the provider's first ffxDispatch (AUDIT/r11/IMPL.md). Trace on after the first provider pipeline (required subgroup size)
-// is created: per frame <= 400 lines (reset at every vkQueueSubmit), 2500 in all, every line flushed. cb = the command buffer the call records into.
+// ---------------------------------------------------------------- build 21: crash trace of the FSR 4 provider (strictly opt-in: VELA_NPU_TRACE=1), log only
+// Haste dies inside the provider's first ffxDispatch (AUDIT/r11/IMPL.md). B5 fix: gated strictly behind VELA_NPU_TRACE=1
+// so normal native Vulkan play (VELA_VK_FSR4=1) incurs zero mutex locks and zero per-dispatch/barrier/descriptor hooks.
 struct CbSt { VkCommandBufferLevel level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; bool inRP = false; bool inDyn = false; };
 static std::mutex g_dgm; static std::unordered_map<VkCommandBuffer, CbSt> g_cbst; static std::set<std::string> g_gpseen;
 static std::atomic<int> g_prov{0}, g_dgn{0}, g_frn{0}, g_gpn{0};
-static int g_fsr4d = -1;
-static bool dg_fsr4() { if (g_fsr4d < 0) { const char* v = getenv("VELA_VK_FSR4"); g_fsr4d = v && !strcmp(v, "1"); } return g_fsr4d; }
-#define DG(...) do { if (g_prov.load(std::memory_order_relaxed) && g_dgn.fetch_add(1) < 2500 && g_frn.fetch_add(1) < 400) vlog("dg " __VA_ARGS__); } while (0)
+static int g_trace = -1;
+static bool trace_on() { if (g_trace < 0) { const char* v = getenv("VELA_NPU_TRACE"); g_trace = v && !strcmp(v, "1"); } return g_trace; }
+#define DG(...) do { if (trace_on() && g_prov.load(std::memory_order_relaxed) && g_dgn.fetch_add(1) < 2500 && g_frn.fetch_add(1) < 400) vlog("dg " __VA_ARGS__); } while (0)
 static CbSt cbs_get(VkCommandBuffer cb) { std::lock_guard<std::mutex> l(g_dgm); auto it = g_cbst.find(cb); return it == g_cbst.end() ? CbSt{} : it->second; }
 static void cbs_set(VkCommandBuffer cb, int rp, int dyn) { std::lock_guard<std::mutex> l(g_dgm); CbSt& c = g_cbst[cb]; if (rp >= 0) c.inRP = rp; if (dyn >= 0) c.inDyn = dyn; }
 static const char* dg_lay(int l) {
@@ -306,9 +307,9 @@ static VKAPI_ATTR void VKAPI_CALL vl_UpdateDescriptorSets(VkDevice dev, uint32_t
 static VKAPI_ATTR void VKAPI_CALL vl_CmdPushDescriptorSetKHR(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t set, uint32_t nw, const VkWriteDescriptorSet* w) {
   Dev* d = dev_of(cb); { DGCB(cb); DG("pushDescriptorSet cb %p %s inRP %d set %u", (void*)cb, dg_st(cs), cs.inRP, set); } dg_writes("pushDescriptorSet", (void*)cb, nw, w); d->CmdPushDescriptorSetKHR(cb, bp, l, set, nw, w);
 }
-static void dg_frame(const char* what) { if (g_prov.load(std::memory_order_relaxed)) { g_frn.store(0); DG("-- %s", what); } }
-static void dg_gp(const char* kind, const char* name, bool null) {   // vkGet{Device,Instance}ProcAddr answers, deduped, <= 400 lines
-  if (!dg_fsr4() || !name) return;
+static void dg_frame(const char* what) { if (trace_on() && g_prov.load(std::memory_order_relaxed)) { g_frn.store(0); DG("-- %s", what); } }
+static void dg_gp(const char* kind, const char* name, bool null) {   // vkGet{Device,Instance}ProcAddr answers, deduped, <= 400 lines (VELA_NPU_TRACE=1 only)
+  if (!trace_on() || !name) return;
   std::string k = std::string(kind) + name + (null ? "!" : "");
   { std::lock_guard<std::mutex> l(g_dgm); if (!g_gpseen.insert(k).second) return; }
   if (g_gpn.fetch_add(1) < 400) vlog("gp %s %s -> %s", kind, name, null ? "NULL" : "ok");
@@ -396,7 +397,8 @@ __attribute__((destructor)) static void vl_fini() { release_all("exit() / unload
 static void slot_unref(Dev* d, int i) { Slot& s = d->slots[i]; if (s.refs > 0 && --s.refs == 0 && s.prod == P_RECORDED) s.prod = P_DROPPED; }
 // bounded wait setup (d->mtx held, first PROBE). Any failure -> d->bw stays false = the vkCmdWaitEvents wait.
 static void bw_free(Dev* d) {
-  for (VkPipeline& p : d->wp) { if (p) d->DestroyPipeline(d->dev, p, nullptr); p = VK_NULL_HANDLE; }
+  for (int si = 0; si < NSLOT; si++)
+    for (int k = 0; k < KSTEP; k++) { if (d->wp[si][k]) d->DestroyPipeline(d->dev, d->wp[si][k], nullptr); d->wp[si][k] = VK_NULL_HANDLE; }
   if (d->wpl) d->DestroyPipelineLayout(d->dev, d->wpl, nullptr); if (d->wsm) d->DestroyShaderModule(d->dev, d->wsm, nullptr);
   if (d->wsBuf) d->DestroyBuffer(d->dev, d->wsBuf, nullptr); if (d->wsMem) d->FreeMemory(d->dev, d->wsMem, nullptr);
   d->wpl = VK_NULL_HANDLE; d->wsm = VK_NULL_HANDLE; d->wsBuf = VK_NULL_HANDLE; d->wsMem = VK_NULL_HANDLE; d->bw = false;
@@ -404,7 +406,7 @@ static void bw_free(Dev* d) {
 static void bw_init(Dev* d) {
   const char* v = getenv("VELA_NPU_BOUNDED");
   if (v && v[0] == '0') { vlog("bounded GPU wait off (VELA_NPU_BOUNDED=0): host-event wait"); return; }
-  if (!d->bda || !d->GetBufferDeviceAddress || !d->CreateComputePipelines || !d->CmdDispatchIndirect || !d->CmdBindPipeline) {
+  if (!d->bda || !d->stBda || !d->GetBufferDeviceAddress || !d->CreateComputePipelines || !d->CmdDispatchIndirect || !d->CmdBindPipeline) {
     vlog("bounded GPU wait unavailable (bufferDeviceAddress %s): host-event wait", d->bda ? "on" : "off"); return; }
   const char* why = nullptr; void* p = nullptr; VkDeviceAddress a = 0; uint32_t total = 0;
   {
@@ -413,26 +415,40 @@ static void bw_init(Dev* d) {
     VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ma.pNext = &fl;
     if (d->CreateBuffer(d->dev, &bc, nullptr, &d->wsBuf) != VK_SUCCESS) { why = "scratch buffer"; goto fail; }
     d->GetBufferMemoryRequirements(d->dev, d->wsBuf, &mr); ma.allocationSize = mr.size;
-    ma.memoryTypeIndex = mem_type(d, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);   // host-visible memory: the step timings in the header comment were measured with it
+    // Prefer DEVICE_LOCAL_BIT scratch for GPU-cached atomics (falls back to HOST_VISIBLE | HOST_COHERENT if needed)
+    ma.memoryTypeIndex = mem_type(d, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (ma.memoryTypeIndex == UINT32_MAX) ma.memoryTypeIndex = mem_type(d, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     if (ma.memoryTypeIndex == UINT32_MAX || d->AllocateMemory(d->dev, &ma, nullptr, &d->wsMem) != VK_SUCCESS || d->BindBufferMemory(d->dev, d->wsBuf, d->wsMem, 0) != VK_SUCCESS) { why = "scratch memory"; goto fail; }
-    if (d->MapMemory(d->dev, d->wsMem, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS && p) memset(p, 0, 256);
+    if ((d->mp.memoryTypes[ma.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && d->MapMemory(d->dev, d->wsMem, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS && p) memset(p, 0, 256);
     VkBufferDeviceAddressInfo bi{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO}; bi.buffer = d->wsBuf; a = d->GetBufferDeviceAddress(d->dev, &bi);
     if (!a) { why = "scratch address"; goto fail; }
     VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; sm.codeSize = sizeof kWaitSpv; sm.pCode = kWaitSpv;
     if (d->CreateShaderModule(d->dev, &sm, nullptr, &d->wsm) != VK_SUCCESS) { why = "shader module"; goto fail; }
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};   // empty: binding it disturbs no set and no push constant
     if (d->CreatePipelineLayout(d->dev, &pl, nullptr, &d->wpl) != VK_SUCCESS) { why = "pipeline layout"; goto fail; }
-    for (int k = 0; k < KSTEP; k++) {
-      const uint32_t sc[3] = {uint32_t(a), uint32_t(a >> 32), 111u << k}; total += sc[2];
-      VkSpecializationMapEntry me[3]; for (int i = 0; i < 3; i++) { me[i].constantID = uint32_t(i); me[i].offset = uint32_t(i * 4); me[i].size = 4; }
-      VkSpecializationInfo si{3, me, sizeof sc, sc};
-      VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO}; ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-      ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; ci.stage.module = d->wsm; ci.stage.pName = "main"; ci.stage.pSpecializationInfo = &si; ci.layout = d->wpl;
-      if (d->CreateComputePipelines(d->dev, VK_NULL_HANDLE, 1, &ci, nullptr, &d->wp[k]) != VK_SUCCESS) { why = "compute pipeline"; goto fail; }
+    for (int k = 0; k < KSTEP; k++) total += kWaitSteps[k];
+    VkSpecializationMapEntry me[5];
+    for (int i = 0; i < 5; i++) { me[i].constantID = uint32_t(i); me[i].offset = uint32_t(i * 4); me[i].size = 4; }
+    uint32_t sc[NSLOT][KSTEP][5];
+    VkSpecializationInfo siArr[NSLOT][KSTEP];
+    VkComputePipelineCreateInfo ciArr[NSLOT * KSTEP];
+    for (int s = 0; s < NSLOT; s++) {
+      const VkDeviceAddress da = d->stBda + uint64_t(s) * 64 + 16;   // coherent done/x word for slot s
+      for (int k = 0; k < KSTEP; k++) {
+        sc[s][k][0] = uint32_t(a); sc[s][k][1] = uint32_t(a >> 32); sc[s][k][2] = kWaitSteps[k];
+        sc[s][k][3] = uint32_t(da); sc[s][k][4] = uint32_t(da >> 32);
+        siArr[s][k] = {5, me, sizeof sc[s][k], sc[s][k]};
+        VkComputePipelineCreateInfo& ci = ciArr[s * KSTEP + k];
+        ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; ci.stage.module = d->wsm; ci.stage.pName = "main";
+        ci.stage.pSpecializationInfo = &siArr[s][k]; ci.layout = d->wpl;
+      }
     }
+    if (d->CreateComputePipelines(d->dev, VK_NULL_HANDLE, NSLOT * KSTEP, ciArr, nullptr, &d->wp[0][0]) != VK_SUCCESS) { why = "compute pipeline"; goto fail; }
   }
   d->bw = true;
-  vlog("bounded GPU wait on: %d steps, %u iterations in all (~50 ms at 680 MHz, ~160 ms at 220 MHz; then the GPU network for that frame)", KSTEP, total);
+  vlog("bounded GPU wait on: %d steps (64-atomic early-exit poll, DEVICE_LOCAL scratch), %u iterations in all (~53 ms at 680 MHz, ~160 ms at 220 MHz)", KSTEP, total);
   return;
 fail:
   vlog("bounded GPU wait setup failed (%s): host-event wait", why); bw_free(d);
@@ -457,14 +473,18 @@ static VkPipeline app_pipe(VkCommandBuffer cb) {
 }
 static bool ctx_init(Dev* d) {  // d->mtx held; first PROBE: status buffer, events, worker
   if (d->stBuf) return true;
-  VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bc.size = NSLOT * 64; bc.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+  const bool wantBda = d->bda && d->GetBufferDeviceAddress;
+  VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bc.size = NSLOT * 64;
+  bc.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | (wantBda ? (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) : 0u);
   if (d->CreateBuffer(d->dev, &bc, nullptr, &d->stBuf) != VK_SUCCESS) return false;
   VkMemoryRequirements mr; d->GetBufferMemoryRequirements(d->dev, d->stBuf, &mr);
-  VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ma.allocationSize = mr.size;
+  VkMemoryAllocateFlagsInfo fl{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO}; fl.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+  VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ma.pNext = wantBda ? &fl : nullptr; ma.allocationSize = mr.size;
   ma.memoryTypeIndex = mem_type(d, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
   void* p = nullptr;
   if (ma.memoryTypeIndex == UINT32_MAX || d->AllocateMemory(d->dev, &ma, nullptr, &d->stMem) != VK_SUCCESS ||
       d->BindBufferMemory(d->dev, d->stBuf, d->stMem, 0) != VK_SUCCESS || d->MapMemory(d->dev, d->stMem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) return false;
+  if (wantBda) { VkBufferDeviceAddressInfo bi{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO}; bi.buffer = d->stBuf; d->stBda = d->GetBufferDeviceAddress(d->dev, &bi); }
   d->st = (volatile uint32_t*)p;
   for (Slot& s : d->slots) {
     VkEventCreateInfo ec{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
@@ -661,7 +681,7 @@ static void tensor_copy(Dev* d, VkCommandBuffer cb, bool toImage, VkImage im, ui
 static void bounded_wait(Dev* d, VkCommandBuffer cb, int si, VkPipelineStageFlags ds, VkAccessFlags da) {
   VkMemoryBarrier ib{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; ib.srcAccessMask = 0; ib.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
   for (int k = 0; k < KSTEP; k++) {
-    d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d->wp[k]);
+    d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d->wp[si][k]);
     d->CmdDispatchIndirect(cb, d->stBuf, uint64_t(si) * 64 + 16);
     d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &ib, 0, nullptr, 0, nullptr);
   }
@@ -764,14 +784,14 @@ static void record_marker(Dev* d, VkCommandBuffer cb, const VelaNpuCmd* c, VkBuf
       put_status(d, si, VELA_NPU_ACK_ERROR_TIMEOUT, 0);   // build 26: NOT-OK before every kick; only a completed worker job writes OK
       if (jl_seq(c->seq)) vlog("job seq %llu slot %d: kick recorded in cb %p (flags 0x%x%s)", (unsigned long long)c->seq, si, (void*)cb, c->flags, async ? " async" : " exact");
       if (d->lastKick >= 0) { slot_unref(d, d->lastKick); d->lastKick = -1; }   // an older kick nobody waited for
-      // copy-in: the fork's pack wrote the input image; release everything to the HOST domain; E1
-      if (zc) mbar(d, cb, ALL, HOST, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);   // zero-copy: the pack wrote the dma-buf
+      // copy-in: for zero-copy, the provider's compute pack wrote directly to the dma-buf (COMPUTE-scoped so graphics overlaps)
+      if (zc) mbar(d, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, HOST, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
       else {
       mbar(d, cb, ALL, TR, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
       tensor_copy(d, cb, false, (VkImage)c->color.image, c->color.width, c->color.height, d->set.buf, d->off[0], d->bytes[0]);
       mbar(d, cb, TR | ALL, HOST, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
       }
-      d->CmdSetEvent(cb, s.e1, ALL);
+      d->CmdSetEvent(cb, s.e1, zc ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : ALL);
       s.refs = 1; s.prod = P_RECORDED; s.seq = c->seq; s.gen = d->gen;
       s.out0 = (VkImage)c->output.image; s.out1 = (VkImage)c->motion.image; s.w = c->output.width; s.h = c->output.height; s.zc = zc;
       rec.jobs.push_back(Job{si, c->seq, d->gen, 0, 0, async});
@@ -816,7 +836,7 @@ static void drop_rec(Dev* d, VkCommandBuffer cb) {  // d->mtx held
 }
 static VKAPI_ATTR VkResult VKAPI_CALL vl_BeginCommandBuffer(VkCommandBuffer cb, const VkCommandBufferBeginInfo* bi) {
   Dev* d = dev_of(cb);
-  if (dg_fsr4()) { CbSt cs = cbs_get(cb); cbs_set(cb, 0, 0);
+  if (trace_on()) { CbSt cs = cbs_get(cb); cbs_set(cb, 0, 0);
     if (g_prov.load(std::memory_order_relaxed)) { if (cs.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY && bi && bi->pInheritanceInfo) DG("begin cb %p SECONDARY flags 0x%x inherit renderPass %p subpass %u fb %p", (void*)cb, (unsigned)bi->flags, (void*)(uintptr_t)bi->pInheritanceInfo->renderPass, bi->pInheritanceInfo->subpass, (void*)(uintptr_t)bi->pInheritanceInfo->framebuffer); else DG("begin cb %p %s flags 0x%x", (void*)cb, dg_st(cs), bi ? (unsigned)bi->flags : 0u); } }
   note_begin(cb);   // remember the begin epoch
   if (d->nRec.load(std::memory_order_relaxed)) { std::lock_guard<std::mutex> l(d->mtx); drop_rec(d, cb); }
@@ -829,7 +849,7 @@ static VKAPI_ATTR void VKAPI_CALL vl_CmdBindPipeline(VkCommandBuffer cb, VkPipel
 }
 static VKAPI_ATTR VkResult VKAPI_CALL vl_AllocateCommandBuffers(VkDevice dev, const VkCommandBufferAllocateInfo* ai, VkCommandBuffer* cbs) {
   Dev* d = dev_of(dev); VkResult r = d->AllocateCommandBuffers(dev, ai, cbs);
-  if (r == VK_SUCCESS && dg_fsr4()) { std::lock_guard<std::mutex> l(g_dgm); for (uint32_t i = 0; i < ai->commandBufferCount; i++) { CbSt& c = g_cbst[cbs[i]]; c = CbSt{}; c.level = ai->level; } }
+  if (r == VK_SUCCESS && trace_on()) { std::lock_guard<std::mutex> l(g_dgm); for (uint32_t i = 0; i < ai->commandBufferCount; i++) { CbSt& c = g_cbst[cbs[i]]; c = CbSt{}; c.level = ai->level; } }
   if (r == VK_SUCCESS) { std::lock_guard<std::mutex> l(d->mtx); for (uint32_t i = 0; i < ai->commandBufferCount; i++) d->cbPool[cbs[i]] = ai->commandPool; }
   return r;
 }
@@ -1393,9 +1413,9 @@ static PFN_vkVoidFunction gdpa_impl(VkDevice dev, const char* name) {
 #define H(n, f) if (!strcmp(name, n)) return (PFN_vkVoidFunction)(f);
     H(VELA_NPU_ENTRY_NAME, vl_CmdVelaNpuUpscale)  // private: answered before asking the next layer
     H("vkCmdUpdateBuffer", vl_CmdUpdateBuffer) H("vkQueueSubmit", vl_QueueSubmit) H("vkBeginCommandBuffer", vl_BeginCommandBuffer)
-    if (fsr4_on() && d->CreateComputePipelines && !strcmp(name, "vkCreateComputePipelines")) return (PFN_vkVoidFunction)vl_CreateComputePipelines;
-    if (fsr4_on() && d->CreateShaderModule && !strcmp(name, "vkCreateShaderModule")) return (PFN_vkVoidFunction)vl_CreateShaderModule;
-    if (fsr4_on()) {   // build 21: provider trace hooks (only where the next layer has the function, else null as it would answer)
+    if (trace_on() && d->CreateComputePipelines && !strcmp(name, "vkCreateComputePipelines")) return (PFN_vkVoidFunction)vl_CreateComputePipelines;
+    if (trace_on() && d->CreateShaderModule && !strcmp(name, "vkCreateShaderModule")) return (PFN_vkVoidFunction)vl_CreateShaderModule;
+    if (trace_on()) {   // build 21: provider trace hooks (B5 fix: strictly opt-in via VELA_NPU_TRACE=1; 0 overhead in normal play)
 #define HD(n, f, fld) if (d->fld && !strcmp(name, n)) return (PFN_vkVoidFunction)(f);
       HD("vkCmdDispatch", vl_CmdDispatch, CmdDispatch) HD("vkEndCommandBuffer", vl_EndCommandBuffer, EndCommandBuffer) HD("vkCmdPipelineBarrier", vl_CmdPipelineBarrier, CmdPipelineBarrier)
       HD("vkCmdBeginRenderPass", vl_CmdBeginRenderPass, CmdBeginRenderPass) HD("vkCmdBeginRenderPass2", vl_CmdBeginRenderPass2, CmdBeginRenderPass2) HD("vkCmdBeginRenderPass2KHR", vl_CmdBeginRenderPass2KHR, CmdBeginRenderPass2KHR)

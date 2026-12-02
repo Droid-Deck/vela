@@ -441,7 +441,9 @@ class Plugin:
         lat = self.lat.status(appid, scan, appid in running)
         # the game folder is the truth (the game may have been reinstalled or verified); keep Gamescope in step
         nx = getattr(self, "npu_extra", None)
-        nx_st = nx.status(appid, running=(appid in running), launch_options=getattr(self, "_launch_seen", {}).get(appid)) if nx is not None else None
+        nx_st = nx.status(appid, running=(appid in running),
+                          launch_options=getattr(self, "_launch_seen", {}).get(appid),
+                          window=window) if nx is not None else None
         self._sync_gamescope(appid, s3["installed"], ag["installed"] or bool(nx_st and nx_st.get("sr") != "off"))
         if s3["installed"]:
             kept = self.s3.keep_runs(appid, appid in running)
@@ -986,13 +988,76 @@ class Plugin:
             self.s3.cache.pop(str(appid), None)
         return res
 
-    def _apply_npu_extra(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None):
+    def _set_target_override(self, appid, exe, proxy_dll, launch_options, resolution=None):
+        """Change per-game target .exe and/or OptiScaler proxy DLL. Game must be closed so files and backups stay clean."""
+        appid = str(appid)
+        if appid in gameutil.running_appids():
+            raise RuntimeError("Close the game before changing the target executable or proxy DLL")
+        want = self.s3.validate_override(appid, exe=exe, proxy_dll=proxy_dll)
+        old = self.s3.get_override(appid)
+        if want == old:
+            return {"launch_options": launch_options, "changed": False, "reapplied": False}
+        s3_before = self.s3.status(appid)
+        was_installed = bool(s3_before.get("installed"))
+        if not was_installed:
+            self.s3.set_override(appid, exe=want["exe"], proxy_dll=want["proxy_dll"])
+            return {"launch_options": launch_options, "changed": True, "reapplied": False}
+        if launch_options is None:
+            raise RuntimeError(sgsr3.NOT_READ)
+        cur_model = (self.live.get(appid) or {}).get("model")
+        if cur_model not in presets.MODELS:
+            cur_model = "auto"
+        st_old = self.s3.read_state(self.s3.where(appid)) or {}
+        res_prev = st_old.get("resolution_prev") if resolution is None else resolution
+        # 1. Cleanly remove old kit / restore old folder backup and old WINEDLLOVERRIDES
+        off_res = self._apply_model(appid, "off", launch_options, None)
+        clean_launch = off_res["launch_options"]
+        # 2. Save the new target override (cache invalidated)
+        try:
+            self.s3.set_override(appid, exe=want["exe"], proxy_dll=want["proxy_dll"])
+        except Exception:
+            self.s3.set_override(appid, exe=old["exe"], proxy_dll=old["proxy_dll"])
+            raise
+        # 3. Re-evaluate the newly selected target binary and re-apply if supported
+        scan_new = self.s3.scan(appid, fresh=True)
+        s3_new = self.s3.status(appid)
+        if getattr(self, "npu", None):
+            s3_new["npu"] = self.npu.status(appid)
+        ag_new = self.ag.status(appid, scan_new, False)
+        v = self._check(appid, scan_new, s3_new, ag_new, clean_launch)
+        if v["kind"] not in presets.KINDS:
+            if isinstance(clean_launch, str):
+                self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: clean_launch}
+            return {"launch_options": clean_launch, "changed": True, "reapplied": False}
+        if cur_model != "auto" and not dict(self._models(v["kind"], s3_new, bool(v.get("vulkan")), appid)).get(cur_model):
+            cur_model = "auto"
+        try:
+            on_res = self._apply_model(appid, cur_model, clean_launch, res_prev)
+            new_launch = on_res["launch_options"]
+            if isinstance(new_launch, str):
+                self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
+            return {"launch_options": new_launch, "resolution": on_res.get("resolution"), "changed": True, "reapplied": True}
+        except Exception as e:
+            decky.logger.exception(f"target override re-apply failed for {appid}: {e}")
+            if isinstance(clean_launch, str):
+                self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: clean_launch}
+            return {"launch_options": clean_launch, "changed": True, "reapplied": False}
+
+    async def set_target_override(self, appid, exe, proxy_dll, launch_options, resolution=None):
+        return await self._run(
+            self._set_target_override, str(appid),
+            None if exe is None else str(exe),
+            None if proxy_dll is None else str(proxy_dll),
+            launch_options, resolution,
+        )
+
+    def _apply_npu_extra(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None, sr_res=None):
         if launch_options is None:
             raise RuntimeError(sgsr3.NOT_READ)
         nx = getattr(self, "npu_extra", None)
         if nx is None:
             raise RuntimeError("npu_extra is not initialized")
-        new_launch = nx.apply(appid, launch_options, sr=sr, fg=fg, fg_mult=fg_mult, fg_cap=fg_cap)
+        new_launch = nx.apply(appid, launch_options, sr=sr, fg=fg, fg_mult=fg_mult, fg_cap=fg_cap, sr_res=sr_res)
         if isinstance(new_launch, str):
             self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
         running = appid in gameutil.running_appids()
@@ -1014,20 +1079,17 @@ class Plugin:
                     decky.logger.info(f"npu_extra: auto low-latency OptiScaler.ini skipped for {appid}: {e}")
         self._sync_gamescope(appid, s3_on, ag_on or st["sr"] != "off")
         resolution = None
-        if sr is not None and not s3_on:
-            # Auto-Resolution for Universal NPU SR: Steam Gamescope boots the game directly at the
-            # exact target input size (960x540 or 1280x720) while VELA_NPUSR upscales straight to
-            # 1920x1080 full-screen — no manual Windowed-mode dance needed!
-            if st["sr"] in ("performance", "ultra"):
-                resolution = "960x540"
-            elif st["sr"] == "quality":
-                resolution = "1280x720"
-            else:
-                resolution = "Default"
+        if (sr is not None or sr_res is not None) and not s3_on:
+            # Set Steam Gamescope virtual render resolution while VELA_NPUSR upscales straight to full screen.
+            resolution = npu_extra.steam_resolution_for(st["sr"], st.get("sr_res", "auto"))
         return {"launch_options": new_launch, "npu_extra": st, "resolution": resolution}
 
-    async def apply_npu_sr(self, appid, mode, launch_options):
-        return await self._run(self._apply_npu_extra, str(appid), launch_options, str(mode), None, None)
+    async def apply_npu_sr(self, appid, mode, launch_options, res=None):
+        return await self._run(
+            self._apply_npu_extra, str(appid), launch_options,
+            None if mode is None else str(mode), None, None, None,
+            None if res is None else str(res),
+        )
 
     async def apply_npu_fg(self, appid, on, launch_options, mult=None, cap=None):
         return await self._run(

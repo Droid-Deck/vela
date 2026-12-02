@@ -2,9 +2,8 @@
 
 Read from the kernel, never from a name the user can change (values as the Retroid Pocket 6 / SM8550 console reports them):
 - /proc/device-tree/compatible: NUL-separated, e.g. "retroidpocket,rp6\0qcom,qcs8550\0qcom,sm8550\0";
-- /sys/devices/soc0/soc_id: the socinfo number (Linux include/dt-bindings/arm/qcom,ids.h: SM8550 519, QCS8550 603,
-  SM8650 557, SM8750 618, SM8850 660; SM8650P 577, from Qualcomm's RFC patch, not in mainline qcom,ids.h: the Lenovo Legion Tab Gen 3 /
-  TB321FU reports it; SM8850P 661, CANOEP, observed on the Lenovo Legion Y700 Gen 5), machine: "QCS8550" / "SM8750" / "CANOEP";
+- /sys/devices/soc0/soc_id: the socinfo number (Linux include/dt-bindings/arm/qcom,ids.h: SM8550 519, SM8550P 536, QCS8550 603,
+  SM8650 557, SM8650P 577, SM8750 618, SM8750P 639/706, SM8850 660, SM8850P 661 / CANOEP), machine: "QCS8550" / "SM8750" / "CANOEP";
 - /proc/device-tree/soc@0/gpu@*/compatible: "qcom,adreno-43050a01" (Adreno 740), "qcom,adreno-43051401" (Adreno 750,
   Linux arch/arm64/boot/dts/qcom/sm8650.dtsi), "qcom,adreno-44050001" (Adreno 830, Linux arch/arm64/boot/dts/qcom/sm8750.dtsi),
   "qcom,adreno-44050a01" (Adreno 840, Linux arch/arm64/boot/dts/qcom/kaanapali.dtsi).
@@ -25,7 +24,12 @@ import os
 
 SM8550, SM8650, SM8750, SM8850 = "SM8550", "SM8650", "SM8750", "SM8850"
 NO_FSR4 = "FSR 4 needs the Snapdragon 8 Gen 2 or newer NPU; use FSR 3, DittoSR or SGSR 2"  # = en.json model.why.chip_no_fsr4
-SOC_IDS = {519: SM8550, 603: SM8550, 557: SM8650, 577: SM8650, 618: SM8750, 660: SM8850, 661: SM8850}  # QCS8550 = SM8550 die; 577 = SM8650P; 660 = QCOM_ID_SM8850, 661 = SM8850P (CANOEP)
+SOC_IDS = {
+    519: SM8550, 536: SM8550, 603: SM8550,
+    557: SM8650, 577: SM8650,
+    618: SM8750, 639: SM8750, 706: SM8750,
+    660: SM8850, 661: SM8850,
+}  # SM8550/P/QCS8550 (519/536/603); SM8650/P (557/577); SM8750/P (618/639/706); SM8850/P CANOEP (660/661)
 COMPATIBLE = {"qcom,sm8550": SM8550, "qcom,qcs8550": SM8550, "qcom,sm8650": SM8650, "qcom,sm8750": SM8750,
               "qcom,kaanapali": SM8850, "qcom,sm8850": SM8850, "qcom,canoe": SM8850, "qcom,canoep": SM8850}
 GPUS = {"43050a01": "Adreno 740", "43051401": "Adreno 750", "44050000": "Adreno 830", "44050001": "Adreno 830",

@@ -1,0 +1,56 @@
+#version 450
+// Zero-hook T-NPUSR optical flow packer for mlfi_s1_160 (160x96x6 FP16) or mlfi_s1 (240x144x6 FP16).
+// Matches pack_mlfi_s1.comp exact tensor layout: [flowPadH, flowW, 6] FP16 NHWC in [0, 1],
+// rows [flowActH .. flowPadH-1] zero-padded. Also stores downsampled cur frame into uCurSnap
+// for zero-copy, race-free next-frame re-use.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uPrevSnap;
+layout(set = 0, binding = 1) uniform sampler2D uCurVirt;
+layout(set = 0, binding = 2, std430) writeonly buffer FlowInBuf {
+    uint data[];
+} uOut;
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2D uCurSnap;
+
+layout(push_constant) uniform PC {
+    int flowW;     // 160 or 240
+    int flowPadH;  // 96 or 144
+    int flowActH;  // 90 or 135
+    int initOnly;  // 1 = Frame 0 / reset: only populate uCurSnap
+} pc;
+
+vec3 box4Cur(vec2 uv) {
+    vec2 d = vec2(0.25 / float(pc.flowW), 0.25 / float(pc.flowActH));
+    vec3 avg = 0.25 * (
+        texture(uCurVirt, uv + vec2(-d.x, -d.y)).rgb +
+        texture(uCurVirt, uv + vec2( d.x, -d.y)).rgb +
+        texture(uCurVirt, uv + vec2(-d.x,  d.y)).rgb +
+        texture(uCurVirt, uv + vec2( d.x,  d.y)).rgb
+    );
+    return clamp(avg, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= pc.flowW || gid.y >= pc.flowPadH) return;
+
+    uint base = uint(gid.y * pc.flowW + gid.x) * 3u;
+    if (gid.y >= pc.flowActH) {
+        if (pc.initOnly == 0) {
+            uOut.data[base + 0u] = 0u;
+            uOut.data[base + 1u] = 0u;
+            uOut.data[base + 2u] = 0u;
+        }
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(pc.flowW), float(pc.flowActH));
+    vec3 c1 = box4Cur(uv);
+    imageStore(uCurSnap, gid, vec4(c1, 1.0));
+    if (pc.initOnly != 0) return;
+
+    vec3 c0 = clamp(texelFetch(uPrevSnap, gid, 0).rgb, 0.0, 1.0);
+    uOut.data[base + 0u] = packHalf2x16(vec2(c0.r, c0.g));
+    uOut.data[base + 1u] = packHalf2x16(vec2(c0.b, c1.r));
+    uOut.data[base + 2u] = packHalf2x16(vec2(c1.g, c1.b));
+}

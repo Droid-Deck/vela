@@ -1,24 +1,24 @@
 #!/bin/sh
-# Vela NPU system part, package 26: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR & ML FrameGen on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
+# Vela NPU system part, package 27: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR & ML FrameGen on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
 # Snapdragon 8 Gen 3, SM8650; Snapdragon 8 Elite, SM8750, experimental; Snapdragon 8 Elite Gen 5, SM8850, experimental).
 # Needs sudo ONCE (it adds a system extension, a udev rule and system services). Run in Desktop mode -> Konsole, game closed:
 #   curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh | sudo sh
 # What it does:
-#   1. downloads vela-npu-sysext-26.raw (NPU daemon, 17 One-View v3 FSR 4 graphs, 10 Universal NPU SR graphs, 5 AMD FSR 4.0.2 ML FrameGen graphs across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
+#   1. downloads vela-npu-sysext-27.raw (NPU daemon, 17 One-View v3 FSR 4 graphs, 10 Universal NPU SR graphs incl. 0-spill SESR-M11, 5 AMD FSR 4.0.2 ML FrameGen graphs across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
 #      Qualcomm AI Engine Direct (QNN) runtime 2.47.0.260601, unmodified) and checks its sha256;
 #   2. reads the DSP shell and C++ runtime (3 files) read-only from your device's own dsp partition;
 #   3. installs both as systemd system extensions in /var/lib/extensions (nothing in armadaOS is overwritten), enables the
 #      NPU daemon, and checks each graph with a fixed input. Prints "Vela NPU: OK" or "Vela NPU: FAILED" + the reason.
-# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-26.raw>, --force.
+# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-27.raw>, --force.
 # The image carries the QNN runtime (no SDK download); library search paths: /usr/lib64/vela-npu only; root:root, umask 022.
 set -u
 umask 022
-VER=26
-# TAG: the release that carries vela-npu-sysext-26.raw (Vela 0.15.7; the image is attached to that release as an asset)
-TAG=v0.15.7
+VER=27
+# TAG: the release that carries vela-npu-sysext-27.raw (Vela 0.16.0; the image is attached to that release as an asset)
+TAG=v0.16.0
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
-IMAGE_SHA256=8eea45f428f5ac886ad7f87e7e73c578dfdb0923fefcbcf6e978d8771427e8db
+IMAGE_SHA256=b5ccec00e8a6f4ffe7347fce7625aa000eb132751fb0b4f4bc519b0a6126e783
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.
@@ -99,9 +99,9 @@ CHIP=""
 if [ -n "$DT" ]; then
   compat=$(tr '\0' '\n' < "$DT" 2>/dev/null)
   sid=$(cat /sys/devices/soc0/soc_id 2>/dev/null || true)
-  if echo "$compat" | grep -qx "qcom,sm8550" || echo "$compat" | grep -qx "qcom,qcs8550" || [ "$sid" = 519 ] || [ "$sid" = 536 ]; then CHIP=SM8550
-  elif echo "$compat" | grep -qx "qcom,sm8650" || [ "$sid" = 557 ]; then CHIP=SM8650
-  elif echo "$compat" | grep -qx "qcom,sm8750" || [ "$sid" = 618 ]; then CHIP=SM8750
+  if echo "$compat" | grep -qx "qcom,sm8550" || echo "$compat" | grep -qx "qcom,qcs8550" || [ "$sid" = 519 ] || [ "$sid" = 536 ] || [ "$sid" = 603 ]; then CHIP=SM8550
+  elif echo "$compat" | grep -qx "qcom,sm8650" || [ "$sid" = 557 ] || [ "$sid" = 577 ]; then CHIP=SM8650
+  elif echo "$compat" | grep -qx "qcom,sm8750" || [ "$sid" = 618 ] || [ "$sid" = 639 ] || [ "$sid" = 706 ]; then CHIP=SM8750
   elif echo "$compat" | grep -qx "qcom,kaanapali" || echo "$compat" | grep -qx "qcom,sm8850" || echo "$compat" | grep -qx "qcom,canoe" || echo "$compat" | grep -qx "qcom,canoep" || [ "$sid" = 660 ] || [ "$sid" = 661 ]; then CHIP=SM8850
   else fail "the NPU graphs are built for Snapdragon 8 Gen 2 (SM8550), 8 Gen 3 (SM8650), 8 Elite (SM8750) and 8 Elite Gen 5 (SM8850) only; on this chip Vela runs FSR 4 on the GPU"; fi
 fi
@@ -248,7 +248,7 @@ $g FAILED ${h:-none}"; fi
   if mkdir -p "$(dirname "$ANF_FILE")" 2>/dev/null && printf '%s\n' "$ANF_TXT" > "$ANF_FILE" 2>/dev/null; then chown "$USER_NAME" "$(dirname "$ANF_FILE")" "$ANF_FILE" 2>/dev/null || true; fi
 else say "  ANF graphs are not checked on $CHIP (Adreno Neural Fusion runs on the Snapdragon 8 Gen 2 and 8 Gen 3 only for now)"; fi
 say "  Universal NPU Upscaler & AMD FSR 4.0.2 ML FrameGen graphs (on-demand QNN HTP)"
-for g in qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast mlfi_s1 mlfi_s3_320 mlfi_fused_320_w8a8; do s=fsr4npud_$g
+for g in qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast mlfi_s3_320 mlfi_fused_320_w8a8; do s=fsr4npud_$g
   o=$(runuser -u "$USER_NAME" -- /usr/lib64/vela-npu/fsr4npu-check --name "$s" --runs 5 2>&1) || true
   up=$(systemctl is-active "$UNIT")
   if [ "$up" = active ] && echo "$o" | grep -q "backend qnn (NPU)" && ! echo "$o" | grep -q "^FAIL"; then

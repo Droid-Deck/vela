@@ -19,10 +19,23 @@ export type NpuStatus = {
   service?: { installed?: boolean; running?: boolean; unit_state?: string | null } | null;
   layer?: { daemon?: boolean | null; jobs?: number | null; htp_ms?: number | null } | null;
 };
-export type S3State = { installed: boolean; intact: boolean | null; log: S3Log | null; menu_hint: string; static_fsr2?: object | null; live?: Live; npu?: NpuStatus | null };
+export type TargetCandidate = { rel: string; name: string; size: number; auto?: boolean };
+export type TargetInfo = {
+  exe: string | null;
+  exe_override: string | null;
+  proxy_dll: string;
+  proxy_override: string | null;
+  proxy_options: string[];
+  candidates: TargetCandidate[];
+  static_fsr2: boolean;
+};
+export type S3State = {
+  installed: boolean; intact: boolean | null; log: S3Log | null; menu_hint: string;
+  static_fsr2?: object | null; live?: Live; npu?: NpuStatus | null; target?: TargetInfo | null;
+};
 export type Check = { kind: string; reason: string | null; pending?: string | null; dx11_only?: boolean };
 export type NpuExtraBrief = {
-  sr: "off" | "quality" | "ultra" | "performance";
+  sr: "off" | "qsr" | "sesr" | "quality" | "ultra" | "performance";
   fg: boolean;
   fg_mult?: number;
   sr_ready?: boolean;

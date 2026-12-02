@@ -289,9 +289,12 @@ class QualityContext {
     bool x_fk_k2=false;
     int x_u15=0;   // 1 / 2 = this core serves 1080p UP at 720p with the fused 1.5x K2
     // 3 / 4 = normal Fast P K2 into u15_mid (internal, core output size) + separate 1.5x pass x_u15_up (cubic / bilinear) to the game image
-    Image u15_mid{}; VkPipeline x_u15_up{}; bool u15_fresh=false; bool x_u15_v2=false;
-    bool x_w64=false;   // pass-01 with requiredSubgroupSize 64 (set before the compile jobs); x_fk_k2: K2 replaced by VELA_FK_K2 (k2lu-derived, reads the HTP k1 tensor)
+    // In v14 direct-log mode (x_u15_v3), K2 skips exp2 + u15_mid write and u15c_v3 reads log-domain history directly + 0-fetch Log-RCAS!
+    Image u15_mid{}; VkPipeline x_u15_up{}; VkPipeline x_u15_up_fb{}; bool u15_fresh=false; bool x_u15_v2=false; bool x_u15_v3=false;
+    bool x_w64=false;   // pass-01 & post_k2 with requiredSubgroupSize 64 (set before the compile jobs); x_fk_k2: K2 replaced by VELA_FK_K2
     bool x_k1h_ok=false;   // pass-27 = K2P k1x and pass-28 = K2P k2lu: K2 can read the HTP k1 tensor itself (nf4_k1h)
+    VkPipeline x_pre_v14{};   // pipelines[0] when it is q1mkb_v3 or pl_v3 (supports cb7f.xy 0.75x HDR10 ceiling scale)
+    bool x_k2_v14=false;      // x_k2 is k2lu_v4 (supports cb7f.xy 0.75x scale & cb7u.z skipU2Write)
     VkPipeline x_pre_fx{};   // pipelines[0] when it is the fx1 pre (no reprojected store)
     VkPipeline x_pre_fpx{};   // pipelines[0] when it is an X0-flag Fast pre
     VkPipeline x_pre_wg{};    // pipelines[0] when it is the exact pre without the empty odd group rows (half the rows dispatched)
@@ -487,8 +490,8 @@ private:
         VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         stage.stage=VK_SHADER_STAGE_COMPUTE_BIT; stage.module=module; stage.pName="main";
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo w64{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
-        w64.requiredSubgroupSize=64;   // pass-01 at wave64 (ir3 would pick wave128 at 12 regs); same quad-op results, -22 % prepass Fast
-        if(x_w64 && name=="pass-01.spv") stage.pNext=&w64;
+        w64.requiredSubgroupSize=64;   // pass-01 & post_k2 at wave64 (Adreno 740 optimal occupancy + Wave64 subgroupShuffle CR)
+        if(x_w64 && (name=="pass-01.spv" || name=="post_k2")) stage.pNext=&w64;
         VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         info.flags=VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
         info.stage=stage; info.layout=pipeline_layout;
@@ -831,7 +834,7 @@ public:
                     x_fk_k2=true; std::fprintf(stderr,"Fast 1.5x: K2 %s (P720 + fused 1.5x to the 1080p output)\n",x_u15==2 ? "rha15s_p" : "rha15_p"); }
                 if((x_u15==1 || x_u15==2) && !x_fk_k2) std::fprintf(stderr,"Fast 1.5x: WARNING K2 not replaced (bundle not P k2lu): output only 720p\n");
                 if(!x_fk_k2 && fv::g_fast==2 && vela_ff_k2(code)) x_fk_k2=true;   // Legacy Fast K2 rha (embedded); Fast 1 keeps k2lu (full-res recurrent)
-                if(!x_fk_k2 && fv::g_fast==1 && vela_v12_k2(code)) { /* v13 zero-LDS k2lu_v3 wins at 720p Fast (-9.7%); 1080p Standard keeps v12 k2lu */ }
+                if(!x_fk_k2 && fv::g_fast!=2 && vela_v12_k2(code)) { /* v14 k2lu_v4: reg-split 3-row cache + f16 Gaussian + FP16 rational rec4 + w64 (Fast & Standard!) */ }
                 k2_job=jobs.size(); jobs.push_back({std::move(code),"post_k2"}); }
             catch(const std::exception&) { }
         }
@@ -844,22 +847,30 @@ public:
             if(fsr411 && index==0 && vela_fp_x0f(vela_fnv(jobs[index].code))) x_pre_fpx=pipelines.back();   // X0-flag prepass
             if(fsr411 && index==0 && vela_wg_pre(vela_fnv(jobs[index].code))) x_pre_wg=pipelines.back();   // half group rows
             if(fsr411 && index==0 && vela_fx_pre(vela_fnv(jobs[index].code))) x_pre_fx=pipelines.back();   // no-reprojected-store prepass
+            if(fsr411 && index==0 && vela_v14_pre_hash(vela_fnv(jobs[index].code))) x_pre_v14=pipelines.back();   // v14 prepass (cb7f.xy 0.75x scale)
             if(fsr411 && index==0 && vela_fnv(jobs[index].code)==0x067a3d152a1be205ull) x_pre_b1080=pipelines.back();   // baked 1080-tier prepass
         }
         color_pipelines[0]={pipelines[0],pipelines[fsr411 ? 26 : 13]};
         if(k2_job!=SIZE_MAX) {
-            try { auto& j=jobs[k2_job]; check(j.result,"post_k2"); x_k2=j.pipeline; x_k1=pipelines[26]; x_k1h_ok=(vela_k2u(j.code) || x_fk_k2) && vela_k1x(read_spirv(shader_dir/"pass-27.spv")); }
-            catch(const std::exception&) { x_k2=VK_NULL_HANDLE; }
+            try { auto& j=jobs[k2_job]; check(j.result,"post_k2"); x_k2=j.pipeline; x_k1=pipelines[26]; x_k2_v14=vela_v14_k2_hash(vela_fnv(j.code)); x_k1h_ok=(vela_k2u(j.code) || x_fk_k2) && vela_k1x(read_spirv(shader_dir/"pass-27.spv")); }
+            catch(const std::exception&) { x_k2=VK_NULL_HANDLE; x_k2_v14=false; }
         }
-        if(!x_k2) x_split=false;
+        if(!x_k2) { x_split=false; x_k2_v14=false; }
         if(x_u15>=3) {
-            if (x_u15 == 3 && vela_v13_u15_on()) {
+            if (x_u15 == 3 && vela_v13_u15_on() && x_k2_v14) {
+                x_u15_up = create_pipeline(std::vector<std::uint32_t>(kV14U15cV3, kV14U15cV3 + std::size(kV14U15cV3)), "u15_up_v3");
+                x_u15_v3 = true;
+                x_u15_v2 = false;
+                std::fprintf(stderr, "Fast 1.5x: separate pass v14 zero-u15_mid direct log-domain CR5 + Log-RCAS (rcas=%.2f)\n", fv::u15_rcas_setting());
+            } else if (x_u15 == 3 && vela_v13_u15_on()) {
                 x_u15_up = create_pipeline(std::vector<std::uint32_t>(kV13U15cV2, kV13U15cV2 + std::size(kV13U15cV2)), "u15_up_v2");
+                x_u15_v3 = false;
                 x_u15_v2 = true;
                 std::fprintf(stderr, "Fast 1.5x: separate 1.5x pass v13 zero-LDS 5-tap Catmull-Rom (HDR-safe)\n");
             } else {
                 const std::uint32_t* b=x_u15==3 ? kU15C : kU15B; const std::size_t n=x_u15==3 ? std::size(kU15C) : std::size(kU15B);
                 x_u15_up=create_pipeline(std::vector<std::uint32_t>(b,b+n),"u15_up");
+                x_u15_v3 = false;
                 x_u15_v2 = false;
                 std::fprintf(stderr,"Fast 1.5x: separate 1.5x pass %s (K2 = Fast P at the core size -> internal image -> game output)\n",x_u15==3 ? "FP16 LDS EASU (HDR-safe)" : "bilinear");
             }
@@ -995,22 +1006,27 @@ public:
                 Image motion, Image exposure_image, Image output,
                 OptimizedConstants main_constants) {
         auto& frame = frames[next_frame];
-        Image u15_game{};   // Modes 3 / 4: the game's image; everything of the core that writes / copies "output" uses u15_mid
-        if(x_u15>=3 && x_u15_up) { u15_game=output;
-            VkFormat u15_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
-            if (vela_opt_barriers && u15_game.format != VK_FORMAT_UNDEFINED && u15_game.format != VK_FORMAT_R16G16B16A16_SFLOAT) {
-                VkFormatProperties fp{};
-                vkGetPhysicalDeviceFormatProperties(physical_device, u15_game.format, &fp);
-                const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
-                                                  VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-                if ((fp.optimalTilingFeatures & need) == need) u15_fmt = u15_game.format;
+        Image u15_game{};   // Modes 3 / 4: the game's image; in v14 direct-log mode (use_direct_log), u15_mid is NOT allocated and K2 skips u2 write!
+        const bool use_direct_log = (x_u15 >= 3 && x_u15_v3 && x_k2_v14 && x_split && pipelines[26] == x_k1);
+        if(x_u15>=3 && x_u15_up) {
+            u15_game=output;
+            if (!use_direct_log) {
+                VkFormat u15_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+                if (vela_opt_barriers && u15_game.format != VK_FORMAT_UNDEFINED && u15_game.format != VK_FORMAT_R16G16B16A16_SFLOAT) {
+                    VkFormatProperties fp{};
+                    vkGetPhysicalDeviceFormatProperties(physical_device, u15_game.format, &fp);
+                    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+                                                      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+                    if ((fp.optimalTilingFeatures & need) == need) u15_fmt = u15_game.format;
+                }
+                if(!u15_mid.image || u15_mid.width!=main_constants.width || u15_mid.height!=main_constants.height || u15_mid.format!=u15_fmt) {
+                    if(u15_mid.image) { vkDeviceWaitIdle(device); destroy_image(device,u15_mid); }
+                    u15_mid=create_image(physical_device,device,main_constants.width,main_constants.height,u15_fmt,
+                        VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                    u15_fresh=true; }
+                output=u15_mid;
             }
-            if(!u15_mid.image || u15_mid.width!=main_constants.width || u15_mid.height!=main_constants.height || u15_mid.format!=u15_fmt) {
-                if(u15_mid.image) { vkDeviceWaitIdle(device); destroy_image(device,u15_mid); }
-                u15_mid=create_image(physical_device,device,main_constants.width,main_constants.height,u15_fmt,
-                    VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-                u15_fresh=true; }
-            output=u15_mid; }
+        }
         if (frame.used) {
             auto status = vkGetEventStatus(device,frame.done);
             if (status == VK_EVENT_RESET)
@@ -1049,11 +1065,13 @@ public:
                 adopt_resource(frame.views,image->view,[&](auto view){vkDestroyImageView(device,view,nullptr);});
             }
         }
-        if(u15_game.image) {   // View of the game's image (this frame only, like the other external views)
+        if(u15_game.image && !u15_game.view) {   // View of the game's image (this frame only; already created when use_direct_log)
             VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
             vi.image=u15_game.image; vi.viewType=VK_IMAGE_VIEW_TYPE_2D; vi.format=u15_game.format; vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
             check(vkCreateImageView(device,&vi,nullptr,&u15_game.view),"Fast 1.5x game output view");
             adopt_resource(frame.views,u15_game.view,[&](auto view){vkDestroyImageView(device,view,nullptr);});
+        } else if (u15_game.image && use_direct_log) {
+            u15_game.view = output.view;
         }
         const bool fx=fsr411 && (vela_fx_bits()&1) && x_fk_k2 && x_pre_fx && pipelines[0]==x_pre_fx;   // K2 reprojects, history ping-pong
         { static int said=0; if(!said++) std::fprintf(stderr,"VELA_FX bits %d active %d (pre %d k2 %d)\n",vela_fx_bits(),int(fx),int(x_pre_fx && pipelines[0]==x_pre_fx),int(x_fk_k2)); }
@@ -1074,14 +1092,14 @@ public:
             fsr4::fv_prepare(fv_bridge,main_constants.width,main_constants.height,model_capacity_width,model_capacity_height);
             dl_case=fv_bridge->plan(main_constants.width,main_constants.height,main_constants.width_lr,main_constants.height_lr,
                 initialized && nms_inputs && x_split && x_k2 && pipelines[26]==x_k1 && !vela_always_fill && color.width && output.width &&
-                vela_fill_w==main_constants.width_lr && vela_fill_h==main_constants.height_lr, dl_match(dl_cc,color), dl_match(dl_dup,output));
+                vela_fill_w==main_constants.width_lr && vela_fill_h==main_constants.height_lr, dl_match(dl_cc,color), use_direct_log ? true : dl_match(dl_dup,output));
         }
         if(dl_open && dl_case!=1 && dl_case!=2) dl_case=-1;   // a HEAD is open but no TAIL follows (bridge gone): layout transitions only
         const auto dl_make=[&](Image& im,const Image& like){ if(dl_match(im,like)) return; vkDeviceWaitIdle(device); if(im.image) destroy_image(device,im);
             im=create_image(physical_device,device,like.width,like.height,like.format,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT); };
         if(dl_case==3 || dl_case==1) dl_make(dl_cc,color);
         if(fx && (dl_case==3 || dl_case==1)) dl_make(dl_mv,motion);   // MV copy for the exact-mode TAIL
-        if(dl_case==4) dl_make(dl_dup,output);
+        if(dl_case==4 && !use_direct_log) dl_make(dl_dup,output);
         const auto& descriptor_properties=descriptor_layout.properties;
         const auto get_descriptor=descriptor_dispatch.get_descriptor;
         const auto bind_descriptor_buffers=descriptor_dispatch.bind_descriptor_buffers;
@@ -1174,6 +1192,37 @@ public:
         main_constants.reset = main_constants.reset || !initialized;
         std::memset(frame.constants.mapped,0,2048);
         std::memcpy(frame.constants.mapped,&main_constants,sizeof(main_constants));
+        {
+            // Vela v14 extra constants at cb7/cb8 (bytes 112..143; untouched by stock AMD shaders):
+            // 0.75x / 1.3333x HDR10 ceiling fix is active iff BOTH pre and k2 are v14 AND history/reprojected are A2B10G10R10_UNORM.
+            const bool hdr_lift = x_pre_v14 && pipelines[0] == x_pre_v14 && x_k2_v14 && x_split && pipelines[26] == x_k1 &&
+                                  images.size() >= 2 && images[0].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+                                  images[1].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            const bool hist_prev = (dl_case == 1 || dl_case == 3);
+            const float u15_pre_exp = hist_prev
+                ? (((external_exposure && main_constants.reset) || previous_exposure <= 0.0f) ? main_constants.pre_exposure : previous_exposure)
+                : main_constants.pre_exposure;
+            struct VelaExtraConstants {
+                float hist_store_scale;
+                float hist_load_scale;
+                uint32_t skip_u2_write;
+                float u15_rcas_strength;
+                float u15_pre_exposure;
+                uint32_t u15_exp_tx;
+                uint32_t pad0, pad1;
+            };
+            static_assert(sizeof(VelaExtraConstants) == 32);
+            const VelaExtraConstants vx{
+                hdr_lift ? 0.75f : 1.0f,
+                hdr_lift ? (4.0f / 3.0f) : 1.0f,
+                (use_direct_log && u15_game.image) ? 1u : 0u,
+                fv::u15_rcas_setting(),
+                u15_pre_exp,
+                hist_prev ? 1u : 0u,
+                0u, 0u
+            };
+            std::memcpy(static_cast<uint8_t*>(frame.constants.mapped) + 112, &vx, sizeof(vx));
+        }
         if (nms_inputs) {
             struct SpdConstants { uint32_t mips, groups, offset[2]; float inverse_size[2], pre_exposure, pad; };
             const auto rw=main_constants.width_lr, rh=main_constants.height_lr;
@@ -1193,7 +1242,7 @@ public:
             std::memcpy(static_cast<uint8_t*>(frame.constants.mapped)+1024,tensors.data(),sizeof(tensors));
         } else std::memcpy(static_cast<uint8_t*>(frame.constants.mapped)+1024,weights.data(),weights.size());
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-        if(u15_game.image && u15_fresh) {
+        if(u15_game.image && !use_direct_log && u15_fresh) {
             VkClearColorValue zero{};
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,u15_mid.image,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_PIPELINE_STAGE_2_NONE,0,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -1201,7 +1250,7 @@ public:
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,u15_mid.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT);
             u15_fresh=false;
-        } else if(u15_game.image && !vela_opt_barriers)
+        } else if(u15_game.image && !use_direct_log && !vela_opt_barriers)
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,u15_mid.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,0,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,0);
         bool dl_reset=false;
@@ -1223,7 +1272,7 @@ public:
             vp_ts(2); vp_ts(3);
         }
         vp_ts(4);
-        if(dl_case==3) {   // The first HEAD frame shows the entry frame's output again
+        if(dl_case==3 && !use_direct_log) {   // The first HEAD frame shows the entry frame's output again (direct-log reads history directly!)
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,output.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
             VkImageCopy c{}; c.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; c.dstSubresource=c.srcSubresource; c.extent={output.width,output.height,1};
@@ -1439,7 +1488,7 @@ public:
             dispatch.cmd_write_timestamp2);
         if(dl_case==1 || dl_case==3) dl_open=true;
         if(fx && dl_case!=1 && dl_case!=3) fx_lat^=1;   // This call's K2 (FULL frame) wrote O
-        if(dl_case==4) {   // Keep the entry frame's output (shown again by the first HEAD frame)
+        if(dl_case==4 && !use_direct_log) {   // Keep the entry frame's output (shown again by the first HEAD frame)
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,output.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dl_dup.image,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -1449,32 +1498,59 @@ public:
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dl_dup.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
         }
-        if(u15_game.image) {   // The ONLY writer of the game's image in modes 3 / 4: u15_mid (latest K2 / K2b / exact-mode copy) -> 1.5x
-            image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,u15_mid.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT|VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            const auto put=[&](uint32_t index,VkDescriptorType type,VkImageView view) {   // GENERAL layout for both (u15_mid stays GENERAL)
-                VkDescriptorImageInfo ii{}; ii.imageView=view; ii.imageLayout=VK_IMAGE_LAYOUT_GENERAL;
+        if(u15_game.image) {   // Separate fractional pass: v14 direct-log (history -> game) or legacy u15_mid -> game
+            const auto put=[&](uint32_t index,VkDescriptorType type,VkImageView view,VkImageLayout layout) {
+                VkDescriptorImageInfo ii{}; ii.imageView=view; ii.imageLayout=layout;
                 VkDescriptorGetInfoEXT di{VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT}; di.type=type; size_t size;
                 if(type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) { di.data.pSampledImage=&ii; size=descriptor_properties.sampledImageDescriptorSize; }
                 else { di.data.pStorageImage=&ii; size=descriptor_properties.storageImageDescriptorSize; }
                 get_descriptor(device,&di,size,static_cast<uint8_t*>(frame.descriptors[1].mapped)+descriptor_layout.offset(1,index,size)); };
-            put(100,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,u15_mid.view); put(101,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,u15_game.view);
             std::array<VkDescriptorBufferBindingInfoEXT,3> ub{};
             for(size_t i=0;i<3;++i) { ub[i].sType=VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT; ub[i].address=buffer_address(frame.descriptors[i]);
                 ub[i].usage=i==0 ? VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT : VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT; }
-            bind_descriptor_buffers(command_buffer,3,ub.data());
-            const uint32_t ui[]{0,1,2}; const VkDeviceSize uo[]{0,0,0};
-            set_descriptor_offsets(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,3,ui,uo);
-            if (x_u15_v2) bind_embedded_samplers(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 3);
-            vkCmdBindPipeline(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,x_u15_up);
-            const uint32_t up[6]{x_u15_v2 ? u15_game.width : 0u, x_u15_v2 ? u15_game.height : 0u, 101, 100, u15_mid.width, u15_mid.height};
-            vkCmdPushConstants(command_buffer,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(up),up);
-            if(profile_queries) dispatch.cmd_write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,profile_queries,profile_base+58);
-            vp_ts(12);
-            if (x_u15_v2) vkCmdDispatch(command_buffer, (u15_game.width + 15u) / 16u, (u15_game.height + 7u) / 8u, 1);
-            else vkCmdDispatch(command_buffer,(u15_mid.width/2+15)/16,(u15_mid.height/2+15)/16,1);
-            vp_ts(13);
+            if (use_direct_log) {
+                auto& u15_hist = images[fx ? fx_lat : 0];
+                const bool hist_ro = (dl_case == 1 || dl_case == 3);
+                if (!hist_ro) {
+                    image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,u15_hist.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                }
+                put(100, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, u15_hist.view, hist_ro ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL);
+                put(101, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, u15_game.view, VK_IMAGE_LAYOUT_GENERAL);
+                bind_descriptor_buffers(command_buffer,3,ub.data());
+                const uint32_t ui[]{0,1,2}; const VkDeviceSize uo[]{0,0,0};
+                set_descriptor_offsets(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,3,ui,uo);
+                bind_embedded_samplers(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 3);
+                vkCmdBindPipeline(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,x_u15_up);
+                const VkDeviceAddress cbA = buffer_address(frame.constants);
+                const uint32_t up[6]{uint32_t(cbA), uint32_t(cbA >> 32), 101u, 100u, (u15_game.width & 0xFFFFu) | (u15_game.height << 16u), 29u};
+                vkCmdPushConstants(command_buffer,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(up),up);
+                if(profile_queries) dispatch.cmd_write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,profile_queries,profile_base+58);
+                vp_ts(12);
+                vkCmdDispatch(command_buffer, (u15_game.width + 15u) / 16u, (u15_game.height + 7u) / 8u, 1);
+                vp_ts(13);
+            } else {
+                VkPipeline pipe = x_u15_v3 ? (x_u15_up_fb ? x_u15_up_fb : (x_u15_up_fb = create_pipeline(std::vector<std::uint32_t>(kV13U15cV2, kV13U15cV2 + std::size(kV13U15cV2)), "u15_up_v2_fb"))) : x_u15_up;
+                const bool is_v2 = x_u15_v3 || x_u15_v2;
+                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,u15_mid.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT|VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                put(100,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,u15_mid.view,VK_IMAGE_LAYOUT_GENERAL);
+                put(101,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,u15_game.view,VK_IMAGE_LAYOUT_GENERAL);
+                bind_descriptor_buffers(command_buffer,3,ub.data());
+                const uint32_t ui[]{0,1,2}; const VkDeviceSize uo[]{0,0,0};
+                set_descriptor_offsets(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,3,ui,uo);
+                if (is_v2) bind_embedded_samplers(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 3);
+                vkCmdBindPipeline(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,pipe);
+                const uint32_t up[6]{is_v2 ? u15_game.width : 0u, is_v2 ? u15_game.height : 0u, 101, 100, u15_mid.width, u15_mid.height};
+                vkCmdPushConstants(command_buffer,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(up),up);
+                if(profile_queries) dispatch.cmd_write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,profile_queries,profile_base+58);
+                vp_ts(12);
+                if (is_v2) vkCmdDispatch(command_buffer, (u15_game.width + 15u) / 16u, (u15_game.height + 7u) / 8u, 1);
+                else vkCmdDispatch(command_buffer,(u15_mid.width/2+15)/16,(u15_mid.height/2+15)/16,1);
+                vp_ts(13);
+            }
             if(profile_queries) dispatch.cmd_write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,profile_queries,profile_base+59);
             if(profile_queries) for(uint32_t q=60;q<64;++q) dispatch.cmd_write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,profile_queries,profile_base+q);
         } else if (vp_det) {

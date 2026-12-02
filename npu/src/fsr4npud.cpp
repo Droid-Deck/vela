@@ -57,6 +57,7 @@
 #include "QnnInterface.h"
 #include "System/QnnSystemInterface.h"
 #include "HTP/QnnHtpDevice.h"
+#include "HTP/QnnHtpContext.h"
 #include "HTP/QnnHtpPerfInfrastructure.h"
 #include "HTP/QnnHtpMem.h"
 extern "C" {
@@ -82,6 +83,7 @@ extern "C" {
 #include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -354,6 +356,54 @@ static RAlloc rAlloc = nullptr; static RFd rToFd = nullptr; static RFree rFree =
 static int dtypeBytes(Qnn_DataType_t d) { unsigned x = (unsigned)d & 0xff; int bits = ((x >> 4) & 0xf) * 10 + (x & 0xf); return bits >= 8 ? bits / 8 : 1; }
 static uint64_t tensorBytes(const Qnn_Tensor_t& t) { uint64_t n = dtypeBytes(t.v1.dataType); for (uint32_t k = 0; k < t.v1.rank; k++) n *= t.v1.dimensions[k]; return n; }
 
+// ---------------- HTP architecture & capability flags (probed safely once at qnnOpen)
+static int gHtpArch = 0;   // 73 (SM8550), 75 (SM8650), 79 (SM8750), 81 (SM8850), 0 = unknown
+static bool gHmxV2Auto = false;   // auto-enabled on HTP v75/v79/v81 when HMX_V2 probe succeeds
+static bool gOptRpcLatOk = true, gOptAdaptPollOk = true, gOptAdaptNeedsRpcPoll = false, gOptHmxTmoOk = true;
+static uint32_t gLastRpcLat = UINT32_MAX, gLastAdaptPoll = UINT32_MAX, gLastHmxTmo = UINT32_MAX;
+static std::atomic<int> gShareResSupport{1};   // QNN_HTP_CONTEXT_CONFIG_OPTION_SHARE_RESOURCES (graceful fallback to nullptr)
+
+static int detectHtpArchSysfs() {
+  FILE* f = fopen("/sys/devices/soc0/soc_id", "r");
+  if (f) {
+    int sid = 0;
+    if (fscanf(f, "%d", &sid) == 1) {
+      fclose(f);
+      if (sid == 519 || sid == 536 || sid == 603) return 73;
+      if (sid == 557 || sid == 577) return 75;
+      if (sid == 618 || sid == 639 || sid == 706) return 79;
+      if (sid == 660 || sid == 661) return 81;
+    } else fclose(f);
+  }
+  f = fopen("/proc/device-tree/compatible", "rb");
+  if (f) {
+    char buf[512]; size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f); buf[n] = 0;
+    for (size_t i = 0; i < n; ) {
+      const char* s = buf + i;
+      if (!strcmp(s, "qcom,sm8550") || !strcmp(s, "qcom,qcs8550")) return 73;
+      if (!strcmp(s, "qcom,sm8650")) return 75;
+      if (!strcmp(s, "qcom,sm8750")) return 79;
+      if (!strcmp(s, "qcom,sm8850") || !strcmp(s, "qcom,kaanapali") || !strcmp(s, "qcom,canoe") || !strcmp(s, "qcom,canoep")) return 81;
+      i += strlen(s) + 1;
+    }
+  }
+  return 0;
+}
+
+static QnnHtpPerfInfrastructure_ExpVoltageCorner_t cornerToExp(uint32_t c) {
+  switch (c) {
+    case DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER: return DCVS_EXP_VCORNER_MAX;
+    case DCVS_VOLTAGE_VCORNER_TURBO_PLUS: return DCVS_EXP_VCORNER_TUR_L1;
+    case DCVS_VOLTAGE_VCORNER_TURBO: return DCVS_EXP_VCORNER_TUR;
+    case DCVS_VOLTAGE_VCORNER_NOM_PLUS: return DCVS_EXP_VCORNER_NOM_L1;
+    case DCVS_VOLTAGE_VCORNER_NOM: return DCVS_EXP_VCORNER_NOM;
+    case DCVS_VOLTAGE_VCORNER_SVS_PLUS: return DCVS_EXP_VCORNER_SVS_L1;
+    case DCVS_VOLTAGE_VCORNER_SVS: return DCVS_EXP_VCORNER_SVS;
+    case DCVS_VOLTAGE_VCORNER_SVS2: return DCVS_EXP_VCORNER_LOW_SVS;
+    default: return DCVS_EXP_VCORNER_DISABLE;
+  }
+}
+
 #define QK(x) do { Qnn_ErrorHandle_t e_ = (x); if (e_ != QNN_SUCCESS) { logf("FAIL %s = 0x%lx", #x, (unsigned long)e_); return false; } } while (0)
 static bool qnnOpen() {   // backend, device, power id, rpcmem: the fastrpc session of this process; no graph
   double t0 = now_ms();
@@ -366,9 +416,40 @@ static bool qnnOpen() {   // backend, device, power id, rpcmem: the fastrpc sess
   Qnn_LogHandle_t lgh = nullptr;
   if (optQnnLog > 0) Q.logCreate([](const char* fmt, QnnLog_Level_t lv, uint64_t, va_list a) { fprintf(stderr, "QNNLOG%d ", (int)lv); vfprintf(stderr, fmt, a); size_t L = strlen(fmt); if (!L || fmt[L - 1] != '\n') fputc('\n', stderr); }, (QnnLog_Level_t)optQnnLog, &lgh);
   QK(Q.backendCreate(lgh, nullptr, &BE)); Q.deviceCreate(nullptr, nullptr, &DV);
+  // Detect HTP arch from QNN platform info first, fallback to sysfs/device-tree
+  gHtpArch = 0;
+  if (Q.deviceGetPlatformInfo) {
+    const QnnDevice_PlatformInfo_t* pi = nullptr;
+    if (Q.deviceGetPlatformInfo(lgh, &pi) == QNN_SUCCESS && pi && pi->version == QNN_DEVICE_PLATFORM_INFO_VERSION_1) {
+      for (uint32_t i = 0; i < pi->v1.numHwDevices; i++) {
+        if (pi->v1.hwDevices[i].version == QNN_DEVICE_HARDWARE_DEVICE_INFO_VERSION_1 && pi->v1.hwDevices[i].v1.deviceInfoExtension) {
+          const auto* ext = (const QnnHtpDevice_DeviceInfoExtension_t*)pi->v1.hwDevices[i].v1.deviceInfoExtension;
+          if (ext->devType == QNN_HTP_DEVICE_TYPE_ON_CHIP && ext->onChipDevice.arch != QNN_HTP_DEVICE_ARCH_NONE && ext->onChipDevice.arch != QNN_HTP_DEVICE_ARCH_UNKNOWN) {
+            gHtpArch = (int)ext->onChipDevice.arch; break;
+          }
+        }
+      }
+      if (Q.deviceFreePlatformInfo) Q.deviceFreePlatformInfo(lgh, pi);
+    }
+  }
+  if (!gHtpArch) gHtpArch = detectHtpArchSysfs();
+  if (const char* sr = getenv("FSR4NPUD_SHARE_RESOURCES")) { if (sr[0] == '0') gShareResSupport.store(0); }
   { QnnDevice_Infrastructure_t inf = nullptr;   // create the power config id only; the vote follows the clients (powerVote)
     if (Q.deviceGetInfrastructure(&inf) == QNN_SUCCESS && inf) { gPerf = &((QnnHtpDevice_Infrastructure_t*)inf)->perfInfra; QK(gPerf->createPowerConfigId(0, 0, &gPcid));
-      logf("power: config id %u, no vote until a client connects", gPcid); } else logf("power: no HTP perf infrastructure, no votes"); }
+      // Probe HMX_V2 safely once on HTP v75/v79/v81 (non-fatal if refused; skipped on v73)
+      const bool allowAutoHmx = !(getenv("FSR4NPUD_HMX_V2") && atoi(getenv("FSR4NPUD_HMX_V2")) == 0);
+      if (allowAutoHmx && gHtpArch >= 75) {
+        QnnHtpPerfInfrastructure_PowerConfig_t hp; memset(&hp, 0, sizeof hp);
+        hp.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_HMX_V2;
+        hp.hmxV2Config.hmxPickDefault = 1;
+        hp.hmxV2Config.hmxPerfMode = QNN_HTP_PERF_INFRASTRUCTURE_CLK_PERF_HIGH;
+        hp.hmxV2Config.hmxVoltageCornerMin = hp.hmxV2Config.hmxVoltageCornerTarget = hp.hmxV2Config.hmxVoltageCornerMax = DCVS_EXP_VCORNER_DISABLE;
+        const QnnHtpPerfInfrastructure_PowerConfig_t* c1[] = {&hp, nullptr};
+        Qnn_ErrorHandle_t he = gPerf->setPowerConfig(gPcid, c1);
+        gHmxV2Auto = (he == QNN_SUCCESS);
+        logf("power: HTP v%d HMX_V2 probe rc 0x%lx -> auto-HMX_V2 %s", gHtpArch, (unsigned long)he, gHmxV2Auto ? "ON" : "off");
+      }
+      logf("power: config id %u (HTP v%d), no vote until a client connects", gPcid, gHtpArch); } else logf("power: no HTP perf infrastructure, no votes"); }
   ((RInit)dlsym(hr, "rpcmem_init"))(); rAlloc = (RAlloc)dlsym(hr, "rpcmem_alloc"); rToFd = (RFd)dlsym(hr, "rpcmem_to_fd"); rFree = (RFree)dlsym(hr, "rpcmem_free");
   rDeinit = (RDeinit)dlsym(hr, "rpcmem_deinit"); rRegDma = (RegDma)dlsym(hr, "remote_register_dma_handle");
   logf("backend open %.1f ms; rpcmem alloc %p to_fd %p free %p remote_register_dma_handle %p", now_ms() - t0, (void*)rAlloc, (void*)rToFd, (void*)rFree, (void*)rRegDma);
@@ -418,7 +499,57 @@ static bool parseGraph(const Graph* g, Parsed& o) {
 }
 static void parsedFree(Parsed& o) { if (o.sc) S.systemContextFree(o.sc); o.sc = nullptr; vector<uint8_t>().swap(o.bin); }
 
-// The ON vote from gPS (NPUPWR). With the start values (no control file) the DCVS_V3 struct is field for field the package-15 one.
+// Optional low-latency FastRPC / HMX timeout power configs applied after DCVS_V3.
+// Each option is probed independently and cached on failure so unsupported options never break v73 DCVS_V3. Caller holds gQnnMu.
+static void powerSendExtras(bool active, const PowerSet& E) {
+  const bool turboPlus = active && !E.dcvs && E.core != DCVS_VOLTAGE_CORNER_DISABLE && E.core >= DCVS_VOLTAGE_VCORNER_TURBO;
+  const uint32_t wantRpcLat = turboPlus ? 100u : 0u;
+  if (gOptRpcLatOk && wantRpcLat != gLastRpcLat) {
+    QnnHtpPerfInfrastructure_PowerConfig_t c; memset(&c, 0, sizeof c);
+    c.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
+    c.rpcControlLatencyConfig = wantRpcLat;
+    const QnnHtpPerfInfrastructure_PowerConfig_t* arr[] = {&c, nullptr};
+    Qnn_ErrorHandle_t re = gPerf->setPowerConfig(gPcid, arr);
+    if (re == QNN_SUCCESS) gLastRpcLat = wantRpcLat;
+    else { logf("power: RPC_CONTROL_LATENCY (%u us) unsupported rc 0x%lx -> disabled (DCVS_V3 unaffected)", wantRpcLat, (unsigned long)re); gOptRpcLatOk = false; }
+  }
+  const uint32_t wantAdapt = turboPlus ? 500u : 0u;
+  if (gOptAdaptPollOk && wantAdapt != gLastAdaptPoll) {
+    QnnHtpPerfInfrastructure_PowerConfig_t ap; memset(&ap, 0, sizeof ap);
+    ap.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_ADAPTIVE_POLLING_TIME;
+    ap.adaptivePollingTimeConfig = wantAdapt;
+    QnnHtpPerfInfrastructure_PowerConfig_t rp; memset(&rp, 0, sizeof rp);
+    rp.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
+    rp.rpcPollingTimeConfig = wantAdapt;
+    Qnn_ErrorHandle_t re = QNN_SUCCESS;
+    if (!gOptAdaptNeedsRpcPoll) {
+      const QnnHtpPerfInfrastructure_PowerConfig_t* arr1[] = {&ap, nullptr};
+      re = gPerf->setPowerConfig(gPcid, arr1);
+      if (re != QNN_SUCCESS && wantAdapt > 0) {
+        const QnnHtpPerfInfrastructure_PowerConfig_t* arr2[] = {&rp, &ap, nullptr};
+        Qnn_ErrorHandle_t re2 = gPerf->setPowerConfig(gPcid, arr2);
+        if (re2 == QNN_SUCCESS) { gOptAdaptNeedsRpcPoll = true; re = QNN_SUCCESS; }
+        else re = re2;
+      }
+    } else {
+      const QnnHtpPerfInfrastructure_PowerConfig_t* arr2[] = {&rp, &ap, nullptr};
+      re = gPerf->setPowerConfig(gPcid, arr2);
+    }
+    if (re == QNN_SUCCESS) gLastAdaptPoll = wantAdapt;
+    else { logf("power: ADAPTIVE_POLLING_TIME (%u us) unsupported rc 0x%lx -> disabled (DCVS_V3 unaffected)", wantAdapt, (unsigned long)re); gOptAdaptPollOk = false; }
+  }
+  if (active && E.sleep && gOptHmxTmoOk && gLastHmxTmo != 50000u) {
+    QnnHtpPerfInfrastructure_PowerConfig_t ht; memset(&ht, 0, sizeof ht);
+    ht.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_HMX_TIMEOUT_INTERVAL_US;
+    ht.hmxTimeoutIntervalUsConfig = 50000u;
+    const QnnHtpPerfInfrastructure_PowerConfig_t* arr[] = {&ht, nullptr};
+    Qnn_ErrorHandle_t re = gPerf->setPowerConfig(gPcid, arr);
+    if (re == QNN_SUCCESS) gLastHmxTmo = 50000u;
+    else { logf("power: HMX_TIMEOUT_INTERVAL_US (50000 us) unsupported rc 0x%lx -> disabled (DCVS_V3 unaffected)", (unsigned long)re); gOptHmxTmoOk = false; }
+  }
+}
+
+// The ON vote from gPS (NPUPWR). DCVS_V3 is sent first (guaranteed fallback); low-latency FastRPC/HMX extras follow safely.
 // Caller holds gQnnMu.
 static Qnn_ErrorHandle_t powerSendOn() {
   QnnHtpPerfInfrastructure_PowerConfig_t d; memset(&d, 0, sizeof d); d.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3; auto& v = d.dcvsV3Config;
@@ -428,18 +559,33 @@ static Qnn_ErrorHandle_t powerSendOn() {
   v.sleepLatency = E.sleepLat; v.sleepDisable = E.sleep ? 0 : 1;   // start values: latency 40, sleep disabled (packages <= 15)
   v.busVoltageCornerMin = (QnnHtpPerfInfrastructure_VoltageCorner_t)E.busMin; v.busVoltageCornerTarget = v.busVoltageCornerMax = (QnnHtpPerfInfrastructure_VoltageCorner_t)E.bus;
   v.coreVoltageCornerMin = (QnnHtpPerfInfrastructure_VoltageCorner_t)E.coreMin; v.coreVoltageCornerTarget = v.coreVoltageCornerMax = (QnnHtpPerfInfrastructure_VoltageCorner_t)E.core;
-  const QnnHtpPerfInfrastructure_PowerConfig_t* c1[] = {&d, nullptr}; return gPerf->setPowerConfig(gPcid, c1); }
+  const QnnHtpPerfInfrastructure_PowerConfig_t* c1[] = {&d, nullptr};
+  Qnn_ErrorHandle_t e = gPerf->setPowerConfig(gPcid, c1);
+  if (e == QNN_SUCCESS) powerSendExtras(true, E);
+  return e; }
 // HMX_V2 in its own call after the DCVS_V3 one, so a refusal (the docs: v75 and later only; SM8550 is v73) never touches the main vote.
+// Auto-enabled on HTP v75/v79/v81 (gHmxV2Auto) tracking psEff().core when no explicit hmx= override is set.
 // hmx=off after an explicit vote sends hmxPickDefault 1 (the docs: the client must revert it itself). Caller holds gQnnMu. Returns rc, or 0 if nothing sent.
 static Qnn_ErrorHandle_t powerSendHmx(bool forceDefault, bool* sent) {
-  *sent = false; const bool pickDefault = forceDefault || gPS.hmx == HMX_DEFAULT || gPS.hmx == HMX_OFF;
-  if (pickDefault && !gHmxVoted && (forceDefault || gPS.hmx == HMX_OFF)) return QNN_SUCCESS;   // nothing explicit to undo
+  *sent = false;
+  const bool autoMode = !forceDefault && gPS.hmx == HMX_OFF && gHmxV2Auto;
+  QnnHtpPerfInfrastructure_ExpVoltageCorner_t ec = DCVS_EXP_VCORNER_DISABLE;
+  bool pickDefault = forceDefault || gPS.hmx == HMX_DEFAULT || gPS.hmx == HMX_OFF;
+  if (autoMode) {
+    const PowerSet E = psEff();
+    ec = E.dcvs ? DCVS_EXP_VCORNER_DISABLE : cornerToExp(E.core);
+    pickDefault = (ec == DCVS_EXP_VCORNER_DISABLE);
+  } else if (!pickDefault) {
+    ec = (QnnHtpPerfInfrastructure_ExpVoltageCorner_t)gPS.hmx;
+  }
+  if (pickDefault && !gHmxVoted && (forceDefault || (gPS.hmx == HMX_OFF && !autoMode))) return QNN_SUCCESS;   // nothing explicit to undo
   QnnHtpPerfInfrastructure_PowerConfig_t h; memset(&h, 0, sizeof h); h.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_HMX_V2; auto& x = h.hmxV2Config;
-  x.hmxPickDefault = pickDefault ? 1 : 0; x.hmxPerfMode = gPS.hmxLow && !pickDefault ? QNN_HTP_PERF_INFRASTRUCTURE_CLK_PERF_LOW : QNN_HTP_PERF_INFRASTRUCTURE_CLK_PERF_HIGH;
-  const QnnHtpPerfInfrastructure_ExpVoltageCorner_t ec = pickDefault ? DCVS_EXP_VCORNER_DISABLE : (QnnHtpPerfInfrastructure_ExpVoltageCorner_t)gPS.hmx;
-  x.hmxVoltageCornerMin = x.hmxVoltageCornerTarget = x.hmxVoltageCornerMax = ec;
+  x.hmxPickDefault = pickDefault ? 1 : 0; x.hmxPerfMode = (!autoMode && gPS.hmxLow && !pickDefault) ? QNN_HTP_PERF_INFRASTRUCTURE_CLK_PERF_LOW : QNN_HTP_PERF_INFRASTRUCTURE_CLK_PERF_HIGH;
+  x.hmxVoltageCornerMin = x.hmxVoltageCornerTarget = x.hmxVoltageCornerMax = pickDefault ? DCVS_EXP_VCORNER_DISABLE : ec;
   const QnnHtpPerfInfrastructure_PowerConfig_t* c1[] = {&h, nullptr}; Qnn_ErrorHandle_t e = gPerf->setPowerConfig(gPcid, c1); *sent = true;
-  if (e == QNN_SUCCESS) gHmxVoted = !pickDefault; return e; }
+  if (e == QNN_SUCCESS) gHmxVoted = !pickDefault;
+  else if (autoMode) { logf("power: auto-HMX_V2 rc 0x%lx -> disabling auto-HMX_V2 (non-fatal)", (unsigned long)e); gHmxV2Auto = false; e = QNN_SUCCESS; }
+  return e; }
 static void powerVote(bool on, const char* why) {
   if (!gPerf || on == gVoted) return;
   std::lock_guard<std::mutex> ql(gQnnMu);
@@ -447,6 +593,7 @@ static void powerVote(bool on, const char* why) {
   if (on) { govReset(); e = powerSendOn(); if (e == QNN_SUCCESS) eh = powerSendHmx(false, &hs); gPSRc = (unsigned long)(e != QNN_SUCCESS ? e : eh); gPSRcKnown = true; }
   else {
     if (gHmxVoted) eh = powerSendHmx(true, &hs);   // back to the default HMX vote while the HVX vote still stands
+    powerSendExtras(false, gPS);
     QnnHtpPerfInfrastructure_PowerConfig_t d; memset(&d, 0, sizeof d); d.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_DCVS_V3; auto& v = d.dcvsV3Config;
     v.contextId = gPcid; v.setDcvsEnable = 1; v.setSleepLatency = 1; v.setSleepDisable = 1; v.setBusParams = 1; v.setCoreParams = 1;
     v.dcvsEnable = 1; v.powerMode = QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE; v.sleepLatency = 1000; v.sleepDisable = 0;   // no corner vote: DSP DCVS decides
@@ -455,7 +602,7 @@ static void powerVote(bool on, const char* why) {
     const QnnHtpPerfInfrastructure_PowerConfig_t* c1[] = {&d, nullptr}; e = gPerf->setPowerConfig(gPcid, c1);
     if (e != QNN_SUCCESS) {   // release refused: drop the whole vote client instead
       Qnn_ErrorHandle_t e2 = gPerf->destroyPowerConfigId(gPcid); uint32_t np = 0; Qnn_ErrorHandle_t e3 = gPerf->createPowerConfigId(0, 0, &np); if (e3 == QNN_SUCCESS) gPcid = np;
-      logf("power_vote release rc 0x%lx -> destroyPowerConfigId rc 0x%lx, new id rc 0x%lx", (unsigned long)e, (unsigned long)e2, (unsigned long)e3); e = e2; gHmxVoted = false; } }
+      logf("power_vote release rc 0x%lx -> destroyPowerConfigId rc 0x%lx, new id rc 0x%lx", (unsigned long)e, (unsigned long)e2, (unsigned long)e3); e = e2; gHmxVoted = false; gLastRpcLat = gLastAdaptPoll = gLastHmxTmo = UINT32_MAX; } }
   if (e == QNN_SUCCESS) gVoted = on;
   char hx[48] = ""; if (hs) snprintf(hx, sizeof hx, ", hmx %s rc 0x%lx", on ? eName(gPS.hmx) : "default", (unsigned long)eh);
   if (on && !gPSFile && psEq(gPS, gPS0)) {   // start values
@@ -526,7 +673,7 @@ static bool govApply(int nk, const char* why) {
   Gov& g = gGov; const int ok_ = g.k; const uint32_t from = kGovLadder[g.k], to = kGovLadder[nk]; const char* dir = nk > g.k ? "up" : "down";
   winFlush("governor step");   // the power_win so far ran at the old corner
   g.k = nk; char rc[96]; bool ok = true;
-  if (isQnn && gPerf && gVoted) { double t0 = now_ms(); Qnn_ErrorHandle_t e; { std::lock_guard<std::mutex> ql(gQnnMu); e = powerSendOn(); }
+  if (isQnn && gPerf && gVoted) { double t0 = now_ms(); Qnn_ErrorHandle_t e; { std::lock_guard<std::mutex> ql(gQnnMu); e = powerSendOn(); if (e == QNN_SUCCESS && gHmxV2Auto && gPS.hmx == HMX_OFF) { bool hs = false; powerSendHmx(false, &hs); } }
     gPSRc = (unsigned long)e; gPSRcKnown = true; ok = e == QNN_SUCCESS; snprintf(rc, sizeof rc, "rc 0x%lx, %.2f ms%s", (unsigned long)e, now_ms() - t0, ok ? "" : " REFUSED: corner kept, no down steps for 60 s"); }
   else snprintf(rc, sizeof rc, "rc n/a: %s", !isQnn ? "stub backend, not sent" : !gPerf ? "no HTP perf infrastructure" : "not voted, sent with the next ON vote");
   logf("power_gov STEP %u %s core %s 0x%X -> %s 0x%X%s | %s | %s | wall %.3f", ++g.nStep, dir, cName(from), from, cName(to), to, gPS.govRails ? " (bus follows)" : "", why, rc, wall_s());
@@ -736,9 +883,15 @@ static void allocVkTest(Graph* g) {   // can QNN register a Turnip dma-buf as SH
   close(fd); VA.freeMem(VA.dev, vm, nullptr); gAllocVk = e == QNN_SUCCESS; gAllocName = gAllocVk ? "vk" : "rpcmem/fallback";
   logf("allocator: %s (vk SHARED_BUFFER self-test rc 0x%lx)", gAllocVk ? "vk dma-buf" : "rpcmem fallback", (unsigned long)e); }
 
-// ---------------- clients
+// ---------------- clients & persistent epoll state
+static int gEpFd = -1;
+enum EpKind : uint64_t { EP_LISTEN = 1, EP_WAKE = 2, EP_SOCK = 3, EP_KICK = 4 };
+static inline uint64_t epTag(EpKind k, uint64_t val) { return (uint64_t(k) << 56) | (val & 0x00ffffffffffffffULL); }
+static inline void epDelFd(int fd) { if (gEpFd >= 0 && fd >= 0) epoll_ctl(gEpFd, EPOLL_CTL_DEL, fd, nullptr); }
+
 struct Client {
   int sock = -1, kick = -1, done = -1; uid_t uid = 0; pid_t pid = 0; int id = 0; Graph* g = nullptr; bool registered = false, quiet = false; uint32_t setupFlags = 0;
+  bool sockInEp = false, kickInEp = false; uint32_t sockEpEv = UINT32_MAX;
   int fds[FSR4NPU_MAXT]; uint64_t fdSize[FSR4NPU_MAXT]; void* map[FSR4NPU_MAXT]; int nfd = 0;
   bool ready = false; uint32_t nt = 0; fsr4npu_tdesc t[FSR4NPU_MAXT];
   Qnn_MemHandle_t mh[FSR4NPU_MAXT]; Qnn_Tensor_t qt[FSR4NPU_MAXT]; bool regDma[FSR4NPU_MAXT];
@@ -749,6 +902,25 @@ struct Client {
   long frames = 0, errors = 0; vector<double> vExec, vFence, vSvc; double tConn = 0; bool timedOut = false;
   double lastArrivalMs = 0, lastDoneMs = 0, dtEmaMs = 0, exEmaMs = 0; uint32_t activeStreak = 0;
 };
+static inline void epSyncClient(Client* c) {
+  if (gEpFd < 0) return;
+  Graph* g = c->g;
+  // A client waits by not being read: until sizes & allocator are known, and after SETUP_OK until handles are registered.
+  // EPOLLHUP | EPOLLERR are always delivered by epoll even when events == 0.
+  const bool wait = g->st != Graph::FAILED && (!g->infoReady || (isQnn && !gAllocReady) || (c->ready && !c->registered));
+  const uint32_t wantSockEv = wait ? 0u : EPOLLIN;
+  if (c->sock >= 0 && (!c->sockInEp || c->sockEpEv != wantSockEv)) {
+    epoll_event ev{}; ev.events = wantSockEv; ev.data.u64 = epTag(EP_SOCK, (uint64_t)(uint32_t)c->id);
+    if (epoll_ctl(gEpFd, c->sockInEp ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, c->sock, &ev) == 0) { c->sockInEp = true; c->sockEpEv = wantSockEv; }
+  }
+  const bool wantKick = c->ready && (c->registered || c->g->ng > 1) && c->kick >= 0;
+  if (wantKick && !c->kickInEp) {
+    epoll_event ev{}; ev.events = EPOLLIN; ev.data.u64 = epTag(EP_KICK, (uint64_t)(uint32_t)c->id);
+    if (epoll_ctl(gEpFd, EPOLL_CTL_ADD, c->kick, &ev) == 0) c->kickInEp = true;
+  } else if (!wantKick && c->kickInEp) {
+    epDelFd(c->kick); c->kickInEp = false;
+  }
+}
 static inline void pushCap(vector<double>& v, double x, size_t cap = 4096) {
   if (v.size() < cap) v.push_back(x);
   else v[v.size() ? ((size_t)(&v) ^ (size_t)(x * 1e6)) % cap : 0] = x;
@@ -776,13 +948,16 @@ static void unreg(Client* c) {
   c->nfd = 0;
   if (c->rpcBase && rFree) { rFree(c->rpcBase); c->rpcBase = nullptr; }
   if (c->vkMem && VA.ok) { VA.freeMem(VA.dev, c->vkMem, nullptr); c->vkMem = 0; }
+  if (c->kickInEp) { epDelFd(c->kick); c->kickInEp = false; }
   if (c->kick >= 0) close(c->kick); if (c->done >= 0) close(c->done); c->kick = c->done = -1;
   c->ready = false;
 }
 static void dropClient(Client* c, const char* why) {
   string s; stat3("exec", c->vExec, s); stat3("fence_wait", c->vFence, s); stat3("service", c->vSvc, s); stat3("inval", c->vInv, s); if (c->stale) { char b[48]; snprintf(b, sizeof b, " stale_frames %ld", c->stale); s += b; }
   if (!c->quiet) logf("client %d of @%s (pid %d uid %u) gone: %s; frames %ld errors %ld over %.1f s;%s", c->id, c->g->sock.c_str(), (int)c->pid, (unsigned)c->uid, why, c->frames, c->errors, (now_ms() - c->tConn) / 1e3, s.c_str());
-  Graph* g = c->g; unreg(c); if (c->sock >= 0) close(c->sock); clients.erase(find(clients.begin(), clients.end(), c)); delete c; clientsDone++;
+  Graph* g = c->g; unreg(c);
+  if (c->sockInEp) { epDelFd(c->sock); c->sockInEp = false; }
+  if (c->sock >= 0) close(c->sock); clients.erase(find(clients.begin(), clients.end(), c)); delete c; clientsDone++;
   g->pins--; g->lastUse = now_ms();   // after unreg: every mem handle of a context is gone before the context can be freed
   if (clients.empty()) gIdleSince = now_ms();
   if (!gExiting) trimLoaded();
@@ -1098,11 +1273,32 @@ struct Result { Qnn_GraphHandle_t gp[64] = {}; JobType type = J_INFO; Graph* g =
 static std::mutex gJobMu; static std::condition_variable gJobCv; static deque<Job> gJobs; static deque<Result*> gResults; static bool gJobQuit = false; static int gWakeFd = -1;
 static std::atomic<double> gLoadStart{0};
 static void post(JobType t, Graph* g) { std::lock_guard<std::mutex> l(gJobMu); gJobs.push_back({t, g}); gJobCv.notify_one(); }
+static Qnn_ErrorHandle_t createCtxWithShareRes(const void* bin, size_t sz, Qnn_ContextHandle_t* outCtx, const char* tag) {
+  if (gShareResSupport.load(std::memory_order_relaxed)) {
+    QnnHtpContext_CustomConfig_t hc[2];
+    memset(hc, 0, sizeof hc);
+    hc[0].option = QNN_HTP_CONTEXT_CONFIG_OPTION_SHARE_RESOURCES;
+    hc[0].shareResources = true;
+    hc[1].option = QNN_HTP_CONTEXT_CONFIG_OPTION_SHARE_RESOURCES_OPTIMIZATION_TYPE;
+    hc[1].shareResOptType = (gHtpArch >= 81) ? CONCURRENT_OPTIMIZATION : SEQUENTIAL_WITHOUT_VA_OPTIMIZATION;
+    QnnContext_Config_t cc[2] = {QNN_CONTEXT_CONFIG_INIT, QNN_CONTEXT_CONFIG_INIT};
+    cc[0].option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM; cc[0].customConfig = &hc[0];
+    cc[1].option = QNN_CONTEXT_CONFIG_OPTION_CUSTOM; cc[1].customConfig = &hc[1];
+    const QnnContext_Config_t* cfgs[] = {&cc[0], &cc[1], nullptr};
+    Qnn_ErrorHandle_t e = Q.contextCreateFromBinary(BE, DV, cfgs, bin, sz, outCtx, nullptr);
+    if (e == QNN_SUCCESS) return e;
+    logf("graph %s: SHARE_RESOURCES (%s) rejected rc 0x%lx -> falling back to default context config",
+         tag, gHtpArch >= 81 ? "CONCURRENT_OPTIMIZATION" : "SEQUENTIAL_WITHOUT_VA_OPTIMIZATION", (unsigned long)e);
+    gShareResSupport.store(0, std::memory_order_relaxed);
+    *outCtx = nullptr;
+  }
+  return Q.contextCreateFromBinary(BE, DV, nullptr, bin, sz, outCtx, nullptr);
+}
 static bool contextLoad(Result* r) {
   Graph* g = r->g; if (!parseGraph(g, r->p)) return false;
   if (!isQnn) { if (r->p.stubLoadMs > 0) usleep(r->p.stubLoadMs * 1000); return true; }
   std::unique_lock<std::mutex> ql(gQnnMu, std::defer_lock); if (!optLoadConc) ql.lock(); gLoadStart = now_ms();   // the hung-load clock starts with the call into the DSP
-  Qnn_ErrorHandle_t e = Q.contextCreateFromBinary(BE, DV, nullptr, r->p.bin.data(), r->p.bin.size(), &r->ctx, nullptr);
+  Qnn_ErrorHandle_t e = createCtxWithShareRes(r->p.bin.data(), r->p.bin.size(), &r->ctx, g->sock.c_str());
   if (e != QNN_SUCCESS) { logf("graph %s: contextCreateFromBinary rc 0x%lx", g->sock.c_str(), (unsigned long)e); gLoadStart = 0; r->ctx = nullptr; r->ctxFail = true; return false; }
   e = Q.graphRetrieve(r->ctx, r->p.name.c_str(), &r->gh);
   if (e != QNN_SUCCESS) { logf("graph %s: graphRetrieve rc 0x%lx", g->sock.c_str(), (unsigned long)e); Q.contextFree(r->ctx, nullptr); r->ctx = nullptr; gLoadStart = 0; return false; }
@@ -1354,22 +1550,30 @@ int main(int argc, char** argv) {
   powerLiveCheck(true);
   std::thread loader(loaderMain);
   if (!oneGraph) for (Graph* g : graphs) if (g->ls >= 0) post(J_INFO, g);   // the sizes for HELLO and ALLOC, before the first client asks; a missing file shows in the log now
-  vector<pollfd> p; vector<Graph*> lg; vector<pair<Client*, int>> who;
-  p.reserve(64); lg.reserve(48); who.reserve(32);
+  gEpFd = epoll_create1(EPOLL_CLOEXEC);
+  if (gEpFd < 0) { logf("FAIL epoll_create1: %s", strerror(errno)); return 1; }
+  for (size_t gi = 0; gi < graphs.size(); gi++) if (graphs[gi]->ls >= 0) {
+    epoll_event ev{}; ev.events = EPOLLIN; ev.data.u64 = epTag(EP_LISTEN, gi);
+    if (epoll_ctl(gEpFd, EPOLL_CTL_ADD, graphs[gi]->ls, &ev) < 0) { logf("FAIL epoll_ctl listen %s: %s", graphs[gi]->sock.c_str(), strerror(errno)); return 1; }
+  }
+  { epoll_event ev{}; ev.events = EPOLLIN; ev.data.u64 = epTag(EP_WAKE, 0);
+    if (epoll_ctl(gEpFd, EPOLL_CTL_ADD, gWakeFd, &ev) < 0) { logf("FAIL epoll_ctl wakefd: %s", strerror(errno)); return 1; } }
+  auto findClient = [](int id) -> Client* { for (Client* c : clients) if (c->id == id) return c; return nullptr; };
+  epoll_event evs[64];
   while (!gStop) {
-    p.clear(); lg.clear(); who.clear();
-    for (Graph* g : graphs) if (g->ls >= 0) { p.push_back({g->ls, POLLIN, 0}); lg.push_back(g); }
-    const size_t nl = lg.size(); p.push_back({gWakeFd, POLLIN, 0});
-    for (Client* c : clients) { Graph* g = c->g;
-      // A client waits by not being read: until the sizes and the allocator are known, and after SETUP_OK until its handles are registered. Its kick stays in the eventfd. A hang-up is still seen.
-      const bool wait = g->st != Graph::FAILED && (!g->infoReady || (isQnn && !gAllocReady) || (c->ready && !c->registered));
-      p.push_back({c->sock, short(wait ? 0 : POLLIN), 0}); who.push_back({c, 0}); if (c->ready && (c->registered || c->g->ng > 1) && c->kick >= 0) { p.push_back({c->kick, POLLIN, 0}); who.push_back({c, 1}); } }
+    for (Client* c : clients) epSyncClient(c);
     int to = 1000; if (gVoted && clients.empty()) to = max(0, min(1000, (int)(gIdleSince + optPowerGraceMs - now_ms()) + 1));
     if (!optPowerLive.empty()) to = min(to, 200);   // NPUPWR: a control-file change lands within ~200 ms even between jobs
-    int pr = poll(p.data(), p.size(), to); if (pr < 0) { if (errno == EINTR) continue; logf("poll: %s", strerror(errno)); gExitCode = 1; break; }
+    int nEv = epoll_wait(gEpFd, evs, 64, to); if (nEv < 0) { if (errno == EINTR) continue; logf("epoll_wait: %s", strerror(errno)); gExitCode = 1; break; }
     powerLiveCheck(false);   // NPUPWR: before this round's executes (rate-limited to one lstat per 200 ms)
     if (gVoted && clients.empty() && now_ms() - gIdleSince >= optPowerGraceMs) powerVote(false, "no client");
-    for (size_t li = 0; li < nl; li++) if (p[li].revents & POLLIN) { Graph* g = lg[li];
+    bool wakeFired = false;
+    for (int ei = 0; ei < nEv; ei++) {
+      const uint64_t tag = evs[ei].data.u64;
+      const EpKind kind = (EpKind)(tag >> 56);
+      if (kind == EP_WAKE) { wakeFired = true; continue; }
+      if (kind != EP_LISTEN || !(evs[ei].events & EPOLLIN)) continue;
+      Graph* g = graphs[(size_t)(tag & 0x00ffffffffffffffULL)];
       int s = accept4(g->ls, nullptr, nullptr, SOCK_CLOEXEC);
       if (s >= 0) { ucred cr{}; socklen_t cl = sizeof cr; getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cr, &cl);
         Client* c = new Client(); c->g = g; g->pins++; c->quiet = g->st == Graph::FAILED && now_ms() < g->retryAt; c->sock = s; c->uid = cr.uid; c->pid = cr.pid; c->id = ++clientSeq; c->tConn = now_ms();
@@ -1379,30 +1583,34 @@ int main(int argc, char** argv) {
         if (!c->quiet) logf("client %d connected to @%s pid %d uid %u%s", c->id, g->sock.c_str(), (int)cr.pid, (unsigned)cr.uid, okUid ? "" : " (uid not allowed)");
         if (!okUid) { sendErr(c, E_PERM, 0, "uid not allowed"); dropClient(c, "uid not allowed"); clientsDone--; }
         else if (g->pins > optMaxClients) { sendErr(c, E_BUSY, 0, "too many clients"); dropClient(c, "busy"); clientsDone--; }
-        else if (!c->quiet) { if (isQnn && !gVoted) { char w[48]; snprintf(w, sizeof w, "client %d connected", c->id); powerVote(true, w); } graphWanted(g); } }   // the vote first: the load runs at the top corner
+        else { if (!c->quiet) { if (isQnn && !gVoted) { char w[48]; snprintf(w, sizeof w, "client %d connected", c->id); powerVote(true, w); } graphWanted(g); } epSyncClient(c); } }   // the vote first: the load runs at the top corner
     }
     // Priority dispatch: run upscaler clients (nf4*, anf*, qsr_*, sesr_*) BEFORE async FrameGen (mlfi_*);
-    // after 1 FrameGen job with >1 clients, break back to poll() so any freshly arrived upscaler kick always preempts!
+    // after 1 FrameGen job with >1 clients, break back to epoll_wait() so any freshly arrived upscaler kick always preempts!
     bool ranFg = false;
     for (int prio = 0; prio < 2 && !ranFg; prio++) {
-      for (size_t i = nl + 1; i < p.size(); i++) {
-        Client* c = who[i - nl - 1].first; if (find(clients.begin(), clients.end(), c) == clients.end()) continue;
+      for (int ei = 0; ei < nEv; ei++) {
+        const uint64_t tag = evs[ei].data.u64;
+        const EpKind kind = (EpKind)(tag >> 56);
+        if (kind != EP_SOCK && kind != EP_KICK) continue;
+        Client* c = findClient((int)(uint32_t)(tag & 0xffffffffULL));
+        if (!c) continue;
         const bool isFg = c->g->name.rfind("mlfi_", 0) == 0;
         if ((prio == 0) == isFg) continue;
-        if (who[i - nl - 1].second == 1) {
-          if (p[i].revents & POLLIN) {
+        if (kind == EP_KICK) {
+          if (evs[ei].events & EPOLLIN) {
             onKick(c);
             if (isFg && clients.size() > 1) { ranFg = true; break; }
           }
           continue;
         }
-        if (p[i].revents & POLLIN) {
+        if (evs[ei].events & EPOLLIN) {
           handleMsg(c);
           if (isFg && clients.size() > 1) { ranFg = true; break; }
-        } else if (p[i].revents & (POLLHUP | POLLERR | POLLNVAL)) dropClient(c, "socket closed (client died?)");
+        } else if (evs[ei].events & (EPOLLHUP | EPOLLERR)) dropClient(c, "socket closed (client died?)");
       }
     }
-    if (p[nl].revents & POLLIN) { uint64_t v; if (read(gWakeFd, &v, 8) != 8) {} resultsApply(); }
+    if (wakeFired) { uint64_t v; if (read(gWakeFd, &v, 8) != 8) {} resultsApply(); }
     { double tn = now_ms(); for (Graph* g : graphs) if (g->st == Graph::LOADED && g->pins == 0 && !g->keep && tn - g->lastUse >= optGraphIdleMs) startUnload(g, "idle"); }
     if (optExitAfter > 0 && clientsDone >= optExitAfter) { logf("served %d clients, exiting", clientsDone); break; }
   }
@@ -1410,7 +1618,8 @@ int main(int argc, char** argv) {
   gExiting = true;
   { std::lock_guard<std::mutex> l(gJobMu); gJobQuit = true; gJobCv.notify_all(); } loader.join(); resultsApply();   // the job in hand ends first; queued jobs are dropped
   while (!clients.empty()) dropClient(clients.front(), "daemon exit");
-  for (Graph* g : graphs) if (g->ls >= 0) close(g->ls);
+  for (Graph* g : graphs) if (g->ls >= 0) { epDelFd(g->ls); close(g->ls); }
+  if (gEpFd >= 0) { close(gEpFd); gEpFd = -1; }
   // release order: every client's memDeRegister -> munmap -> close fds -> free buffer (dropClient above), then the QNN
   // context and backend (closes the fastrpc session), then rpcmem, then our Vulkan device last (vk buffers are already freed).
   if (isQnn) { powerVote(false, "daemon exit"); if (gPerf) gPerf->destroyPowerConfigId(gPcid); for (Graph* g : graphs) if (g->CTX) { Q.contextFree(g->CTX, nullptr); g->CTX = nullptr; if (g->sc) S.systemContextFree(g->sc); g->sc = nullptr; } if (BE) Q.backendFree(BE); if (rDeinit) rDeinit(); }

@@ -7,6 +7,7 @@
 #else
 #error No FP16 extension
 #endif
+// GPU FP16 GameMV -> Stage 3 bridge with 4-metric scene-cut + dead-GameMV detector in existing 16-byte cutBuf!
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(set = 0, binding = 0) uniform mediump sampler2D uImg0;
@@ -17,7 +18,10 @@ layout(set = 0, binding = 4, std430) writeonly buffer S3InBuf {
     uvec4 data[];
 } uS3In;
 layout(set = 0, binding = 5, std430) buffer CutBuf {
-    uint sumDy;
+    uint sumDy;       // word 0: sum(|y0 - y1| * 255)
+    uint sumWarpErr;  // word 1: sum(|yml0 - yml1| * 255)
+    uint sumWeber;    // word 2: sum((|y0 - y1| / (max(y0, y1) + 0.06)) * 255) — dark-scene cut metric
+    uint brokenCnt;   // word 3: count of broken-warp / double-hole pixels (dead-GameMV + cut detector)
 } uCut;
 
 layout(push_constant) uniform PC {
@@ -27,7 +31,7 @@ layout(push_constant) uniform PC {
     int s3HPad;
 } pc;
 
-shared uint sWgSum;
+shared uint sWgSum[4];
 
 f16vec3 samplePerceptual(mediump sampler2D img, vec2 uv, vec2 halfTexel) {
     vec2 cUv = clamp(uv, halfTexel, vec2(1.0) - halfTexel);
@@ -42,11 +46,11 @@ f16vec3 samplePerceptual(mediump sampler2D img, vec2 uv, vec2 halfTexel) {
 }
 
 void main() {
-    if (gl_LocalInvocationIndex == 0u) sWgSum = 0u;
+    if (gl_LocalInvocationIndex < 4u) sWgSum[gl_LocalInvocationIndex] = 0u;
     barrier();
 
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
-    uint localDy = 0u;
+    uvec4 localStats = uvec4(0u);
 
     if (gid.x < pc.s3W && gid.y < pc.s3HPad) {
         uint base4 = (uint(gid.y) * uint(pc.s3W) + uint(gid.x)) * 3u;
@@ -82,7 +86,16 @@ void main() {
             float16_t ygw0 = ok0 ? yml0 : y0;
             float16_t ygw1 = ok1 ? yml1 : y1;
             float16_t dy01 = abs(y0 - y1);
-            localDy = uint(float(dy01) * 255.0 + 0.5);
+            float16_t warpErr = abs(yml0 - yml1);
+            float16_t weber = min(dy01 / (max(y0, y1) + float16_t(0.06)), float16_t(1.0));
+            bool isBroken = (!ok0 && !ok1) || (warpErr > float16_t(0.12) && dy01 > float16_t(0.06) && warpErr >= dy01 * float16_t(0.85));
+
+            localStats = uvec4(
+                uint(float(dy01) * 255.0 + 0.5),
+                uint(float(warpErr) * 255.0 + 0.5),
+                uint(float(weber) * 255.0 + 0.5),
+                isBroken ? 1u : 0u
+            );
 
             uS3In.data[base4 + 0u] = uvec4(
                 packHalf2x16(vec2(gw0.r, gw0.g)),
@@ -98,12 +111,22 @@ void main() {
                 packHalf2x16(vec2(c0.b,  c1.r)),
                 packHalf2x16(vec2(c1.g,  c1.b)),
                 packHalf2x16(vec2(dy01,  abs(ygw0 - ygw1))),
-                packHalf2x16(vec2(abs(ygw0 - yml0), abs(yml0 - yml1))));
+                packHalf2x16(vec2(abs(ygw0 - yml0), warpErr)));
         }
     }
 
-    uint sgSum = subgroupAdd(localDy);
-    if (subgroupElect() && sgSum != 0u) atomicAdd(sWgSum, sgSum);
+    uvec4 sgSum = subgroupAdd(localStats);
+    if (subgroupElect()) {
+        if (sgSum.x != 0u) atomicAdd(sWgSum[0], sgSum.x);
+        if (sgSum.y != 0u) atomicAdd(sWgSum[1], sgSum.y);
+        if (sgSum.z != 0u) atomicAdd(sWgSum[2], sgSum.z);
+        if (sgSum.w != 0u) atomicAdd(sWgSum[3], sgSum.w);
+    }
     barrier();
-    if (gl_LocalInvocationIndex == 0u && sWgSum != 0u) atomicAdd(uCut.sumDy, sWgSum);
+    if (gl_LocalInvocationIndex == 0u) {
+        if (sWgSum[0] != 0u) atomicAdd(uCut.sumDy, sWgSum[0]);
+        if (sWgSum[1] != 0u) atomicAdd(uCut.sumWarpErr, sWgSum[1]);
+        if (sWgSum[2] != 0u) atomicAdd(uCut.sumWeber, sWgSum[2]);
+        if (sWgSum[3] != 0u) atomicAdd(uCut.brokenCnt, sWgSum[3]);
+    }
 }

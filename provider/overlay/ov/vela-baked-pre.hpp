@@ -6,6 +6,8 @@
 #include <fstream>
 #include <filesystem>
 #include <cstdio>
+#include "vela-fast-spv.hpp"
+#include "vela-v12-spv.hpp"
 // Vela r5 (exact FSR 4.1.1 only, same output bit for bit): two load-time variants of the shipped prepass pl (0x4d243005c298aaf8).
 //  G1 "w": gl_WorkGroupID.y is read as 2 * y, so no workgroup returns at the parity test and the recorder dispatches half the group
 //      rows (WG study 2026-11-02: -0.046 ms at 1080p, 119/119). Default OFF since 0.8.25 (bench 2026-11-24, AUDIT/ovh/NOTES3: +0.020 ms with wave64, no gain), VELA_WG=1 = on. Never for the Fast prepasses (slower there).
@@ -39,7 +41,7 @@ inline constexpr uint32_t kVelaPlxw[] = {
     0x400fau,3596u,3597u,3598u,0x200f8u,3597u,11271u,0u,4u,0x200f9u,3598u,0x200f8u,3598u,11310u,0u,5u,0x500c7u,578u,3599u,2039u,663u,11313u,1u,1u,3599u,
     11338u,0u,16u,0x50051u,578u,3600u,2046u,0u,0x500c7u,578u,3601u,3600u,663u,0x60052u,585u,3602u,3601u,2046u,0u,11341u,1u,1u,3602u};
 // <<< exact-pre tables
-inline bool vela_wg_pre(uint64_t h) { return h == kVelaPlwFnv || h == kVelaPlxwFnv || h == 0x41575bc2b9de8d70ull || h == 0xd7cd45372aa53e6cull || h == 0x171d1b73c8715a9cull || h == 0x07c12b75afa4a14dull; }   // prepass without the empty odd group rows (+ q1mkb_v2 + pl_v2)
+inline bool vela_wg_pre(uint64_t h) { return h == kVelaPlwFnv || h == kVelaPlxwFnv || h == kV14Q1mkbV3PFnv || h == kV14Q1mkbV3UFnv || h == kV14PlV3PFnv || h == kV14PlV3UFnv; }   // prepass without the empty odd group rows (+ q1mkb_v3 + pl_v3)
 // Prepass with the pass-01 conv weights + bias (initializer bytes 0..1087) baked in as constants, per model.
 // VELA_R3=<q3k|d3|plk> loads (VELA_R3_DIR or <shader_dir>/r3)/<name>_<FNV-1a64 of this model's initializer bytes 0..1087>.spv and
 // takes it only if (a) its FNV is in vela_r3_tab, (b) the table's weight hash equals the live initializer bytes (guard: a changed
@@ -80,11 +82,11 @@ inline void vela_r3_select(std::vector<uint32_t>& code, const std::filesystem::p
 // store X0 only when bit 0 of the HTP address word is 0 (vela_fp_x0f).
 // network-grid-thread prepass q0..q3 (m2_gen.py; same fused HTP store + X0 flag as f1); VELA_M2_HASH=<hex,...> adds more (experimental, default empty)
 static bool vela_m2_env(uint64_t h) { static const std::string e = [] { const char* v = std::getenv("VELA_M2_HASH"); return std::string(v ? v : ""); }(); size_t i = 0; while (i < e.size()) { size_t j = e.find(',', i); if (j == std::string::npos) j = e.size(); if (j > i && std::strtoull(e.substr(i, j - i).c_str(), nullptr, 16) == h) return true; i = j + 1; } return false; }
-inline bool vela_fp_pre_hash(uint64_t h) { static const uint64_t k[] = {0xad0c67cd0187bab1ull, 0x68cf980d009d8ec9ull, 0xcd30792ce168501aull, 0x33fb64dddcf39f05ull, 0x3b823b1969dbf2d5ull, 0xd8848d3f949cde2eull, 0x1d4b0aa64b608b77ull, 0x207df664fb045742ull, 0x51a54b5a2c817253ull, 0xa70bcaf24dd51d7dull, 0x86f4cfa0aab97150ull, 0xb5a2a6cb20c28043ull, 0x9faa637664ef3457ull, 0xffd64122e1c611ebull, 0x3e0eaf8461afe870ull, 0x91beebe86a7e9ec7ull, 0xd1e2954b2abdb6e6ull, 0xf634b13c166f27a8ull, 0x6023dcd05ba7f812ull, 0x41575bc2b9de8d70ull, 0xd7cd45372aa53e6cull, 0x171d1b73c8715a9cull, 0x07c12b75afa4a14dull}; for (uint64_t x : k) if (x == h) return true; return vela_m2_env(h); }   // + cn + q1mkb_v2 + pl_v2
+inline bool vela_fp_pre_hash(uint64_t h) { static const uint64_t k[] = {0xad0c67cd0187bab1ull, 0x68cf980d009d8ec9ull, 0xcd30792ce168501aull, 0x33fb64dddcf39f05ull, 0x3b823b1969dbf2d5ull, 0xd8848d3f949cde2eull, 0x1d4b0aa64b608b77ull, 0x207df664fb045742ull, 0x51a54b5a2c817253ull, 0xa70bcaf24dd51d7dull, 0x86f4cfa0aab97150ull, 0xb5a2a6cb20c28043ull, 0x9faa637664ef3457ull, 0xffd64122e1c611ebull, 0x3e0eaf8461afe870ull, 0x91beebe86a7e9ec7ull, 0xd1e2954b2abdb6e6ull, 0xf634b13c166f27a8ull, 0x6023dcd05ba7f812ull, kV14Q1mkbV3PFnv, kV14Q1mkbV3UFnv, kV14PlV3PFnv, kV14PlV3UFnv}; for (uint64_t x : k) if (x == h) return true; return vela_m2_env(h); }   // + cn + q1mkb_v3 + pl_v3
 // fx1 = f1 without the reprojected store (X0 flag kept); VELA_FX bits read once
 inline bool vela_fx_pre(uint64_t h) { return h == 0x86f4cfa0aab97150ull; }
 inline int vela_fx_bits() { return fv::fx_bits(); }   // Per context (Fast sets 2)
-inline bool vela_fp_x0f(uint64_t h) { static const uint64_t k[] = {0xd1e2954b2abdb6e6ull, 0xf634b13c166f27a8ull, 0x6023dcd05ba7f812ull, 0x41575bc2b9de8d70ull, 0xd7cd45372aa53e6cull, 0x171d1b73c8715a9cull, 0x07c12b75afa4a14dull, 0xad0c67cd0187bab1ull, 0x68cf980d009d8ec9ull, 0xcd30792ce168501aull, 0x33fb64dddcf39f05ull, 0x3b823b1969dbf2d5ull, 0xd8848d3f949cde2eull, 0x1d4b0aa64b608b77ull, 0x207df664fb045742ull, 0x51a54b5a2c817253ull, 0xa70bcaf24dd51d7dull, 0x86f4cfa0aab97150ull, 0xb5a2a6cb20c28043ull, kVelaPlxFnv, kVelaPlxwFnv}; for (uint64_t x : k) if (x == h) return true; return false; }   // + exact plx / plxw + q1mkb_v2 + pl_v2
+inline bool vela_fp_x0f(uint64_t h) { static const uint64_t k[] = {0xd1e2954b2abdb6e6ull, 0xf634b13c166f27a8ull, 0x6023dcd05ba7f812ull, kV14Q1mkbV3PFnv, kV14Q1mkbV3UFnv, kV14PlV3PFnv, kV14PlV3UFnv, 0xad0c67cd0187bab1ull, 0x68cf980d009d8ec9ull, 0xcd30792ce168501aull, 0x33fb64dddcf39f05ull, 0x3b823b1969dbf2d5ull, 0xd8848d3f949cde2eull, 0x1d4b0aa64b608b77ull, 0x207df664fb045742ull, 0x51a54b5a2c817253ull, 0xa70bcaf24dd51d7dull, 0x86f4cfa0aab97150ull, 0xb5a2a6cb20c28043ull, kVelaPlxFnv, kVelaPlxwFnv}; for (uint64_t x : k) if (x == h) return true; return false; }   // + exact plx / plxw + q1mkb_v3 + pl_v3
 inline bool vela_lr_pre_hash(uint64_t h) { if (vela_fp_pre_hash(h)) return true; static const uint64_t k[] = {0x8c93275eafe1535cull, 0xd8c9c63690c44ba5ull, 0x7996c05b3eb62885ull, 0xc781ac590291613full, 0xebb0273e94d3374dull, 0x2d76182a5d77764full}; for (uint64_t x : k) if (x == h) return true; return false; }
 // Vela: FNV-1a64 of the regenerated pass-01 (pre) shaders that bake the even quad mask; guard_fsr411_prepass_quads must not run on them.
 // FNV-1a64 of the fused pre f1g (pass-01 of the general 1080 performance bundle in Vela 0.8.4); Vela 0.8.6: or variant d
@@ -99,7 +101,9 @@ inline bool vela_fused_pre(const std::vector<uint32_t>& w) {
 inline uint64_t vela_fnv(const std::vector<uint32_t>& w) { uint64_t h = 0xcbf29ce484222325ull; const unsigned char* p = reinterpret_cast<const unsigned char*>(w.data());
     for (size_t i = 0, n = w.size() * 4; i < n; ++i) h = (h ^ p[i]) * 0x100000001b3ull; return h; }
 inline bool vela_k1x(const std::vector<uint32_t>& w) { const uint64_t h = vela_fnv(w); return h == 0x17de83328b2e6065ull || h == 0x161689a8c07d3f75ull; }   // + UP k1x
-inline bool vela_k2u(const std::vector<uint32_t>& w) { const uint64_t h = vela_fnv(w); return h == 0xe28d58d95e8cdca6ull || h == 0x72169abf0b2d80c1ull || h == 0x4305d26181ffdccaull || h == 0x3c828ab2d859f828ull; }   // + UP k2lu + v13 k2lu_v3
+inline bool vela_k2u(const std::vector<uint32_t>& w) { const uint64_t h = vela_fnv(w); return h == 0xe28d58d95e8cdca6ull || h == 0x72169abf0b2d80c1ull || h == kV14K2luV4PFnv || h == kV14K2luV4UFnv; }   // + UP k2lu + v14 k2lu_v4
+inline bool vela_v14_pre_hash(uint64_t h) { return h == kV14Q1mkbV3PFnv || h == kV14Q1mkbV3UFnv || h == kV14PlV3PFnv || h == kV14PlV3UFnv; }
+inline bool vela_v14_k2_hash(uint64_t h)  { return h == kV14K2luV4PFnv || h == kV14K2luV4UFnv; }
 inline bool vela_baked_pre(const std::vector<uint32_t>& w) {
     static const uint64_t k[] = {0x067a3d152a1be205ull, 0xa62a14415b4caeb9ull,   // + f1g (fused pre, guarded HTP-input store)
                                  0xcc403297d7247000ull,   // Variant d (f1g's guard and HTP-input store, byte for byte)
@@ -113,11 +117,9 @@ inline bool vela_baked_pre(const std::vector<uint32_t>& w) {
     return vela_lr_pre_hash(h);
 }
 
-// Vela 0.8.16: embedded pass-01 / K2 for the product (no files, no env): Fast -> q3kb (P / UP weights) or q3 (other weights);
-// exact -> pl (plk only with VELA_PLK=1: plk + wave64 measured slower). Guards as for the baked-weight prepass: the live initializer bytes 0..1087 must hash to the baked
-// weights and the active pass-01 must be the shipped pl. K2 rha replaces k2lu (P or UP by k2lu's hash) in Fast only.
-#include "vela-fast-spv.hpp"
-#include "vela-v12-spv.hpp"
+// Vela 0.8.16: embedded pass-01 / K2 for the product (no files, no env): Fast -> q1mkb_v3 (P / UP weights) or q1m (other weights);
+// exact -> pl_v3 (plk only with VELA_PLK=1). Guards as for the baked-weight prepass: the live initializer bytes 0..1087 must hash to the baked
+// weights and the active pass-01 must be the shipped pl. K2 k2lu_v4 replaces k2lu (P or UP by k2lu's hash) in both Fast and Standard.
 inline bool vela_v12_pre_on() { const char* e = std::getenv("VELA_V12_PRE"); return !(e && e[0] == '0'); }
 inline bool vela_v13_u15_on() { const char* e = std::getenv("VELA_V13_U15"); return !(e && e[0] == '0'); }
 inline bool vela_v13_k2_on()  { const char* e = std::getenv("VELA_V13_K2");  return !(e && e[0] == '0'); }
@@ -130,8 +132,8 @@ inline void vela_ff_pre(std::vector<uint32_t>& code, const std::vector<std::uint
     const auto put = [&](const uint32_t* b, size_t n, const char* what) { code.assign(b, b + n); std::fprintf(stderr, "Fast: pass-01 %s (weights %016llx)\n", what, (unsigned long long)wh); };
     if (fast == 1) {
         if (vela_v12_pre_on()) {
-            if (P) { put(kV12Q1mkbP, std::size(kV12Q1mkbP), "q1mkb_v2_p (Fast v12)"); return; }
-            if (U) { put(kV12Q1mkbU, std::size(kV12Q1mkbU), "q1mkb_v2_u (Fast v12)"); return; }
+            if (P) { put(kV14Q1mkbV3P, std::size(kV14Q1mkbV3P), "q1mkb_v3_p (Fast v14 Wave64 CR + gather depth + log2x2)"); return; }
+            if (U) { put(kV14Q1mkbV3U, std::size(kV14Q1mkbV3U), "q1mkb_v3_u (Fast v14 Wave64 CR + gather depth + log2x2)"); return; }
         }
         if (P) put(kFfQ1mkbP, std::size(kFfQ1mkbP), "q1mkb_p (Fast)"); else if (U) put(kFfQ1mkbU, std::size(kFfQ1mkbU), "q1mkb_u (Fast)"); else put(kFfQ1m, std::size(kFfQ1m), "q1m generic (Fast)"); return;
     }
@@ -142,17 +144,17 @@ inline void vela_ff_pre(std::vector<uint32_t>& code, const std::vector<std::uint
         return;
     }
     if (vela_v13_pl_on()) {
-        if (P) { put(kV13PlV2P, std::size(kV13PlV2P), "pl_v2_p (Standard v13)"); return; }
-        if (U) { put(kV13PlV2U, std::size(kV13PlV2U), "pl_v2_u (Standard v13)"); return; }
+        if (P) { put(kV14PlV3P, std::size(kV14PlV3P), "pl_v3_p (Standard v14 Wave64 CR + gather depth)"); return; }
+        if (U) { put(kV14PlV3U, std::size(kV14PlV3U), "pl_v3_u (Standard v14 Wave64 CR + gather depth)"); return; }
     }
 }
 inline bool vela_v12_k2(std::vector<uint32_t>& code) {
     if (!vela_v13_k2_on()) return false;
     const uint64_t h = vela_r3_fnv(code.data(), code.size() * 4);
-    if (h == 0x72169abf0b2d80c1ull) code.assign(kV13K2luV3U, kV13K2luV3U + std::size(kV13K2luV3U));
-    else if (h == 0xe28d58d95e8cdca6ull) code.assign(kV13K2luV3P, kV13K2luV3P + std::size(kV13K2luV3P));
+    if (h == 0x72169abf0b2d80c1ull) code.assign(kV14K2luV4U, kV14K2luV4U + std::size(kV14K2luV4U));
+    else if (h == 0xe28d58d95e8cdca6ull) code.assign(kV14K2luV4P, kV14K2luV4P + std::size(kV14K2luV4P));
     else return false;
-    std::fprintf(stderr, "Vela v13: K2 k2lu_v3_%c (zero-LDS FP16-cache + 5-exp2 Gaussian)\n", h == 0x72169abf0b2d80c1ull ? 'u' : 'p');
+    std::fprintf(stderr, "Vela v14: K2 k2lu_v4_%c (reg-split 3-row cache + f16 Gaussian + FP16 rational rec4 + w64)\n", h == 0x72169abf0b2d80c1ull ? 'u' : 'p');
     return true;
 }
 inline bool vela_ff_k2(std::vector<uint32_t>& code) {   // Fast only; true = replaced (keeps k2lu's HTP K1 read: NPU path stays)
@@ -176,7 +178,7 @@ inline int vela_exact_pre(std::vector<uint32_t>& code, int fast) {
     const bool wg = w && w[0] == '1', x0 = (f && *f) ? (std::atoi(f) & 1) != 0 : true;
     int got = 0; const char* why = "";
     if (fast) why = " (Fast prepass: not used)";
-    else if (gh == kV13PlV2PFnv || gh == kV13PlV2UFnv) { got = 3; why = " (Standard v13 pl_v2: X0+wg built-in)"; }
+    else if (gh == kV14PlV3PFnv || gh == kV14PlV3UFnv) { got = 3; why = " (Standard v14 pl_v3: X0+wg built-in)"; }
     else if (gh != 0x4d243005c298aaf8ull) why = " (pass-01 is not pl)";
     else if (x0 && wg) { if (vela_splice(code, kVelaPlxw, std::size(kVelaPlxw), kVelaPlxwFnv)) got = 3; else why = " (splice refused)"; }
     else if (x0) { if (vela_splice(code, kVelaPlx, std::size(kVelaPlx), kVelaPlxFnv)) got = 1; else why = " (splice refused)"; }

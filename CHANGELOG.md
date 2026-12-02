@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.16.0 — 2026-12-02 (with NPU Package 27)
+
+- **Smoother FrameGen in 30 FPS & DXVK games (such as *DREDGE*):** fixed FrameGen dropping to half speed on games that wait for display presentation, and added a VSync-locked frame pacer so `30 → 60 FPS` runs evenly on 120 Hz screens with smooth motion and no judder.
+- **Zero-restart Universal NPU Upscaling & any-resolution support:** Universal NPU Upscaling now runs in zero-overhead standby so you can turn it on, switch between **QuickSRNet** and **SESR-M11**, or turn it off mid-game without restarting. It also now upscales any in-game resolution below native (`480p`, `540p`, `648p`, `720p`, `800×450`, etc.) instead of locking Steam's resolution override.
+- **Fixed zoomed / cropped screens in *Stray* and resolution issues in *Persona 3 Reload*, *Metaphor*, and *Dragon Quest XI S*:** games set up on older Vela versions automatically reset leftover Steam `960×540` / `1280×720` resolution overrides back to `Default`.
+- **Fixed flashing lights & black screens in FSR 4 (such as *Dead as Disco* on Odin 3):** protected FSR 4's HDR shaders against extreme emissive highlights so bright lights can no longer trigger black flashes through bloom and auto-exposure.
+- **Manual target `.exe` & Proxy DLL selector:** added an optional collapsible **Target** selector at the bottom of the **Upscale** tab so you can choose a specific game executable or switch the proxy DLL (`dxgi.dll`, `version.dll`, `winmm.dll`, `dinput8.dll`, `dbghelp.dll`, `wininet.dll`, `winhttp.dll`) per game while keeping automatic detection as the default.
+- **NPU Package 27 & Odin 3 installer fix:** rebuilt **SESR-M11** with zero NPU memory spill (much lower memory bandwidth with identical image quality), improved NPU daemon responsiveness and multi-chip support across Snapdragon 8 Gen 2, 8 Gen 3, 8 Elite, and 8 Elite Gen 5, and removed the unused legacy `mlfi_s1` installer check that failed on Odin 3.
+
 ## 0.15.7 — 2026-12-01 (with NPU Package 26)
 
 - **Nearly 2× faster FSR 4 on the NPU (NPU Package 26, same image quality):** rebuilt all FSR 4 NPU graphs across Snapdragon 8 Gen 2, 8 Gen 3, 8 Elite, and 8 Elite Gen 5 — cutting 1080p NPU frame time nearly in half (**6.9 ms → ~3.7 ms**) and 720p from **3.2 ms → ~1.8 ms** with zero loss in image quality.

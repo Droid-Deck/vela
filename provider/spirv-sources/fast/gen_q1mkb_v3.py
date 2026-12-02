@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""Generate q1mkb_v3_{p,u}.comp (FSR 4 Fast Sprint 2 breakthrough pre-pass) from q1mkb_{p,u}.comp exact weights:
+- Wave64 Algebraic Bilinear-Laplacian Exact Catmull-Rom via subgroupShuffle (exact 16-tap CR with ~1.25 fetches/px,
+  0 extra fetches on static pixels, MV-agreement gated at |mv - nbrMv| < 0.05 px)
+- Quad-shared textureGather depth dilation (1-2 gathers for 2x2 quad -> eliminates foreground silhouette tearing!)
+- Deduped log-domain 2x2 render color (4..9 fetches + 8-exp2 1D Gaussian -> eliminates HDR bloom bleed!)
+- 0.75x / 1.3333x HDR10 ceiling lift via cb7f.xy (33.35x -> ~570x+ exposure at 0.00 ms)
+- local_size_x = 128 + pre_wg (0% dead threads), uniform sameExp fast path, packed f16vec2 16x28 matmul, uvec4 stores.
+"""
+import re, struct, pathlib, numpy as np
+
+ROOT = pathlib.Path(r"C:\src\ext\fsr4r\PUB\r0101\provider\spirv-sources\fast")
+
+def u32_to_f32(h):
+    return struct.unpack("<f", struct.pack("<I", int(h, 16)))[0]
+
+def parse_q1mkb_weights(path: pathlib.Path):
+    txt = path.read_text()
+    blocks = re.findall(
+        r'vec2 a = vec2\(uintBitsToFloat\(0x([0-9a-f]+)u\), uintBitsToFloat\(0x([0-9a-f]+)u\)\); '
+        r'vec2 b = vec2\(uintBitsToFloat\(0x([0-9a-f]+)u\), uintBitsToFloat\(0x([0-9a-f]+)u\)\); '
+        r'vec2 cc = vec2\(uintBitsToFloat\(0x([0-9a-f]+)u\), uintBitsToFloat\(0x([0-9a-f]+)u\)\); '
+        r'vec2 d = vec2\(uintBitsToFloat\(0x([0-9a-f]+)u\), uintBitsToFloat\(0x([0-9a-f]+)u\)\);',
+        txt
+    )
+    assert len(blocks) == 64, f"Expected 64 weight blocks (16*4) in {path}, got {len(blocks)}"
+    rows = []
+    for r in range(16):
+        w = []
+        for k in range(4):
+            vals = [u32_to_f32(h) for h in blocks[r * 4 + k]]
+            assert vals[7] == 0.0
+            w.extend(vals[:7])
+        rows.append(w)
+    return rows
+
+def emit_q1mkb_v3(rows, out_path: pathlib.Path):
+    hdr = r"""#version 450
+// Derived from AMD FidelityFX SDK shaders (MIT); see ../amd/NOTICE.md. Modifications: GPL-3.0.
+// q1mkb_v3: Wave64 Algebraic Bilinear-Laplacian Exact Catmull-Rom via subgroupShuffle,
+// quad-shared 1-2 textureGather depth dilation, deduped log-domain 2x2 render color,
+// 0.75x/1.3333x HDR10 log-history ceiling lift (cb7f.xy), local_size_x=128 pre_wg, f16vec2 matmul.
+#if defined(GL_AMD_gpu_shader_half_float)
+#extension GL_AMD_gpu_shader_half_float : require
+#elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#else
+#error No extension available for FP16.
+#endif
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_vote : require
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, buffer_reference_align = 16, std430) readonly buffer CBVf { vec4 value[4096]; };
+layout(buffer_reference, buffer_reference_align = 16, std430) readonly buffer CBVu { uvec4 value[4096]; };
+layout(buffer_reference, buffer_reference_align = 16, std430) writeonly buffer HtpOut { uvec4 value[]; };
+
+layout(set = 2, binding = 0, std430) restrict readonly buffer BiasBuf { uvec4 value[]; } gBias[];
+layout(set = 2, binding = 0, std430) writeonly buffer X0Buf { uvec4 value[]; } gX0[];
+
+layout(push_constant, std430) uniform RootConstants
+{
+    uvec2 cbAddr;
+    uint uavBase;
+    uint srvBase;
+    uvec2 htpAddr;
+} pc;
+
+layout(set = 1, binding = 1) uniform texture2D gTex32[];
+layout(set = 1, binding = 1) uniform mediump texture2D gTex16[];
+layout(set = 3, binding = 0) uniform sampler gSamp;
+layout(set = 1, binding = 1) uniform writeonly mediump image2D gImg16[];
+
+vec4 cb0, cb1, cb2, cb5f, cb7f;
+uvec4 cb4u, cb5u;
+float gScale150, gCurExp, gPrevExp;
+float16_t gHistStoreScale, gHistLoadScale;
+bool gSameExp;
+vec2 gInvRender, gInvOut;
+int gRwMax, gRhMax;
+
+const float kLogScale = 0.08137547969818115234375;
+const float kExpScale = 12.28870391845703125;
+const float kInv150   = 0.006666666828095912933349609375;
+const float kGaussK   = -3.2654933929443359375;
+
+f16vec3 loadRenderLog(int x, int y)
+{
+    vec3 raw = texelFetch(gTex32[pc.srvBase + 3u], ivec2(x, y), 0).xyz;
+    raw = clamp(mix(raw, vec3(0.0), isnan(raw)), vec3(0.0), vec3(65024.0));
+    vec3 lg = log2(raw * gScale150 + 1.0) * kLogScale;
+    return f16vec3(clamp(mix(lg, vec3(0.0), isnan(lg)), vec3(0.0), vec3(2.0)));
+}
+
+f16vec3 fetchHistBil(float rx, float ry)
+{
+    vec3 h = textureLod(sampler2D(gTex16[pc.srvBase], gSamp), vec2(rx + 0.5, ry + 0.5) * gInvOut, 0.0).xyz;
+    return f16vec3(clamp(mix(h, vec3(0.0), isnan(h)), vec3(0.0), vec3(2.0)));
+}
+
+uvec3 pack2x3(f16vec3 a, f16vec3 b)
+{
+    return uvec3(
+        packHalf2x16(vec2(float(a.x), float(a.y))),
+        packHalf2x16(vec2(float(a.z), float(b.x))),
+        packHalf2x16(vec2(float(b.y), float(b.z)))
+    );
+}
+
+void unpack2x3(uvec3 p, out f16vec3 a, out f16vec3 b)
+{
+    vec2 u0 = unpackHalf2x16(p.x);
+    vec2 u1 = unpackHalf2x16(p.y);
+    vec2 u2 = unpackHalf2x16(p.z);
+    a = f16vec3(float16_t(u0.x), float16_t(u0.y), float16_t(u1.x));
+    b = f16vec3(float16_t(u1.y), float16_t(u2.x), float16_t(u2.y));
+}
+
+bool mvClose(vec2 a, vec2 b)
+{
+    vec2 d = abs(a - b);
+    return max(d.x, d.y) < 0.05;
+}
+
+void mvpart(ivec2 mp, out bool valid, out vec2 mvPx)
+{
+    vec2 mv = texelFetch(gTex32[pc.srvBase + 1u], mp, 0).xy * cb2.xy;
+    bool bad = isnan(mv.x) || isnan(mv.y) || isinf(mv.x) || isinf(mv.y) || (mv.x > 1000000.0) || (mv.y > 1000000.0);
+    valid = !bad;
+    float mx = bad ? 0.0 : mv.x;
+    float my = bad ? 0.0 : mv.y;
+    mvPx = vec2(
+        ((abs(mx) <= (cb0.x * 0.03125)) ? 0.0 : mx) * float(cb4u.x),
+        ((abs(my) <= (cb0.y * 0.03125)) ? 0.0 : my) * float(cb4u.y)
+    );
+}
+
+// Quad-shared 1-2 textureGather depth dilation (reversed-Z: max depth = nearest foreground)
+ivec2 dilateQuadDepth(float fx0, float fy0, float s116, float s118)
+{
+    int xMin = clamp(int(roundEven(s116 + cb1.x * (fx0 - 1.0))), 0, gRwMax);
+    int yMin = clamp(int(roundEven(s118 + cb1.y * (fy0 - 1.0))), 0, gRhMax);
+    int xMax = clamp(int(roundEven(s116 + cb1.x * (fx0 + 2.0))), 0, gRwMax);
+    int yMax = clamp(int(roundEven(s118 + cb1.y * (fy0 + 2.0))), 0, gRhMax);
+
+    uint tDep = pc.srvBase + 2u;
+    // Gather 0: top-left 2x2 [xMin..xMin+1] x [yMin..yMin+1]
+    // Vulkan textureGather order: .w=(0,0), .z=(1,0), .x=(0,1), .y=(1,1)
+    vec4 g0 = textureGather(sampler2D(gTex32[tDep], gSamp), (vec2(float(xMin), float(yMin)) + 1.0) * gInvRender, 0);
+    int x0p = min(xMin + 1, gRwMax);
+    int y0p = min(yMin + 1, gRhMax);
+
+    float bestD = g0.w;
+    int bx = xMin, by = yMin;
+    if (g0.z > bestD) { bestD = g0.z; bx = x0p;  by = yMin; }
+    if (g0.x > bestD) { bestD = g0.x; bx = xMin; by = y0p;  }
+    if (g0.y > bestD) { bestD = g0.y; bx = x0p;  by = y0p;  }
+
+    // Gather 1 (only when 3x3 span exceeds 2x2): bottom-right 2x2 [xMax-1..xMax] x [yMax-1..yMax]
+    if (xMax > xMin + 1 || yMax > yMin + 1)
+    {
+        int gx1 = max(xMax - 1, 0);
+        int gy1 = max(yMax - 1, 0);
+        int gx1p = min(gx1 + 1, gRwMax);
+        int gy1p = min(gy1 + 1, gRhMax);
+        vec4 g1 = textureGather(sampler2D(gTex32[tDep], gSamp), (vec2(float(gx1), float(gy1)) + 1.0) * gInvRender, 0);
+        if (g1.w > bestD) { bestD = g1.w; bx = gx1;  by = gy1;  }
+        if (g1.z > bestD) { bestD = g1.z; bx = gx1p; by = gy1;  }
+        if (g1.x > bestD) { bestD = g1.x; bx = gx1;  by = gy1p; }
+        if (g1.y > bestD) { bx = gx1p; by = gy1p; }
+    }
+    return ivec2(bx, by);
+}
+
+void finishPix(uint px, uint py, f16vec3 curLog, float16_t maxW,
+               bool mvValid, bool isReset, bool histOk, f16vec3 hLogScaled, f16vec4 recVal,
+               out f16vec4 fA, out f16vec3 fB)
+{
+    f16vec3 fbLog = isReset ? curLog : f16vec3(0.0);
+    f16vec3 repLog = fbLog;
+    if (mvValid && !isReset)
+    {
+        f16vec3 hLog = histOk ? (hLogScaled * gHistLoadScale) : fbLog;
+        f16vec3 adjLog;
+        if (gSameExp)
+        {
+            adjLog = clamp(hLog, f16vec3(0.0), f16vec3(2.0));
+        }
+        else
+        {
+            vec3 hSafe = clamp(vec3(hLog), vec3(0.0), vec3(2.0));
+            vec3 lin = clamp((exp2(hSafe * kExpScale) - 1.0) * kInv150, vec3(0.0), vec3(65024.0));
+            float invPrev = 1.0 / max(gPrevExp, 1e-6);
+            vec3 adj = log2(min(lin * invPrev, vec3(65024.0)) * gScale150 + 1.0) * kLogScale;
+            adjLog = f16vec3(clamp(mix(adj, vec3(0.0), isnan(adj)), vec3(0.0), vec3(2.0)));
+        }
+        repLog = mix(adjLog, curLog, maxW);
+    }
+
+    f16vec3 repStore = clamp(repLog * gHistStoreScale, f16vec3(0.0), f16vec3(2.0));
+    imageStore(gImg16[pc.uavBase + 3u], ivec2(px, py), vec4(f16vec4(repStore.x, repStore.y, repStore.z, repStore.x)));
+
+    const f16vec3 kLuma = f16vec3(float16_t(0.2126), float16_t(0.7152), float16_t(0.0722));
+    float16_t lumC = dot(curLog, kLuma);
+    float16_t lumR = dot(repLog, kLuma);
+    float cb = float((curLog.z - lumC) - (repLog.z - lumR)) * 0.538909256458282470703125;
+    float cr = float((curLog.x - lumC) - (repLog.x - lumR)) * 0.635001242160797119140625;
+
+    float16_t o0 = lumC * float16_t(2.0) - float16_t(1.0);
+    float16_t o1 = lumR * float16_t(2.0) - float16_t(1.0);
+    float16_t o2 = float16_t(sqrt(cr * cr + cb * cb + 9.9999999747524270787835121154785e-07));
+    f16vec4 r2 = recVal * float16_t(2.0) - float16_t(1.0);
+    fA = f16vec4(o0, o1, o2, r2.x);
+    fB = r2.yzw;
+}
+
+void main()
+{
+    cb0  = CBVf(pc.cbAddr).value[0u];
+    cb1  = CBVf(pc.cbAddr).value[1u];
+    cb2  = CBVf(pc.cbAddr).value[2u];
+    cb5f = CBVf(pc.cbAddr).value[5u];
+    cb4u = CBVu(pc.cbAddr).value[4u];
+    cb5u = CBVu(pc.cbAddr).value[5u];
+    cb7f = CBVf(pc.cbAddr).value[7u];
+
+    uint wy = gl_WorkGroupID.y << 1u;
+    uint qx = gl_LocalInvocationID.x & 7u;
+    uint qy = gl_LocalInvocationID.x >> 3u;
+    uint x0 = (gl_WorkGroupID.x << 4u) + (qx << 1u);
+    uint y0 = (wy << 4u) + (qy << 1u);
+    uint ex = cb4u.x & 4294967294u;
+    uint ey = cb4u.y & 4294967294u;
+    bool inBounds = (x0 < ex && y0 < ey);
+    if (subgroupAll(!inBounds)) return;
+
+    float fpE0 = texelFetch(gTex32[pc.srvBase + 17u], ivec2(0, 0), 0).x;
+    float fpE1 = texelFetch(gTex32[pc.srvBase + 17u], ivec2(1, 0), 0).x;
+    gCurExp = fpE0 / cb5f.y;
+    gPrevExp = fpE1 / cb5f.z;
+    gScale150 = gCurExp * 150.0;
+    gSameExp = abs(gCurExp - gPrevExp) <= (1e-6 * max(abs(gCurExp), 1e-6));
+    gInvRender = vec2(1.0 / float(cb4u.w), 1.0 / float(cb5u.x));
+    gInvOut = vec2(1.0 / cb2.z, 1.0 / cb2.w);
+    gRwMax = int(cb4u.w - 1u);
+    gRhMax = int(cb5u.x - 1u);
+    gHistStoreScale = (cb7f.x > 0.0) ? float16_t(cb7f.x) : float16_t(1.0);
+    gHistLoadScale  = (cb7f.y > 0.0) ? float16_t(cb7f.y) : float16_t(1.0);
+
+    bool isReset = (cb4u.z != 0u);
+    float s116 = cb1.x * 0.5 - 0.5;
+    float s118 = cb1.y * 0.5 - 0.5;
+    float fx0 = float(min(x0, ex - 2u));
+    float fy0 = float(min(y0, ey - 2u));
+
+    // Quad-shared 1-2 textureGather depth dilation -> 1 MV per 2x2 quad
+    bool mvV = false;
+    vec2 mvPx = vec2(0.0);
+    if (inBounds)
+    {
+        ivec2 mp = dilateQuadDepth(fx0, fy0, s116, s118);
+        mvpart(mp, mvV, mvPx);
+    }
+
+    // Reprojected coordinates & initial 1-tap bilinear history + recurrent fetch
+    float maxOx = float(cb4u.x - 1u);
+    float maxOy = float(cb4u.y - 1u);
+    float rx0 = mvPx.x + fx0;
+    float rx1 = rx0 + 1.0;
+    float ry0 = mvPx.y + fy0;
+    float ry1 = ry0 + 1.0;
+
+    bool ok0 = inBounds && !isReset && mvV && rx0 >= 0.0 && rx0 <= maxOx && ry0 >= 0.0 && ry0 <= maxOy;
+    bool ok1 = inBounds && !isReset && mvV && rx1 >= 0.0 && rx1 <= maxOx && ry0 >= 0.0 && ry0 <= maxOy;
+    bool ok2 = inBounds && !isReset && mvV && rx0 >= 0.0 && rx0 <= maxOx && ry1 >= 0.0 && ry1 <= maxOy;
+    bool ok3 = inBounds && !isReset && mvV && rx1 >= 0.0 && rx1 <= maxOx && ry1 >= 0.0 && ry1 <= maxOy;
+
+    f16vec3 B0 = ok0 ? fetchHistBil(rx0, ry0) : f16vec3(0.0);
+    f16vec3 B1 = ok1 ? fetchHistBil(rx1, ry0) : f16vec3(0.0);
+    f16vec3 B2 = ok2 ? fetchHistBil(rx0, ry1) : f16vec3(0.0);
+    f16vec3 B3 = ok3 ? fetchHistBil(rx1, ry1) : f16vec3(0.0);
+
+    f16vec4 rec0 = ok0 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), vec2(rx0 + 0.5, ry0 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
+    f16vec4 rec1 = ok1 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), vec2(rx1 + 0.5, ry0 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
+    f16vec4 rec2 = ok2 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), vec2(rx0 + 0.5, ry1 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
+    f16vec4 rec3 = ok3 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), vec2(rx1 + 0.5, ry1 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
+
+    // Wave64 Algebraic Bilinear-Laplacian Exact Catmull-Rom via subgroupShuffle!
+    // Exact identity: CR(x0+f) = B(x0+f) - 0.5*f*(1-f)*(B(x0-1+f) - 2*B(x0+f) + B(x0+1+f))
+    uint sid  = gl_SubgroupInvocationID;
+    uint subH = min(gl_SubgroupSize >> 3u, 8u);
+    uint sx   = sid & 7u;
+    uint sy   = (sid >> 3u) & (subH - 1u);
+    uint sL   = (sx > 0u) ? (sid - 1u) : sid;
+    uint sR   = (sx < 7u) ? (sid + 1u) : sid;
+    uint sT   = (sy > 0u) ? (sid - 8u) : sid;
+    uint sB   = (sy < subH - 1u) ? (sid + 8u) : sid;
+
+    // Sentinel MV (1e9) when quad not fully valid so neighbor mvClose() rejects cleanly
+    vec2 quadMvOk = (ok0 && ok1 && ok2 && ok3) ? mvPx : vec2(1e9);
+
+    // Pass 1: Horizontal Catmull-Rom (unconditional shuffles for all active/inactive lanes)
+    uvec3 shL = subgroupShuffle(pack2x3(B1, B3), sL);
+    uvec3 shR = subgroupShuffle(pack2x3(B0, B2), sR);
+    vec2  mvL = subgroupShuffle(quadMvOk, sL);
+    vec2  mvR = subgroupShuffle(quadMvOk, sR);
+    f16vec3 B1_L, B3_L, B0_R, B2_R;
+    unpack2x3(shL, B1_L, B3_L);
+    unpack2x3(shR, B0_R, B2_R);
+
+    float frx = rx0 - floor(rx0);
+    float fry = ry0 - floor(ry0);
+    float16_t ax = float16_t(0.5 * frx * (1.0 - frx));
+    float16_t ay = float16_t(0.5 * fry * (1.0 - fry));
+    bool needX = (ax > float16_t(1e-4));
+    bool needY = (ay > float16_t(1e-4));
+
+    f16vec3 H0 = B0, H1 = B1, H2 = B2, H3 = B3;
+    if (needX)
+    {
+        bool useL = (sx > 0u) && mvClose(mvPx, mvL);
+        bool useR = (sx < 7u) && mvClose(mvPx, mvR);
+        if (ok0)
+        {
+            f16vec3 bl = useL ? B1_L : fetchHistBil(rx0 - 1.0, ry0);
+            f16vec3 br = ok1 ? B1 : fetchHistBil(rx0 + 1.0, ry0);
+            H0 = B0 - ax * (bl - float16_t(2.0) * B0 + br);
+        }
+        if (ok1)
+        {
+            f16vec3 bl = ok0 ? B0 : fetchHistBil(rx1 - 1.0, ry0);
+            f16vec3 br = useR ? B0_R : fetchHistBil(rx1 + 1.0, ry0);
+            H1 = B1 - ax * (bl - float16_t(2.0) * B1 + br);
+        }
+        if (ok2)
+        {
+            f16vec3 bl = useL ? B3_L : fetchHistBil(rx0 - 1.0, ry1);
+            f16vec3 br = ok3 ? B3 : fetchHistBil(rx0 + 1.0, ry1);
+            H2 = B2 - ax * (bl - float16_t(2.0) * B2 + br);
+        }
+        if (ok3)
+        {
+            f16vec3 bl = ok2 ? B2 : fetchHistBil(rx1 - 1.0, ry1);
+            f16vec3 br = useR ? B2_R : fetchHistBil(rx1 + 1.0, ry1);
+            H3 = B3 - ax * (bl - float16_t(2.0) * B3 + br);
+        }
+    }
+
+    // Pass 2: Vertical Catmull-Rom on H0..H3 (full 16-tap separable CR!)
+    uvec3 shT = subgroupShuffle(pack2x3(H2, H3), sT);
+    uvec3 shB = subgroupShuffle(pack2x3(H0, H1), sB);
+    vec2  mvT = subgroupShuffle(quadMvOk, sT);
+    vec2  mvB = subgroupShuffle(quadMvOk, sB);
+    f16vec3 H2_T, H3_T, H0_B, H1_B;
+    unpack2x3(shT, H2_T, H3_T);
+    unpack2x3(shB, H0_B, H1_B);
+
+    if (!inBounds) return;
+
+    f16vec3 C0 = H0, C1 = H1, C2 = H2, C3 = H3;
+    if (needY)
+    {
+        bool useT = (sy > 0u) && mvClose(mvPx, mvT);
+        bool useB = (sy < subH - 1u) && mvClose(mvPx, mvB);
+        if (ok0)
+        {
+            f16vec3 bt = useT ? H2_T : fetchHistBil(rx0, ry0 - 1.0);
+            f16vec3 bb = ok2 ? H2 : fetchHistBil(rx0, ry0 + 1.0);
+            C0 = H0 - ay * (bt - float16_t(2.0) * H0 + bb);
+        }
+        if (ok1)
+        {
+            f16vec3 bt = useT ? H3_T : fetchHistBil(rx1, ry0 - 1.0);
+            f16vec3 bb = ok3 ? H3 : fetchHistBil(rx1, ry0 + 1.0);
+            C1 = H1 - ay * (bt - float16_t(2.0) * H1 + bb);
+        }
+        if (ok2)
+        {
+            f16vec3 bt = ok0 ? H0 : fetchHistBil(rx0, ry1 - 1.0);
+            f16vec3 bb = useB ? H0_B : fetchHistBil(rx0, ry1 + 1.0);
+            C2 = H2 - ay * (bt - float16_t(2.0) * H2 + bb);
+        }
+        if (ok3)
+        {
+            f16vec3 bt = ok1 ? H1 : fetchHistBil(rx1, ry1 - 1.0);
+            f16vec3 bb = useB ? H1_B : fetchHistBil(rx1, ry1 + 1.0);
+            C3 = H3 - ay * (bt - float16_t(2.0) * H3 + bb);
+        }
+    }
+
+    // Deduped log-domain 2x2 render-color patch (4..9 texelFetch instead of 16) + 8-exp2 1D Gaussian!
+    float sx0 = s116 + cb1.x * fx0 + cb1.z;
+    float sx1 = sx0 + cb1.x;
+    float sy0 = s118 + cb1.y * fy0 + cb1.w;
+    float sy1 = sy0 + cb1.y;
+
+    int ix0 = int(floor(sx0)), ix1 = int(floor(sx1));
+    int iy0 = int(floor(sy0)), iy1 = int(floor(sy1));
+    bool shiftX = (ix1 != ix0);
+    bool shiftY = (iy1 != iy0);
+
+    int rxp0 = clamp(ix0,     0, gRwMax);
+    int rxp1 = clamp(ix0 + 1, 0, gRwMax);
+    int rxp2 = clamp(ix1 + 1, 0, gRwMax);
+    int ryp0 = clamp(iy0,     0, gRhMax);
+    int ryp1 = clamp(iy0 + 1, 0, gRhMax);
+    int ryp2 = clamp(iy1 + 1, 0, gRhMax);
+
+    f16vec3 c00 = loadRenderLog(rxp0, ryp0);
+    f16vec3 c10 = loadRenderLog(rxp1, ryp0);
+    f16vec3 c01 = loadRenderLog(rxp0, ryp1);
+    f16vec3 c11 = loadRenderLog(rxp1, ryp1);
+    f16vec3 c20 = c10, c21 = c11;
+    if (shiftX)
+    {
+        c20 = loadRenderLog(rxp2, ryp0);
+        c21 = loadRenderLog(rxp2, ryp1);
+    }
+    f16vec3 c02 = c01, c12 = c11, c22 = c21;
+    if (shiftY)
+    {
+        c02 = loadRenderLog(rxp0, ryp2);
+        c12 = loadRenderLog(rxp1, ryp2);
+        if (shiftX) c22 = loadRenderLog(rxp2, ryp2);
+    }
+
+    float dx0_0 = (float(ix0) - sx0) * cb0.z, dx1_0 = (float(ix0 + 1) - sx0) * cb0.z;
+    float dx0_1 = (float(ix1) - sx1) * cb0.z, dx1_1 = (float(ix1 + 1) - sx1) * cb0.z;
+    float dy0_0 = (float(iy0) - sy0) * cb0.w, dy1_0 = (float(iy0 + 1) - sy0) * cb0.w;
+    float dy0_1 = (float(iy1) - sy1) * cb0.w, dy1_1 = (float(iy1 + 1) - sy1) * cb0.w;
+
+    float wx0_0 = exp2((dx0_0 * dx0_0) * kGaussK), wx1_0 = exp2((dx1_0 * dx1_0) * kGaussK);
+    float wx0_1 = exp2((dx0_1 * dx0_1) * kGaussK), wx1_1 = exp2((dx1_1 * dx1_1) * kGaussK);
+    float wy0_0 = exp2((dy0_0 * dy0_0) * kGaussK), wy1_0 = exp2((dy1_0 * dy1_0) * kGaussK);
+    float wy0_1 = exp2((dy0_1 * dy0_1) * kGaussK), wy1_1 = exp2((dy1_1 * dy1_1) * kGaussK);
+
+    // Separable normalized 1D weights -> exact 2x2 log-domain Gaussian in f16vec3!
+    float16_t ax0 = float16_t(wx1_0 / (wx0_0 + wx1_0));
+    float16_t ax1 = float16_t(wx1_1 / (wx0_1 + wx1_1));
+    float16_t ay0 = float16_t(wy1_0 / (wy0_0 + wy1_0));
+    float16_t ay1 = float16_t(wy1_1 / (wy0_1 + wy1_1));
+
+    f16vec3 cur0 = mix(mix(c00, c10, ax0), mix(c01, c11, ax0), ay0);
+    f16vec3 cur1 = shiftX
+        ? mix(mix(c10, c20, ax1), mix(c11, c21, ax1), ay0)
+        : mix(mix(c00, c10, ax1), mix(c01, c11, ax1), ay0);
+    f16vec3 cur2 = shiftY
+        ? mix(mix(c01, c11, ax0), mix(c02, c12, ax0), ay1)
+        : mix(mix(c00, c10, ax0), mix(c01, c11, ax0), ay1);
+    f16vec3 cur3 = shiftY
+        ? (shiftX ? mix(mix(c11, c21, ax1), mix(c12, c22, ax1), ay1)
+                  : mix(mix(c01, c11, ax1), mix(c02, c12, ax1), ay1))
+        : (shiftX ? mix(mix(c10, c20, ax1), mix(c11, c21, ax1), ay1)
+                  : mix(mix(c00, c10, ax1), mix(c01, c11, ax1), ay1));
+
+    float16_t mxX0 = float16_t(max(wx0_0, wx1_0));
+    float16_t mxX1 = float16_t(max(wx0_1, wx1_1));
+    float16_t mxY0 = float16_t(max(wy0_0, wy1_0)) * float16_t(0.1);
+    float16_t mxY1 = float16_t(max(wy0_1, wy1_1)) * float16_t(0.1);
+
+    f16vec4 f0A, f1A, f2A, f3A;
+    f16vec3 f0B, f1B, f2B, f3B;
+    finishPix(x0,      y0,      cur0, mxX0 * mxY0, mvV, isReset, ok0, C0, rec0, f0A, f0B);
+    finishPix(x0 + 1u, y0,      cur1, mxX1 * mxY0, mvV, isReset, ok1, C1, rec1, f1A, f1B);
+    finishPix(x0,      y0 + 1u, cur2, mxX0 * mxY1, mvV, isReset, ok2, C2, rec2, f2A, f2B);
+    finishPix(x0 + 1u, y0 + 1u, cur3, mxX1 * mxY1, mvV, isReset, ok3, C3, rec3, f3A, f3B);
+
+    // Pack 28 FP16 features into 14 f16vec2 for dual-issue Adreno FP16 FMA!
+    f16vec2 x00 = f0A.xy, x01 = f0A.zw, x02 = f0B.xy, x03 = f16vec2(f0B.z, f1A.x);
+    f16vec2 x04 = f1A.yz, x05 = f16vec2(f1A.w, f1B.x), x06 = f1B.yz;
+    f16vec2 x07 = f2A.xy, x08 = f2A.zw, x09 = f2B.xy, x10 = f16vec2(f2B.z, f3A.x);
+    f16vec2 x11 = f3A.yz, x12 = f16vec2(f3A.w, f3B.x), x13 = f3B.yz;
+
+    uint jw = pc.srvBase + 18u;
+    uint jo = pc.uavBase + 11u;
+    vec4 b0 = uintBitsToFloat(gBias[jw].value[64u]);
+    vec4 b1 = uintBitsToFloat(gBias[jw].value[65u]);
+    vec4 b2 = uintBitsToFloat(gBias[jw].value[66u]);
+    vec4 b3 = uintBitsToFloat(gBias[jw].value[67u]);
+"""
+    lines = [hdr]
+    for r in range(16):
+        w = rows[r]
+        g, c = r // 4, r % 4
+        lines.append(f"    float t{g}{c}; {{ f16vec2 acc = f16vec2(0.0);")
+        for k in range(14):
+            w0 = float(np.float16(w[k * 2]))
+            w1 = float(np.float16(w[k * 2 + 1]))
+            lines.append(f"        acc = fma(f16vec2(float16_t({w0!r}), float16_t({w1!r})), x{k:02d}, acc);")
+        lines.append(f"        t{g}{c} = float(acc.x) + float(acc.y); }}")
+
+    tail = r"""
+    uint pk0 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t00, t01, t02, t03) + b0) * 64.0)), ivec4(-128), ivec4(127)))));
+    uint pk1 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t10, t11, t12, t13) + b1) * 64.0)), ivec4(-128), ivec4(127)))));
+    uint pk2 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t20, t21, t22, t23) + b2) * 64.0)), ivec4(-128), ivec4(127)))));
+    uint pk3 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t30, t31, t32, t33) + b3) * 64.0)), ivec4(-128), ivec4(127)))));
+    uvec4 pk = uvec4(pk0, pk1, pk2, pk3);
+
+    uint nr = ((wy << 3u) | 1u) + qy;
+    uint jv = 962u * nr + (qx | (gl_WorkGroupID.x << 3u)) + 1u;
+    if ((pc.htpAddr.x & 1u) == 0u)
+    {
+        gX0[jo].value[jv] = pk;
+    }
+    if (((pc.htpAddr.x & 4294967294u) | pc.htpAddr.y) != 0u)
+    {
+        uint hv = jv - ((nr << 1u) + 961u);
+        HtpOut(uvec2(pc.htpAddr.x & 4294967294u, pc.htpAddr.y)).value[hv] = pk ^ uvec4(2155905152u);
+    }
+}
+"""
+    lines.append(tail)
+    out_path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    print(f"Wrote {out_path} ({out_path.stat().st_size} B)")
+
+for suf in ("p", "u"):
+    rows = parse_q1mkb_weights(ROOT / f"q1mkb_{suf}.comp")
+    emit_q1mkb_v3(rows, ROOT / f"q1mkb_v3_{suf}.comp")

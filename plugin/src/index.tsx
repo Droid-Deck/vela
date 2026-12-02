@@ -45,11 +45,18 @@ type NpuConflict = {
   detail: string;
   tokens: string[];
 };
+type SrModelId = "off" | "qsr" | "sesr";
+type SrResId = "game" | "480p" | "540p" | "648p" | "720p";
+type SrModelInfo = { id: "qsr" | "sesr"; name: string; tag: string; ready: boolean };
 type NpuExtraState = {
-  sr: "off" | "quality" | "ultra" | "performance";
+  sr: SrModelId | "quality" | "ultra" | "performance";
+  sr_res?: SrResId;
+  sr_models?: SrModelInfo[];
   fg: boolean;
   fg_mult?: number;
   fg_cap?: number;
+  gs_fps_limit?: number;
+  gs_refresh?: number;
   sr_layer: boolean;
   fg_layer: boolean;
   sr_installed: boolean;
@@ -63,9 +70,11 @@ type NpuExtraState = {
   fg_running?: boolean;
   fg_needs_restart?: boolean;
   sr_live?: boolean;
-  sr_running?: "off" | "quality" | "ultra" | "performance";
+  sr_running?: string;
   sr_needs_restart?: boolean;
   sr_tokens_stale?: boolean;
+  sr_res_stale?: boolean;
+  fg_tokens_stale?: boolean;
   conflicts?: NpuConflict[];
   sr_telemetry?: SrTelemetry | null;
   fg_telemetry?: FgTelemetry | null;
@@ -105,7 +114,8 @@ function wrap<A extends any[], T>(name: string) {
 const api = {
   game: wrap<[appid: string, window: string | null, launch: string | null], GameState>("game_state"),
   applyModel: wrap<[appid: string, model: string, launch: string | null, resolution: string | null], Switched>("apply_model"),
-  applyNpuSr: wrap<[appid: string, mode: string, launch: string | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_npu_sr"),
+  setTargetOverride: wrap<[appid: string, exe: string | null, proxyDll: string | null, launch: string | null, resolution: string | null], { launch_options: string | null; resolution?: string | null; changed: boolean; reapplied: boolean }>("set_target_override"),
+  applyNpuSr: wrap<[appid: string, mode: string | null, launch: string | null, res?: string | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_npu_sr"),
   applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: number | null, cap?: number | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
   fixConflict: wrap<[appid: string, tokens: string[], launch: string | null], { launch_options: string | null }>("fix_conflict"),
   llfgOff: wrap<[appid: string, launch: string | null], Switched>("llfg_off"),
@@ -128,6 +138,7 @@ let launchKept = "";
 let layerFixed = "";
 let windowFixed = "";
 let srTokensFixed = "";
+let srResFixed = "";
 
 // ---- Steam helpers --------------------------------------------------------------------------------------------------
 const isShortcut = (appid: string) => Number(appid) >= 2 ** 31 || Number(appid) < 0;
@@ -690,6 +701,17 @@ function Content() {
   const [gs, setGs] = useState<GameState | null>(null);
   const [gsApp, setGsApp] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [targetOpen, setTargetOpen] = useState(false);
+  const [srResRestart, setSrResRestart] = useState<string | null>(null);
+
+  useEffect(() => {
+    setTargetOpen(false);
+  }, [game?.appid]);
+  useEffect(() => {
+    if (srResRestart && (!gs?.running || game?.appid !== srResRestart)) {
+      setSrResRestart(null);
+    }
+  }, [gs?.running, game?.appid, srResRestart]);
 
   const load = async () => {
     const g = currentApp();
@@ -773,10 +795,10 @@ function Content() {
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
     await setOverride(r.resolution);
   }, queued);
-  const pickNpuSr = (mode: "off" | "quality" | "ultra" | "performance") => run(async () => {
+  const pickNpuSr = (mode: SrModelId, srRes?: SrResId) => run(async () => {
     if (!game) return;
     const launch = await launchOptions(game.appid);
-    const r = await api.applyNpuSr(game.appid, mode, launch);
+    const r = await api.applyNpuSr(game.appid, mode, launch, srRes ?? null);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
     if (r.resolution) await setOverride(r.resolution);
   });
@@ -791,6 +813,13 @@ function Content() {
     const launch = await launchOptions(game.appid);
     const r = await api.fixConflict(game.appid, tokens, launch);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
+  });
+  const updateTarget = (nextExe: string | null, nextProxy: string | null) => run(async () => {
+    if (!game) return;
+    const launch = await launchOptions(game.appid);
+    const r = await api.setTargetOverride(game.appid, nextExe, nextProxy, launch, res);
+    if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
+    if (r.resolution) await setOverride(r.resolution);
   });
 
   // ---- silent one-time fixes of what an older Vela left (only when state matches current game) ----
@@ -819,13 +848,37 @@ function Content() {
       layerFixed = game.appid;
       setTimeout(() => pick("off", true), 0);
     }
+    if (gs.npu_extra && gs.npu_extra.fg && gs.npu_extra.fg_tokens_stale && !busy && srTokensFixed !== `${game.appid}:fg`) {
+      srTokensFixed = `${game.appid}:fg`;
+      const fgMult = gs.npu_extra.fg_mult ?? 2;
+      const fgCap = gs.npu_extra.fg_cap ?? 0;
+      setTimeout(() => run(async () => {
+        const launch = await launchOptions(game.appid);
+        const r = await api.applyNpuFg(game.appid, true, launch, fgMult, fgCap);
+        if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
+      }, true), 0);
+    }
     if (gs.npu_extra && gs.npu_extra.sr !== "off" && gs.npu_extra.sr_tokens_stale && !busy && srTokensFixed !== game.appid) {
       srTokensFixed = game.appid;
       const srMode = gs.npu_extra.sr;
+      const srRes = gs.npu_extra.sr_res ?? null;
+      const wasRunning = !!gs.running;
       setTimeout(() => run(async () => {
         const launch = await launchOptions(game.appid);
-        const r = await api.applyNpuSr(game.appid, srMode, launch);
+        const r = await api.applyNpuSr(game.appid, srMode, launch, srRes);
         if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
+        if (r.resolution) {
+          await setOverride(r.resolution);
+          if (wasRunning && gs.npu_extra?.sr_res_stale) setSrResRestart(game.appid);
+        }
+      }, true), 0);
+    }
+    if (gs.npu_extra && gs.npu_extra.sr !== "off" && gs.npu_extra.sr_res_stale && !gs.npu_extra.sr_tokens_stale && !busy && srResFixed !== game.appid) {
+      srResFixed = game.appid;
+      const wasRunning = !!gs.running;
+      setTimeout(() => run(async () => {
+        await setOverride("Default");
+        if (wasRunning) setSrResRestart(game.appid);
       }, true), 0);
     }
   }
@@ -855,15 +908,13 @@ function Content() {
   const srConflicts = allConflicts.filter((c) => c.scope === "sr" || c.scope === "both");
   const fgConflicts = allConflicts.filter((c) => c.scope === "fg" || c.scope === "both");
   const hasConflict = allConflicts.length > 0;
-  const srWantW = nx?.sr === "quality" ? 1280 : 960;
-  const srWantH = nx?.sr === "quality" ? 720 : 540;
-  const srSurfCap = !!(ready && gs?.running && nx && nx.sr !== "off" && !srNeedsRestart && srTel && (
-    srTel.state === "surf_cap" || (srTel.state === "idle_res" && srTel.inW === srWantW && srTel.inH === srWantH)
-  ));
-  const srNpuErr = !!(ready && gs?.running && nx && nx.sr !== "off" && !srNeedsRestart && srTel && srTel.state === "npu_err");
-  const srIdleRes = !!(ready && gs?.running && nx && nx.sr !== "off" && !srNeedsRestart && srTel && !srSurfCap && !srNpuErr && (
-    srTel.state === "idle_res" || (srTel.state === "active" && srTel.inH !== srWantH && !(nx.sr !== "quality" && srTel.inH === 360))
-  ));
+  const srModel: SrModelId = nx?.sr === "sesr" || nx?.sr === "ultra" ? "sesr"
+    : nx?.sr && nx.sr !== "off" ? "qsr" : "off";
+  const srRes: SrResId = (nx?.sr_res && nx.sr_res !== ("auto" as any)) ? nx.sr_res : "game";
+  const srSurfCap = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "surf_cap");
+  const srNpuErr = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "npu_err");
+  const srIdleRes = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && !srSurfCap && !srNpuErr && srTel.state === "idle_res");
+  const fgSteamCap = !!(ready && gs?.running && nx && nx.fg && (nx.gs_fps_limit ?? 0) > 0 && (nx.gs_fps_limit ?? 0) <= 60);
   let srPillText = "Upscale: Off";
   let srPillTone: PillTone = "muted";
   if (ready && gs) {
@@ -876,9 +927,9 @@ function Content() {
       const tag = kitNeedsRestart ? " ↻" : onNpu ? " · NPU" : onGpu ? " · GPU" : "";
       srPillText = `${mName}${tag}`;
       srPillTone = kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? "amber" : "green";
-    } else if (nx && nx.sr !== "off") {
-      const srTitle = nx.sr === "quality" ? t("npu_extra.sr.quality") : nx.sr === "ultra" ? t("npu_extra.sr.ultra") : t("npu_extra.sr.perf");
-      const srShort = nx.sr === "quality" ? "Qual" : nx.sr === "ultra" ? "Bal" : "Perf";
+    } else if (nx && srModel !== "off") {
+      const srTitle = srModel === "sesr" ? "SESR-M11" : "QuickSRNet";
+      const srShort = srModel === "sesr" ? "SESR" : "QSR";
       if (srNeedsRestart) {
         srPillText = `${srTitle} ↻`;
         srPillTone = "amber";
@@ -898,7 +949,7 @@ function Content() {
         srPillText = `${srShort} · ${srTel.inH}→${srTel.outH}p`;
         srPillTone = "green";
       } else {
-        srPillText = srTitle;
+        srPillText = srRes === "game" ? srTitle : `${srShort} · ${srRes}`;
         srPillTone = "green";
       }
     } else if (srNeedsRestart) {
@@ -999,11 +1050,15 @@ function Content() {
     }
     const renderUniversalSr = (compact: boolean): ReactNode => {
       if (!nx) return null;
-      const srModes: readonly { id: "off" | "quality" | "ultra" | "performance"; name: string; tag: string }[] = [
-        { id: "off", name: t("npu_extra.sr.off"), tag: "Native" },
-        { id: "quality", name: t("npu_extra.sr.quality"), tag: t("npu_extra.sr.qualityNote") },
-        { id: "ultra", name: t("npu_extra.sr.ultra"), tag: t("npu_extra.sr.ultraNote") },
-        { id: "performance", name: t("npu_extra.sr.perf"), tag: t("npu_extra.sr.perfNote") },
+      const availModels: SrModelInfo[] = nx.sr_models && nx.sr_models.length > 0
+        ? nx.sr_models
+        : [
+            { id: "qsr", name: "QuickSRNet", tag: "Fast · ~2.3 ms", ready: !!nx.sr_ready },
+            ...(nx.sr_ultra_ready ? [{ id: "sesr" as const, name: "SESR-M11", tag: "High detail · ~4.5 ms", ready: true }] : []),
+          ];
+      const modelTiles: { id: SrModelId; name: string; tag: string; ok: boolean }[] = [
+        { id: "off", name: "Off", tag: "Native", ok: true },
+        ...availModels.map((m) => ({ id: m.id as SrModelId, name: m.name, tag: m.tag, ok: m.ready })),
       ];
       return (
         <Focusable style={{ display: "flex", flexDirection: "column", gap: compact ? 6 : 7 }} flow-children="column">
@@ -1012,15 +1067,14 @@ function Content() {
               Universal NPU Upscale (DX11 / fallback)
             </div>
           )}
-          {chunkPairs(srModes).map((pair, idx) => (
+          {chunkPairs(modelTiles).map((pair, idx) => (
             <Focusable key={idx} style={{ display: "flex", gap: 6 }} flow-children="row">
               {pair.map((m) => {
-                const lit = nx.sr === m.id;
-                const ok = m.id === "off" || (m.id === "ultra" ? !!(nx.sr_ultra_ready ?? nx.sr_ready) : !!nx.sr_ready);
+                const lit = srModel === m.id;
                 return (
-                  <VelaBtn key={m.id} variant="tile" active={lit} disabled={!ok} busy={busy}
+                  <VelaBtn key={m.id} variant="tile" active={lit} disabled={!m.ok} busy={busy}
                     preferredFocus={!compact && lit}
-                    onClick={() => !lit && pickNpuSr(m.id)}
+                    onClick={() => !lit && pickNpuSr(m.id, "game")}
                     style={{ padding: compact ? "7px 9px" : "9px 10px" }}>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
                       <span style={{ fontSize: compact ? 12 : 12.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{m.name}</span>
@@ -1035,13 +1089,15 @@ function Content() {
           {busy ? (
             <div style={HINT_LINE}>{t("t.busy")}</div>
           ) : srNeedsRestart ? (
-            <div style={AMBER_PILL}>↻ {nx.sr !== "off" ? t("npu_extra.sr.restartOn") : t("npu_extra.sr.restartOff")}</div>
-          ) : !nx.sr_ready && nx.sr === "off" ? (
+            <div style={AMBER_PILL}>↻ {srModel !== "off" ? t("npu_extra.sr.restartOn") : t("npu_extra.sr.restartOff")}</div>
+          ) : srResRestart === game.appid && gs.running ? (
+            <div style={AMBER_PILL}>↻ Steam resolution reset to Default — restart the game to fix display scaling.</div>
+          ) : !nx.sr_ready && srModel === "off" ? (
             <div style={AMBER_PILL}>{t("npu_extra.sr.needPkg")}</div>
           ) : srSurfCap && srTel ? (
             <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
               <div style={AMBER_PILL}>
-                Display locked to {srTel.inW}×{srTel.inH} (max {srTel.outW}×{srTel.outH}) — could not open 1080p output. Restart game, or reset Steam resolution to Default and pick {srWantW}×{srWantH} in game.
+                Display locked to {srTel.inW}×{srTel.inH} (max {srTel.outW}×{srTel.outH}) — reset Steam resolution to Default and pick a lower resolution in the game's settings.
               </div>
               <VelaBtn busy={busy} onClick={() => run(async () => { await setOverride("Default"); })}>
                 Reset Steam resolution to Default
@@ -1053,20 +1109,131 @@ function Content() {
             </div>
           ) : srIdleRes && srTel ? (
             <div style={AMBER_PILL}>
-              Game at {srTel.inW}×{srTel.inH} — set {srWantW}×{srWantH} in game (or restart)
+              Game at {srTel.inW}×{srTel.inH} — lower the resolution in the game's video settings (e.g. 720p or 540p) to start upscaling.
             </div>
-          ) : gs.running && nx.sr !== "off" && srTel?.state === "active" ? (
+          ) : gs.running && srModel !== "off" && srTel?.state === "active" ? (
             <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>
-              ● {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
-              {nx.sr === "ultra" && nx.fg ? " · Tip: Performance + FG hits ~115–120 FPS" : ""}
+              ● Active · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
+              {srModel === "sesr" && nx.fg ? " · Tip: QuickSRNet + FG is faster" : ""}
             </div>
-          ) : nx.sr !== "off" ? (
+          ) : srModel !== "off" ? (
             <div style={HINT_LINE}>
-              Auto resolution: <strong style={{ color: "#e2e8f0" }}>{nx.sr === "quality" ? "1280×720" : "960×540"}</strong> → 1080p.
-              {nx.sr === "ultra" && nx.fg ? " Tip: Performance + FG is faster (~115–120 FPS)." : ""}
+              Lower the resolution in the game's video settings (e.g. 720p or 540p) — Vela will upscale it to native on the NPU.
             </div>
           ) : null}
           {renderConflicts(srConflicts)}
+        </Focusable>
+      );
+    };
+
+    const renderTargetOverride = (): ReactNode => {
+      const tg = s3?.target;
+      if (!tg || blocked) return null;
+      const cands = tg.candidates ?? [];
+      const hasDllChoices = !tg.static_fsr2 && (tg.proxy_options?.length ?? 0) > 1;
+      if (!cands.length && !hasDllChoices) return null;
+      const custom = !!(tg.exe_override || tg.proxy_override);
+      const exeShort = tg.exe ? (tg.exe.split("/").pop() ?? tg.exe) : "None";
+      const summary = tg.static_fsr2 ? exeShort : `${exeShort} · ${tg.proxy_dll}`;
+      const autoCand = cands.find((c) => c.auto);
+      const dllChoices: { id: string | null; label: string }[] = [
+        { id: null, label: "Auto (dxgi.dll)" },
+        ...(tg.proxy_options ?? []).filter((d) => d !== "dxgi.dll").map((d) => ({ id: d, label: d })),
+      ];
+      const fmtSize = (sz: number) => sz >= 1024 * 1024 ? `${Math.round(sz / (1024 * 1024))} MB` : `${Math.max(1, Math.round(sz / 1024))} KB`;
+      const locked = !!gs.running;
+      return (
+        <Focusable style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 2, paddingTop: 6, borderTop: "1px solid rgba(255,255,255,0.08)" }} flow-children="column">
+          <VelaBtn
+            variant="action"
+            active={custom}
+            onClick={() => setTargetOpen((o) => !o)}
+            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "6px 9px", fontSize: 11.5 }}
+          >
+            <span style={{ fontWeight: 600, flexShrink: 0 }}>{custom ? "Target · Manual" : "Target · Auto"}</span>
+            <span style={{ fontSize: 10.5, color: custom ? "#e0f2fe" : "#94a3b8", ...ELLIPSIS }}>
+              {summary} {targetOpen ? "▾" : "▸"}
+            </span>
+          </VelaBtn>
+          {targetOpen && (
+            <Focusable style={{ ...CARD, display: "flex", flexDirection: "column", gap: 7 }} flow-children="column">
+              {locked && (
+                <div style={AMBER_PILL}>Close the game to change the target executable or proxy DLL.</div>
+              )}
+              {cands.length > 0 && (
+                <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+                  <div style={SECTION_LABEL}>Game Executable</div>
+                  <VelaBtn
+                    variant="tile"
+                    active={!tg.exe_override}
+                    disabled={locked}
+                    busy={busy}
+                    onClick={() => tg.exe_override && updateTarget(null, tg.proxy_override)}
+                    style={{ padding: "6px 9px" }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "#fff" }}>Auto</span>
+                      {!tg.exe_override && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc" }}>✓</span>}
+                    </div>
+                    <div style={{ fontSize: 10, color: !tg.exe_override ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>
+                      {autoCand ? autoCand.rel : "Automatic detection"}
+                    </div>
+                  </VelaBtn>
+                  {cands.map((c) => {
+                    const lit = tg.exe_override === c.rel;
+                    const dir = c.rel.includes("/") ? c.rel.slice(0, c.rel.lastIndexOf("/")) : "Game root";
+                    return (
+                      <VelaBtn
+                        key={c.rel}
+                        variant="tile"
+                        active={lit}
+                        disabled={locked}
+                        busy={busy}
+                        onClick={() => !lit && updateTarget(c.rel, tg.proxy_override)}
+                        style={{ padding: "6px 9px" }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                          <span style={{ fontSize: 11.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{c.name}</span>
+                          {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
+                        </div>
+                        <div style={{ fontSize: 10, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>
+                          {dir} · {fmtSize(c.size)}{c.auto ? " · Auto" : ""}
+                        </div>
+                      </VelaBtn>
+                    );
+                  })}
+                </Focusable>
+              )}
+              {hasDllChoices && (
+                <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+                  <div style={SECTION_LABEL}>Proxy DLL</div>
+                  {chunkPairs(dllChoices).map((pair, idx) => (
+                    <Focusable key={idx} style={{ display: "flex", gap: 5 }} flow-children="row">
+                      {pair.map((d) => {
+                        const lit = tg.proxy_override === d.id;
+                        return (
+                          <VelaBtn
+                            key={d.id ?? "auto"}
+                            variant="tile"
+                            active={lit}
+                            disabled={locked}
+                            busy={busy}
+                            onClick={() => !lit && updateTarget(tg.exe_override, d.id)}
+                            style={{ padding: "6px 8px" }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                              <span style={{ fontSize: 11, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{d.label}</span>
+                              {lit && <span style={{ fontSize: 10.5, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
+                            </div>
+                          </VelaBtn>
+                        );
+                      })}
+                    </Focusable>
+                  ))}
+                </Focusable>
+              )}
+            </Focusable>
+          )}
         </Focusable>
       );
     };
@@ -1143,6 +1310,7 @@ function Content() {
               Disable Universal Upscale
             </VelaBtn>
           )}
+          {renderTargetOverride()}
         </Focusable>
       );
     }
@@ -1153,18 +1321,26 @@ function Content() {
 
     if (!nx || blocked || (!nx.sr_layer && nx.sr === "off")) {
       return (
-        <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 4 }}>
-          <div style={{ fontSize: 12.5, fontWeight: 600, color: "#fff" }}>{status?.text ?? t("not_supported")}</div>
-          {status?.sub && <div style={SMALL}>{status.sub}</div>}
-          {fsr1 && !nx?.sr_ready && !nx?.fg_ready && (
-            <div style={SMALL}>Steam FSR 1: Quick Access → Performance → Scaling Filter.</div>
-          )}
-        </div>
+        <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+          <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 4 }}>
+            <div style={{ fontSize: 12.5, fontWeight: 600, color: "#fff" }}>{status?.text ?? t("not_supported")}</div>
+            {status?.sub && <div style={SMALL}>{status.sub}</div>}
+            {fsr1 && !nx?.sr_ready && !nx?.fg_ready && (
+              <div style={SMALL}>Steam FSR 1: Quick Access → Performance → Scaling Filter.</div>
+            )}
+          </div>
+          {renderTargetOverride()}
+        </Focusable>
       );
     }
 
     // Any-Game Universal NPU Upscaler (2x2 grid)
-    return renderUniversalSr(false);
+    return (
+      <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+        {renderUniversalSr(false)}
+        {renderTargetOverride()}
+      </Focusable>
+    );
   };
 
   // ---- Tab 2: FrameGen ----
@@ -1252,6 +1428,11 @@ function Content() {
               Set Steam FPS limit to 120/Off and cap here.
             </div>
           </Focusable>
+        )}
+        {fgSteamCap && (
+          <div style={AMBER_PILL}>
+            Steam Frame Limit is {nx.gs_fps_limit} FPS{(nx.gs_refresh ?? 0) > (nx.gs_fps_limit ?? 0) ? ` (${nx.gs_refresh} Hz screen)` : ""} — {curMult}× FrameGen is capped to ~{Math.round((nx.gs_fps_limit ?? 60) / curMult)} real FPS. Set Frame Limit to {(nx.gs_refresh ?? 0) >= 90 ? nx.gs_refresh : "Off"} in Steam Quick Access → Performance.
+          </div>
         )}
         {gs.running && nx.fg && fgTel?.state === "low_fps" && (
           <div style={AMBER_PILL}>

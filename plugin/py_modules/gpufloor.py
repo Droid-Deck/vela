@@ -140,7 +140,8 @@ class GpuFloor:
         except (OSError, ValueError):
             d = {}
         games = d.get("games") if isinstance(d.get("games"), dict) else {}
-        games = {str(a): {"on": bool(g.get("on")), "mhz": int(g.get("mhz", VELA_GPU_MIN_MHZ))}
+        dflt = self.default_mhz()
+        games = {str(a): {"on": bool(g.get("on")), "mhz": int(g.get("mhz", dflt))}
                  for a, g in games.items() if str(a).isdigit() and isinstance(g, dict)}
         applied = d.get("applied") if isinstance(d.get("applied"), dict) else None
         wrote = [int(v) for v in d.get("wrote", []) if isinstance(v, int) and v > 0][-WROTE_KEEP:]
@@ -164,6 +165,17 @@ class GpuFloor:
     def freqs(self, node=None):
         node = node or self.gpu()
         return _ints(_read(os.path.join(node, "available_frequencies"))) if node else []
+
+    def default_mhz(self, node=None):
+        """Derive target GPU floor dynamically from this chip's available_frequencies.
+        On SM8550 (220..680 MHz) this yields 680 MHz; on higher-clocked chips (Adreno 750/830/840 or OC tables)
+        snaps to the highest step <= 78% of max so Balanced stays responsive without pinning peak turbo/OC voltage."""
+        fs = self.freqs(node)
+        if not fs:
+            return VELA_GPU_MIN_MHZ
+        if fs[-1] <= 750_000_000:
+            return fs[-1] // 1_000_000
+        return at_most(fs, int(fs[-1] * 0.78)) // 1_000_000
 
     def writable(self, node=None):
         node = node or self.gpu()
@@ -290,8 +302,8 @@ class GpuFloor:
         return str(appid) in self.data["games"]
 
     def enable(self, appid):
-        """Vela turned on for the game: the floor follows (the game's own value kept, default VELA_GPU_MIN_MHZ)."""
-        g = self.data["games"].setdefault(str(appid), {"on": True, "mhz": VELA_GPU_MIN_MHZ})
+        """Vela turned on for the game: the floor follows (the game's own value kept, default dynamic default_mhz)."""
+        g = self.data["games"].setdefault(str(appid), {"on": True, "mhz": self.default_mhz()})
         g["on"] = True
         self._save()
 
@@ -306,7 +318,7 @@ class GpuFloor:
     def set_mhz(self, appid, mhz, running=()):
         """The panel's slider: 0 = no floor for this game, else MHz (snapped to a GPU step when applied)."""
         mhz = max(0, int(mhz))
-        g = self.data["games"].setdefault(str(appid), {"on": True, "mhz": VELA_GPU_MIN_MHZ})
+        g = self.data["games"].setdefault(str(appid), {"on": True, "mhz": self.default_mhz()})
         g["mhz"] = mhz
         self._save()
         self.reconcile(running)
@@ -419,12 +431,13 @@ class GpuFloor:
 
     def status(self, appid, running=None):
         node = self.gpu()
-        g = self.data["games"].get(str(appid)) or {"on": False, "mhz": VELA_GPU_MIN_MHZ}
+        dflt = self.default_mhz(node)
+        g = self.data["games"].get(str(appid)) or {"on": False, "mhz": dflt}
         cur = _read(os.path.join(node, "min_freq")) if node else ""
         now = _read(os.path.join(node, "cur_freq")) if node else ""
         applied = self.data["applied"]
         return {
-            "on": g["on"], "mhz": g["mhz"], "default_mhz": VELA_GPU_MIN_MHZ, "opt_in": bool(self.data.get("opt_in")),
+            "on": g["on"], "mhz": g["mhz"], "default_mhz": dflt, "opt_in": bool(self.data.get("opt_in")),
             "steps_mhz": [f // 1_000_000 for f in self.freqs(node)],
             "min_mhz": int(cur) // 1_000_000 if cur.isdigit() else None,
             "cur_mhz": int(now) // 1_000_000 if now.isdigit() else None,

@@ -15,6 +15,7 @@ Steam launch options are edited with launchopts (exact restore on Off).
 import json
 import os
 import re
+import subprocess
 import time
 
 import launchopts
@@ -28,7 +29,75 @@ SR_GRAPHS = ("qsr_m2x_540_d2s2.bin", "qsr_m2x_360_d2s2.bin", "qsr_m2x_540_qat.bi
 SR_SOCKETS = ("fsr4npud_qsr_m2x_540_d2s2", "fsr4npud_qsr_m2x_360_d2s2", "fsr4npud_qsr_m2x_540_qat", "fsr4npud_qsr_m2x_360_qat", "fsr4npud_qsr_m15x_720_v2", "fsr4npud_qsr_m15x_720")
 SR_ULTRA_GRAPHS = ("sesr_m11_540_d2s2_fast.bin", "sesr_xl_540_aimet_c64.bin", "sesr_xl_540.bin", "qsr_l2x_360_qat.bin")
 SR_ULTRA_SOCKETS = ("fsr4npud_sesr_m11_540_d2s2_fast", "fsr4npud_sesr_xl_540_aimet_c64", "fsr4npud_sesr_xl_540", "fsr4npud_qsr_l2x_360_qat")
-SR_MODES = ("off", "quality", "ultra", "performance")
+SR_MODELS = ("off", "qsr", "sesr")
+SR_LEGACY_MODES = ("off", "quality", "ultra", "performance")
+SR_MODES = ("off", "qsr", "sesr", "quality", "ultra", "performance")
+SR_RESOLUTIONS = ("game", "480p", "540p", "648p", "720p")
+SR_RES_TO_STEAM = {
+    "game": "Default",
+    "480p": "854x480",
+    "540p": "960x540",
+    "648p": "1152x648",
+    "720p": "1280x720",
+}
+V015_STEAM_RESES = frozenset(v for k, v in SR_RES_TO_STEAM.items() if k != "game")
+
+
+def normalize_sr_state(sr, sr_res=None):
+    """Normalize legacy modes (performance/quality/ultra) into (model, sr_res). Default sr_res='game' (do not alter Steam resolution)."""
+    raw = str(sr or "off").strip().lower()
+    res = str(sr_res or "").strip().lower()
+    if raw == "quality":
+        model = "qsr"
+    elif raw == "performance":
+        model = "qsr"
+    elif raw == "ultra":
+        model = "sesr"
+    elif raw in SR_MODELS:
+        model = raw
+    else:
+        model = "off"
+    if res == "auto" or res not in SR_RESOLUTIONS:
+        res = "game"
+    return model, res
+
+
+def steam_resolution_for(sr_model, sr_res="game"):
+    """Map Universal NPU SR (model, res) to Steam's per-game resolution override string."""
+    model, res = normalize_sr_state(sr_model, sr_res)
+    if model == "off" or res == "game":
+        return "Default"
+    return SR_RES_TO_STEAM.get(res, "Default")
+
+
+_GS_LIMIT_CACHE = {"ts": 0.0, "fps": 0, "refresh": 0}
+
+
+def read_gamescope_limits():
+    """Read live GAMESCOPE_FPS_LIMIT and GAMESCOPE_DYNAMIC_REFRESH from X11 root (2s cache)."""
+    now = time.monotonic()
+    if (now - _GS_LIMIT_CACHE["ts"]) < 2.0:
+        return _GS_LIMIT_CACHE["fps"], _GS_LIMIT_CACHE["refresh"]
+    fps, refresh = 0, 0
+    try:
+        env = {**os.environ, "DISPLAY": os.environ.get("DISPLAY") or ":0"}
+        out = subprocess.check_output(
+            ["xprop", "-root", "GAMESCOPE_FPS_LIMIT", "GAMESCOPE_DYNAMIC_REFRESH"],
+            env=env, stderr=subprocess.DEVNULL, timeout=0.4, text=True,
+        )
+        for line in out.splitlines():
+            if "GAMESCOPE_FPS_LIMIT" in line and "=" in line:
+                m = re.search(r"=\s*(\d+)", line)
+                if m:
+                    fps = int(m.group(1))
+            elif "GAMESCOPE_DYNAMIC_REFRESH" in line and "=" in line:
+                m = re.search(r"=\s*(\d+)", line)
+                if m:
+                    refresh = int(m.group(1))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _GS_LIMIT_CACHE.update({"ts": now, "fps": fps, "refresh": refresh})
+    return fps, refresh
 
 FG_LAYER = "VK_LAYER_VELA_npufg"
 FG_LIB = "libVkLayer_VELA_npufg.so"
@@ -58,8 +127,8 @@ def _env_matches_appid(env, appid):
 
 
 def running_layer_state(appid, proc="/proc"):
-    """Inspect /proc/<pid>/environ of running processes for `appid` to see whether the FG / SR Vulkan layers are attached."""
-    out = {"fg_loaded": False, "fg_live": False, "sr_mode": "off", "sr_live": False}
+    """Inspect /proc/<pid>/environ and /proc/<pid>/maps of running processes for `appid` to see whether the FG / SR Vulkan layers are attached."""
+    out = {"fg_loaded": False, "fg_live": False, "sr_mode": "off", "sr_live": False, "sr_standby": False}
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
@@ -80,7 +149,7 @@ def running_layer_state(appid, proc="/proc"):
                 if ks in ("STEAM_COMPAT_APP_ID", "SteamAppId", "SteamGameId", "STEAM_COMPAT_DATA_PATH",
                           "VELA_NPUFG", "DISABLE_VELA_NPUFG", "VELA_NPUFG_LIVE_FILE",
                           "VELA_NPUSR", "DISABLE_VELA_NPUSR", "VELA_NPUSR_15X", "VELA_NPUSR_ULTRA",
-                          "VELA_NPUSR_LIVE_FILE"):
+                          "VELA_NPUSR_MODEL", "VELA_NPUSR_RES", "VELA_NPUSR_LIVE_FILE"):
                     env[ks] = v.decode("utf-8", "ignore")
         if not _env_matches_appid(env, appid):
             continue
@@ -88,15 +157,24 @@ def running_layer_state(appid, proc="/proc"):
             out["fg_loaded"] = True
             if env.get("VELA_NPUFG_LIVE_FILE"):
                 out["fg_live"] = True
-        if env.get("VELA_NPUSR") == "1" and env.get("DISABLE_VELA_NPUSR") != "1":
-            if env.get("VELA_NPUSR_15X") == "1":
-                out["sr_mode"] = "quality"
-            elif env.get("VELA_NPUSR_ULTRA") == "1":
-                out["sr_mode"] = "ultra"
-            else:
-                out["sr_mode"] = "performance"
-            if env.get("VELA_NPUSR_LIVE_FILE"):
-                out["sr_live"] = True
+        if env.get("DISABLE_VELA_NPUSR") != "1":
+            if env.get("VELA_NPUSR") == "1":
+                if env.get("VELA_NPUSR_MODEL"):
+                    out["sr_mode"], _ = normalize_sr_state(env.get("VELA_NPUSR_MODEL"))
+                elif env.get("VELA_NPUSR_ULTRA") == "1":
+                    out["sr_mode"] = "sesr"
+                else:
+                    out["sr_mode"] = "qsr"
+                if env.get("VELA_NPUSR_LIVE_FILE"):
+                    out["sr_live"] = True
+            elif not out["sr_standby"]:
+                try:
+                    with open(os.path.join(proc, pid, "maps"), "r", encoding="utf-8", errors="ignore") as mf:
+                        if SR_LIB in mf.read():
+                            out["sr_standby"] = True
+                            out["sr_live"] = True
+                except OSError:
+                    pass
     return out
 
 
@@ -296,6 +374,15 @@ class NpuExtra:
     def sr_ultra_ready(self):
         return self._chip_ok() and self.sr_layer_found() and self.sr_ultra_installed()
 
+    def sr_models(self):
+        """Return list of Universal NPU SR neural models available for selection on this device."""
+        models = [
+            {"id": "qsr", "name": "QuickSRNet", "tag": "Fast · ~2.3 ms", "ready": self.sr_ready()},
+        ]
+        if self.sr_ultra_ready():
+            models.append({"id": "sesr", "name": "SESR-M11", "tag": "High detail · ~4.5 ms", "ready": True})
+        return models
+
     def fg_ready(self):
         return self._chip_ok() and self.fg_layer_found() and self.fg_installed()
 
@@ -346,14 +433,16 @@ class NpuExtra:
             self.log(f"npu_extra: live file {path}: {e}")
             return False
 
-    def write_live_sr(self, appid, mode):
+    def write_live_sr(self, appid, mode, res="auto"):
         path = self.live_sr_path(appid)
-        m = str(mode) if str(mode) in SR_MODES else "off"
+        m, r = normalize_sr_state(mode, res)
         try:
             os.makedirs(self._live_dir, exist_ok=True)
             tmp = path + ".new"
             with open(tmp, "w", encoding="utf-8") as f:
                 f.write(f"sr={m}\n")
+                if m != "off":
+                    f.write(f"res={r}\n")
             os.replace(tmp, path)
             return True
         except OSError as e:
@@ -370,11 +459,11 @@ class NpuExtra:
                 if not os.path.exists(path):
                     if self.write_live_fg(appid, True, st.get("fg_mult", 2), st.get("fg_cap", 0)):
                         did = True
-            sr_m = st.get("sr", "off")
-            if sr_m in SR_MODES and sr_m != "off":
+            sr_m, sr_r = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
+            if sr_m != "off":
                 sr_path = self.live_sr_path(appid)
                 if not os.path.exists(sr_path):
-                    if self.write_live_sr(appid, sr_m):
+                    if self.write_live_sr(appid, sr_m, sr_r):
                         did = True
             if did:
                 written.append(appid)
@@ -388,7 +477,10 @@ class NpuExtra:
         layer = m.setdefault("layer", {})
         layer["name"] = layer_name
         layer["library_path"] = os.path.join(os.path.abspath(self.assets), lib_name)
-        layer["enable_environment"] = {enable_env[0]: enable_env[1]}
+        if enable_env:
+            layer["enable_environment"] = {enable_env[0]: enable_env[1]}
+        else:
+            layer.pop("enable_environment", None)
         layer["disable_environment"] = {disable_env[0]: disable_env[1]}
         return json.dumps(m, indent=2) + "\n"
 
@@ -424,10 +516,11 @@ class NpuExtra:
 
     def sync_manifests(self):
         games = self._all_states()
-        want_sr = self.sr_layer_found() and any(st.get("sr", "off") != "off" for st in games.values())
+        # Keep SR implicit manifest installed in zero-restart standby (no enable_environment required; 0ms NOP for non-Steam apps & sr=off)
+        want_sr = self.sr_layer_found() and (self.sr_ready() or any(st.get("sr", "off") != "off" for st in games.values()))
         # Keep FG implicit manifest installed whenever FG is ready so vela-launch can attach 0ms standby live FG to any game.
         want_fg = self.fg_layer_found() and (self.fg_ready() or any(bool(st.get("fg")) for st in games.values()))
-        sr_ok = self._sync_one(want_sr, SR_MANIFEST, SR_INSTALLED_MANIFEST, SR_LAYER, SR_LIB, ("VELA_NPUSR", "1"), ("DISABLE_VELA_NPUSR", "1"))
+        sr_ok = self._sync_one(want_sr, SR_MANIFEST, SR_INSTALLED_MANIFEST, SR_LAYER, SR_LIB, None, ("DISABLE_VELA_NPUSR", "1"))
         fg_ok = self._sync_one(want_fg, FG_MANIFEST, FG_INSTALLED_MANIFEST, FG_LAYER, FG_LIB, ("VELA_NPUFG", "1"), ("DISABLE_VELA_NPUFG", "1"))
         return {"sr": sr_ok, "fg": fg_ok}
 
@@ -472,15 +565,22 @@ class NpuExtra:
                 out[a] = st
         return out
 
-    def tokens_for(self, sr, fg, appid=None, fg_mult=2):
+    def tokens_for(self, sr, fg, appid=None, fg_mult=2, sr_res="auto"):
         out = []
-        if sr != "off":
-            out.extend(["ENABLE_GAMESCOPE_WSI=1", "GAMESCOPE_WSI_FORCE_BYPASS=1", "VELA_NPUSR=1"])
+        sr_m, sr_r = normalize_sr_state(sr, sr_res)
+        if sr_m != "off":
+            out.extend([
+                "ENABLE_GAMESCOPE_WSI=1",
+                "GAMESCOPE_WSI_FORCE_BYPASS=1",
+                "VELA_NPUSR=1",
+                f"VELA_NPUSR_MODEL={sr_m}",
+                f"VELA_NPUSR_RES={sr_r}",
+            ])
             if appid is not None:
                 out.append(f"VELA_NPUSR_LIVE_FILE={self.live_sr_path(appid)}")
                 out.append(f"VELA_NPUSR_LOG_FILE={os.path.join(self._live_dir, f'npusr-{appid}.log')}")
         if fg:
-            out.extend(["VELA_NPUFG=1", "VELA_NPUFG_ASYNC=1", "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2", "DXVK_MAX_FRAME_LATENCY=1"])
+            out.extend(["VELA_NPUFG=1", "VELA_NPUFG_ASYNC=1", "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2", "DXVK_MAX_FRAME_LATENCY=2"])
             if int(fg_mult or 2) >= 3:
                 out.append("VELA_NPUFG_MULT=3")
             if appid is not None:
@@ -495,11 +595,16 @@ class NpuExtra:
             return {**launchopts.empty_record(), **st["added"]}
         return launchopts.empty_record()
 
-    def apply(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None):
-        """Update per-game Universal NPU Upscaler (sr) and/or NPU FrameGen (fg, fg_mult=2|3, fg_cap=0|30|40|45|60)."""
+    def apply(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None, sr_res=None):
+        """Update per-game Universal NPU Upscaler (sr, sr_res) and/or NPU FrameGen (fg, fg_mult=2|3, fg_cap=0|30|40|45|60)."""
         appid = str(appid)
         st = self.read(appid) or {}
-        new_sr = st.get("sr", "off") if sr is None else str(sr)
+        cur_sr, cur_res = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
+        if sr is not None and str(sr) not in SR_MODES:
+            raise ValueError(f"unknown npu_sr mode {sr}")
+        if sr_res is not None and str(sr_res) not in (*SR_RESOLUTIONS, "auto"):
+            raise ValueError(f"unknown npu_sr res {sr_res}")
+        new_sr, new_res = normalize_sr_state(cur_sr if sr is None else sr, cur_res if sr_res is None else sr_res)
         new_fg = bool(st.get("fg")) if fg is None else bool(fg)
         cur_mult = 3 if int(st.get("fg_mult") or 2) >= 3 else 2
         new_mult = cur_mult if fg_mult is None else (3 if int(fg_mult) >= 3 else 2)
@@ -507,8 +612,6 @@ class NpuExtra:
         new_cap = cur_cap if fg_cap is None else int(fg_cap or 0)
         if new_cap not in (0, 30, 40, 45, 60):
             new_cap = 0
-        if new_sr not in SR_MODES:
-            raise ValueError(f"unknown npu_sr mode {new_sr}")
         if new_sr != "off" and not self.sr_layer_found():
             raise RuntimeError(f"plugin files assets/npu ({SR_LIB}, {SR_MANIFEST}) are missing")
         if new_fg and not self.fg_layer_found():
@@ -517,10 +620,10 @@ class NpuExtra:
         # Always update the live control files so a running game reacts immediately
         if fg is not None or fg_mult is not None or fg_cap is not None:
             self.write_live_fg(appid, new_fg, new_mult, new_cap)
-        if sr is not None:
-            self.write_live_sr(appid, new_sr)
+        if sr is not None or sr_res is not None:
+            self.write_live_sr(appid, new_sr, new_res)
 
-        tokens = self.tokens_for(new_sr, new_fg, appid=appid, fg_mult=new_mult)
+        tokens = self.tokens_for(new_sr, new_fg, appid=appid, fg_mult=new_mult, sr_res=new_res)
         had = bool(st.get("tokens"))
         if not tokens:
             if not had:
@@ -545,10 +648,10 @@ class NpuExtra:
             st = {"launch_prev": launch_options, "installed_at": time.time()}
             new, rec = launchopts.add(launch_options or "", tokens)
 
-        st.update({"sr": new_sr, "fg": new_fg, "fg_mult": new_mult, "fg_cap": new_cap, "tokens": tokens, "added": rec, "launch_set": new, "updated_at": time.time()})
+        st.update({"sr": new_sr, "sr_res": new_res, "fg": new_fg, "fg_mult": new_mult, "fg_cap": new_cap, "tokens": tokens, "added": rec, "launch_set": new, "updated_at": time.time()})
         self._write(appid, st)
         self.sync_manifests()
-        self.log(f"npu_extra: {appid} sr={new_sr} fg={int(new_fg)} mult={new_mult}x cap={new_cap}, launch: {new}")
+        self.log(f"npu_extra: {appid} sr={new_sr} res={new_res} fg={int(new_fg)} mult={new_mult}x cap={new_cap}, launch: {new}")
         return new
 
     def remove_conflict(self, appid, launch_options, tokens):
@@ -578,10 +681,10 @@ class NpuExtra:
         self.log(f"npu_extra: {appid} removed conflict tokens {toks}, launch: {cleaned}")
         return cleaned
 
-    def status(self, appid, running=False, launch_options=None):
+    def status(self, appid, running=False, launch_options=None, window=None):
         appid = str(appid)
         st = self.read(appid) or {}
-        sr = st.get("sr", "off") if st.get("sr") in SR_MODES else "off"
+        sr, sr_res = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
         fg = bool(st.get("fg"))
         fg_mult = 3 if int(st.get("fg_mult") or 2) >= 3 else 2
         fg_cap = int(st.get("fg_cap") or 0)
@@ -593,13 +696,13 @@ class NpuExtra:
         fg_running = bool(running and ((fg_live and fg) or (fg_loaded and not fg_live)))
         fg_needs_restart = bool(running and ((fg and not fg_loaded) or (not fg and fg_loaded and not fg_live)))
         sr_live = bool(rt.get("sr_live"))
+        sr_standby = bool(rt.get("sr_standby"))
         sr_loaded = rt["sr_mode"] if running else "off"
         if not running:
             sr_running = "off"
             sr_needs_restart = False
-        elif sr_live and sr_loaded != "off":
-            # Live SR auto-detects 1.5x (720p) vs 2x (540p/360p) by actual swapchain size on resize,
-            # so Off / Performance / Ultra / Quality all switch without forcing a game restart.
+        elif sr_live and (sr_loaded != "off" or sr_standby):
+            # Live SR (explicit or zero-restart standby) hot-swaps models (QuickSRNet <-> SESR-M11) and Off/On without forcing restart.
             sr_needs_restart = False
             sr_running = sr
         else:
@@ -607,14 +710,25 @@ class NpuExtra:
             sr_needs_restart = bool(sr != sr_running)
         sr_tel = self._read_telemetry(self.sr_status_path(appid)) if running else None
         fg_tel = self._read_telemetry(self.fg_status_path(appid)) if running else None
-        sr_tokens_stale = bool(sr != "off" and "GAMESCOPE_WSI_FORCE_BYPASS=1" not in (st.get("tokens") or []))
+        sr_tokens_stale = bool(sr != "off" and (
+            "GAMESCOPE_WSI_FORCE_BYPASS=1" not in (st.get("tokens") or []) or
+            not any(t.startswith("VELA_NPUSR_MODEL=") for t in (st.get("tokens") or []))
+        ))
+        win_str = str(window).strip() if isinstance(window, str) else ""
+        sr_res_stale = bool(sr != "off" and sr_res == "game" and win_str in V015_STEAM_RESES)
+        fg_tokens_stale = bool(fg and "DXVK_MAX_FRAME_LATENCY=1" in (st.get("tokens") or []))
         lo_check = launch_options if isinstance(launch_options, str) else st.get("launch_set")
         conflicts = detect_conflicts(lo_check, sr=sr, fg=fg, home=self.home)
+        gs_fps, gs_refresh = read_gamescope_limits() if (fg and running) else (0, 0)
         return {
             "sr": sr,
+            "sr_res": sr_res,
+            "sr_models": self.sr_models(),
             "fg": fg,
             "fg_mult": fg_mult,
             "fg_cap": fg_cap,
+            "gs_fps_limit": gs_fps,
+            "gs_refresh": gs_refresh,
             "sr_layer": self.sr_layer_found(),
             "fg_layer": self.fg_layer_found(),
             "sr_installed": self.sr_installed(),
@@ -631,6 +745,8 @@ class NpuExtra:
             "sr_running": sr_running,
             "sr_needs_restart": sr_needs_restart,
             "sr_tokens_stale": sr_tokens_stale,
+            "sr_res_stale": sr_res_stale,
+            "fg_tokens_stale": fg_tokens_stale,
             "conflicts": conflicts,
             "sr_telemetry": sr_tel,
             "fg_telemetry": fg_tel,

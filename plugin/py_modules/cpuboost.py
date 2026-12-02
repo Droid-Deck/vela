@@ -45,12 +45,14 @@ try:
 except ImportError:  # not Linux (tests on Windows): no sg route
     grp = pwd = None
 
+CPUFREQ_DIR = "/sys/devices/system/cpu/cpufreq"
 POLICY = "/sys/devices/system/cpu/cpufreq/policy7"
 THERMAL = "/sys/class/thermal"
 BATTERY = "/sys/class/power_supply/battery"
 POWERD_STATE = "/var/lib/armada/powerd.state"
 FILE = "cpuboost.json"
-MODES = {"off": 0, "mild": 2476800, "max": 2956800}   # kHz (scaling_available_frequencies of policy7)
+MODES = {"off": 0, "mild": 2476800, "max": 2956800}   # fallback kHz (SM8550 policy7); derived dynamically per chip from scaling_available_frequencies
+MILD_RATIO = 0.84   # ~84% of Prime hw max (2476.8 / 2956.8 MHz on SM8550, ~3.6 GHz on SM8750, ~3.85 GHz on SM8850)
 ZONE_PREFIXES = ("cpu7-", "cpuss")
 HOT_C, CRIT_C, COOL_C, COOL_S = 85.0, 88.0, 78.0, 20.0
 BATT_LOW = 20
@@ -70,13 +72,48 @@ def _int(text):
     return int(text) if text.isdigit() else 0
 
 
+def _parse_cpu_list(text):
+    cpus = set()
+    for tok in text.replace(",", " ").split():
+        if "-" in tok:
+            a, _, b = tok.partition("-")
+            if a.isdigit() and b.isdigit():
+                cpus.update(range(int(a), int(b) + 1))
+        elif tok.isdigit():
+            cpus.add(int(tok))
+    return cpus
+
+
+def detect_prime_policy(cpufreq_dir=CPUFREQ_DIR):
+    """Find the highest-frequency cpufreq policy* directory (policy7 on SM8550/8650, policy6 on Oryon 2+6 SM8750/8850)."""
+    best = None   # (max_khz, policy_num, full_path)
+    try:
+        names = os.listdir(cpufreq_dir)
+    except OSError:
+        return os.path.join(cpufreq_dir, "policy7")
+    for name in names:
+        if not (name.startswith("policy") and name[6:].isdigit()):
+            continue
+        p = os.path.join(cpufreq_dir, name)
+        mx = _int(_read(os.path.join(p, "cpuinfo_max_freq")))
+        if not mx:
+            fs = [int(x) for x in _read(os.path.join(p, "scaling_available_frequencies")).split() if x.isdigit()]
+            mx = max(fs) if fs else _int(_read(os.path.join(p, "scaling_max_freq")))
+        cand = (mx, int(name[6:]), p)
+        if best is None or cand > best:
+            best = cand
+    return best[2] if best else os.path.join(cpufreq_dir, "policy7")
+
+
 class CpuBoost:
-    def __init__(self, settings_dir, log=print, policy=POLICY, thermal=THERMAL, battery=BATTERY,
+    def __init__(self, settings_dir, log=print, policy=None, thermal=THERMAL, battery=BATTERY,
                  powerd_state=POWERD_STATE, proc="/proc", runner=subprocess.run, sg=None, sg_group=None,
-                 clock=time.monotonic, getaff=None, setaff=None):
+                 clock=time.monotonic, getaff=None, setaff=None, cpufreq_dir=CPUFREQ_DIR):
         self.path = os.path.join(settings_dir, FILE)
         self.log = log
-        self.policy, self.thermal, self.battery, self.powerd_state, self.proc = policy, thermal, battery, powerd_state, proc
+        self.policy = policy if policy is not None else detect_prime_policy(cpufreq_dir)
+        self._policy_name = os.path.basename(self.policy.rstrip("/\\")) or "policy7"
+        self.thermal, self.battery, self.powerd_state, self.proc = thermal, battery, powerd_state, proc
         self._run = runner
         self._sg = sg if sg is not None else (shutil.which("sg") or "")
         self._sg_group = sg_group or self._file_group
@@ -117,16 +154,55 @@ class CpuBoost:
         return sorted(int(x) for x in _read(os.path.join(self.policy, "scaling_available_frequencies")).split()
                       if x.isdigit())
 
+    def prime_cpus(self):
+        """CPU indices belonging to the Prime policy ({7} on SM8550/8650, {6, 7} on Oryon 2+6 SM8750/8850)."""
+        for fn in ("related_cpus", "affected_cpus"):
+            cpus = _parse_cpu_list(_read(os.path.join(self.policy, fn)))
+            if cpus:
+                return cpus
+        if self._policy_name.startswith("policy") and self._policy_name[6:].isdigit():
+            n = int(self._policy_name[6:])
+            return {6, 7} if n == 6 else {n}
+        return {7}
+
+    def helpers(self):
+        """Per-helper CPU affinity masks, always excluding Prime cores so Oryon cpu6/cpu7 stay free for the game."""
+        prime = self.prime_cpus()
+        comp = {3, 4, 5, 6} - prime
+        if not comp:
+            comp = ({0, 1, 2} - prime) or {0}
+        mango = ({0, 1, 2} - prime) or {0}
+        return {"Xwayland": comp, "gamescope-wl": comp, "mangoapp": mango}
+
+    def mode_hz(self, mode):
+        """Target Prime cap in kHz derived dynamically from scaling_available_frequencies."""
+        if mode == "off" or mode not in MODES:
+            return 0
+        fs = self.freqs()
+        if not fs:
+            return MODES[mode]
+        if mode == "max":
+            return fs[-1]
+        # mild: highest available frequency <= MILD_RATIO * hw_max
+        limit = int(fs[-1] * MILD_RATIO)
+        below = [f for f in fs if f <= limit]
+        return below[-1] if below else fs[0]
+
     def cap(self):
         return _int(_read(os.path.join(self.policy, "scaling_max_freq")))
 
     def temp_c(self):
-        """max of the cpu7-* and cpuss* zones (by type), in C; None when none is readable."""
+        """max of the prime cpu* and cpuss* zones (by type), in C; None when none is readable."""
         if self._zones is None:
             self._zones = []
+            prime = sorted(self.prime_cpus())
+            prefixes = tuple(f"cpu{c}-" for c in prime) + tuple(f"cpu-{c}-" for c in prime)
+            if 6 in prime:
+                prefixes += ("cpu-1-",)   # Oryon Prime cluster zones on SM8750/SM8850 (cpu-1-0-thermal, cpu-1-1-thermal)
+            prefixes += ("cpuss",)
             try:
                 for z in sorted(os.listdir(self.thermal)):
-                    if z.startswith("thermal_zone") and _read(os.path.join(self.thermal, z, "type")).startswith(ZONE_PREFIXES):
+                    if z.startswith("thermal_zone") and _read(os.path.join(self.thermal, z, "type")).startswith(prefixes):
                         self._zones.append(os.path.join(self.thermal, z, "temp"))
             except OSError:
                 pass
@@ -134,12 +210,13 @@ class CpuBoost:
         return max(ts) / 1000.0 if ts else None
 
     def throttled(self):
-        """The kernel's cpufreq-cpu7 cooling device is active (cur_state > 0)."""
+        """The kernel's cpufreq-cpu<prime> cooling device is active (cur_state > 0)."""
         if self._cdev is None:
             self._cdev = ""
+            want = {f"cpufreq-cpu{c}" for c in self.prime_cpus()}
             try:
                 for c in sorted(os.listdir(self.thermal)):
-                    if c.startswith("cooling_device") and _read(os.path.join(self.thermal, c, "type")) == "cpufreq-cpu7":
+                    if c.startswith("cooling_device") and _read(os.path.join(self.thermal, c, "type")) in want:
                         self._cdev = os.path.join(self.thermal, c, "cur_state")
                         break
             except OSError:
@@ -236,7 +313,7 @@ class CpuBoost:
         """(appid, target kHz) of the running game with the highest mode, or (None, 0)."""
         best = (None, 0)
         for a in running or ():
-            hz = MODES.get(self.mode(a), 0)
+            hz = self.mode_hz(self.mode(a))
             if hz > best[1]:
                 best = (str(a), hz)
         return best
@@ -271,7 +348,7 @@ class CpuBoost:
         if start > orig and self._write(start):
             self.data["applied"]["hz"] = start
             self._save()
-            self.log(f"cpuboost: {appid} policy7 cap {orig // 1000} -> {start // 1000} MHz")
+            self.log(f"cpuboost: {appid} {self._policy_name} cap {orig // 1000} -> {start // 1000} MHz")
 
     def _restore_cap(self):
         a = self.data["applied"]
@@ -281,7 +358,7 @@ class CpuBoost:
         # only Vela's own value, only inside Balanced (Performance writes hw max = what "max" wrote: that one stays)
         if a.get("hz") != a.get("orig") and (cur == a.get("hz") or self.throttled()) and self.profile() == "balanced":
             if self._write(a["orig"]):
-                self.log(f"cpuboost: policy7 cap back to {a['orig'] // 1000} MHz")
+                self.log(f"cpuboost: {self._policy_name} cap back to {a['orig'] // 1000} MHz")
             else:
                 return   # keep the record: the next pass tries again
         self.data["applied"] = None
@@ -311,7 +388,7 @@ class CpuBoost:
             self.data["applied"] = None
             self._save()
             if cur:
-                self.log(f"cpuboost: policy7 cap changed by someone else ({a['hz'] // 1000} -> {cur // 1000} MHz)")
+                self.log(f"cpuboost: {self._policy_name} cap changed by someone else ({a['hz'] // 1000} -> {cur // 1000} MHz)")
             running = running_fn()
             appid, target = self._want(running)
             if appid == a["appid"]:
@@ -346,7 +423,7 @@ class CpuBoost:
         else:
             self._cool_since = None
         if new != a["hz"] and self._write(new):
-            self.log(f"cpuboost: {t:.1f} C, policy7 cap {a['hz'] // 1000} -> {new // 1000} MHz")
+            self.log(f"cpuboost: {t:.1f} C, {self._policy_name} cap {a['hz'] // 1000} -> {new // 1000} MHz")
             a["hz"] = new
             self._save()
 
@@ -382,9 +459,10 @@ class CpuBoost:
     def _place_helpers(self):
         if not self._setaff or not self._getaff:
             return
+        helpers = self.helpers()
         threads, changed = self.data["threads"], False
         for pid, comm in self._helper_pids():
-            want = HELPERS[comm]
+            want = helpers[comm]
             rec = threads.get(pid)
             if rec and rec.get("comm") != comm:
                 rec = None
@@ -402,7 +480,9 @@ class CpuBoost:
                 except OSError:
                     continue   # thread gone, or not ours
         if changed:
-            self.log("cpuboost: Xwayland / gamescope-wl -> cpu3-6, mangoapp -> cpu0-2")
+            comp = sorted(helpers["Xwayland"])
+            mango = sorted(helpers["mangoapp"])
+            self.log(f"cpuboost: Xwayland / gamescope-wl -> cpu{comp[0]}-{comp[-1]}, mangoapp -> cpu{mango[0]}-{mango[-1]}")
 
     def _unplace_helpers(self):
         threads = self.data["threads"]

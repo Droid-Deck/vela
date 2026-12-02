@@ -1,9 +1,18 @@
 #version 450
 // Pack RGBA8 swapchain image (W x H) -> tightly-packed RGB8 NHWC uint8 in fsr4npud dma-buf SSBO.
 // Each thread processes 4 horizontal pixels = 12 bytes = 3 uint32 writes (coalesced, zero bank conflicts).
-// Optional fused FXAA 3.11 luma-edge pre-AA (pc.preAA != 0) smooths 540p/360p geometric stairsteps
-// before NPU SR while preserving thin 1px UI text strokes.
-layout(local_size_x = 16, local_size_y = 16) in;
+// - !exact: anti-ringing 5-tap Catmull-Rom clamped to [cMin, cMax].
+// - exact && pc.preAA != 0: pure FP16 FXAA 3.11 luma-edge pre-AA with 10x34 shared LM luma/RGB cache
+//   + hardware packUnorm4x8.
+#if defined(GL_AMD_gpu_shader_half_float)
+#extension GL_AMD_gpu_shader_half_float : require
+#elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#else
+#error No FP16 extension
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uSrc;
 layout(set = 0, binding = 1, std430) writeonly buffer DstRgb {
@@ -16,63 +25,100 @@ layout(push_constant) uniform PC {
     int preAA; // 0 = exact raw fetch, 1 = FXAA 3.11 luma-edge smooth
 } pc;
 
-float fxaaLuma(vec3 rgb) {
-    return dot(rgb, vec3(0.299, 0.587, 0.114));
+// 8x8 workgroup * 4x1 block = 32x8 tile + 1px halo -> 10x34 on-chip Adreno LM (2,040 B)
+shared float16_t sLuma[10][34];
+shared uint sRgb[10][34];
+
+float16_t fxaaLuma(f16vec3 rgb) {
+    return dot(rgb, f16vec3(float16_t(0.299), float16_t(0.587), float16_t(0.114)));
 }
 
-vec3 fetchFxaa(int x, int y, vec2 invSize) {
-    vec3 rgbM = texelFetch(uSrc, ivec2(x, y), 0).rgb;
-    float lumaM = fxaaLuma(rgbM);
+f16vec3 sampleCatmullRom5(vec2 uv, vec2 texSize, vec2 invSize) {
+    vec2 pos = uv * texSize;
+    vec2 tc1 = floor(pos - 0.5) + 0.5;
+    vec2 f = pos - tc1;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
 
-    int xm = max(x - 1, 0);
-    int xp = min(x + 1, pc.W - 1);
-    int ym = max(y - 1, 0);
-    int yp = min(y + 1, pc.H - 1);
+    vec2 w0f  = f2 - 0.5 * (f3 + f);
+    vec2 w12f = 1.0 - 0.5 * f2 + 0.5 * f;
+    vec2 w2f  = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+    vec2 w3f  = 0.5 * (f3 - f2);
 
-    float lumaN = fxaaLuma(texelFetch(uSrc, ivec2(x, ym), 0).rgb);
-    float lumaS = fxaaLuma(texelFetch(uSrc, ivec2(x, yp), 0).rgb);
-    float lumaW = fxaaLuma(texelFetch(uSrc, ivec2(xm, y), 0).rgb);
-    float lumaE = fxaaLuma(texelFetch(uSrc, ivec2(xp, y), 0).rgb);
+    vec2 tc0  = clamp((tc1 - 1.0) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
+    vec2 tc3  = clamp((tc1 + 2.0) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
+    vec2 tc12 = clamp((tc1 + w2f / max(w12f, vec2(1e-5))) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
 
-    float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
-    float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
-    float lumaRange = lumaMax - lumaMin;
+    f16vec2 w0 = f16vec2(w0f), w12 = f16vec2(w12f), w3 = f16vec2(w3f);
+    float16_t s0 = w12.x * w0.y;
+    float16_t s1 = w0.x  * w12.y;
+    float16_t s2 = w12.x * w12.y;
+    float16_t s3 = w3.x  * w12.y;
+    float16_t s4 = w12.x * w3.y;
+    float16_t invSum = float16_t(1.0) / max(w12.x + w12.y - s2, float16_t(1e-3));
+
+    f16vec3 c0 = f16vec3(textureLod(uSrc, vec2(tc12.x, tc0.y ), 0.0).rgb);
+    f16vec3 c1 = f16vec3(textureLod(uSrc, vec2(tc0.x,  tc12.y), 0.0).rgb);
+    f16vec3 c2 = f16vec3(textureLod(uSrc, vec2(tc12.x, tc12.y), 0.0).rgb);
+    f16vec3 c3 = f16vec3(textureLod(uSrc, vec2(tc3.x,  tc12.y), 0.0).rgb);
+    f16vec3 c4 = f16vec3(textureLod(uSrc, vec2(tc12.x, tc3.y ), 0.0).rgb);
+
+    f16vec3 cMin = min(min(min(c0, c1), min(c3, c4)), c2);
+    f16vec3 cMax = max(max(max(c0, c1), max(c3, c4)), c2);
+    f16vec3 col = (c0 * s0 + c1 * s1 + c2 * s2 + c3 * s3 + c4 * s4) * invSum;
+    return clamp(col, cMin, cMax);
+}
+
+uint fetchFxaaCached(int x, int y, int sx, int sy, vec2 invSize) {
+    float16_t lumaM = sLuma[sy][sx];
+    float16_t lumaN = sLuma[sy - 1][sx];
+    float16_t lumaS = sLuma[sy + 1][sx];
+    float16_t lumaW = sLuma[sy][sx - 1];
+    float16_t lumaE = sLuma[sy][sx + 1];
+
+    float16_t lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+    float16_t lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+    float16_t lumaRange = lumaMax - lumaMin;
 
     // edgeThresholdMin = 0.05, edgeThreshold = 0.125
-    if (lumaRange < max(0.05, lumaMax * 0.125)) {
-        return rgbM;
+    if (lumaRange < max(float16_t(0.05), lumaMax * float16_t(0.125))) {
+        return sRgb[sy][sx];
     }
 
-    float lumaNW = fxaaLuma(texelFetch(uSrc, ivec2(xm, ym), 0).rgb);
-    float lumaNE = fxaaLuma(texelFetch(uSrc, ivec2(xp, ym), 0).rgb);
-    float lumaSW = fxaaLuma(texelFetch(uSrc, ivec2(xm, yp), 0).rgb);
-    float lumaSE = fxaaLuma(texelFetch(uSrc, ivec2(xp, yp), 0).rgb);
+    float16_t lumaNW = sLuma[sy - 1][sx - 1];
+    float16_t lumaNE = sLuma[sy - 1][sx + 1];
+    float16_t lumaSW = sLuma[sy + 1][sx - 1];
+    float16_t lumaSE = sLuma[sy + 1][sx + 1];
 
-    float lumaNS = lumaN + lumaS;
-    float lumaWE = lumaW + lumaE;
-    float lumaNWSW = lumaNW + lumaSW;
-    float lumaNESE = lumaNE + lumaSE;
-    float lumaNWNE = lumaNW + lumaNE;
-    float lumaSWSE = lumaSW + lumaSE;
+    float16_t lumaNS   = lumaN + lumaS;
+    float16_t lumaWE   = lumaW + lumaE;
+    float16_t lumaNWSW = lumaNW + lumaSW;
+    float16_t lumaNESE = lumaNE + lumaSE;
+    float16_t lumaNWNE = lumaNW + lumaNE;
+    float16_t lumaSWSE = lumaSW + lumaSE;
 
-    float edgeHorz = abs(lumaNWSW - 2.0 * lumaW) + 2.0 * abs(lumaNS - 2.0 * lumaM) + abs(lumaNESE - 2.0 * lumaE);
-    float edgeVert = abs(lumaNWNE - 2.0 * lumaN) + 2.0 * abs(lumaWE - 2.0 * lumaM) + abs(lumaSWSE - 2.0 * lumaS);
+    float16_t edgeHorz = abs(lumaNWSW - float16_t(2.0) * lumaW)
+                       + float16_t(2.0) * abs(lumaNS - float16_t(2.0) * lumaM)
+                       + abs(lumaNESE - float16_t(2.0) * lumaE);
+    float16_t edgeVert = abs(lumaNWNE - float16_t(2.0) * lumaN)
+                       + float16_t(2.0) * abs(lumaWE - float16_t(2.0) * lumaM)
+                       + abs(lumaSWSE - float16_t(2.0) * lumaS);
     bool isHorz = (edgeHorz >= edgeVert);
 
-    float luma1 = isHorz ? lumaN : lumaW;
-    float luma2 = isHorz ? lumaS : lumaE;
-    float grad1 = abs(luma1 - lumaM);
-    float grad2 = abs(luma2 - lumaM);
+    float16_t luma1 = isHorz ? lumaN : lumaW;
+    float16_t luma2 = isHorz ? lumaS : lumaE;
+    float16_t grad1 = abs(luma1 - lumaM);
+    float16_t grad2 = abs(luma2 - lumaM);
     bool is1Steeper = (grad1 >= grad2);
-    float gradScaled = 0.25 * max(grad1, grad2);
+    float16_t gradScaled = float16_t(0.25) * max(grad1, grad2);
 
     float stepLen = isHorz ? invSize.y : invSize.x;
-    float lumaLocalAvg;
+    float16_t lumaLocalAvg;
     if (is1Steeper) {
         stepLen = -stepLen;
-        lumaLocalAvg = 0.5 * (luma1 + lumaM);
+        lumaLocalAvg = float16_t(0.5) * (luma1 + lumaM);
     } else {
-        lumaLocalAvg = 0.5 * (luma2 + lumaM);
+        lumaLocalAvg = float16_t(0.5) * (luma2 + lumaM);
     }
 
     vec2 uv = (vec2(float(x), float(y)) + 0.5) * invSize;
@@ -84,8 +130,8 @@ vec3 fetchFxaa(int x, int y, vec2 invSize) {
     vec2 uv1 = curUv - off;
     vec2 uv2 = curUv + off;
 
-    float lumaEnd1 = fxaaLuma(textureLod(uSrc, uv1, 0.0).rgb) - lumaLocalAvg;
-    float lumaEnd2 = fxaaLuma(textureLod(uSrc, uv2, 0.0).rgb) - lumaLocalAvg;
+    float16_t lumaEnd1 = fxaaLuma(f16vec3(textureLod(uSrc, uv1, 0.0).rgb)) - lumaLocalAvg;
+    float16_t lumaEnd2 = fxaaLuma(f16vec3(textureLod(uSrc, uv2, 0.0).rgb)) - lumaLocalAvg;
     bool reached1 = abs(lumaEnd1) >= gradScaled;
     bool reached2 = abs(lumaEnd2) >= gradScaled;
 
@@ -93,12 +139,12 @@ vec3 fetchFxaa(int x, int y, vec2 invSize) {
     for (int i = 0; i < 4 && !(reached1 && reached2); i++) {
         if (!reached1) {
             uv1 -= off * kSteps[i];
-            lumaEnd1 = fxaaLuma(textureLod(uSrc, uv1, 0.0).rgb) - lumaLocalAvg;
+            lumaEnd1 = fxaaLuma(f16vec3(textureLod(uSrc, uv1, 0.0).rgb)) - lumaLocalAvg;
             reached1 = abs(lumaEnd1) >= gradScaled;
         }
         if (!reached2) {
             uv2 += off * kSteps[i];
-            lumaEnd2 = fxaaLuma(textureLod(uSrc, uv2, 0.0).rgb) - lumaLocalAvg;
+            lumaEnd2 = fxaaLuma(f16vec3(textureLod(uSrc, uv2, 0.0).rgb)) - lumaLocalAvg;
             reached2 = abs(lumaEnd2) >= gradScaled;
         }
     }
@@ -108,53 +154,84 @@ vec3 fetchFxaa(int x, int y, vec2 invSize) {
     bool dir1 = (dist1 < dist2);
     float distMin = min(dist1, dist2);
     float spanLen = dist1 + dist2;
-    float pxOff = -distMin / spanLen + 0.5;
+    float16_t pxOff = float16_t(-distMin / spanLen + 0.5);
 
     bool isLumaCenterSmaller = (lumaM < lumaLocalAvg);
-    bool correctVar = ((dir1 ? lumaEnd1 : lumaEnd2) < 0.0) != isLumaCenterSmaller;
-    float edgeOff = correctVar ? pxOff : 0.0;
+    bool correctVar = ((dir1 ? lumaEnd1 : lumaEnd2) < float16_t(0.0)) != isLumaCenterSmaller;
+    float16_t edgeOff = correctVar ? pxOff : float16_t(0.0);
 
-    float dW = lumaW - lumaM;
-    float dE = lumaE - lumaM;
-    float dN = lumaN - lumaM;
-    float dS = lumaS - lumaM;
-    bool isThinStroke = ((dW * dE > 0.0) && (min(abs(dW), abs(dE)) > 0.25 * lumaRange)) ||
-                        ((dN * dS > 0.0) && (min(abs(dN), abs(dS)) > 0.25 * lumaRange));
+    float16_t dW = lumaW - lumaM;
+    float16_t dE = lumaE - lumaM;
+    float16_t dN = lumaN - lumaM;
+    float16_t dS = lumaS - lumaM;
+    bool isThinStroke = ((dW * dE > float16_t(0.0)) && (min(abs(dW), abs(dE)) > float16_t(0.25) * lumaRange)) ||
+                        ((dN * dS > float16_t(0.0)) && (min(abs(dN), abs(dS)) > float16_t(0.25) * lumaRange));
 
-    float lumaAvg3x3 = (1.0 / 12.0) * (2.0 * (lumaNS + lumaWE) + lumaNWSW + lumaNESE);
-    float subpix1 = clamp(abs(lumaAvg3x3 - lumaM) / lumaRange, 0.0, 1.0);
-    float subpix2 = (-2.0 * subpix1 + 3.0) * subpix1 * subpix1;
-    float subpixOff = subpix2 * subpix2 * (isThinStroke ? 0.15 : 0.50);
+    float16_t lumaAvg3x3 = float16_t(1.0 / 12.0) * (float16_t(2.0) * (lumaNS + lumaWE) + lumaNWSW + lumaNESE);
+    float16_t subpix1 = clamp(abs(lumaAvg3x3 - lumaM) / lumaRange, float16_t(0.0), float16_t(1.0));
+    float16_t subpix2 = (float16_t(-2.0) * subpix1 + float16_t(3.0)) * subpix1 * subpix1;
+    float16_t subpixOff = subpix2 * subpix2 * (isThinStroke ? float16_t(0.15) : float16_t(0.50));
 
-    float finalOff = max(edgeOff, subpixOff);
+    float finalOff = float(max(edgeOff, subpixOff));
     vec2 finalUv = uv;
     if (isHorz) finalUv.y += finalOff * stepLen;
     else        finalUv.x += finalOff * stepLen;
 
-    return textureLod(uSrc, finalUv, 0.0).rgb;
-}
-
-uvec3 loadRgb8(int x, int y, vec2 invSize) {
-    vec3 c = (pc.preAA != 0) ? fetchFxaa(x, y, invSize) : texelFetch(uSrc, ivec2(x, y), 0).rgb;
-    return uvec3(clamp(c * 255.0 + 0.5, 0.0, 255.0));
+    return packUnorm4x8(vec4(textureLod(uSrc, finalUv, 0.0).rgb, 1.0));
 }
 
 void main() {
     int gx = int(gl_GlobalInvocationID.x);
     int y  = int(gl_GlobalInvocationID.y);
     int x0 = gx * 4;
+
+    ivec2 srcSz = textureSize(uSrc, 0);
+    bool exact = (srcSz.x == pc.W && srcSz.y == pc.H);
+    vec2 invSize = vec2(1.0 / float(pc.W), 1.0 / float(pc.H));
+
+    bool useFxaa = exact && (pc.preAA != 0);
+    if (useFxaa) {
+        // Uniform workgroup-wide cooperative load into 10x34 shared LM (340 px / 64 threads = ~5.3 fetches/thread)
+        int wgX = int(gl_WorkGroupID.x) * 32;
+        int wgY = int(gl_WorkGroupID.y) * 8;
+        int tid = int(gl_LocalInvocationIndex);
+        for (int idx = tid; idx < 10 * 34; idx += 64) {
+            int ty = idx / 34;
+            int tx = idx - ty * 34;
+            int sx = clamp(wgX + tx - 1, 0, pc.W - 1);
+            int sy = clamp(wgY + ty - 1, 0, pc.H - 1);
+            vec3 rgb = texelFetch(uSrc, ivec2(sx, sy), 0).rgb;
+            sRgb[ty][tx] = packUnorm4x8(vec4(rgb, 1.0));
+            sLuma[ty][tx] = fxaaLuma(f16vec3(rgb));
+        }
+        barrier();
+    }
+
     if (x0 >= pc.W || y >= pc.H) return;
 
-    vec2 invSize = vec2(1.0 / float(pc.W), 1.0 / float(pc.H));
-    uvec3 p[4];
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    vec2 srcSize = vec2(srcSz);
+    vec2 invSrcSize = 1.0 / srcSize;
+
+    uint p[4];
     for (int dx = 0; dx < 4; dx++) {
-        p[dx] = loadRgb8(x0 + dx, y, invSize);
+        int x = x0 + dx;
+        if (useFxaa) {
+            p[dx] = fetchFxaaCached(x, y, lx * 4 + dx + 1, ly + 1, invSize);
+        } else if (exact) {
+            p[dx] = packUnorm4x8(vec4(texelFetch(uSrc, ivec2(x, y), 0).rgb, 1.0));
+        } else {
+            vec2 uv = (vec2(float(x), float(y)) + 0.5) * invSize;
+            f16vec3 c = sampleCatmullRom5(uv, srcSize, invSrcSize);
+            p[dx] = packUnorm4x8(vec4(vec3(c), 1.0));
+        }
     }
 
     // 12 bytes: [r0 g0 b0 r1] [g1 b1 r2 g2] [b2 r3 g3 b3]
-    uint w0 = p[0].r | (p[0].g << 8u) | (p[0].b << 16u) | (p[1].r << 24u);
-    uint w1 = p[1].g | (p[1].b << 8u) | (p[2].r << 16u) | (p[2].g << 24u);
-    uint w2 = p[2].b | (p[3].r << 8u) | (p[3].g << 16u) | (p[3].b << 24u);
+    uint w0 = (p[0] & 0x00FFFFFFu) | (p[1] << 24u);
+    uint w1 = ((p[1] >> 8u) & 0x0000FFFFu) | (p[2] << 16u);
+    uint w2 = ((p[2] >> 16u) & 0x000000FFu) | (p[3] << 8u);
 
     int base = (y * (pc.W >> 2) + gx) * 3;
     uDst.data[base + 0] = w0;

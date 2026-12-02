@@ -1,16 +1,14 @@
 #!/bin/sh
-# Builds the Vela NPU system part, package 26: the systemd system extension vela-npu-sysext-26.raw.
-# Changes vs package 25:
-#   - Replaces all 17 FSR 4.1.1 graphs x 4 HTP targets (v73, low4, v79, v81) with One-View v3 (a1_no16) + per-chip
-#     optimal QAIRT 2.47 finalize_config P-Points (~4.09 ms @ 1080p vs 6.93 ms shipped, -41%, 39.63 dB PSNR parity).
-#   - Upgrades mlfi_s3_320.bin (W8A8, vtcm_mb=8, P4/P2: ~1.10-1.16 ms vs 2.20 ms, 2.0x faster, 0 B spill) and
-#     mlfi_fused_320_w8a8.bin (vtcm_mb=8, P2: ~7.62 ms vs 7.89 ms) across all 4 HTP targets.
-#   - Upgrades fsr4npud (2-core parallel dc civac, bus=max + sleep=0 at turbo+, multi-client collision floor),
-#     pins ipcc_0 IRQ to CPU 4-5 in vela-npu-setup.service, and adds SM8750 soc_id 639/706.
+# Builds the Vela NPU system part, package 27: the systemd system extension vela-npu-sysext-27.raw.
+# Changes vs package 26:
+#   - Upgrades sesr_m11_540_d2s2_fast.bin across all 4 HTP targets (v73, low4, v79, v81) to 0 B VTCM spill
+#     (down from 83.56 MB spill, 22-30x less DDR read, 100% bit-exact output).
+#   - Upgrades fsr4npud (RPC_CONTROL_LATENCY / ADAPTIVE_POLLING_TIME / HMX_TIMEOUT, auto HMX_V2 on v75+,
+#     SHARE_RESOURCES, epoll_wait).
 # Reproducible: fixed SOURCE_DATE_EPOCH, all-root, no xattrs, 1 thread (two builds give the same sha256).
 set -e
 umask 022
-VER=26
+VER=27
 EPOCH=1761955200   # 2025-11-01 00:00 UTC
 SYSLIB=/usr/lib64/vela-npu
 dnf -y -q install squashfs-tools patchelf binutils >/dev/null 2>&1 || true

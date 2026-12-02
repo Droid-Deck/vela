@@ -410,12 +410,15 @@ ffxReturnCode_t queryUpscale(ffxContext* context, ffxQueryDescHeader* header) {
         query->activePreset = FSR4VK_PRESET_UNKNOWN;
         if (!context || !*context) return FFX_API_RETURN_ERROR_PARAMETER;
         const auto& preset = static_cast<ProviderContext*>(*context)->active_preset;
-        if (preset == "native") query->activePreset = 0;
-        else if (preset == "quality") query->activePreset = 1;
-        else if (preset == "balanced") query->activePreset = 2;
-        else if (preset == "performance") query->activePreset = 3;
-        else if (preset == "drs") query->activePreset = 4;
-        else if (preset == "ultraperf" || preset == "performance/u15") query->activePreset = 5;   // The game asked UP
+        const auto slash = preset.find('/');
+        const auto base = slash == std::string::npos ? preset : preset.substr(0, slash);
+        if (preset == "performance/u15") query->activePreset = 5;   // The game asked UP
+        else if (base == "native") query->activePreset = 0;
+        else if (base == "quality") query->activePreset = 1;
+        else if (base == "balanced") query->activePreset = 2;
+        else if (base == "performance") query->activePreset = 3;
+        else if (base == "drs") query->activePreset = 4;
+        else if (base == "ultraperf") query->activePreset = 5;
         return FFX_API_RETURN_OK;
     }
     case FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION: {
@@ -735,13 +738,20 @@ static ffxReturnCode_t dispatchImpl(
     const auto rw=d.renderSize.width,rh=d.renderSize.height;
     const auto gow=d.upscaleSize.width ? d.upscaleSize.width : provider->maxUpscaleSize.width;
     const auto goh=d.upscaleSize.height ? d.upscaleSize.height : provider->maxUpscaleSize.height;
-    // Fast + VELA_FAST_UP15: a 3x request (1080p UP) runs the FSR 4 core as Performance at 2 x render; the fused K2 writes the game's 3x output
+    // Fast + VELA_FAST_UP15 / VELA_FAST_GRID=810|720|648:
+    //   - VELA_FAST_GRID=810|720|648 runs 1080p Fast on a fractional neural grid (1440x810 nf4_k1h_405, 1280x720 nf4_k1h_360, or 1152x648 nf4_k1h_324) + u15c_v3!
+    //   - Default (VELA_FAST_GRID unset): a 3x request (1080p UP) runs the FSR 4 core as Performance at 2 x render (720p) + u15c_v3!
     if(provider->u15_mode<0) { provider->u15_mode=provider->version==kVersion411Id && fv::fast_setting() ? fv::u15_setting() : 0;
-        if(provider->u15_mode) provider_message(*provider,FFX_API_MESSAGE_TYPE_WARNING,std::string(provider->u15_mode>=3 ? "Fast 1.5x: Fast UP as P720 + separate 1.5x pass (only when output = 3 x render; off: fastup15=0 / VELA_FAST_UP15=0), mode " : "Fast 1.5x: Fast UP as P720 + fused 1.5x K2, mode ")+std::to_string(provider->u15_mode)); }
-    const bool u15=provider->u15_mode>0 && gow==3*rw && goh==3*rh && gow==provider->maxUpscaleSize.width && goh==provider->maxUpscaleSize.height;
-    const auto ow=u15 ? 2*rw : gow;
-    const auto oh=u15 ? 2*rh : goh;
-    const uint32_t capw=u15 ? 2*rw : provider->maxUpscaleSize.width, caph=u15 ? 2*rh : provider->maxUpscaleSize.height;
+        if(provider->u15_mode) provider_message(*provider,FFX_API_MESSAGE_TYPE_WARNING,std::string(provider->u15_mode>=3 ? "Fast fractional-grid: separate direct-log pass (VELA_FAST_GRID=810|720|648 or 3x UP->720p; off: fastup15=0 / VELA_FAST_UP15=0), mode " : "Fast 1.5x: Fast UP as P720 + fused 1.5x K2, mode ")+std::to_string(provider->u15_mode)); }
+    const int fast_grid = (provider->version == kVersion411Id && fv::fast_setting() && provider->u15_mode >= 3) ? fv::fast_grid_setting() : 0;
+    const uint32_t fg_w = fast_grid == 810 ? 1440u : fast_grid == 720 ? 1280u : fast_grid == 648 ? 1152u : 0u;
+    const uint32_t fg_h = fast_grid == 810 ? 810u  : fast_grid == 720 ? 720u  : fast_grid == 648 ? 648u  : 0u;
+    const bool u15_grid = fg_w != 0u && gow == 1920u && goh == 1080u && gow == provider->maxUpscaleSize.width && goh == provider->maxUpscaleSize.height && rw <= fg_w && rh <= fg_h;
+    const bool u15_up   = !u15_grid && provider->u15_mode > 0 && gow == 3 * rw && goh == 3 * rh && gow == provider->maxUpscaleSize.width && goh == provider->maxUpscaleSize.height;
+    const bool u15 = u15_grid || u15_up;
+    const auto ow = u15_grid ? fg_w : (u15_up ? 2 * rw : gow);
+    const auto oh = u15_grid ? fg_h : (u15_up ? 2 * rh : goh);
+    const uint32_t capw = u15 ? ow : provider->maxUpscaleSize.width, caph = u15 ? oh : provider->maxUpscaleSize.height;
     const auto reject = [provider](const char* reason) {
         provider_message(*provider,FFX_API_MESSAGE_TYPE_ERROR,
                          "FSR4 Vulkan dispatch rejected: attempt="+std::to_string(provider->dispatch_attempts)+" "+reason);
@@ -897,7 +907,7 @@ static ffxReturnCode_t dispatchImpl(
         if(provider->version==kVersion411Id) { fv::g_render_w=rw; fv::g_render_h=rh; fv::g_render_ok=true; fv::g_net_up=selected_preset=="ultraperf"; }   // Network per dispatch (UP graphs in fv_npu.hpp)
         // Repeated dispatches use the same owned core without a map lookup.
         // std::map keeps the other cores alive; switching never frees in-flight work.
-        const std::string core_key=u15 ? selected_preset+"/u15" : selected_preset;   // Own core (capacity 2 x render, fused K2)
+        const std::string core_key = u15 ? (selected_preset + (oh == 720u && !u15_grid ? "/u15" : ("/u" + std::to_string(oh)))) : selected_preset;   // Own core per fractional grid (810/720/648)
         auto* core=provider->active_preset==core_key ? provider->active_core : nullptr;
         if (!core) core=provider->cores[core_key].get();
         if(!core) {

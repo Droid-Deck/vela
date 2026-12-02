@@ -2,12 +2,16 @@
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_shader_atomic_int64 : require
 // Single-pass 64-bit atomicMax depth-dilated GameMV splatting for Adreno 740 (VK_KHR_shader_atomic_int64).
-// Fuses key + mv passes into 1 atomicMax -> eliminates 2 full passes & 2 full GPU barriers (-40% GPU time!).
+// Sprint 1 B2 fixes + upgrades:
+//   - Eliminates +0.5 texel splat shift: ivec2(floor(dstPos)) + symmetric subpixel-gated splat (fr > 0.12 / > 0.88)
+//   - 4-tap textureGather 3x3 depth dilation (2.25x fewer texture ops than 9x texelFetch)
+//   - 2-pass jump-flood hole-fill (step encoded in pc.which >> 1: step=1 A->B, step=3 B->A -> 24px @ 1080p!)
+//   - Farthest-depth background fallback in mode 13 (prevents foreground MV bleed into disoccluded holes)
 // Modes:
 //   9  = dilate C (MV + depth) + dilate P (depth) + clear kv1 & kv2
 //   3  = fused 64-bit splat (1 -> 0, amount=1.0) into kv1
 //   10 = unpack kv1 into forward field fA/vA + clear kv1
-//   6  = depth-aware hole fill (1-pass: A -> B)
+//   6  = depth-aware jump-flood hole fill (bit0 of which: 0=A->B, 1=B->A; which>>1: stride, 0->1)
 //   11 = fused 64-bit splat for both spl0 (0->0.5 -> kv1) & spl1 (1->0.5 -> kv2)
 //   13 = unpack kv1/kv2 -> uGameMvTex (RGBA16F), uGameValTex (RG8), [optional splCpu]
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -33,29 +37,21 @@ layout(push_constant) uniform Pc {
     ivec2 sz;
     ivec2 rsz;
     int mode;
-    int which;
+    int which;    // mode 9: 1=reuse ddP; mode 6: bit0=dir(0:A->B,1:B->A), bits1..=step(0->1); mode 11/13: bit0=useB
     int rev;
     int hasDepth;
     float scalex;
     float scaley;
     int flip;
-    int pad; // 1 = write splCpu, 0 = skip
+    int pad;      // mode 13: 1 = write splCpu, 0 = skip
 } pc;
 
 const uint NOMV = 0x7BFF7BFFu;
 
 int idx(ivec2 q) { return q.y * pc.sz.x + q.x; }
 
-float depthAt(int which, ivec2 rp) {
-    if (pc.hasDepth == 0) return 0.5;
-    ivec2 r = clamp(rp, ivec2(0), pc.rsz - 1);
-    if (pc.flip != 0) r.y = pc.rsz.y - 1 - r.y;
-    return which == 0 ? texelFetch(texDepC, r, 0).r : texelFetch(texDepP, r, 0).r;
-}
-
-vec2 mvUvAt(ivec2 rp) {
-    ivec2 r = clamp(rp, ivec2(0), pc.rsz - 1);
-    if (pc.flip != 0) r.y = pc.rsz.y - 1 - r.y;
+vec2 mvUvAtRaw(ivec2 rRaw) {
+    ivec2 r = clamp(rRaw, ivec2(0), pc.rsz - 1);
     vec2 m = texelFetch(texMv, r, 0).rg;
     return vec2(m.x * pc.scalex, m.y * pc.scaley);
 }
@@ -76,28 +72,76 @@ vec2 sanitizeMv(vec2 v, out bool ok) {
 }
 
 void dilate(int m, ivec2 q) {
-    ivec2 rp = ivec2((vec2(q) + 0.5) * vec2(pc.rsz) / vec2(pc.sz));
+    ivec2 rp = clamp(ivec2((vec2(q) + 0.5) * vec2(pc.rsz) / vec2(pc.sz)), ivec2(0), pc.rsz - 1);
+    if (pc.flip != 0) rp.y = pc.rsz.y - 1 - rp.y;
     int i = idx(q);
-    float best = depthAt(m == 0 ? 0 : 1, rp);
-    ivec2 bestRp = rp;
-    if (pc.hasDepth != 0) {
-        for (int dy = -1; dy <= 1; dy++) {
-            for (int dx = -1; dx <= 1; dx++) {
-                if (dx == 0 && dy == 0) continue;
-                ivec2 np = rp + ivec2(dx, dy);
-                float d = depthAt(m == 0 ? 0 : 1, np);
-                bool nearer = (pc.rev != 0) ? (d > best) : (d < best);
-                if (nearer) { best = d; bestRp = np; }
-            }
-        }
+    if (pc.hasDepth == 0) {
+        if (m == 0) { dmv[i] = mvUvAtRaw(rp); ddC[i] = 0.5; }
+        else        { ddP[i] = 0.5; }
+        return;
     }
-    if (m == 0) { dmv[i] = mvUvAt(bestRp); ddC[i] = best; }
-    else { ddP[i] = best; }
+
+    // 4-tap textureGather covering full 3x3 neighborhood [rp-1..rp+1]^2 (2.25x fewer texture ops)
+    vec2 invRsz = 1.0 / vec2(pc.rsz);
+    vec2 p0 = (vec2(rp) + vec2(0.01, 0.01)) * invRsz;
+    vec2 p1 = (vec2(rp) + vec2(1.01, 0.01)) * invRsz;
+    vec2 p2 = (vec2(rp) + vec2(0.01, 1.01)) * invRsz;
+    vec2 p3 = (vec2(rp) + vec2(1.01, 1.01)) * invRsz;
+
+    vec4 g00, g10, g01, g11;
+    if (m == 0) {
+        g00 = textureGather(texDepC, p0, 0);
+        g10 = textureGather(texDepC, p1, 0);
+        g01 = textureGather(texDepC, p2, 0);
+        g11 = textureGather(texDepC, p3, 0);
+    } else {
+        g00 = textureGather(texDepP, p0, 0);
+        g10 = textureGather(texDepP, p1, 0);
+        g01 = textureGather(texDepP, p2, 0);
+        g11 = textureGather(texDepP, p3, 0);
+        // Fast SIMD reduction for ddP (only nearest scalar depth needed, no MV offset!)
+        if (pc.rev != 0) {
+            vec4 mx = max(g00, vec4(g10.z, g10.y, g01.x, g01.y));
+            float best = max(max(max(mx.x, mx.y), max(mx.z, mx.w)), g11.y);
+            ddP[i] = best;
+        } else {
+            vec4 mn = min(g00, vec4(g10.z, g10.y, g01.x, g01.y));
+            float best = min(min(min(mn.x, mn.y), min(mn.z, mn.w)), g11.y);
+            ddP[i] = best;
+        }
+        return;
+    }
+
+    // Track nearest depth + offset for m == 0:
+    // g00: .w=(-1,-1), .z=(0,-1), .x=(-1,0), .y=(0,0)
+    // g10: .z=(+1,-1), .y=(+1,0)
+    // g01: .x=(-1,+1), .y=(0,+1)
+    // g11: .y=(+1,+1)
+    float best = g00.y;
+    ivec2 bestOff = ivec2(0, 0);
+    bool rev = (pc.rev != 0);
+
+    #define CHECK_TAP(val, ox, oy) \
+        if (rev ? ((val) > best) : ((val) < best)) { best = (val); bestOff = ivec2((ox), (oy)); }
+
+    CHECK_TAP(g00.w, -1, -1)
+    CHECK_TAP(g00.z,  0, -1)
+    CHECK_TAP(g10.z,  1, -1)
+    CHECK_TAP(g00.x, -1,  0)
+    CHECK_TAP(g10.y,  1,  0)
+    CHECK_TAP(g01.x, -1,  1)
+    CHECK_TAP(g01.y,  0,  1)
+    CHECK_TAP(g11.y,  1,  1)
+
+    #undef CHECK_TAP
+
+    dmv[i] = mvUvAtRaw(rp + bestOff);
+    ddC[i] = best;
 }
 
 void splat64(ivec2 q, int field, int keysrc, float amount, bool second) {
     int i = idx(q);
-    bool useB = (field != 0 && pc.which != 0);
+    bool useB = (field != 0 && (pc.which & 1) != 0);
     bool valid = (field == 0) ? true : ((useB ? vB[i] : vA[i]) != 0u);
     if (!valid) return;
     vec2 f = (field == 0) ? dmv[i] : (useB ? fB[i] : fA[i]);
@@ -110,10 +154,18 @@ void splat64(ivec2 q, int field, int keysrc, float amount, bool second) {
     uint v = packHalf2x16(mvd);
     if (v == NOMV) return;
     uint64_t kv = (uint64_t(k) << 32) | uint64_t(v);
-    ivec2 t0 = ivec2(trunc(vec2(q) + 0.5 + mvd * vec2(pc.sz)));
 
-    for (int oy = 0; oy <= 1; oy++) {
-        for (int ox = 0; ox <= 1; ox++) {
+    // B2 fix: eliminate +0.5 texel right/down shift + symmetric subpixel-gated splat footprint
+    vec2 dstPos = vec2(q) + mvd * vec2(pc.sz);
+    ivec2 t0 = ivec2(floor(dstPos));
+    vec2 fr = dstPos - vec2(t0);
+    int nx = (fr.x > 0.12) ? 1 : 0;
+    int ny = (fr.y > 0.12) ? 1 : 0;
+    if (fr.x > 0.88) { t0.x += 1; nx = 0; }
+    if (fr.y > 0.88) { t0.y += 1; ny = 0; }
+
+    for (int oy = 0; oy <= ny; oy++) {
+        for (int ox = 0; ox <= nx; ox++) {
             ivec2 t = t0 + ivec2(ox, oy);
             if (t.x < 0 || t.y < 0 || t.x >= pc.sz.x || t.y >= pc.sz.y) continue;
             int j = idx(t);
@@ -148,7 +200,8 @@ void main() {
         vA[i] = ok ? 1u : 0u;
         kv1[i] = uint64_t(0);
     } else if (pc.mode == 6) {
-        bool ab = (pc.which == 0);
+        bool ab = ((pc.which & 1) == 0);
+        int step = max(pc.which >> 1, 1);
         uint vi = ab ? vA[i] : vB[i];
         vec2 fi = ab ? fA[i] : fB[i];
         vec2 of; uint ov;
@@ -159,13 +212,14 @@ void main() {
             float bd = -far; vec2 bf = vec2(0.0); bool got = false;
             for (int dy = -1; dy <= 1; dy++) {
                 for (int dx = -1; dx <= 1; dx++) {
-                    ivec2 n = q + ivec2(dx, dy);
+                    if (dx == 0 && dy == 0) continue;
+                    ivec2 n = q + ivec2(dx, dy) * step;
                     if (n.x < 0 || n.y < 0 || n.x >= pc.sz.x || n.y >= pc.sz.y) continue;
                     int j = idx(n);
                     if ((ab ? vA[j] : vB[j]) == 0u) continue;
                     float dd = ddP[j];
                     bool better = (pc.rev != 0) ? (dd < bd) : (dd > bd);
-                    if (better) { bd = dd; bf = ab ? fA[j] : fB[j]; }
+                    if (!got || better) { bd = dd; bf = ab ? fA[j] : fB[j]; }
                     got = true;
                 }
             }
@@ -187,11 +241,53 @@ void main() {
         vec2 mv0 = ok0 ? unpackHalf2x16(m0) : vec2(0.0);
         vec2 mv1 = ok1 ? unpackHalf2x16(m1) : vec2(0.0);
 
-        bool f0ok = true, f1ok = true;
-        uint fv0 = (pc.which != 0) ? vB[i] : vA[i];
-        vec2 ff0 = (pc.which != 0) ? fB[i] : fA[i];
-        vec2 fb0 = (fv0 != 0u) ? sanitizeMv(0.5 * ff0, f0ok) : vec2(0.0);
-        vec2 fb1 = sanitizeMv(0.5 * dmv[i], f1ok);
+        // Farthest-depth background fallback for disoccluded holes (prevents foreground MV bleeding into holes)
+        bool useB = ((pc.which & 1) != 0);
+        vec2 fb0 = vec2(0.0);
+        if (!ok0) {
+            float bd0 = (pc.rev != 0) ? 1e30 : -1e30;
+            vec2 best0 = vec2(0.0);
+            bool got0 = false;
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    ivec2 n = clamp(q + ivec2(dx, dy), ivec2(0), pc.sz - 1);
+                    int j = idx(n);
+                    uint vj = useB ? vB[j] : vA[j];
+                    if (vj == 0u) continue;
+                    float dd = ddP[j];
+                    bool farther = (pc.rev != 0) ? (dd < bd0) : (dd > bd0);
+                    if (!got0 || farther) {
+                        bd0 = dd;
+                        best0 = useB ? fB[j] : fA[j];
+                        got0 = true;
+                    }
+                }
+            }
+            bool f0ok = true;
+            fb0 = got0 ? sanitizeMv(0.5 * best0, f0ok) : vec2(0.0);
+        }
+
+        vec2 fb1 = vec2(0.0);
+        if (!ok1) {
+            float bd1 = (pc.rev != 0) ? 1e30 : -1e30;
+            vec2 best1 = dmv[i];
+            bool got1 = false;
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    ivec2 n = clamp(q + ivec2(dx, dy), ivec2(0), pc.sz - 1);
+                    int j = idx(n);
+                    float dd = ddC[j];
+                    bool farther = (pc.rev != 0) ? (dd < bd1) : (dd > bd1);
+                    if (!got1 || farther) {
+                        bd1 = dd;
+                        best1 = dmv[j];
+                        got1 = true;
+                    }
+                }
+            }
+            bool f1ok = true;
+            fb1 = sanitizeMv(0.5 * best1, f1ok);
+        }
 
         vec2 s0 = -(ok0 ? mv0 : fb0);
         vec2 s1 = -(ok1 ? mv1 : fb1);

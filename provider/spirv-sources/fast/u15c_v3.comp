@@ -1,0 +1,121 @@
+#version 450
+// Derived from AMD FidelityFX SDK shaders (MIT); see ../amd/NOTICE.md. Modifications: GPL-3.0.
+// u15c_v3: Zero-u15_mid Direct Log-Domain Fractional Upscaler (810p/720p/648p -> 1080p) + Zero-Fetch Log-RCAS:
+//   - Reads 4 B/px log-domain history directly (eliminates u15_mid allocation/writes & 5x Karis tmFwd!).
+//   - 5-tap HW-bilinear Catmull-Rom in perceptual log-domain + strict [min5, max5] anti-ringing.
+//   - Zero-fetch 5-tap FidelityFX-style Log-RCAS sharpening reusing the 5 Catmull-Rom taps (cb7f.w strength).
+//   - Applies 0.75x->1.3333x HDR10 ceiling scale (cb7f.y) + single exp2 + exposure invert at output!
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_EXT_samplerless_texture_functions : require
+#if defined(GL_AMD_gpu_shader_half_float)
+#extension GL_AMD_gpu_shader_half_float : require
+#elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#else
+#error No extension available for FP16.
+#endif
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, buffer_reference_align = 16, std430) readonly buffer CBVf { vec4 value[4096]; };
+layout(buffer_reference, buffer_reference_align = 16, std430) readonly buffer CBVu { uvec4 value[4096]; };
+
+layout(push_constant, std430) uniform PC {
+    uvec2 cbAddr;   // frame.constants BDA (cb4u.xy=inSize, cb7f.y=histLoadScale, cb7f.w=rcasStrength, cb8f.x=preExp, cb8u.y=expTx)
+    uint  uav;      // game output image descriptor index
+    uint  srv;      // log-domain history texture descriptor index
+    uint  outPack;  // outW | (outH << 16)
+    uint  expSrv;   // exposure_image (2x1 R32F) descriptor index
+} pc;
+
+layout(set = 1, binding = 1) uniform mediump texture2D tex16[];
+layout(set = 1, binding = 1) uniform texture2D tex32[];
+layout(set = 3, binding = 0) uniform sampler gSamp;
+layout(set = 1, binding = 1) uniform writeonly image2D img[];
+
+const float kExpScale = 12.28870391845703125;
+const float kInv150   = 0.006666666828095912933349609375;
+
+void main()
+{
+    uvec2 outSize = uvec2(pc.outPack & 0xFFFFu, pc.outPack >> 16u);
+    uvec2 op = gl_GlobalInvocationID.xy;
+    if (op.x >= outSize.x || op.y >= outSize.y) return;
+
+    uvec2 inSize = CBVu(pc.cbAddr).value[4u].xy;
+    vec4  cb7f   = CBVf(pc.cbAddr).value[7u];
+    vec4  cb8f   = CBVf(pc.cbAddr).value[8u];
+    uvec4 cb8u   = CBVu(pc.cbAddr).value[8u];
+
+    float histLoadScale = (cb7f.y > 0.0) ? cb7f.y : 1.0;
+    float16_t rcasStr   = float16_t(cb7f.w);
+    float preExp        = (cb8f.x > 0.0) ? cb8f.x : 1.0;
+    int   expTx         = int(cb8u.y);
+    float expVal        = texelFetch(tex32[pc.expSrv], ivec2(expTx, 0), 0).x / preExp;
+    float invExpVal     = (expVal > 1e-8) ? (1.0 / expVal) : 1.0;
+
+    vec2 invOut = vec2(1.0) / vec2(outSize);
+    vec2 invIn  = vec2(1.0) / vec2(inSize);
+    vec2 srcPos = (vec2(op) + 0.5) * (vec2(inSize) * invOut);
+
+    vec2 tc = floor(srcPos - 0.5) + 0.5;
+    vec2 f  = srcPos - tc;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0f  = -0.5 * f3 + f2 - 0.5 * f;
+    vec2 w12f =  1.0 - 0.5 * f2 + 0.5 * f;
+    vec2 w2f  = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+    vec2 w3f  =  0.5 * f3 - 0.5 * f2;
+
+    vec2 tc0  = (tc - 1.0) * invIn;
+    vec2 tc12 = (tc + w2f / w12f) * invIn;
+    vec2 tc3  = (tc + 2.0) * invIn;
+
+    // 5-tap HW-bilinear Catmull-Rom directly in log-domain (0 tmFwd ops!)
+    f16vec3 t0 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc12.x, tc0.y),  0.0).rgb);
+    f16vec3 t1 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc0.x,  tc12.y), 0.0).rgb);
+    f16vec3 t2 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc12.x, tc12.y), 0.0).rgb);
+    f16vec3 t3 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc3.x,  tc12.y), 0.0).rgb);
+    f16vec3 t4 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc12.x, tc3.y),  0.0).rgb);
+
+    f16vec2 w0  = f16vec2(w0f);
+    f16vec2 w12 = f16vec2(w12f);
+    f16vec2 w3  = f16vec2(w3f);
+
+    float16_t wt0 = w12.x * w0.y;
+    float16_t wt1 = w0.x  * w12.y;
+    float16_t wt2 = w12.x * w12.y;
+    float16_t wt3 = w3.x  * w12.y;
+    float16_t wt4 = w12.x * w3.y;
+    float16_t invSum = float16_t(1.0) / (w12.x + w12.y - wt2);
+
+    f16vec3 cr = (t0 * wt0 + t1 * wt1 + t2 * wt2 + t3 * wt3 + t4 * wt4) * invSum;
+    f16vec3 min4 = min(min(t0, t1), min(t3, t4));
+    f16vec3 max4 = max(max(t0, t1), max(t3, t4));
+    f16vec3 min5 = min(min4, t2);
+    f16vec3 max5 = max(max4, t2);
+    cr = clamp(cr, min5, max5);
+
+    // Zero-fetch 5-tap Log-RCAS sharpening (reuses t0, t1, t3, t4 in perceptual log space!)
+    if (rcasStr > float16_t(0.0))
+    {
+        f16vec3 mn = min(min4, cr);
+        f16vec3 mx = max(max4, cr);
+        float16_t ceilV = max(float16_t(1.0), max(mx.r, max(mx.g, mx.b)));
+        f16vec3 hitMin = -mn / max(float16_t(4.0) * mx, float16_t(1e-4));
+        f16vec3 hitMax = (mx - ceilV) / max(float16_t(4.0) * (ceilV - mn), float16_t(1e-4));
+        f16vec3 lobe = max(hitMin, hitMax);
+        float16_t w = clamp(max(lobe.r, max(lobe.g, lobe.b)), float16_t(-0.1875), float16_t(0.0)) * rcasStr;
+        cr = (w * (t0 + t1 + t3 + t4) + cr) / (float16_t(4.0) * w + float16_t(1.0));
+    }
+
+    // Single exp2 + exposure invert at 1080p output (NaN/Inf-proof for UE5 R11G11B10_FLOAT bloom/auto-exposure)!
+    vec3 crF  = vec3(cr);
+    vec3 logC = clamp(mix(crF * histLoadScale, vec3(0.0), isnan(crF)), vec3(0.0), vec3(2.0));
+    vec3 hdr  = max((exp2(logC * kExpScale) - 1.0) * kInv150, vec3(0.0)) * invExpVal;
+    hdr = clamp(mix(hdr, vec3(0.0), isnan(hdr)), vec3(0.0), vec3(64000.0));
+    imageStore(img[pc.uav], ivec2(op), vec4(hdr, hdr.x));
+}

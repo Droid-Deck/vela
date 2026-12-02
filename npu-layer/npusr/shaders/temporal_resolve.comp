@@ -1,0 +1,235 @@
+#version 450
+// T-NPUSR Full-Res Temporal Resolve Compute Shader (8x8 Wave64, pure FP16, Adreno LM tile)
+// - 10x10 shared f16vec3 YCoCg tile (~600 B LM, ~1.56 fetches/thread)
+// - 3x3 YCoCg variance clipping (mu +/- gamma*sigma) with line-segment AABB intersection
+// - 5-tap anti-ringing Catmull-Rom history reprojection (with 1-step midpoint flow advection)
+// - Disocclusion, fast-motion, scene-cut, and zero-flow static-TAA fallback guards
+#if defined(GL_AMD_gpu_shader_half_float)
+#extension GL_AMD_gpu_shader_half_float : require
+#elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#else
+#error No FP16 extension
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrCur;
+layout(set = 0, binding = 1) uniform sampler2D uHistPrev;
+layout(set = 0, binding = 2) uniform sampler2D uFlow;
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2D uHistCur;
+layout(set = 0, binding = 4, rgba8) writeonly uniform image2D uFinalOut;
+
+layout(push_constant) uniform PC {
+    int outW;
+    int outH;
+    int swapRB;
+    int hasFlow;
+    int histValid;
+    float baseAlpha;
+    float flowScale;
+    float pad;
+} pc;
+
+// 8x8 workgroup + 1px border on all sides = 10x10 tile (600 bytes on-chip Adreno LM)
+shared f16vec3 sYCoCg[10][10];
+
+f16vec3 rgbToYCoCg(f16vec3 c) {
+    float16_t Co = c.r - c.b;
+    float16_t t  = c.b + float16_t(0.5) * Co;
+    float16_t Cg = c.g - t;
+    float16_t Y  = t + float16_t(0.5) * Cg;
+    return f16vec3(Y, Co, Cg);
+}
+
+f16vec3 yCoCgToRgb(f16vec3 ycc) {
+    float16_t t = ycc.x - float16_t(0.5) * ycc.z;
+    float16_t g = ycc.z + t;
+    float16_t b = t - float16_t(0.5) * ycc.y;
+    float16_t r = b + ycc.y;
+    return clamp(f16vec3(r, g, b), f16vec3(0.0), f16vec3(1.0));
+}
+
+float16_t smoothsteph(float16_t e0, float16_t e1, float16_t x) {
+    float16_t u = clamp((x - e0) / (e1 - e0), float16_t(0.0), float16_t(1.0));
+    return u * u * (float16_t(3.0) - float16_t(2.0) * u);
+}
+
+// 5-tap anti-ringing Catmull-Rom reprojection (clamped to local tap min/max to stop halos)
+f16vec3 sampleCatmullRom5AR(vec2 uv, vec2 texSize, vec2 invSize) {
+    vec2 pos = uv * texSize;
+    vec2 tc1 = floor(pos - 0.5) + 0.5;
+    vec2 f = pos - tc1;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0  = f2 - 0.5 * (f3 + f);
+    vec2 w1  = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3  = 0.5 * (f3 - f2);
+    vec2 w2  = 1.0 - w0 - w1 - w3;
+
+    vec2 w12 = w1 + w2;
+    vec2 tc0  = (tc1 - 1.0) * invSize;
+    vec2 tc3  = (tc1 + 2.0) * invSize;
+    vec2 tc12 = (tc1 + w2 / max(w12, vec2(1e-4))) * invSize;
+
+    f16vec3 sT = f16vec3(texture(uHistPrev, vec2(tc12.x, tc0.y)).rgb);
+    f16vec3 sL = f16vec3(texture(uHistPrev, vec2(tc0.x,  tc12.y)).rgb);
+    f16vec3 sC = f16vec3(texture(uHistPrev, vec2(tc12.x, tc12.y)).rgb);
+    f16vec3 sR = f16vec3(texture(uHistPrev, vec2(tc3.x,  tc12.y)).rgb);
+    f16vec3 sB = f16vec3(texture(uHistPrev, vec2(tc12.x, tc3.y)).rgb);
+
+    float16_t wtT = float16_t(w12.x * w0.y);
+    float16_t wtL = float16_t(w0.x  * w12.y);
+    float16_t wtC = float16_t(w12.x * w12.y);
+    float16_t wtR = float16_t(w3.x  * w12.y);
+    float16_t wtB = float16_t(w12.x * w3.y);
+    float16_t wtSum = wtT + wtL + wtC + wtR + wtB;
+
+    f16vec3 res = (sT * wtT + sL * wtL + sC * wtC + sR * wtR + sB * wtB) / max(wtSum, float16_t(1e-4));
+    f16vec3 mn = min(min(min(sT, sL), min(sR, sB)), sC);
+    f16vec3 mx = max(max(max(sT, sL), max(sR, sB)), sC);
+    return clamp(res, mn, mx);
+}
+
+// Exact line-segment clip of hist toward curYCoCg against YCoCg AABB [bMin, bMax]
+f16vec3 clipAABB(f16vec3 bMin, f16vec3 bMax, f16vec3 cur, f16vec3 hist) {
+    f16vec3 orig = clamp(cur, bMin, bMax);
+    f16vec3 dir = hist - orig;
+    f16vec3 tMax = f16vec3(1.0);
+    if (abs(dir.x) > float16_t(1e-4)) {
+        float16_t bound = (dir.x > float16_t(0.0)) ? bMax.x : bMin.x;
+        tMax.x = (bound - orig.x) / dir.x;
+    }
+    if (abs(dir.y) > float16_t(1e-4)) {
+        float16_t bound = (dir.y > float16_t(0.0)) ? bMax.y : bMin.y;
+        tMax.y = (bound - orig.y) / dir.y;
+    }
+    if (abs(dir.z) > float16_t(1e-4)) {
+        float16_t bound = (dir.z > float16_t(0.0)) ? bMax.z : bMin.z;
+        tMax.z = (bound - orig.z) / dir.z;
+    }
+    float16_t t = clamp(min(min(tMax.x, tMax.y), min(tMax.z, float16_t(1.0))), float16_t(0.0), float16_t(1.0));
+    return orig + dir * t;
+}
+
+void main() {
+    ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+    ivec2 maxCoord = ivec2(pc.outW - 1, pc.outH - 1);
+    uint tid = gl_LocalInvocationIndex;
+
+    // Cooperative 10x10 load (64 + 36 = 100 pixels -> 1.56 fetches/thread)
+    {
+        uint sy = tid / 10u;
+        uint sx = tid % 10u;
+        ivec2 p = clamp(wgOrigin + ivec2(int(sx), int(sy)), ivec2(0), maxCoord);
+        f16vec3 rgb = f16vec3(texelFetch(uSrCur, p, 0).rgb);
+        sYCoCg[sy][sx] = rgbToYCoCg(rgb);
+    }
+    if (tid < 36u) {
+        uint idx = tid + 64u;
+        uint sy = idx / 10u;
+        uint sx = idx % 10u;
+        ivec2 p = clamp(wgOrigin + ivec2(int(sx), int(sy)), ivec2(0), maxCoord);
+        f16vec3 rgb = f16vec3(texelFetch(uSrCur, p, 0).rgb);
+        sYCoCg[sy][sx] = rgbToYCoCg(rgb);
+    }
+    barrier();
+
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= pc.outW || gid.y >= pc.outH) return;
+
+    int lx = int(gl_LocalInvocationID.x) + 1;
+    int ly = int(gl_LocalInvocationID.y) + 1;
+    f16vec3 curYcc = sYCoCg[ly][lx];
+
+    // First frame / live toggle / reset: bypass history cleanly
+    if (pc.histValid == 0) {
+        f16vec3 curRgb = yCoCgToRgb(curYcc);
+        imageStore(uHistCur, gid, vec4(vec3(curRgb), 1.0));
+        f16vec3 outRgb = (pc.swapRB != 0) ? curRgb.bgr : curRgb;
+        imageStore(uFinalOut, gid, vec4(vec3(outRgb), 1.0));
+        return;
+    }
+
+    // 3x3 YCoCg neighborhood moments (all 9 loads from on-chip Adreno LM)
+    f16vec3 m1 = f16vec3(0.0);
+    f16vec3 m2 = f16vec3(0.0);
+    f16vec3 mn = curYcc;
+    f16vec3 mx = curYcc;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            f16vec3 n = sYCoCg[ly + dy][lx + dx];
+            m1 += n;
+            m2 += n * n;
+            mn = min(mn, n);
+            mx = max(mx, n);
+        }
+    }
+    const float16_t kInv9 = float16_t(1.0 / 9.0);
+    f16vec3 mu = m1 * kInv9;
+    f16vec3 sigma = sqrt(max(m2 * kInv9 - mu * mu, f16vec3(0.0)));
+
+    vec2 texSize = vec2(float(pc.outW), float(pc.outH));
+    vec2 invSize = vec2(1.0) / texSize;
+    vec2 uv = (vec2(gid) + 0.5) * invSize;
+
+    // Optional optical flow lookup with 1-step midpoint advection
+    vec2 mv = vec2(0.0);
+    float16_t flowGradPx = float16_t(0.0);
+    if (pc.hasFlow != 0) {
+        vec2 mv0 = texture(uFlow, uv).rg;
+        vec2 midUv = clamp(uv + 0.5 * mv0, vec2(0.0), vec2(1.0));
+        vec2 mv1 = texture(uFlow, midUv).rg;
+        mv = mv1 * pc.flowScale;
+        flowGradPx = float16_t(length((mv1 - mv0) * texSize));
+    }
+
+    vec2 prevUv = uv + mv;
+    bool oob = (prevUv.x < 0.0 || prevUv.x > 1.0 || prevUv.y < 0.0 || prevUv.y > 1.0);
+    float16_t speedPx = float16_t(length(mv * texSize));
+
+    f16vec3 resolvedRgb;
+    if (oob) {
+        resolvedRgb = yCoCgToRgb(curYcc);
+    } else {
+        f16vec3 histRgb = sampleCatmullRom5AR(prevUv, texSize, invSize);
+        f16vec3 rawHistYcc = rgbToYCoCg(histRgb);
+
+        float16_t motionFac = clamp(speedPx * float16_t(0.06) + flowGradPx * float16_t(0.14), float16_t(0.0), float16_t(1.0));
+        float16_t gamma = (pc.hasFlow != 0)
+            ? mix(float16_t(1.25), float16_t(1.0), motionFac)
+            : float16_t(1.0);
+
+        f16vec3 boxMin = max(mn, mu - gamma * sigma);
+        f16vec3 boxMax = min(mx, mu + gamma * sigma);
+        f16vec3 clippedHistYcc = clipAABB(boxMin, boxMax, curYcc, rawHistYcc);
+
+        // Disocclusion, scene-cut, and motion rejection
+        float16_t lumaDiff = abs(curYcc.x - rawHistYcc.x);
+        float16_t clipDist = length(rawHistYcc - clippedHistYcc);
+        float16_t reject;
+        if (pc.hasFlow != 0) {
+            float16_t rLuma = smoothsteph(float16_t(0.08), float16_t(0.28), lumaDiff);
+            float16_t rClip = smoothsteph(float16_t(0.06), float16_t(0.24), clipDist);
+            float16_t rEdge = smoothsteph(float16_t(1.5),  float16_t(6.0),  flowGradPx);
+            reject = max(max(rLuma, rClip), rEdge * float16_t(0.65));
+        } else {
+            // Zero-motion static-region TAA fallback: reject any moving pixel aggressively
+            float16_t rLuma = smoothsteph(float16_t(0.025), float16_t(0.11), lumaDiff);
+            float16_t rClip = smoothsteph(float16_t(0.020), float16_t(0.09), clipDist);
+            reject = max(rLuma, rClip);
+        }
+
+        float16_t alpha = float16_t(pc.baseAlpha) + float16_t(0.18) * motionFac;
+        alpha = mix(alpha, float16_t(1.0), reject);
+        alpha = clamp(alpha, float16_t(0.05), float16_t(1.0));
+
+        f16vec3 resolvedYcc = mix(clippedHistYcc, curYcc, alpha);
+        resolvedRgb = yCoCgToRgb(resolvedYcc);
+    }
+
+    imageStore(uHistCur, gid, vec4(vec3(resolvedRgb), 1.0));
+    f16vec3 outRgb = (pc.swapRB != 0) ? resolvedRgb.bgr : resolvedRgb;
+    imageStore(uFinalOut, gid, vec4(vec3(outRgb), 1.0));
+}

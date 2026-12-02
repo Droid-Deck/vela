@@ -64,8 +64,8 @@ In games with **DLSS, FSR 2/3 or XeSS** (DirectX 12, DirectX 11 and Vulkan), Vel
 | Retroid Pocket 6 | Snapdragon 8 Gen 2 | ✅ Everything supported: FSR 4, FrameGen & Universal Upscale on the NPU |
 | AYN Odin 2 / Odin 2 Mini / Odin 2 Portal / Thor | Snapdragon 8 Gen 2 | ✅ Same chip as the Retroid Pocket 6 |
 | Lenovo Legion Tab Gen 3 & other 8 Gen 3 devices | Snapdragon 8 Gen 3 | 🧪 FSR 4, FrameGen & Universal Upscale on the NPU (community-verified) |
-| AYN Odin 3 & other 8 Elite devices | Snapdragon 8 Elite | 🧪 FSR 4, FrameGen & Universal Upscale on the NPU (Package 26 graphs, experimental) |
-| Snapdragon 8 Elite Gen 5 devices | Snapdragon 8 Elite Gen 5 | 🧪 FSR 4, FrameGen & Universal Upscale on the NPU (Package 26 graphs, experimental) |
+| AYN Odin 3 & other 8 Elite devices | Snapdragon 8 Elite | 🧪 FSR 4, FrameGen & Universal Upscale on the NPU (Package 27 graphs, experimental) |
+| Snapdragon 8 Elite Gen 5 devices | Snapdragon 8 Elite Gen 5 | 🧪 FSR 4, FrameGen & Universal Upscale on the NPU (Package 27 graphs, experimental) |
 | Retroid Pocket 5 / Retroid Pocket Mini | Snapdragon 865 | FSR 3 and SGSR 2 on the GPU (no NPU FSR 4) |
 
 You need **armadaOS** with **Decky Loader**.
@@ -155,7 +155,7 @@ The **FSR 4** model runs AMD's FSR 4.1.1 network through a Vulkan provider built
 <details>
 <summary><b>Does it work on the AYN Odin 3 and other Snapdragon 8 Elite devices?</b></summary>
 
-Yes, experimentally: install NPU Package 26 as shown above. We don't have a Snapdragon 8 Elite unit in-house yet, so please send a report and let us know how it runs.
+Yes, experimentally: install NPU Package 27 as shown above. We don't have a Snapdragon 8 Elite unit in-house yet, so please send a report and let us know how it runs.
 </details>
 
 ## Known issues
