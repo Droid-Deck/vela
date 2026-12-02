@@ -1069,7 +1069,9 @@ static bool connectSrNpuBuf(DevData* d, SwapState* s, const std::string& model, 
     candidates.push_back({"fsr4npud_qsr_m2x_540_qat",       960, 540, 1920, 1080});
   };
   auto add720 = [&]() {
-    if (wantUltra) {
+    if (wantCunny) {
+      candidates.push_back({"fsr4npud_cunny_m15x_720_d2s3", 1280, 720, 1920, 1080});
+    } else if (wantUltra) {
       candidates.push_back({"fsr4npud_sesr_m11_720_d2s3", 1280, 720, 1920, 1080});
     }
     candidates.push_back({"fsr4npud_qsr_l15x_720_v2",     1280, 720, 1920, 1080});

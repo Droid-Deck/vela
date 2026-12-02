@@ -931,6 +931,9 @@ function Content() {
     } else if (nx && srModel !== "off") {
       const srTitle = srModel === "cunny" ? "CuNNy" : "QuickSRNet";
       const srShort = srModel === "cunny" ? "CuNNy" : "QSR";
+      const activeGraphShort = srTel?.graph?.startsWith("cunny_") ? "CuNNy"
+        : srTel?.graph?.startsWith("qsr_") ? "QSR"
+        : srTel?.graph?.startsWith("sesr_") ? "SESR" : srShort;
       if (srNeedsRestart) {
         srPillText = `${srTitle} ↻`;
         srPillTone = "amber";
@@ -947,7 +950,7 @@ function Content() {
         srPillText = `${srShort} · ${srTel.inH}p`;
         srPillTone = "amber";
       } else if (gs.running && srTel?.state === "active") {
-        srPillText = `${srShort} · ${srTel.inH}→${srTel.outH}p`;
+        srPillText = `${activeGraphShort} · ${srTel.inH}→${srTel.outH}p`;
         srPillTone = "green";
       } else {
         srPillText = srRes === "game" ? srTitle : `${srShort} · ${srRes}`;
@@ -1110,15 +1113,15 @@ function Content() {
             </div>
           ) : srIdleRes && srTel ? (
             <div style={AMBER_PILL}>
-              Game at {srTel.inW}×{srTel.inH} — lower the resolution in the game's video settings (e.g. 720p or 540p) to start upscaling.
+              Game at {srTel.inW}×{srTel.inH} — lower the resolution in the game's video settings (use Fullscreen or Windowed, not Borderless) to start upscaling.
             </div>
           ) : gs.running && srModel !== "off" && srTel?.state === "active" ? (
             <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>
-              ● Active · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
+              ● Active · {srTel.graph?.startsWith("cunny_") ? "CuNNy" : srTel.graph?.startsWith("qsr_") ? "QuickSRNet" : srModel === "cunny" ? "CuNNy" : "QuickSRNet"} · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
             </div>
           ) : srModel !== "off" ? (
             <div style={HINT_LINE}>
-              Lower the resolution in the game's video settings (e.g. 720p or 540p) — Vela will upscale it to native on the NPU.
+              Leave Steam resolution on Default and lower the resolution in the game's settings (Fullscreen/Windowed, e.g. 720p or 540p) — Vela will upscale it to native on the NPU.
             </div>
           ) : null}
           {renderConflicts(srConflicts)}

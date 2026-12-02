@@ -143,8 +143,8 @@ in short form.
   - Upstream: [quic/ai-hub-models](https://github.com/quic/ai-hub-models) (BSD-3-Clause License, copyright Qualcomm Technologies, Inc.)
   - Used for: the on-demand INT8 QAT spatial super-resolution graphs in NPU package 21 powering Vela's Universal NPU Upscaler (`VK_LAYER_VELA_npusr`).
 
-## Added in 0.16.1 (NPU package 28)
+## Added in 0.16.1–0.16.2 (NPU packages 28–29)
 
-- **CuNNy (`CuNNy-4x24-NVL` — `cunny_m2x_540_d2s2`, `cunny_m2x_360_d2s2`)**
+- **CuNNy (`CuNNy-4x24-NVL` — `cunny_m2x_540_d2s2`, `cunny_m2x_360_d2s2`, `cunny_m15x_720_d2s3`)**
   - Upstream: [funnyplanter/CuNNy](https://github.com/funnyplanter/CuNNy) (GNU Lesser General Public License v3.0 — LGPL-3.0)
-  - Used for: the 2× Universal NPU Upscaler graphs (`540p → 1080p` and `360p → 720p`) compiled with an embedded 3-channel RGB identity highway and `d2s2` output across HTP `v73`, `low4`, `v79`, and `v81`. Distributed as standalone QNN context binaries inside `vela-npu-sysext-28.raw` and invoked over IPC by `fsr4npud` (not statically linked into the plugin).
+  - Used for: the Universal NPU Upscaler graphs (`540p → 1080p`, `360p → 720p`, and `720p → 1440p → 1080p` 1.5× Lanczos-2 SSAA) compiled with an embedded 3-channel RGB identity highway across HTP `v73`, `low4`, `v79`, and `v81`. Distributed as standalone QNN context binaries inside `vela-npu-sysext-29.raw` and invoked over IPC by `fsr4npud` (not statically linked into the plugin).

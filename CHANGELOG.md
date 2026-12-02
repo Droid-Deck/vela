@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.2 — 2026-12-02 (with NPU Package 29)
+
+- **CuNNy now also covers `720p → 1080p` (`1.5×` SSAA, NPU Package 29):** added `cunny_m15x_720_d2s3` across Snapdragon 8 Gen 2, 8 Gen 3, 8 Elite, and 8 Elite Gen 5 (`0 B` VTCM spill on 8 MB chips) — runs **CuNNy 2× (`720p → 1440p`) + folded Lanczos-2 supersampling downsample (`1440p → 1080p`)** inside a single NPU graph at **`~3.6 ms` NPU / `~4.1 ms` round-trip** (matching `QuickSRNet 1.5×` speed with tighter tail latency, cleaner diagonals/UI text without ringing, and **2.4× less temporal shimmer** in motion).
+- **Fixed NPU Package installation on Snapdragon 8 Elite (Odin 3) and 4 MB VTCM (`low4`) devices:**
+  - Added a mandatory 4-chip pre-release audit (`audit_sysext_graphs.py`, inspecting all 145 binaries + x86 HTP simulator checks across `v73`, `low4`, `v79`, `v81`) and rebuilt all 15 `low4/` fallback graphs cleanly for `v73 / 4 MB VTCM`.
+  - Updated `install-vela-npu.sh` with cold-load retry, exact `fsr4npu-check` + daemon `rc 0x...` diagnostics on any graph failure, and made the optional optical-flow `mlfi_fused_320_w8a8` check non-blocking on experimental Snapdragon 8 Elite / Gen 5 chips so FSR 4, CuNNy/QuickSRNet SR, and GameMV FrameGen install cleanly.
+- **Clearer Universal NPU SR UI feedback:** the active badge and status line now display the actual NPU model currently running (`CuNNy` vs `QuickSRNet`), and the idle/setup hints clarify leaving Steam resolution on `Default` and using **Fullscreen / Windowed** instead of Borderless so in-game resolution changes take effect.
+
 ## 0.16.1 — 2026-12-02 (with NPU Package 28)
 
 - **New Universal NPU Upscaler model — CuNNy (`~1.6 ms` on NPU, Package 28):** added `CuNNy-4x24-NVL` (`540p → 1080p` and `360p → 720p`) across Snapdragon 8 Gen 2, 8 Gen 3, 8 Elite, and 8 Elite Gen 5 with zero NPU memory spill on 8 MB VTCM chips. Compared to `QuickSRNet` (`~2.4 ms`) and `SESR-M11` (`~4.4 ms`), **CuNNy** runs **47%–2.7× faster** while delivering noticeably cleaner UI text, smoother diagonal edges without staircasing, and **~2.7× less temporal shimmer** in motion.
