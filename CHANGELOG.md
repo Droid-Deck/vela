@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.17.0 — 2026-12-04 (with NPU Package 31)
+
+- **FrameGen 2.0 — MIT Practical-RIFE `v4.25-lite` (`Quality`) + Ultra-Fast AMD Proto C (`Fast`) + GPU Shader Overhaul:**
+  - Added pretrained **Practical-RIFE `v4.25-lite` (MIT)** refactored natively for Hexagon HTP (`rife425_lite_320_pyr_gs16`, `320×192` bidirectional optical flow + occlusion mask) as the new **Quality** default (`~4.95 ms` NPU on SM8550 — **1.49× faster** than `0.16.4`'s `mlfi_fused_320_w8a8` `7.38 ms`, with **`+1.8–2.9 dB`** sharper real gameplay, native `0.94` moving sharpness, zero wavy "jelly" window/fence distortion, and **native 2× / 3× MFG** via direct `t = 1/3, 2/3` inference; [#7](https://github.com/zrprod9-cmyk/vela/issues/7), [#14](https://github.com/zrprod9-cmyk/vela/issues/14)).
+  - Added **Fast** mode (`mlfi_fg2_192_s160_3lvl_u8`, **`~3.2 ms` NPU**, `0 B` VTCM spill even on 4 MB chips) with live `Quality / Fast` switching right in the FrameGen tab and seamless `Package 30` fallback.
+  - Fixed optical-flow-only double-exposure ghosting on moderate `2–10 px` 60 FPS motion (`warp_mlfi*.comp`), added temporal flow prior (`F_prev`) in `decode_mlfi_s1.comp`, anti-ringing sharpness restoration, and a static/HUD deadzone, plus `pp2` ping-pong DMA-buf pipelining and fused `fg10_mv64` GameMV bridging.
+- **Universal NPU SR v2 (`T-NPUSR v2`, Live 4-Level Sharpness, 1440p/1600p, BGRA8 Color Fix):**
+  - **Fixed blue-skin / R↔B color swap on BGRA8 games (e.g. *GTA IV*, report `VELA-NLLYS9`):** `outTmpImg` staging now uses native `R8G8B8A8` + hardware 1:1 blit on `BGRA8` swapchains, eliminating the Mesa Turnip mutable-view UBWC channel-swap hazard.
+  - Added **live 4-level Sharpness (`Off / Low / Med / High`)** for CuNNy & QuickSRNet with zero restart ([#14](https://github.com/zrprod9-cmyk/vela/issues/14)).
+  - Added GPU-only **Anti-Shimmer (`T-NPUSR v2`)** 5-level Pyramid LK-HS temporal resolve (`0.00 ms` extra NPU, fused single-pass `RGB10A2` history), disabled default FXAA Pre-AA for CuNNy (`+1.19 dB` sharper & faster GPU), and unlocked **1440p & 1600p** CuNNy graphs (`cunny_m2x_720_d2s2`, `cunny_m2x_800_d2s2`) plus **1440p FSR 4** (`nf4_k1h_720_1440p`).
+- **1-Click In-Plugin NPU Package Installer / Updater (Gaming Mode, No Desktop Mode):**
+  - Added a dedicated **NPU Package** card in the System tab (`py_modules/npu_updater.py`) so users can install or update the NPU sysext directly from Gaming Mode without entering Desktop Mode or using root plugin flags.
+  - First install prompts once for the `sudo` password on Steam's on-screen keyboard and installs a locked-down root helper (`/var/lib/vela-npu/vela-npu-update.sh` + `visudo`-checked `/etc/sudoers.d/vela-npu-update`, removed cleanly by `uninstall-vela-npu.sh`); all subsequent NPU package updates run in **1 click with no password**.
+- **11-Language UI (`Auto` from Steam + Live Manual Selector):**
+  - Added full localization (330 strings, 100% key/placeholder verified) for **English**, **简体中文 (`zh-CN`)**, **繁體中文 (`zh-TW`)**, **Русский**, **Українська**, **日本語**, **한국어**, **Español**, **Português (BR)**, **Deutsch**, and **Français** with automatic Steam locale detection and instant live switching in System settings ([#7](https://github.com/zrprod9-cmyk/vela/issues/7)).
+- **OptiScaler, FSR 4 Fast & Multi-Chip Polish:**
+  - Rebuilt ARM64EC `OptiScaler.dll` fixing live-switch SGSR 2 (`SGSR3Fast_Vk`) and ANF `VELAFGM1` display-res motion-vector scaling (`0060-vela-fg-meta-emitter.patch`).
+  - Added **FSR 4 Fast** internal grid selector (`Auto / 810p / 720p / 648p`), Oryon multi-Prime CPU boost fix (`SM8750` / `SM8850`), Snapdragon G3 Gen 3 device recognition, and `NPU Package 31` (`157/157` binaries audited across `v73 / low4 / v79 / v81`, `0` errors).
+
 ## 0.16.4 — 2026-12-04 (with NPU Package 30)
 
 - **Much cleaner FrameGen on fast camera pans & turns (`+4.03 dB` full-frame / `+4.17 dB` screen edges):**

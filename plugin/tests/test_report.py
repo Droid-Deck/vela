@@ -5,6 +5,7 @@ Run: python -I tests/test_report.py"""
 import http.server
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -223,27 +224,50 @@ got = []
 
 
 class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         got.append((self.headers["Content-Type"], body))
         ans = json.dumps({"ok": True, "id": f"VELA-ABC{len(got)}23"}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(ans)))
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(ans)
+        self.wfile.flush()
 
     def log_message(self, *a):
         pass
 
 
-srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+class _Srv4(http.server.ThreadingHTTPServer):
+    allow_reuse_address = False
+
+
+class _Srv6(http.server.ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+    allow_reuse_address = False
+
+
+if os.name == "nt" and socket.has_ipv6:
+    try:
+        srv = _Srv6(("::1", 0), H)
+        relay_host = "[::1]"
+    except OSError:
+        srv = _Srv4(("127.0.0.1", 0), H)
+        relay_host = "127.0.0.1"
+else:
+    srv = _Srv4(("127.0.0.1", 0), H)
+    relay_host = "127.0.0.1"
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 R2 = report.Reporter(os.path.join(tmp, "settings"), HOME, plugin, s3=s3, npu=Npu(npud), live=Live(), log=logged.append,
                      runner=runner, now=lambda: clock[0], plugin_log_dir=logs_dir, anon=A,
                      live_tmp=os.path.join(tmp, "livetmp"), os_release_path=os_rel)
 R2.set_cfg(relay_url="http://example.org/")  # plain http to another host: refused
 assert R2.relay() == ""
-R2.set_cfg(relay_url=f"http://127.0.0.1:{srv.server_port}/report")
+R2.set_cfg(relay_url=f"http://{relay_host}:{srv.server_port}/report")
 assert R2.relay()
 r = R2.send(p["id"])
 assert r == {"report_id": "VELA-ABC123"}, r

@@ -98,3 +98,35 @@ assert 'L.mode === "fsr4" || L.mode === "fsr4fast"' in tsx
 print("test_fsr4fast OK")
 assert "427567f6d2c7abe12ca170f7bf603814" in sgsr3.OLD_STATIC_DXGI  # the 0.8.15 RE4 interceptor is replaced by the Fast-aware one
 print("test_fsr4fast OLD_STATIC_DXGI OK")
+
+# ---- fastgrid=0|810|720|648 live key regression checks ----
+assert live.FAST_GRID == (0, 810, 720, 648)
+for g in (810, 720, 648):
+    assert live.clean({"model": "fsr4fast", "fastgrid": g}) == {"model": "fsr4fast", "fastgrid": g}
+    assert live.clean({"fastgrid": str(g)}) == {"fastgrid": g}
+assert live.clean({"model": "fsr4fast", "fastgrid": 0}) == {"model": "fsr4fast"}
+assert all("fastgrid" not in live.clean({"fastgrid": v}) for v in (1080, 540, -1, "auto", 720.0, True, ""))
+_fg_tmp = tempfile.mkdtemp(prefix="vela_fggrid_")
+_tmp1 = live.TMP_DIR
+live.TMP_DIR = os.path.join(_fg_tmp, "tmp")
+try:
+    _flv = live.Live(os.path.join(_fg_tmp, "s"), log=lambda *a: None)
+    assert _flv.set("42", {"model": "fsr4fast", "fastgrid": 720}) == {"model": "fsr4fast", "fastgrid": 720}
+    ini_txt = open(os.path.join(live.TMP_DIR, "42.ini"), encoding="utf-8").read()
+    assert "fastgrid=720\n" in ini_txt and "model=fsr4fast\n" in ini_txt, ini_txt
+    # Switching grid to 810 updates .ini live; switching to 0 (Auto) removes fastgrid cleanly
+    assert _flv.set("42", {"fastgrid": 810}) == {"model": "fsr4fast", "fastgrid": 810}
+    assert "fastgrid=810\n" in open(os.path.join(live.TMP_DIR, "42.ini"), encoding="utf-8").read()
+    assert _flv.set("42", {"fastgrid": 0}) == {"model": "fsr4fast"}
+    assert "fastgrid=" not in open(os.path.join(live.TMP_DIR, "42.ini"), encoding="utf-8").read()
+    # Model switch preserves saved fastgrid
+    _flv.set("42", {"fastgrid": 648})
+    assert _flv.set("42", {"model": "fsr4"}) == {"model": "fsr4", "fastgrid": 648}
+finally:
+    live.TMP_DIR = _tmp1
+# 1440p / 1600p awareness without altering 1080p SCREEN default
+assert presets.SCREEN == "1920x1080"
+assert "2560x1440" in presets.NPU_OUTPUTS and "2560x1600" in presets.NPU_OUTPUTS
+svc_1440 = {"installed": True, "running": True, "hires_graph": True, "hires_running": {"2560x1440": True, "2560x1600": False}}
+assert presets.npu_graph_up("2560x1440", svc_1440) is True and presets.npu_graph_up("2560x1600", svc_1440) is False
+print("test_fsr4fast fastgrid + 1440p/1600p OK")

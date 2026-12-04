@@ -9,7 +9,8 @@ OLD_UNITS="vela-npu@nf4_exact.service vela-npu@nf4_k1h.service vela-npu@nf4_k1h_
 echo "== stop and disable the Vela NPU services"
 systemctl stop $UNIT $OLD_UNITS "vela-npu@*.service" "vela-npu-slot@*.service" "vela-npu-slot@*.socket" vela-npu-boot.service vela-npu-listener.service vela-npu-setup.service 2>/dev/null || true
 systemctl disable $UNIT $OLD_UNITS "vela-npu-slot@*.socket" vela-npu-boot.service >/dev/null 2>&1 || true
-rm -f /etc/systemd/system/vela-npu-boot.service
+rm -f /etc/systemd/system/vela-npu-boot.service /etc/sudoers.d/vela-npu-update /var/lib/vela-npu/vela-npu-update.sh
+rmdir /var/lib/vela-npu 2>/dev/null || true
 echo "== remove the two extensions (only the files the installer wrote)"
 rm -f /var/lib/extensions/armada-vela-npu.raw /var/lib/extensions/armada-vela-npu.raw.new
 cd /var/lib/extensions/armada-vela-npu-qnn 2>/dev/null && {

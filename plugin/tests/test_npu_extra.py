@@ -203,14 +203,75 @@ with tempfile.TemporaryDirectory() as tmp:
     lo_sr_0 = nx.apply("12345", lo_sr_q, sr="off")
     assert lo_sr_0 == orig and nx.status("12345", running=True)["sr_needs_restart"] is False
 
-    # ensure_live restores missing live file for enabled games
-    nx.apply("99999", "", sr="quality", fg=True)
+    # ensure_live restores missing live file for enabled games (including temporal=1!)
+    nx.apply("99999", "", sr="quality", fg=True, sr_temporal=True)
+    live99_sr = open(nx.live_sr_path("99999")).read()
+    assert "sr=qsr\n" in live99_sr and "temporal=1\n" in live99_sr, live99_sr
+    assert nx.status("99999")["sr_temporal"] is True
+    # Live toggle temporal off -> writes temporal=0 immediately with zero restart
+    nx.apply("99999", "", sr_temporal=False)
+    live99_sr0 = open(nx.live_sr_path("99999")).read()
+    assert "temporal=0\n" in live99_sr0 and nx.status("99999")["sr_temporal"] is False, live99_sr0
+    nx.apply("99999", "", sr_temporal=True)
     os.remove(nx.live_fg_path("99999"))
     os.remove(nx.live_sr_path("99999"))
     assert nx.ensure_live() == ["99999"]
     live99 = open(nx.live_fg_path("99999")).read().strip()
     assert "fg=1" in live99 and "mult=2" in live99, live99
-    assert "sr=qsr" in open(nx.live_sr_path("99999")).read().strip()
+    live99_sr_r = open(nx.live_sr_path("99999")).read()
+    assert "sr=qsr\n" in live99_sr_r and "temporal=1\n" in live99_sr_r, live99_sr_r
+    # 1440p/1600p CuNNy graphs recognized
+    assert "cunny_m2x_720_d2s2.bin" in npu_extra.SR_CUNNY_GRAPHS and "cunny_m2x_800_d2s2.bin" in npu_extra.SR_CUNNY_GRAPHS
+
+    # Feature 2: NPU SR live sharpness (0=Off, 1=Low, 2=Medium [default], 3=High)
+    assert nx.status("88888")["sr_sharp"] == 2
+    lo_sh = nx.apply("88888", orig, sr="cunny")
+    assert "VELA_NPUSR_SHARP=2" in lo_sh
+    assert "sharp=2\n" in open(nx.live_sr_path("88888")).read()
+    for lvl in (0, 1, 2, 3):
+        lo_sh = nx.apply("88888", lo_sh, sr_sharp=lvl)
+        assert f"VELA_NPUSR_SHARP={lvl}" in lo_sh, (lvl, lo_sh)
+        live_sh = open(nx.live_sr_path("88888")).read()
+        assert f"sharp={lvl}\n" in live_sh, (lvl, live_sh)
+        assert nx.status("88888")["sr_sharp"] == lvl
+    try:
+        nx.apply("88888", lo_sh, sr_sharp=5)
+        raise AssertionError("expected ValueError for sr_sharp=5")
+    except ValueError:
+        pass
+    os.remove(nx.live_sr_path("88888"))
+    assert "88888" in nx.ensure_live()
+    assert "sharp=3\n" in open(nx.live_sr_path("88888")).read()
+
+    # Feature 3: FrameGen Quality (MIT RIFE) vs Fast (AMD Proto C) + fg_rife_ready socket detection
+    assert nx.status("88888")["fg_quality"] == "quality"
+    assert nx.status("88888")["fg_rife_ready"] is False
+    lo_fgq = nx.apply("88888", lo_sh, fg=True)
+    assert "VELA_FG_QUALITY=quality" in lo_fgq
+    assert "fg_quality=quality\n" in open(nx.live_fg_path("88888")).read()
+    lo_fgf = nx.apply("88888", lo_fgq, fg_quality="fast")
+    assert "VELA_FG_QUALITY=fast" in lo_fgf and "VELA_FG_QUALITY=quality" not in lo_fgf
+    assert "fg_quality=fast\n" in open(nx.live_fg_path("88888")).read()
+    assert nx.status("88888")["fg_quality"] == "fast"
+    os.remove(nx.live_fg_path("88888"))
+    assert "88888" in nx.ensure_live()
+    assert "fg_quality=fast\n" in open(nx.live_fg_path("88888")).read()
+    try:
+        nx.apply("88888", lo_fgf, fg_quality="turbo")
+        raise AssertionError("expected ValueError for fg_quality='turbo'")
+    except ValueError:
+        pass
+    # Simulate @fsr4npud_rife425_lite_320_pyr_gs16 listening in /proc/net/unix -> fg_rife_ready=True
+    proc_rife = os.path.join(tmp, "proc_net_unix_rife")
+    open(proc_rife, "w").write(
+        "Num RefCount Protocol Flags Type St Inode Path\n"
+        "00000000: 00000002 00000000 00010000 0001 01 12345 @fsr4npud_rife425_lite_320_pyr_gs16\n"
+    )
+    nx_rife = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None,
+                                 proc_net_unix=proc_rife, graph_dir=gdir,
+                                 live_dir=live_dir, proc_root=proc_root)
+    assert nx_rife.fg_rife_ready() is True and nx_rife.status("88888")["fg_rife_ready"] is True
+    assert nx.apply("88888", lo_fgf, sr="off", fg=False) == orig
 
     # Conflict detection + one-click removal (RP6FG=1, ~/lsfg, DISABLE_GAMESCOPE_WSI=1, MangoHud fps_limit)
     mh_dir = os.path.join(home, "homebrew", "settings", "Aparejo", "mangohud")

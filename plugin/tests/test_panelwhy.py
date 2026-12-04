@@ -100,7 +100,10 @@ if not node or not NM:
 else:
     out = os.path.join(TMP, "b")
     os.makedirs(os.path.join(out, "i18n"))
-    shutil.copy(os.path.join(ROOT, "src", "i18n", "en.json"), os.path.join(out, "i18n", "en.json"))
+    i18n_src = os.path.join(ROOT, "src", "i18n")
+    for fname in os.listdir(i18n_src):
+        if fname.endswith(".json"):
+            shutil.copy(os.path.join(i18n_src, fname), os.path.join(out, "i18n", fname))
     comp = ("const ts=require(process.argv[1]);const fs=require('fs');for(const [src,dst] of [[process.argv[2],process.argv[3]],[process.argv[4],process.argv[5]]]){"
             "const r=ts.transpileModule(fs.readFileSync(src,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,"
             "esModuleInterop:true,resolveJsonModule:true},reportDiagnostics:true});"

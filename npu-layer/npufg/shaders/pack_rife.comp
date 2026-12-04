@@ -1,0 +1,93 @@
+#version 450
+// Packs histImg[prev] + histImg[cur] into 320x192x7 NHWC UFIXED_POINT_8 DMA-buf (430,080 B)
+// for MIT Practical-RIFE v4.25-lite (rife425_lite_320_pyr_gs16):
+//   - 2x2 bilinear box-downsample -> 7 bytes/px: [R0, G0, B0, R1, G1, B1, uint8(round(pc.t * 255.0))]
+//   - 4 horizontal pixels = 28 bytes = 7 coalesced uint writes per thread via packUnorm4x8
+//   - Simultaneously accumulates mean_dy via subgroupAdd reduction into cutBuf SSBO (zero-latency scene-cut!)
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uImg0;
+layout(set = 0, binding = 1) uniform sampler2D uImg1;
+layout(set = 0, binding = 2, std430) writeonly buffer RifeInBuf {
+    uint data[];
+} uOut;
+layout(set = 0, binding = 3, std430) buffer CutBuf {
+    uint sumDy;
+} uCut;
+
+layout(push_constant) uniform PC {
+    int isHdrFloat;
+    int inW;
+    int inH;
+    float t;
+} pc;
+
+shared uint sWgSum;
+
+vec3 mapPerceptual(vec3 c) {
+    if (pc.isHdrFloat != 0) {
+        vec3 p = max(c, vec3(0.0));
+        return sqrt(p / (vec3(1.0) + p));
+    }
+    return clamp(c, 0.0, 1.0);
+}
+
+vec3 sampleBox2x2(sampler2D tex, vec2 uv, vec2 q) {
+    vec3 s = mapPerceptual(texture(tex, uv + vec2(-q.x, -q.y)).rgb)
+           + mapPerceptual(texture(tex, uv + vec2( q.x, -q.y)).rgb)
+           + mapPerceptual(texture(tex, uv + vec2(-q.x,  q.y)).rgb)
+           + mapPerceptual(texture(tex, uv + vec2( q.x,  q.y)).rgb);
+    return s * 0.25;
+}
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) sWgSum = 0u;
+    barrier();
+
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int quadW = pc.inW >> 2;
+    uint localDy = 0u;
+
+    if (gid.x < quadW && gid.y < pc.inH) {
+        vec2 dims = vec2(float(pc.inW), float(pc.inH));
+        vec2 q = 0.25 / dims;
+        float tNorm = clamp(pc.t, 0.0, 1.0);
+        const vec3 lw = vec3(0.299, 0.587, 0.114);
+
+        int x0 = gid.x * 4;
+        vec2 uv0 = (vec2(float(x0 + 0), float(gid.y)) + 0.5) / dims;
+        vec2 uv1 = (vec2(float(x0 + 1), float(gid.y)) + 0.5) / dims;
+        vec2 uv2 = (vec2(float(x0 + 2), float(gid.y)) + 0.5) / dims;
+        vec2 uv3 = (vec2(float(x0 + 3), float(gid.y)) + 0.5) / dims;
+
+        vec3 c0a = sampleBox2x2(uImg0, uv0, q);
+        vec3 c1a = sampleBox2x2(uImg1, uv0, q);
+        vec3 c0b = sampleBox2x2(uImg0, uv1, q);
+        vec3 c1b = sampleBox2x2(uImg1, uv1, q);
+        vec3 c0c = sampleBox2x2(uImg0, uv2, q);
+        vec3 c1c = sampleBox2x2(uImg1, uv2, q);
+        vec3 c0d = sampleBox2x2(uImg0, uv3, q);
+        vec3 c1d = sampleBox2x2(uImg1, uv3, q);
+
+        uint base = (uint(gid.y) * uint(quadW) + uint(gid.x)) * 7u;
+        uOut.data[base + 0u] = packUnorm4x8(vec4(c0a.r, c0a.g, c0a.b, c1a.r));
+        uOut.data[base + 1u] = packUnorm4x8(vec4(c1a.g, c1a.b, tNorm, c0b.r));
+        uOut.data[base + 2u] = packUnorm4x8(vec4(c0b.g, c0b.b, c1b.r, c1b.g));
+        uOut.data[base + 3u] = packUnorm4x8(vec4(c1b.b, tNorm, c0c.r, c0c.g));
+        uOut.data[base + 4u] = packUnorm4x8(vec4(c0c.b, c1c.r, c1c.g, c1c.b));
+        uOut.data[base + 5u] = packUnorm4x8(vec4(tNorm, c0d.r, c0d.g, c0d.b));
+        uOut.data[base + 6u] = packUnorm4x8(vec4(c1d.r, c1d.g, c1d.b, tNorm));
+
+        localDy = uint(abs(dot(c0a - c1a, lw)) * 255.0 + 0.5)
+                + uint(abs(dot(c0b - c1b, lw)) * 255.0 + 0.5)
+                + uint(abs(dot(c0c - c1c, lw)) * 255.0 + 0.5)
+                + uint(abs(dot(c0d - c1d, lw)) * 255.0 + 0.5);
+    }
+
+    uint sgSum = subgroupAdd(localDy);
+    if (subgroupElect() && sgSum != 0u) atomicAdd(sWgSum, sgSum);
+    barrier();
+    if (gl_LocalInvocationIndex == 0u && sWgSum != 0u) atomicAdd(uCut.sumDy, sWgSum);
+}

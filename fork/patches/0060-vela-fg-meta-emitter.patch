@@ -1,0 +1,1284 @@
+diff --git a/OptiScaler/hooks/DxgiFactory_Hooks.cpp b/OptiScaler/hooks/DxgiFactory_Hooks.cpp
+index 03893bd7..826cc745 100644
+--- a/OptiScaler/hooks/DxgiFactory_Hooks.cpp
++++ b/OptiScaler/hooks/DxgiFactory_Hooks.cpp
+@@ -312,6 +312,14 @@ void DxgiFactoryHooks::HookToFactory(IDXGIFactory* pFactory, bool fromSpecialK)
+     LOG_DEBUG("CreateSwapChain: {}, CreateSwapChainForHwnd: {}", Util::WhoIsTheCaller(pFactoryVTable[10]),
+               Util::WhoIsTheCaller(pFactoryVTable[15]));
+ 
++    const bool hookSwapChain =
++        (Config::Instance()->OverlayMenu.value_or_default() &&
++         Config::Instance()->ShortcutKey.value_or_default() != -1) ||
++        (Config::Instance()->FGInput.value_or_default() != FGInput::NoFG &&
++         Config::Instance()->FGInput.value_or_default() != FGInput::NvngxFG) ||
++        Config::Instance()->OverrideVsync.value_or_default() ||
++        Config::Instance()->ForceHDR.value_or_default();
++
+     DetourTransactionBegin();
+     DetourUpdateThread(GetCurrentThread());
+ 
+@@ -323,7 +331,7 @@ void DxgiFactoryHooks::HookToFactory(IDXGIFactory* pFactory, bool fromSpecialK)
+             DetourAttach(&(PVOID&) o_EnumAdapters, DxgiFactoryHooks::EnumAdapters);
+     }
+ 
+-    if (o_CreateSwapChain == nullptr)
++    if (hookSwapChain && o_CreateSwapChain == nullptr)
+     {
+         o_CreateSwapChain = (PFN_CreateSwapChain) pFactoryVTable[10];
+ 
+@@ -346,7 +354,7 @@ void DxgiFactoryHooks::HookToFactory(IDXGIFactory* pFactory, bool fromSpecialK)
+     }
+ 
+     IDXGIFactory2* factory2 = nullptr;
+-    if (pFactory->QueryInterface(IID_PPV_ARGS(&factory2)) == S_OK)
++    if (hookSwapChain && pFactory->QueryInterface(IID_PPV_ARGS(&factory2)) == S_OK)
+     {
+         factory2->Release();
+ 
+diff --git a/OptiScaler/hooks/VelaUnityVk.cpp b/OptiScaler/hooks/VelaUnityVk.cpp
+index f38a06ec..11e179da 100644
+--- a/OptiScaler/hooks/VelaUnityVk.cpp
++++ b/OptiScaler/hooks/VelaUnityVk.cpp
+@@ -15,9 +15,12 @@ namespace
+ {
+ constexpr std::wstring_view kPluginName = L"nvunityplugin.dll";
+ constexpr std::wstring_view kPluginStem = L"nvunityplugin";
++constexpr std::wstring_view kPlayerName = L"unityplayer.dll";
++constexpr std::wstring_view kPlayerStem = L"unityplayer";
+ 
+ std::mutex g_mx;
+ std::vector<HMODULE> g_done; // module handles already looked at (a handful at most)
++std::vector<HMODULE> g_playerDone;
+ std::atomic<bool> g_outside { false };
+ 
+ int Flags()
+@@ -51,6 +54,90 @@ bool IsPluginName(std::wstring_view name)
+     return EndsWithNoCase(name, kPluginName) || EndsWithNoCase(name, kPluginStem);
+ }
+ 
++bool IsPlayerName(std::wstring_view name)
++{
++    while (!name.empty() && name.back() == L'\0')
++        name.remove_suffix(1);
++    return EndsWithNoCase(name, kPlayerName) || EndsWithNoCase(name, kPlayerStem);
++}
++
++// Unity 6 D3D12 RenderTexture has an NVIDIA-only branch (cmp dword ptr [rax+0xc8], 0x10de; mov rax, [rcx]; jne rel32)
++// that corrupts tiled lighting / depth / render textures on Qualcomm Adreno (Turnip) when Dxgi spoofs NVIDIA.
++void PatchUnityPlayerNvidiaRt(HMODULE module, const char* where)
++{
++    if (module == nullptr || (reinterpret_cast<uintptr_t>(module) & 3) != 0)
++        return;
++
++    std::scoped_lock lock(g_mx);
++    for (HMODULE m : g_playerDone)
++        if (m == module)
++            return;
++    g_playerDone.push_back(module);
++
++    auto* base = reinterpret_cast<uint8_t*>(module);
++    const uint32_t imgSize = ImageSize(base);
++    if (imgSize < 0x10000)
++        return;
++
++    // Scan PE .text section only
++    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
++    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
++    auto* secs = IMAGE_FIRST_SECTION(nt);
++
++    static constexpr uint8_t kSig[15] = {
++        0x81, 0xb8, 0xc8, 0x00, 0x00, 0x00, 0xde, 0x10, 0x00, 0x00, // cmp dword ptr [rax+0xc8], 0x10de
++        0x48, 0x8b, 0x01,                                           // mov rax, qword ptr [rcx]
++        0x0f, 0x85                                                  // jne rel32
++    };
++
++    uint8_t* hit = nullptr;
++    int hits = 0;
++    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i)
++    {
++        if ((secs[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0)
++            continue;
++        const uint32_t va = secs[i].VirtualAddress;
++        const uint32_t sz = secs[i].Misc.VirtualSize;
++        if (va + sz > imgSize || sz < sizeof(kSig) + 4)
++            continue;
++        uint8_t* start = base + va;
++        uint8_t* end = start + sz - (sizeof(kSig) + 4);
++        for (uint8_t* p = start; p <= end; ++p)
++        {
++            if (p[0] == 0x81 && p[6] == 0xde && p[7] == 0x10 && std::memcmp(p, kSig, sizeof(kSig)) == 0)
++            {
++                hit = p;
++                hits++;
++            }
++        }
++    }
++
++    if (hits != 1 || hit == nullptr)
++    {
++        LOG_INFO("Vela Unity D3D12: NVIDIA RenderTexture signature hits={} ({})", hits, where);
++        return;
++    }
++
++    uint8_t* jnePtr = hit + 13;
++    int32_t oldRel = 0;
++    std::memcpy(&oldRel, jnePtr + 2, 4);
++    int32_t newRel = oldRel + 1;
++    uint8_t patch[6] = { 0xe9, 0, 0, 0, 0, 0x90 };
++    std::memcpy(patch + 1, &newRel, 4);
++
++    DWORD oldProt = 0;
++    if (!VirtualProtect(jnePtr, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProt))
++    {
++        LOG_ERROR("Vela Unity D3D12: VirtualProtect failed at RVA {:X} ({})", (size_t) (jnePtr - base), where);
++        return;
++    }
++    std::memcpy(jnePtr, patch, sizeof(patch));
++    VirtualProtect(jnePtr, sizeof(patch), oldProt, &oldProt);
++    FlushInstructionCache(GetCurrentProcess(), jnePtr, sizeof(patch));
++    LOG_INFO("Vela Unity D3D12: patched NVIDIA RenderTexture branch at RVA {:X} (rel32 {:X} -> {:X}, {})",
++             (size_t) (jnePtr - base), (uint32_t) oldRel, (uint32_t) newRel, where);
++}
++
+ // inTime: no code of the module ran yet (called from a load hook, before the loader's caller gets the handle back)
+ void Handle(HMODULE module, const char* where, bool inTime)
+ {
+@@ -264,8 +351,13 @@ void ConfigureEvents(const char* where)
+ 
+ HMODULE VelaUnityVk::AfterLoad(std::wstring_view name, HMODULE module, const char* where)
+ {
+-    if (module != nullptr && IsPluginName(name))
+-        Handle(module, where, true);
++    if (module != nullptr)
++    {
++        if (IsPluginName(name))
++            Handle(module, where, true);
++        else if (IsPlayerName(name))
++            PatchUnityPlayerNvidiaRt(module, where);
++    }
+     return module;
+ }
+ 
+@@ -274,6 +366,9 @@ void VelaUnityVk::CheckLoaded(const char* where)
+     HMODULE module = GetModuleHandleW(L"NVUnityPlugin.dll");
+     if (module != nullptr)
+         Handle(module, where, false);
++    HMODULE player = GetModuleHandleW(L"UnityPlayer.dll");
++    if (player != nullptr)
++        PatchUnityPlayerNvidiaRt(player, where);
+ }
+ 
+ bool VelaUnityVk::OutsidePass() { return g_outside.load(std::memory_order_relaxed); }
+diff --git a/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp b/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
+index 71d035a5..1e14f846 100644
+--- a/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
++++ b/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
+@@ -729,12 +729,6 @@ static NVSDK_NGX_Result TryCreateOptiFeature(ID3D12GraphicsCommandList* InCmdLis
+         return NVSDK_NGX_Result_Fail;
+     }
+ 
+-    // Assign handle
+-    if (*OutHandle == nullptr)
+-        *OutHandle = new NVSDK_NGX_Handle { handleId };
+-    else
+-        (*OutHandle)->Id = handleId;
+-
+     state.autoExposure.reset();
+ 
+     IFeature_Dx12* feature = Dx12Contexts[handleId].feature.get();
+@@ -766,6 +760,12 @@ static NVSDK_NGX_Result TryCreateOptiFeature(ID3D12GraphicsCommandList* InCmdLis
+     if (state.activeFgInput == FGInput::Upscaler)
+         state.fgChanged = true;
+ 
++    // Record feature type by handleId before publishing *OutHandle, and ALWAYS allocate a fresh
++    // NVSDK_NGX_Handle after feature->Init() completes. OutHandle is an out-only parameter in NGX
++    // and callers (e.g. Unity NVUnityPlugin) may pass an uninitialized/stale pointer in *OutHandle.
++    HandleToFeature[handleId] = InFeatureID;
++    *OutHandle = new NVSDK_NGX_Handle { handleId };
++
+     return NVSDK_NGX_Result_Success;
+ }
+ 
+@@ -841,12 +841,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsComma
+     }
+ 
+     // OptiScaler internal handling (SuperSampling or RayReconstruction)
+-    auto tryResult = TryCreateOptiFeature(InCmdList, InFeatureID, InParameters, OutHandle);
+-
+-    if (tryResult == NVSDK_NGX_Result_Success)
+-        HandleToFeature[(*OutHandle)->Id] = InFeatureID;
+-
+-    return tryResult;
++    // HandleToFeature is populated inside TryCreateOptiFeature using handleId directly.
++    return TryCreateOptiFeature(InCmdList, InFeatureID, InParameters, OutHandle);
+ }
+ 
+ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_Handle* InHandle)
+diff --git a/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp b/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
+index 728d6198..f33bb72e 100644
+--- a/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
++++ b/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
+@@ -808,10 +808,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_CreateFeature1(VkDevice InDevice
+     State::Instance().api = Vulkan;
+     auto deviceContext = VkContexts[handleId].feature.get();
+ 
+-    if (*OutHandle == nullptr)
+-        *OutHandle = new NVSDK_NGX_Handle { handleId };
+-    else
+-        (*OutHandle)->Id = handleId;
++    // OutHandle is out-only in NGX; callers may pass an uninitialized/stale pointer in *OutHandle.
++    *OutHandle = new NVSDK_NGX_Handle { handleId };
+ 
+     State::Instance().autoExposure.reset();
+ 
+diff --git a/OptiScaler/menu/menu_dx12.cpp b/OptiScaler/menu/menu_dx12.cpp
+index ad68de8d..7aae329d 100644
+--- a/OptiScaler/menu/menu_dx12.cpp
++++ b/OptiScaler/menu/menu_dx12.cpp
+@@ -46,6 +46,9 @@ bool Menu_Dx12::Render(ID3D12GraphicsCommandList* pCmdList, ID3D12Resource* outT
+     if (Config::Instance()->OverlayMenu.value_or_default())
+         return false;
+ 
++    if (Config::Instance()->ShortcutKey.value_or_default() == -1 || !ImGui::GetCurrentContext())
++        return false;
++
+     if (pCmdList == nullptr || outTexture == nullptr)
+         return false;
+ 
+@@ -203,6 +206,9 @@ Menu_Dx12::Menu_Dx12(HWND handle, ID3D12Device* pDevice) : MenuDxBase(handle), _
+     if (Config::Instance()->OverlayMenu.value_or_default())
+         return;
+ 
++    if (Config::Instance()->ShortcutKey.value_or_default() == -1)
++        return;
++
+     D3D12_DESCRIPTOR_HEAP_DESC rtvDesc = {};
+     rtvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+     rtvDesc.NumDescriptors = 2;
+diff --git a/OptiScaler/proxies/FfxApi_Proxy.h b/OptiScaler/proxies/FfxApi_Proxy.h
+index 33abe7e2..6938242a 100644
+--- a/OptiScaler/proxies/FfxApi_Proxy.h
++++ b/OptiScaler/proxies/FfxApi_Proxy.h
+@@ -2138,6 +2138,14 @@ class FfxApiProxy
+ 
+     static bool InitFfxVk_SR(HMODULE module = nullptr)
+     {
++        // Vela: never detour our own amd_fidelityfx_upscaler_vk.dll provider on D3D12/D3D11 games
++        if (State::Instance().currentVkDevice == nullptr &&
++            (State::Instance().currentD3D12Device != nullptr || State::Instance().currentD3D11Device != nullptr))
++        {
++            LOG_INFO("Skipping FFX VK SR hook on D3D12/D3D11 game");
++            return false;
++        }
++
+         // if dll already loaded
+         if (upscaling_vk.dll != nullptr && upscaling_vk.CreateContext != nullptr)
+             return true;
+@@ -2154,6 +2162,11 @@ class FfxApiProxy
+         return true;
+     }
+ 
++    static HMODULE UpscalingVkHookedDll() { return upscaling_vk_hooked.hooked ? upscaling_vk_hooked.dll : nullptr; }
++    static void* UpscalingVkRawCreateContext() { return (void*) upscaling_vk_hooked.CreateContext; }
++    static void* UpscalingVkRawDestroyContext() { return (void*) upscaling_vk_hooked.DestroyContext; }
++    static void* UpscalingVkRawDispatch() { return (void*) upscaling_vk_hooked.Dispatch; }
++
+     static bool InitFfxVk_FG(HMODULE module = nullptr)
+     {
+         return InitFfxVkModule(fg_vk, fg_vk_hooked, module, { L"amd_fidelityfx_framegeneration_vk.dll" },
+diff --git a/OptiScaler/upscalers/IFeature_Dx12.cpp b/OptiScaler/upscalers/IFeature_Dx12.cpp
+index ad27d482..65a4a5a9 100644
+--- a/OptiScaler/upscalers/IFeature_Dx12.cpp
++++ b/OptiScaler/upscalers/IFeature_Dx12.cpp
+@@ -328,7 +328,8 @@ bool IFeature_Dx12::Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCo
+ 
+     if (result)
+     {
+-        if (!Config::Instance()->OverlayMenu.value_or_default() && (Imgui == nullptr || Imgui.get() == nullptr))
++        if (!Config::Instance()->OverlayMenu.value_or_default() &&
++            Config::Instance()->ShortcutKey.value_or_default() != -1 && (Imgui == nullptr || Imgui.get() == nullptr))
+             Imgui = std::make_unique<Menu_Dx12>(Util::GetProcessWindow(), InDevice);
+ 
+         OutputScaler = std::make_unique<OS_Dx12>("Output Scaling", InDevice, (TargetWidth() < DisplayWidth()));
+@@ -742,7 +743,8 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+     }
+ 
+     // imgui
+-    if (!Config::Instance()->OverlayMenu.value_or_default() && _frameCount > 30)
++    if (!Config::Instance()->OverlayMenu.value_or_default() &&
++        Config::Instance()->ShortcutKey.value_or_default() != -1 && _frameCount > 30)
+     {
+         if (Imgui != nullptr && Imgui.get() != nullptr)
+         {
+diff --git a/OptiScaler/upscalers/VelaFgMetaEmitter.h b/OptiScaler/upscalers/VelaFgMetaEmitter.h
+new file mode 100644
+index 00000000..04645b0b
+--- /dev/null
++++ b/OptiScaler/upscalers/VelaFgMetaEmitter.h
+@@ -0,0 +1,366 @@
++#pragma once
++// Shared VELAFGM1 GameMV metadata emitter for Vela NPU Frame Generation (libVkLayer_VELA_npufg.so).
++// Matches PUB/r0101/provider/overlay/ov2/vela_fg_abi.h and ffx_vk_provider.cpp:122-172 byte-for-byte.
++// Gated on VELA_NPUFG (0 overhead & 0 allocations when FrameGen is off).
++
++#include <atomic>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++
++#include <vulkan/vulkan.h>
++
++#ifdef VELA_FG_META_DX12
++#include <upscalers/sgsr3/SGSR3Student_Vk.h> // ID3D12DXVKInteropDevice1
++#endif
++
++namespace VelaFgMeta
++{
++
++static constexpr uint64_t kMagicMeta = 0x314D4746414C4556ull; // "VELAFGM1"
++static constexpr uint32_t kAbiVer = 1u;
++static constexpr uint32_t kOpMotion = 1u;
++
++enum Flags : uint32_t
++{
++    F_DEPTH_INVERTED = 1u << 0,
++    F_DISPLAY_RES_MV = 1u << 1,
++    F_JITTERED_MV    = 1u << 2,
++    F_FLIP_Y         = 1u << 3,
++    F_RESET          = 1u << 4,
++    F_HDR_PQ         = 1u << 5,
++    F_HDR_SCRGB      = 1u << 6,
++    F_MV_NORM_UV     = 1u << 7,
++};
++
++struct MetaCmd
++{
++    uint64_t magic;
++    uint32_t ver;
++    uint32_t op;
++    uint32_t flags;
++    uint32_t seq;
++    uint64_t mvImage;
++    uint64_t depthImage;
++    uint64_t hudlessImage;
++    uint64_t uiImage;
++    uint32_t mvFormat;
++    uint32_t depthFormat;
++    uint32_t mvW, mvH;
++    uint32_t depthW, depthH;
++    uint32_t renderW, renderH;
++    uint32_t displayW, displayH;
++    uint32_t mvLayout;
++    uint32_t depthLayout;
++    float    mvScaleX;
++    float    mvScaleY;
++    float    jitterX;
++    float    jitterY;
++    uint32_t hudlessFormat;
++    uint32_t hudlessLayout;
++    uint32_t hudlessW, hudlessH;
++    uint32_t reserved[30];
++};
++static_assert(sizeof(MetaCmd) == 256, "VelaFgMeta::MetaCmd must be 256 bytes");
++
++struct Params
++{
++    VkImage mvImage = VK_NULL_HANDLE;
++    VkImage depthImage = VK_NULL_HANDLE;
++    VkFormat mvFormat = VK_FORMAT_UNDEFINED;
++    VkFormat depthFormat = VK_FORMAT_UNDEFINED;
++    VkImageLayout mvLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    VkImageLayout depthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    uint32_t mvW = 0, mvH = 0;
++    uint32_t depthW = 0, depthH = 0;
++    uint32_t renderW = 0, renderH = 0;
++    uint32_t displayW = 0, displayH = 0;
++    float mvScaleX = 0.0f, mvScaleY = 0.0f;
++    float jitterX = 0.0f, jitterY = 0.0f;
++    uint32_t flags = 0u; // caller sets F_DEPTH_INVERTED | F_DISPLAY_RES_MV | F_JITTERED_MV | F_RESET; F_MV_NORM_UV added automatically
++};
++
++inline bool IsEnabled() noexcept
++{
++    static const bool enabled = []() -> bool
++    {
++        const char* fg = std::getenv("VELA_NPUFG");
++        if (!fg || !fg[0] || fg[0] == '0')
++            return false;
++        const char* meta = std::getenv("VELA_FG_META");
++        if (meta && meta[0] == '0')
++            return false;
++        return true;
++    }();
++    return enabled;
++}
++
++inline std::atomic<uint32_t>& SeqCounter() noexcept
++{
++    static std::atomic<uint32_t> seq { 0 };
++    return seq;
++}
++
++struct VkMarkerCache
++{
++    std::mutex mtx;
++    VkDevice dev = VK_NULL_HANDLE;
++    VkBuffer buf = VK_NULL_HANDLE;
++    VkDeviceMemory mem = VK_NULL_HANDLE;
++
++    VkBuffer GetOrCreate(VkPhysicalDevice phys, VkDevice device) noexcept
++    {
++        std::lock_guard<std::mutex> lock(mtx);
++        if (dev == device && buf != VK_NULL_HANDLE)
++            return buf;
++
++        // Device changed (or first init): create a 256-byte TRANSFER_DST scratch buffer on the new device.
++        // Do not destroy the old device's handles because the old VkDevice may already be torn down.
++        dev = VK_NULL_HANDLE;
++        buf = VK_NULL_HANDLE;
++        mem = VK_NULL_HANDLE;
++
++        VkBufferCreateInfo bci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
++        bci.size = sizeof(MetaCmd);
++        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++        if (vkCreateBuffer(device, &bci, nullptr, &buf) != VK_SUCCESS)
++        {
++            buf = VK_NULL_HANDLE;
++            return VK_NULL_HANDLE;
++        }
++
++        VkMemoryRequirements mr {};
++        vkGetBufferMemoryRequirements(device, buf, &mr);
++
++        VkPhysicalDeviceMemoryProperties mp {};
++        vkGetPhysicalDeviceMemoryProperties(phys, &mp);
++        uint32_t mt = UINT32_MAX;
++        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
++        {
++            if ((mr.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want)
++            {
++                mt = i;
++                break;
++            }
++        }
++        if (mt == UINT32_MAX)
++        {
++            for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
++            {
++                if (mr.memoryTypeBits & (1u << i))
++                {
++                    mt = i;
++                    break;
++                }
++            }
++        }
++
++        VkMemoryAllocateInfo mai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
++        mai.allocationSize = mr.size;
++        mai.memoryTypeIndex = mt;
++        if (mt == UINT32_MAX || vkAllocateMemory(device, &mai, nullptr, &mem) != VK_SUCCESS ||
++            vkBindBufferMemory(device, buf, mem, 0) != VK_SUCCESS)
++        {
++            if (buf)
++                vkDestroyBuffer(device, buf, nullptr);
++            if (mem)
++                vkFreeMemory(device, mem, nullptr);
++            buf = VK_NULL_HANDLE;
++            mem = VK_NULL_HANDLE;
++            return VK_NULL_HANDLE;
++        }
++
++        dev = device;
++        return buf;
++    }
++};
++
++inline VkMarkerCache& GetVkCache() noexcept
++{
++    static VkMarkerCache cache;
++    return cache;
++}
++
++inline void EmitVk(VkPhysicalDevice phys, VkDevice dev, VkCommandBuffer cb, const Params& p) noexcept
++{
++    if (!IsEnabled())
++        return;
++    if (!phys || !dev || !cb || !p.mvImage || !p.depthImage || !p.renderW || !p.renderH)
++        return;
++
++    VkBuffer marker = GetVkCache().GetOrCreate(phys, dev);
++    if (marker == VK_NULL_HANDLE)
++        return;
++
++    MetaCmd cmd {};
++    cmd.magic       = kMagicMeta;
++    cmd.ver         = kAbiVer;
++    cmd.op          = kOpMotion;
++    cmd.flags       = p.flags | F_MV_NORM_UV;
++    cmd.seq         = SeqCounter().fetch_add(1u, std::memory_order_relaxed) + 1u;
++    cmd.mvImage     = reinterpret_cast<uint64_t>(p.mvImage);
++    cmd.depthImage  = reinterpret_cast<uint64_t>(p.depthImage);
++    cmd.mvFormat    = static_cast<uint32_t>(p.mvFormat);
++    cmd.depthFormat = static_cast<uint32_t>(p.depthFormat);
++    cmd.mvW         = p.mvW ? p.mvW : p.renderW;
++    cmd.mvH         = p.mvH ? p.mvH : p.renderH;
++    cmd.depthW      = p.depthW ? p.depthW : p.renderW;
++    cmd.depthH      = p.depthH ? p.depthH : p.renderH;
++    cmd.renderW     = p.renderW;
++    cmd.renderH     = p.renderH;
++    cmd.displayW    = p.displayW;
++    cmd.displayH    = p.displayH;
++    cmd.mvLayout    = static_cast<uint32_t>(p.mvLayout);
++    cmd.depthLayout = static_cast<uint32_t>(p.depthLayout);
++    cmd.mvScaleX    = p.mvScaleX;
++    cmd.mvScaleY    = p.mvScaleY;
++    cmd.jitterX     = p.jitterX;
++    cmd.jitterY     = p.jitterY;
++
++    vkCmdUpdateBuffer(cb, marker, 0, sizeof(cmd), &cmd);
++}
++
++#ifdef VELA_FG_META_DX12
++struct Dx12InteropCache
++{
++    std::mutex mtx;
++    ID3D12Device* d3dDev = nullptr;
++    ID3D12DXVKInteropDevice1* interop = nullptr;
++    VkPhysicalDevice phys = VK_NULL_HANDLE;
++    VkDevice vk = VK_NULL_HANDLE;
++    ID3D12Resource* flush[2] = { nullptr, nullptr };
++    bool probed = false;
++    bool ok = false;
++
++    bool Ensure(ID3D12Device* dev) noexcept
++    {
++        std::lock_guard<std::mutex> lock(mtx);
++        if (probed && d3dDev == dev)
++            return ok;
++
++        d3dDev = dev;
++        probed = true;
++        ok = false;
++        interop = nullptr;
++        phys = VK_NULL_HANDLE;
++        vk = VK_NULL_HANDLE;
++        flush[0] = flush[1] = nullptr;
++
++        if (!dev)
++            return false;
++
++        if (FAILED(dev->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), (void**) &interop)) || !interop)
++            return false;
++
++        VkInstance inst = VK_NULL_HANDLE;
++        if (FAILED(interop->GetVulkanHandles(&inst, &phys, &vk)) || phys == VK_NULL_HANDLE || vk == VK_NULL_HANDLE)
++        {
++            interop->Release();
++            interop = nullptr;
++            return false;
++        }
++
++        // Tiny 256-byte default-heap buffers for 4-byte CopyBufferRegion barrier flush before BeginVkCommandBufferInterop.
++        D3D12_HEAP_PROPERTIES hp {};
++        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
++        D3D12_RESOURCE_DESC rd {};
++        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++        rd.Width = 256;
++        rd.Height = 1;
++        rd.DepthOrArraySize = 1;
++        rd.MipLevels = 1;
++        rd.SampleDesc.Count = 1;
++        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        for (int i = 0; i < 2; ++i)
++        {
++            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
++                                                    i == 0 ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST,
++                                                    nullptr, IID_PPV_ARGS(&flush[i]))))
++            {
++                if (flush[0]) { flush[0]->Release(); flush[0] = nullptr; }
++                if (flush[1]) { flush[1]->Release(); flush[1] = nullptr; }
++                interop->Release();
++                interop = nullptr;
++                return false;
++            }
++        }
++
++        ok = true;
++        return true;
++    }
++};
++
++inline Dx12InteropCache& GetDx12Cache() noexcept
++{
++    static Dx12InteropCache cache;
++    return cache;
++}
++
++inline void EmitDx12(ID3D12Device* dev, ID3D12GraphicsCommandList* cl,
++                     ID3D12Resource* mvRes, D3D12_RESOURCE_STATES mvState,
++                     ID3D12Resource* depthRes, D3D12_RESOURCE_STATES depthState,
++                     uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh,
++                     float mvScaleX, float mvScaleY, float jitterX, float jitterY,
++                     uint32_t flags) noexcept
++{
++    if (!IsEnabled())
++        return;
++    if (!dev || !cl || !mvRes || !depthRes || !rw || !rh)
++        return;
++
++    auto& c = GetDx12Cache();
++    if (!c.Ensure(dev))
++        return;
++
++    UINT64 mvHandle = 0, mvOff = 0, dpHandle = 0, dpOff = 0;
++    VkFormat mvFmt = VK_FORMAT_UNDEFINED, dpFmt = VK_FORMAT_UNDEFINED;
++    if (FAILED(c.interop->GetVulkanResourceInfo1(mvRes, &mvHandle, &mvOff, &mvFmt)) || mvHandle == 0)
++        return;
++    if (FAILED(c.interop->GetVulkanResourceInfo1(depthRes, &dpHandle, &dpOff, &dpFmt)) || dpHandle == 0)
++        return;
++
++    VkImageLayout mvLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    VkImageLayout dpLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    c.interop->GetVulkanImageLayout(mvRes, mvState, &mvLayout);
++    c.interop->GetVulkanImageLayout(depthRes, depthState, &dpLayout);
++
++    const auto mvDesc = mvRes->GetDesc();
++    const auto dpDesc = depthRes->GetDesc();
++
++    // Flush batched D3D12 barriers in vkd3d-proton so MV/Depth are in their target layouts before the marker.
++    cl->CopyBufferRegion(c.flush[1], 0, c.flush[0], 0, 4);
++
++    VkCommandBuffer cb = VK_NULL_HANDLE;
++    if (FAILED(c.interop->BeginVkCommandBufferInterop(cl, &cb)) || cb == VK_NULL_HANDLE)
++        return;
++
++    Params p {};
++    p.mvImage     = reinterpret_cast<VkImage>(mvHandle);
++    p.depthImage  = reinterpret_cast<VkImage>(dpHandle);
++    p.mvFormat    = mvFmt;
++    p.depthFormat = dpFmt;
++    p.mvLayout    = mvLayout;
++    p.depthLayout = dpLayout;
++    p.mvW         = static_cast<uint32_t>(mvDesc.Width);
++    p.mvH         = mvDesc.Height;
++    p.depthW      = static_cast<uint32_t>(dpDesc.Width);
++    p.depthH      = dpDesc.Height;
++    p.renderW     = rw;
++    p.renderH     = rh;
++    p.displayW    = dw;
++    p.displayH    = dh;
++    p.mvScaleX    = mvScaleX;
++    p.mvScaleY    = mvScaleY;
++    p.jitterX     = jitterX;
++    p.jitterY     = jitterY;
++    p.flags       = flags;
++
++    EmitVk(c.phys, c.vk, cb, p);
++    c.interop->EndVkCommandBufferInterop(cl);
++}
++#endif // VELA_FG_META_DX12
++
++} // namespace VelaFgMeta
+diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Dx12.cpp b/OptiScaler/upscalers/ffx/FFXFeature_Dx12.cpp
+index f2a796c0..92118851 100644
+--- a/OptiScaler/upscalers/ffx/FFXFeature_Dx12.cpp
++++ b/OptiScaler/upscalers/ffx/FFXFeature_Dx12.cpp
+@@ -2,6 +2,8 @@
+ #include <Config.h>
+ #include <misc/IdentifyGpu.h>
+ #include <upscalers/sgsr3/VelaLive.h>
++#define VELA_FG_META_DX12
++#include <upscalers/VelaFgMetaEmitter.h>
+ #include <Util.h>
+ #include <proxies/FfxApi_Proxy.h>
+ #include "FFXFeature_Dx12.h"
+@@ -509,6 +511,28 @@ bool FFXFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList,
+         }
+     }
+ 
++    if (VelaFgMeta::IsEnabled() && paramVelocity != nullptr && paramDepth != nullptr &&
++        params.renderSize.width > 0 && params.renderSize.height > 0)
++    {
++        const float mvDenomW = static_cast<float>(LowResMV() ? params.renderSize.width : params.upscaleSize.width);
++        const float mvDenomH = static_cast<float>(LowResMV() ? params.renderSize.height : params.upscaleSize.height);
++        const uint32_t fgFlags =
++            (DepthInverted() ? VelaFgMeta::F_DEPTH_INVERTED : 0u) |
++            (!LowResMV() ? VelaFgMeta::F_DISPLAY_RES_MV : 0u) |
++            (JitteredMV() ? VelaFgMeta::F_JITTERED_MV : 0u) |
++            (params.reset ? VelaFgMeta::F_RESET : 0u);
++        VelaFgMeta::EmitDx12(
++            Device, InCommandList,
++            paramVelocity, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++            paramDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++            params.renderSize.width, params.renderSize.height,
++            params.upscaleSize.width, params.upscaleSize.height,
++            mvDenomW > 0.0f ? (params.motionVectorScale.x / mvDenomW) : 0.0f,
++            mvDenomH > 0.0f ? (params.motionVectorScale.y / mvDenomH) : 0.0f,
++            params.jitterOffset.x, params.jitterOffset.y,
++            fgFlags);
++    }
++
+     LOG_DEBUG("Dispatch!!");
+     auto result = FfxApiProxy::D3D12_Dispatch(&_context, &params.header);
+ 
+diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
+index 928cebab..13f6ca9c 100644
+--- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
++++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
+@@ -3,6 +3,7 @@
+ #include <Util.h>
+ #include <proxies/FfxApi_Proxy.h>
+ #include <upscalers/sgsr3/VelaLive.h>
++#include <upscalers/VelaFgMetaEmitter.h>
+ #include "FFXFeature_Vk.h"
+ #include "nvsdk_ngx_vk.h"
+ #include "MathUtils.h"
+@@ -905,6 +906,42 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
+         }
+     }
+ 
++    if (VelaFgMeta::IsEnabled() && _ffx != FSR4DriverProviderVk::Module() &&
++        paramVelocity != nullptr && paramDepth != nullptr &&
++        params.renderSize.width > 0 && params.renderSize.height > 0)
++    {
++        const auto& mvInfo = paramVelocity->Resource.ImageViewInfo;
++        const auto& dpInfo = paramDepth->Resource.ImageViewInfo;
++        const VkImage mvImg = reinterpret_cast<VkImage>(params.motionVectors.resource);
++        const bool converted = (mvImg != mvInfo.Image);
++        const float mvDenomW = static_cast<float>(LowResMV() ? params.renderSize.width : params.upscaleSize.width);
++        const float mvDenomH = static_cast<float>(LowResMV() ? params.renderSize.height : params.upscaleSize.height);
++        VelaFgMeta::Params fg {};
++        fg.mvImage = mvImg ? mvImg : mvInfo.Image;
++        fg.depthImage = dpInfo.Image;
++        fg.mvFormat = converted ? VK_FORMAT_R16G16_SFLOAT : mvInfo.Format;
++        fg.depthFormat = dpInfo.Format;
++        fg.mvLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++        fg.depthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++        fg.mvW = mvInfo.Width;
++        fg.mvH = mvInfo.Height;
++        fg.depthW = dpInfo.Width;
++        fg.depthH = dpInfo.Height;
++        fg.renderW = params.renderSize.width;
++        fg.renderH = params.renderSize.height;
++        fg.displayW = params.upscaleSize.width;
++        fg.displayH = params.upscaleSize.height;
++        fg.mvScaleX = mvDenomW > 0.0f ? (params.motionVectorScale.x / mvDenomW) : 0.0f;
++        fg.mvScaleY = mvDenomH > 0.0f ? (params.motionVectorScale.y / mvDenomH) : 0.0f;
++        fg.jitterX = params.jitterOffset.x;
++        fg.jitterY = params.jitterOffset.y;
++        fg.flags = (DepthInverted() ? VelaFgMeta::F_DEPTH_INVERTED : 0u) |
++                   (!LowResMV() ? VelaFgMeta::F_DISPLAY_RES_MV : 0u) |
++                   (JitteredMV() ? VelaFgMeta::F_JITTERED_MV : 0u) |
++                   (params.reset ? VelaFgMeta::F_RESET : 0u);
++        VelaFgMeta::EmitVk(PhysicalDevice, Device, InCmdBuffer, fg);
++    }
++
+     LOG_DEBUG("Dispatch!!");
+     auto result = _ffx->Dispatch(&_context, &params.header);
+ 
+diff --git a/OptiScaler/upscalers/sgsr2/SGSR2Feature_Dx12.cpp b/OptiScaler/upscalers/sgsr2/SGSR2Feature_Dx12.cpp
+index dcd84923..a08c5e40 100644
+--- a/OptiScaler/upscalers/sgsr2/SGSR2Feature_Dx12.cpp
++++ b/OptiScaler/upscalers/sgsr2/SGSR2Feature_Dx12.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include <Config.h>
+ #include <upscalers/sgsr3/VelaLive.h>
++#define VELA_FG_META_DX12
++#include <upscalers/VelaFgMetaEmitter.h>
+ #include <Util.h>
+ #include <shaders/Shader_Common.h>
+ #include <MathUtils.h>
+@@ -1100,6 +1102,23 @@ bool SGSR2FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+ 
+     UpdateSameCamera(InCommandList);
+ 
++    if (VelaFgMeta::IsEnabled() && paramDepth != nullptr && paramVelocity != nullptr)
++    {
++        const uint32_t fgFlags =
++            (DepthInverted() ? VelaFgMeta::F_DEPTH_INVERTED : 0u) |
++            (!LowResMV() ? VelaFgMeta::F_DISPLAY_RES_MV : 0u) |
++            (JitteredMV() ? VelaFgMeta::F_JITTERED_MV : 0u) |
++            (_constants.reset != 0u ? VelaFgMeta::F_RESET : 0u);
++        VelaFgMeta::EmitDx12(
++            Device, InCommandList,
++            paramVelocity, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++            paramDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++            RenderWidth(), RenderHeight(), TargetWidth(), TargetHeight(),
++            -0.5f * _constants.motionVectorScale[0], 0.5f * _constants.motionVectorScale[1],
++            _constants.jitterOffset[0], _constants.jitterOffset[1],
++            fgFlags);
++    }
++
+     ID3D12Resource* prevHistory = _history[_historyIndex];
+     ID3D12Resource* nextHistory = _history[_historyIndex ^ 1];
+ 
+diff --git a/OptiScaler/upscalers/sgsr2/SGSR2Feature_Vk.cpp b/OptiScaler/upscalers/sgsr2/SGSR2Feature_Vk.cpp
+index 76c3d173..2363dfb5 100644
+--- a/OptiScaler/upscalers/sgsr2/SGSR2Feature_Vk.cpp
++++ b/OptiScaler/upscalers/sgsr2/SGSR2Feature_Vk.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <Config.h>
+ #include <upscalers/sgsr3/VelaLive.h>
++#include <upscalers/VelaFgMetaEmitter.h>
+ #include <Util.h>
+ #include <MathUtils.h>
+ 
+@@ -486,6 +487,36 @@ bool SGSR2FeatureVk::DispatchPasses(VkCommandBuffer cmd, NVSDK_NGX_Resource_VK*
+     // equal until output scaling moves the target, and must not disagree then.
+     const uint32_t dw = TargetWidth(), dh = TargetHeight();
+ 
++    if (VelaFgMeta::IsEnabled() && velocity != nullptr && depth != nullptr)
++    {
++        const auto& mvInfo = velocity->Resource.ImageViewInfo;
++        const auto& dpInfo = depth->Resource.ImageViewInfo;
++        VelaFgMeta::Params fg {};
++        fg.mvImage = mvInfo.Image;
++        fg.depthImage = dpInfo.Image;
++        fg.mvFormat = mvInfo.Format;
++        fg.depthFormat = dpInfo.Format;
++        fg.mvLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++        fg.depthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++        fg.mvW = mvInfo.Width;
++        fg.mvH = mvInfo.Height;
++        fg.depthW = dpInfo.Width;
++        fg.depthH = dpInfo.Height;
++        fg.renderW = rw;
++        fg.renderH = rh;
++        fg.displayW = dw;
++        fg.displayH = dh;
++        fg.mvScaleX = -0.5f * _constants.motionVectorScale[0];
++        fg.mvScaleY = 0.5f * _constants.motionVectorScale[1];
++        fg.jitterX = _constants.jitterOffset[0];
++        fg.jitterY = _constants.jitterOffset[1];
++        fg.flags = (DepthInverted() ? VelaFgMeta::F_DEPTH_INVERTED : 0u) |
++                   (!LowResMV() ? VelaFgMeta::F_DISPLAY_RES_MV : 0u) |
++                   (JitteredMV() ? VelaFgMeta::F_JITTERED_MV : 0u) |
++                   (_constants.reset != 0u ? VelaFgMeta::F_RESET : 0u);
++        VelaFgMeta::EmitVk(PhysicalDevice, Device, cmd, fg);
++    }
++
+     Image& prevHistory = _history[_historyIndex];
+     Image& nextHistory = _history[_historyIndex ^ 1];
+ 
+diff --git a/OptiScaler/upscalers/sgsr3/AnfVkBridge.h b/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
+index 368bc2ac..703dd5a2 100644
+--- a/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
++++ b/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
+@@ -22,6 +22,7 @@
+ #include "AnfSpv.h"
+ #include "vela_npu_abi.h"
+ #include "vela_npu_ext.h"
++#include "../VelaFgMetaEmitter.h"
+ 
+ class AnfVkBridge
+ {
+@@ -60,6 +61,7 @@ class AnfVkBridge
+         _dw = dw;
+         _dh = dh;
+         _depthInverted = depthInverted;
++        _lowResMv = lowResMv;
+         // anf2: the network always runs at exactly 2x of the render size; another output size gets one resample pass
+         // (anf_resample, separable Catmull-Rom on the tonemapped value, DESIGN.md 3.1), the game's ratio stays untouched
+         _resample = dw != 2 * rw || dh != 2 * rh;
+@@ -136,6 +138,36 @@ class AnfVkBridge
+         const auto cpu1 = std::chrono::steady_clock::now();
+         ProfBegin(cb);
+         Transition(cb, in, 3, out, true);
++        if (VelaFgMeta::IsEnabled() && _rw && _rh)
++        {
++            const auto mvDesc = mv.res->GetDesc();
++            const auto dpDesc = depth.res->GetDesc();
++            VelaFgMeta::Params fg {};
++            fg.mvImage = in[2].image;
++            fg.depthImage = in[1].image;
++            fg.mvFormat = in[2].fmt;
++            fg.depthFormat = in[1].fmt;
++            fg.mvLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++            fg.depthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++            fg.mvW = static_cast<uint32_t>(mvDesc.Width);
++            fg.mvH = mvDesc.Height;
++            fg.depthW = static_cast<uint32_t>(dpDesc.Width);
++            fg.depthH = dpDesc.Height;
++            fg.renderW = _rw;
++            fg.renderH = _rh;
++            fg.displayW = _dw;
++            fg.displayH = _dh;
++            const float mvw = static_cast<float>(_lowResMv ? _rw : (_dw ? _dw : _rw));
++            const float mvh = static_cast<float>(_lowResMv ? _rh : (_dh ? _dh : _rh));
++            fg.mvScaleX = f.mvScaleX / mvw;
++            fg.mvScaleY = f.mvScaleY / mvh;
++            fg.jitterX = f.jitterX;
++            fg.jitterY = f.jitterY;
++            fg.flags = (_depthInverted ? VelaFgMeta::F_DEPTH_INVERTED : 0u) |
++                       (!_lowResMv ? VelaFgMeta::F_DISPLAY_RES_MV : 0u) |
++                       (f.reset ? VelaFgMeta::F_RESET : 0u);
++            VelaFgMeta::EmitVk(_physical, _vk, cb, fg);
++        }
+         Ts(cb, 1);
+         Record(cb, vc, vd, vm, vo, f);
+         Transition(cb, in, 3, out, false);
+@@ -187,7 +219,7 @@ class AnfVkBridge
+             if (_qp)
+                 vkDestroyQueryPool(_vk, _qp, nullptr);
+             _qp = VK_NULL_HANDLE;
+-            for (Own* im : { &_hist[0], &_hist[1], &_feat[0], &_feat[1], &_colLR, &_mvLR, &_t2R, &_tmpR })
++            for (Own* im : { &_hist[0], &_hist[1], &_featDummy, &_colLR, &_mvLR, &_t2R, &_tmpR })
+                 if (im->img)
+                 {
+                     vkDestroyImageView(_vk, im->view, nullptr);
+@@ -449,9 +481,11 @@ class AnfVkBridge
+                 return Fail("resample images");
+         }
+         for (int i = 0; i < 2; i++)
+-            if (!MkImage(VK_FORMAT_R16G16B16A16_SFLOAT, 2 * _rw, 2 * _rh, _hist[i]) ||
+-                !MkImage(VK_FORMAT_R32_SFLOAT, 2 * _rw, 2 * _rh, _feat[i]))
++            if (!MkImage(VK_FORMAT_R16G16B16A16_SFLOAT, 2 * _rw, 2 * _rh, _hist[i]))
+                 return Fail("history images");
++        // Binding 4 (uFeat/oFeat) is declared but unused in kPre/kPost16; a 1x1 dummy frees ~16.6 MB VRAM at 1080p!
++        if (!MkImage(VK_FORMAT_R32_SFLOAT, 1, 1, _featDummy))
++            return Fail("feature dummy image");
+         if (!MkImage(VK_FORMAT_R32G32B32A32_SFLOAT, _rw, _rh, _colLR) || !MkImage(VK_FORMAT_R32G32_SFLOAT, _rw, _rh, _mvLR))
+             return Fail("LR images");
+         // stand-in network buffer (zero out): in = canvas x 32 B, out = canvas x 16 B (net grid canvas/2 x 64 B)
+@@ -834,7 +868,7 @@ class AnfVkBridge
+         if (!_cleared || f.reset)
+         {
+             std::vector<VkImageMemoryBarrier> b;
+-            std::vector<VkImage> own { _hist[0].img, _hist[1].img, _feat[0].img, _feat[1].img, _colLR.img, _mvLR.img };
++            std::vector<VkImage> own { _hist[0].img, _hist[1].img, _featDummy.img, _colLR.img, _mvLR.img };
+             if (_resample)
+             {
+                 own.push_back(_t2R.img);
+@@ -856,7 +890,7 @@ class AnfVkBridge
+                                  (uint32_t) b.size(), b.data());
+             const VkClearColorValue z {};
+             const VkImageSubresourceRange rg { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+-            for (VkImage im : { _hist[0].img, _hist[1].img, _feat[0].img, _feat[1].img })
++            for (VkImage im : { _hist[0].img, _hist[1].img })
+                 vkCmdClearColorImage(cb, im, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg);
+             Bar(cb);
+             _cleared = true;
+@@ -894,7 +928,7 @@ class AnfVkBridge
+             Write(ps, 1, vd, false, w, ii);
+             Write(ps, 2, vm, false, w, ii);
+             Write(ps, 3, _hist[prv].view, false, w, ii);
+-            Write(ps, 4, _feat[prv].view, false, w, ii);
++            Write(ps, 4, _featDummy.view, false, w, ii);
+             Write(ps, 5, _colLR.view, true, w, ii);
+             Write(ps, 6, _mvLR.view, true, w, ii);
+             vkUpdateDescriptorSets(_vk, 7, w, 0, nullptr);
+@@ -923,7 +957,7 @@ class AnfVkBridge
+             Write(qs, 1, _mvLR.view, false, w2, i2);
+             Write(qs, 2, _hist[pPrv].view, false, w2, i2);
+             Write(qs, 3, _hist[pPar].view, true, w2, i2);
+-            Write(qs, 4, _feat[pPar].view, true, w2, i2);
++            Write(qs, 4, _featDummy.view, true, w2, i2);
+             Write(qs, 5, _resample ? _t2R.view : vo, true, w2, i2);
+             vkUpdateDescriptorSets(_vk, 6, w2, 0, nullptr);
+             PostPush qp {};
+@@ -1051,7 +1085,7 @@ class AnfVkBridge
+     ID3D12Resource* _flush[2] = { nullptr, nullptr };
+     ID3D12DescriptorHeap* _dummyHeap[2] = { nullptr, nullptr };
+     uint32_t _rw = 0, _rh = 0, _dw = 0, _dh = 0, _cw = 0, _ch = 0;
+-    bool _depthInverted = true, _hdr = false, _ready = false, _cleared = false;
++    bool _depthInverted = true, _lowResMv = true, _hdr = false, _ready = false, _cleared = false;
+     std::string _family;
+     VkDescriptorSetLayout _preDsl = VK_NULL_HANDLE, _postDsl = VK_NULL_HANDLE, _rsDsl = VK_NULL_HANDLE;
+     VkPipeline _rsPipe = VK_NULL_HANDLE;
+@@ -1062,7 +1096,7 @@ class AnfVkBridge
+     VkPipeline _prePipe = VK_NULL_HANDLE, _postPipe = VK_NULL_HANDLE;
+     VkDescriptorPool _pool = VK_NULL_HANDLE;
+     VkDescriptorSet _preSet[Ring] {}, _postSet[Ring] {};
+-    Own _hist[2], _feat[2], _colLR, _mvLR, _t2R, _tmpR;
++    Own _hist[2], _featDummy, _colLR, _mvLR, _t2R, _tmpR;
+     Buf _dummy, _markers;
+     VkDeviceSize _dummyOut = 0;
+     VkImage _dimg = VK_NULL_HANDLE;
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h b/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
+index c9c6a2bf..1f57be15 100644
+--- a/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
++++ b/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
+@@ -7,6 +7,7 @@
+ // which are the old Init and Evaluate cut at the places where D3D12 begins.
+ // Included after pch.h.
+ #include <Config.h>
++#include <proxies/FfxApi_Proxy.h>
+ #include <proxies/Ntdll_Proxy.h>
+ #include <Util.h>
+ #include <vulkan/vulkan.h>
+@@ -375,6 +376,30 @@ class Fsr4VkCore
+         return true;
+     }
+ 
++    Fsr4Vk::PfnCreate CreateFn() const
++    {
++        if (_dll && FfxApiProxy::UpscalingVkHookedDll() == _dll)
++            if (auto p = (Fsr4Vk::PfnCreate) FfxApiProxy::UpscalingVkRawCreateContext())
++                return p;
++        return _create;
++    }
++
++    Fsr4Vk::PfnDestroy DestroyFn() const
++    {
++        if (_dll && FfxApiProxy::UpscalingVkHookedDll() == _dll)
++            if (auto p = (Fsr4Vk::PfnDestroy) FfxApiProxy::UpscalingVkRawDestroyContext())
++                return p;
++        return _destroy;
++    }
++
++    Fsr4Vk::PfnDispatch DispatchFn() const
++    {
++        if (_dll && FfxApiProxy::UpscalingVkHookedDll() == _dll)
++            if (auto p = (Fsr4Vk::PfnDispatch) FfxApiProxy::UpscalingVkRawDispatch())
++                return p;
++        return _dispatch;
++    }
++
+     // former Init, lines 394-439: ffxCreateContext (needs _vk, _physical, Config and LoadProvider)
+     bool CreateContext(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh, bool hdr)
+     {
+@@ -416,7 +441,7 @@ class Fsr4VkCore
+         }
+         if (_npu)
+             tail->pNext = &npu.header;
+-        const auto r = _create(&_ctx, &c.header, nullptr);
++        const auto r = CreateFn()(&_ctx, &c.header, nullptr);
+         if (r != 0 || !_ctx)
+         {
+             LOG_ERROR("Vela FSR 4 VK: ffxCreateContext failed ({}) for {}x{} -> {}x{}{}", r, rw, rh, dw, dh,
+@@ -507,7 +532,7 @@ class Fsr4VkCore
+         if (p.mvPass)
+             MvRecord(cb, p.mvSrc, f);
+         p.d.commandList = cb;
+-        const auto r = _dispatch(&_ctx, &p.d.header);
++        const auto r = DispatchFn()(&_ctx, &p.d.header);
+         if (transition)
+             Transition(cb, in, 3, out, false);
+         return r;
+@@ -557,11 +582,11 @@ class Fsr4VkCore
+     // the provider and MV part of the former Release. waitIdle: the provider keeps up to eight frames in flight
+     void ReleaseCore(bool waitIdle)
+     {
+-        if (_ctx && _destroy)
++        if (_ctx && DestroyFn())
+         {
+             if (waitIdle && _vk)
+                 vkDeviceWaitIdle(_vk);
+-            _destroy(&_ctx, nullptr);
++            DestroyFn()(&_ctx, nullptr);
+         }
+         _ctx = nullptr;
+         MvRelease();
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp b/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp
+index d81690a0..0b692289 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp
+@@ -1,6 +1,8 @@
+ #include "pch.h"
+ #include "SGSR3Fast_Vk.h"
++#include "SGSR3Feature.h"
+ #include "SGSR3_V1f_spv.h"
++#include "../VelaFgMetaEmitter.h"
+ 
+ #include <Util.h>
+ 
+@@ -388,7 +390,7 @@ VkImageView SGSR3FastVk::GameView(ID3D12Resource* res, VkFormat& fmt, bool depth
+ 
+ bool SGSR3FastVk::Evaluate(ID3D12GraphicsCommandList* cl, const Input& color, const Input& depth, const Input& mv,
+                            const Input& reactive, const Input& tc, const Input& output, const void* constants,
+-                           size_t bytes, bool reset, bool captureHistory)
++                           size_t bytes, bool reset, bool captureHistory, uint32_t fgFlags)
+ {
+     if (!_ready || bytes > 256)
+         return false;
+@@ -509,6 +511,41 @@ bool SGSR3FastVk::Evaluate(ID3D12GraphicsCommandList* cl, const Input& color, co
+     mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+                          nullptr, 0, nullptr);
++    if (VelaFgMeta::IsEnabled() && depth.res && mv.res && constants && bytes >= sizeof(SGSR3Constants))
++    {
++        UINT64 mvHandle = 0, mvOff = 0, dpHandle = 0, dpOff = 0;
++        VkFormat mvFmt = VK_FORMAT_UNDEFINED, dpFmt = VK_FORMAT_UNDEFINED;
++        if (SUCCEEDED(_interop->GetVulkanResourceInfo1(mv.res, &mvHandle, &mvOff, &mvFmt)) && mvHandle != 0 &&
++            SUCCEEDED(_interop->GetVulkanResourceInfo1(depth.res, &dpHandle, &dpOff, &dpFmt)) && dpHandle != 0)
++        {
++            const auto* sc = reinterpret_cast<const SGSR3Constants*>(constants);
++            const auto mvDesc = mv.res->GetDesc();
++            const auto dpDesc = depth.res->GetDesc();
++            VelaFgMeta::Params fg {};
++            fg.mvImage     = reinterpret_cast<VkImage>(mvHandle);
++            fg.depthImage  = reinterpret_cast<VkImage>(dpHandle);
++            fg.mvFormat    = mvFmt;
++            fg.depthFormat = dpFmt;
++            fg.mvLayout    = lMv;
++            fg.depthLayout = lDepth;
++            fg.mvW         = static_cast<uint32_t>(mvDesc.Width);
++            fg.mvH         = mvDesc.Height;
++            fg.depthW      = static_cast<uint32_t>(dpDesc.Width);
++            fg.depthH      = dpDesc.Height;
++            fg.renderW     = _rw;
++            fg.renderH     = _rh;
++            fg.displayW    = _dw;
++            fg.displayH    = _dh;
++            fg.mvScaleX    = sc->mvToUv[0];
++            fg.mvScaleY    = sc->mvToUv[1];
++            fg.jitterX     = sc->jitter[0];
++            fg.jitterY     = sc->jitter[1];
++            fg.flags       = fgFlags |
++                             ((sc->flags & SGSR3Flags::DepthInverted) ? VelaFgMeta::F_DEPTH_INVERTED : 0u) |
++                             ((!_imagesInitialised || reset || sc->reset != 0.0f) ? VelaFgMeta::F_RESET : 0u);
++            VelaFgMeta::EmitVk(_physical, _vk, cb, fg);
++        }
++    }
+     if (!_imagesInitialised)
+     {
+         std::vector<VkImageMemoryBarrier> ib;
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.h b/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.h
+index 434eb4a3..dc91439e 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.h
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.h
+@@ -60,7 +60,7 @@ class SGSR3FastVk
+     // constants: the 160-byte SGSR3Constants of this frame (reset and flags as the D3D12 path has them)
+     bool Evaluate(ID3D12GraphicsCommandList* cl, const Input& color, const Input& depth, const Input& mv,
+                   const Input& reactive, const Input& tc, const Input& output, const void* constants, size_t bytes,
+-                  bool reset, bool captureHistory = false);
++                  bool reset, bool captureHistory = false, uint32_t fgFlags = 0);
+     void Release();
+ 
+     // GPU time of the last readable frame, ms: [0] convert, [1] upscale
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp b/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
+index f02bac1d..11059f06 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
+@@ -1,10 +1,12 @@
+ #include "pch.h"
++#define VELA_FG_META_DX12
+ #include "SGSR3Feature_Dx12.h"
+ #include "SGSR3_Shaders_dxbc.h"
+ 
+ #include <Config.h>
+ #include <Util.h>
+ #include "VelaLive.h"
++#include <upscalers/VelaFgMetaEmitter.h>
+ #include <MathUtils.h>
+ 
+ #include <algorithm>
+@@ -623,10 +625,11 @@ bool SGSR3FeatureDx12::InitInternal(ID3D12GraphicsCommandList* InCommandList, NV
+     }
+ 
+     // The student (Vulkan through vkd3d-proton's interop): for its own mode, the interop blit test, or the A/B
+-    // rotation. A failed start leaves v1f in charge (v1 when v1f cannot start either).
+-    // (the student joins the A/B rotation only with /tmp/sgsr3_abst: the v1f rotation is v1-cs, v1f, v1f-16, blit)
++    // rotation. Skip building the 24-image student graph when FSR 4 VK or ANF already succeeded (saves ~45 ms
++    // of Init stall and ~60 MB VRAM per handle on scene loads / dynamic-res changes).
+     const bool abStudent = _abMode && GetFileAttributesA("Z:\\tmp\\sgsr3_abst") != INVALID_FILE_ATTRIBUTES;
+-    if (_fixedMode == Mode::Student || _fixedMode == Mode::VkBlit || abStudent)
++    const bool skipStudent = !_abMode && _fixedMode == Mode::Student && (_fsr4.Ready() || _anf.Ready());
++    if ((_fixedMode == Mode::Student || _fixedMode == Mode::VkBlit || abStudent) && !skipStudent)
+     {
+         if (!_student.Init(Device, RenderWidth(), RenderHeight(), TargetWidth(), TargetHeight(),
+                            _fixedMode == Mode::VkBlit))
+@@ -953,11 +956,13 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+         LOG_INFO("Vela ANF: NPU up after {} SGSR 2 frames, ANF from this frame", _anfWaitFrames);
+         _anfWaitFrames = 0;
+     }
+-    const bool vkPath = (_frameMode == Mode::Student || _frameMode == Mode::VkBlit) && _student.Ready() && stFits &&
+-                        !_studentFailed && !anfWait;
++    const bool fsr4Ok = _fsr4.Ready() && _fsr4.SizesMatch(rwNow, rhNow, dwNow, dhNow);
++    const bool anfOk = _anf.Ready() && _anf.SizesMatch(rwNow, rhNow, dwNow, dhNow);
++    const bool vkPath = (_frameMode == Mode::Student || _frameMode == Mode::VkBlit) && vkFits &&
++                        (fsr4Ok || anfOk || (_student.Ready() && stFits)) && !_studentFailed && !anfWait;
+     if ((_frameMode == Mode::Student || _frameMode == Mode::VkBlit) && !vkPath)
+     {
+-        if (_student.Ready() && !stFits && !_loggedVkSize)
++        if ((_student.Ready() || _fsr4.Ready() || _anf.Ready()) && !stFits && !fsr4Ok && !anfOk && !_loggedVkSize)
+         {
+             _loggedVkSize = true;
+             LOG_WARN("SGSR3: frame sizes differ from the student's ({0}x{1} -> {2}x{3}); v1f instead", rwNow, rhNow,
+@@ -1004,7 +1009,10 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+         _constants.flags |= _kBits[fastPath ? 1 : kernel];
+     // the student's model name in the capture's "kernel" key
+     const char* kernelName = fastPath ? (fast.Compact() ? "v1f" : "v1f16")
+-                             : vkPath ? (_frameMode == Mode::VkBlit ? "vk-blit" : _student.ModelName())
++                             : vkPath ? (_frameMode == Mode::VkBlit ? "vk-blit"
++                                         : _fsr4.Ready()            ? "fsr4"
++                                         : _anf.Ready()             ? "anf"
++                                                                    : _student.ModelName())
+                              : blit ? "blit"
+                                     : _kName[kernel];
+     {
+@@ -1112,6 +1120,23 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+         dumpMeta.extraJson = extra;
+     }
+ 
++    if (!fastPath && !vkPath && VelaFgMeta::IsEnabled() && useDepth && paramDepth != nullptr && paramVelocity != nullptr)
++    {
++        const uint32_t fgFlags =
++            (DepthInverted() ? VelaFgMeta::F_DEPTH_INVERTED : 0u) |
++            (!LowResMV() ? VelaFgMeta::F_DISPLAY_RES_MV : 0u) |
++            (JitteredMV() ? VelaFgMeta::F_JITTERED_MV : 0u) |
++            (_constants.reset != 0.0f ? VelaFgMeta::F_RESET : 0u);
++        VelaFgMeta::EmitDx12(
++            Device, InCommandList,
++            paramVelocity, SRV,
++            paramDepth, SRV,
++            RenderWidth(), RenderHeight(), TargetWidth(), TargetHeight(),
++            _constants.mvToUv[0], _constants.mvToUv[1],
++            _constants.jitter[0], _constants.jitter[1],
++            fgFlags);
++    }
++
+     ID3D12Resource* prevHistory = _history[_historyIndex];
+     ID3D12Resource* nextHistory = _history[_historyIndex ^ 1];
+ 
+@@ -1186,11 +1211,14 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+                                         _ringIndex * TimestampsPerFrame + 2);
+             if (anfWait)  // anf2: the ANF passes first (probe, acks, history), then SGSR 2 writes the frame over their stand-in
+                 EvaluateAnf(InCommandList, InParameters, paramColor, useDepth ? paramDepth : nullptr, paramVelocity, paramOutput);
++            const uint32_t fastFgFlags =
++                (!LowResMV() ? VelaFgMeta::F_DISPLAY_RES_MV : 0u) |
++                (JitteredMV() ? VelaFgMeta::F_JITTERED_MV : 0u);
+             const bool ok = fast.Evaluate(
+                 InCommandList, { paramColor, SRV }, { useDepth ? paramDepth : nullptr, SRV }, { paramVelocity, SRV },
+                 { (_constants.flags & SGSR3Flags::HasReactive) ? paramReactive : nullptr, SRV },
+                 { (_constants.flags & SGSR3Flags::HasTc) ? paramTc : nullptr, SRV }, { paramOutput, UAV },
+-                &_constants, sizeof(_constants), fReset, _dumper.Active() && !_dumper.InputsOnly());
++                &_constants, sizeof(_constants), fReset, _dumper.Active() && !_dumper.InputsOnly(), fastFgFlags);
+             if (_timingEnabled)
+                 InCommandList->EndQuery(_timestampHeap, D3D12_QUERY_TYPE_TIMESTAMP,
+                                         _ringIndex * TimestampsPerFrame + 3);
+@@ -1241,7 +1269,10 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+                     LOG_INFO("SGSR3 student: mk {0} (OPTI_SGSR3_MK)", m);
+                 return m;
+             }();
+-            const float mk = VelaLive::Cur().mk > 0.0f ? VelaLive::Cur().mk : mkEnv > 0.0f ? mkEnv : _student.DefaultMk();
++            const float mk = VelaLive::Cur().mk > 0.0f ? VelaLive::Cur().mk
++                           : mkEnv > 0.0f              ? mkEnv
++                           : _student.Ready()          ? _student.DefaultMk()
++                                                       : 1.0f;
+             sp.mk = mk;
+             // amax: the current sample's weight capped, w <= amax (report 37). One function of the upscale ratio for
+             // every game (Vela 0.4.13), the formula of the Vela AI training: min(C, 0.6 (2 / r)^2.2), C <= 0.6 --
+@@ -1299,7 +1330,7 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+                 LOG_ERROR("SGSR3: the student failed{0}", _studentFailed ? "; v1f from the next frame" : "");
+             }
+             double st[4];
+-            if (_timingEnabled && _student.LastTiming(st))
++            if (_timingEnabled && _student.Ready() && _student.LastTiming(st))
+                 for (int i = 0; i < 4; i++)
+                     _stTiming[i].push_back(st[i]);
+         }
+@@ -1356,7 +1387,7 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+             if (fast.Compact())
+                 _dumper.Capture(InCommandList, "sgsr3_histn", fast.WrittenN(), UAV, TargetWidth(), TargetHeight());
+         }
+-        else if (vkPath && _frameMode == Mode::Student)
++        else if (vkPath && _frameMode == Mode::Student && _student.Ready())
+         {
+             // the student's history after this frame (T rgb R11G11B10, state R8), for sgsr_replay --st-reseed
+             _dumper.Capture(InCommandList, "st_hist", _student.WrittenHistory(), UAV, TargetWidth(), TargetHeight());

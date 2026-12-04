@@ -91,14 +91,17 @@ UP_GRAPH = "nf4up_k1h.bin"
 SIZE_SOCKETS = {"1600x904": "fsr4npud_nf4_k1h_452", "1440x810": "fsr4npud_nf4_k1h_405", "1280x800": "fsr4npud_nf4_k1h_400",
                 "1152x648": "fsr4npud_nf4_k1h_324", "960x540": "fsr4npud_nf4_k1h_270"}
 SIZES_GRAPH = "nf4_k1h_452.bin"
+# Tablet / external display 1440p & 1600p FSR 4 graphs (optional, v79/v81+)
+HIRES_SOCKETS = {"2560x1440": "fsr4npud_nf4_k1h_720_1440p", "2560x1600": "fsr4npud_nf4_k1h_800_1600p"}
+HIRES_GRAPHS = ("nf4_k1h_720_1440p.bin", "nf4_k1h_800_1600p.bin")
 # 0.8.15: the full FSR 4 graphs, by their sockets (in /proc/net/unix as "@<name>"): the graph of each preset / output / Ultra
 # Performance. The list is what "the NPU is there" means; the Lite socket (@fsr4npud) is not in it.
-FULL_SOCKETS = (FULL_SOCKET, K1H_SOCKET, K1H360_SOCKET, K1H450_SOCKET) + tuple(UP_SOCKETS.values()) + tuple(SIZE_SOCKETS.values())
+FULL_SOCKETS = (FULL_SOCKET, K1H_SOCKET, K1H360_SOCKET, K1H450_SOCKET) + tuple(UP_SOCKETS.values()) + tuple(SIZE_SOCKETS.values()) + tuple(HIRES_SOCKETS.values())
 UP_UNIT = UNIT
 # the graph files of the full network (sysext: GRAPH_DIR); any of them = the component is installed
 # the Qualcomm QNN runtime; missing = an incomplete install (the public image carries it)
 QNN_LIB = "libQnnHtp.so"
-FULL_GRAPHS = ("nf4_exact.bin", "nf4_k1h.bin", "nf4_k1h_360.bin", K1H450_GRAPH, UP_GRAPH, SIZES_GRAPH)
+FULL_GRAPHS = ("nf4_exact.bin", "nf4_k1h.bin", "nf4_k1h_360.bin", K1H450_GRAPH, UP_GRAPH, SIZES_GRAPH) + HIRES_GRAPHS
 # systemctl is asked for these, in this order, when no full daemon listens (the reason for the panel). It prints "inactive" even
 # for a unit it does not know, so the first one asked decides: package 14 asks the one daemon; package 13 and older must not
 # ask vela-npu.service, or their failed unit reads "inactive" (or the old Lite daemon "active"), and start at the second
@@ -246,7 +249,9 @@ class Npu:
                          "anf_running": [f for f in ANF_FAMILIES if socket_listening(self._proc, "fsr4npud_" + f)],
                          "anf_check": read_anf_check(self.home),
                          **units, "sizes_graph": pkg14,
-                         "size_running": {o: socket_listening(self._proc, s) for o, s in SIZE_SOCKETS.items()}}
+                         "size_running": {o: socket_listening(self._proc, s) for o, s in SIZE_SOCKETS.items()},
+                         "hires_graph": any(os.path.isfile(os.path.join(self._graph_dir, g)) for g in HIRES_GRAPHS),
+                         "hires_running": {o: socket_listening(self._proc, s) for o, s in HIRES_SOCKETS.items()}}
             self._svc_at = now
         return dict(self._svc)
 

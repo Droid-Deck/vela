@@ -1,19 +1,23 @@
 #version 450
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_shader_atomic_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#if defined(GL_AMD_gpu_shader_half_float)
+#extension GL_AMD_gpu_shader_half_float : require
+#elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#else
+#error No FP16 extension
+#endif
 // Single-pass 64-bit atomicMax depth-dilated GameMV splatting for Adreno 740 (VK_KHR_shader_atomic_int64).
-// Sprint 1 B2 fixes + upgrades:
-//   - Eliminates +0.5 texel splat shift: ivec2(floor(dstPos)) + symmetric subpixel-gated splat (fr > 0.12 / > 0.88)
-//   - 4-tap textureGather 3x3 depth dilation (2.25x fewer texture ops than 9x texelFetch)
-//   - 2-pass jump-flood hole-fill (step encoded in pc.which >> 1: step=1 A->B, step=3 B->A -> 24px @ 1080p!)
-//   - Farthest-depth background fallback in mode 13 (prevents foreground MV bleed into disoccluded holes)
+// FrameGen 2.0: Fuses bridge_gamemv directly into mode 13 (saving 1 dispatch, 3 barriers, and 576 KB re-reads!).
 // Modes:
-//   9  = dilate C (MV + depth) + dilate P (depth) + clear kv1 & kv2
+//   9  = dilate C (MV + depth) + dilate P (depth) + clear kv1 & kv2 (+ zero uCut if pad&2)
 //   3  = fused 64-bit splat (1 -> 0, amount=1.0) into kv1
 //   10 = unpack kv1 into forward field fA/vA + clear kv1
 //   6  = depth-aware jump-flood hole fill (bit0 of which: 0=A->B, 1=B->A; which>>1: stride, 0->1)
 //   11 = fused 64-bit splat for both spl0 (0->0.5 -> kv1) & spl1 (1->0.5 -> kv2)
-//   13 = unpack kv1/kv2 -> uGameMvTex (RGBA16F), uGameValTex (RG8), [optional splCpu]
+//   13 = unpack kv1/kv2 -> uGameMvTex (RGBA16F), uGameValTex (RG8), [optional splCpu (pad&1) | fused S3 bridge (pad&2)]
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(std430, set = 0, binding = 0)  buffer Dmv    { vec2     dmv[];  };
@@ -32,6 +36,17 @@ layout(set = 0, binding = 11) uniform sampler2D texDepC;
 layout(set = 0, binding = 12) uniform sampler2D texDepP;
 layout(set = 0, binding = 13, rgba16f) writeonly uniform image2D uGameMvTex;
 layout(set = 0, binding = 14, rg8)     writeonly uniform image2D uGameValTex;
+layout(set = 0, binding = 15) uniform mediump sampler2D uImg0;
+layout(set = 0, binding = 16) uniform mediump sampler2D uImg1;
+layout(set = 0, binding = 17, std430) writeonly buffer S3InBuf {
+    uvec4 data[];
+} uS3In;
+layout(set = 0, binding = 18, std430) buffer CutBuf {
+    uint sumDy;
+    uint sumWarpErr;
+    uint sumWeber;
+    uint brokenCnt;
+} uCut;
 
 layout(push_constant) uniform Pc {
     ivec2 sz;
@@ -43,8 +58,22 @@ layout(push_constant) uniform Pc {
     float scalex;
     float scaley;
     int flip;
-    int pad;      // mode 13: 1 = write splCpu, 0 = skip
+    int pad;      // bit0: write splCpu, bit1: fused S3 bridge (+ zero uCut in mode 9), bit2: isHdrFloat
 } pc;
+
+shared uint sWgSum[4];
+
+f16vec3 samplePerceptual(mediump sampler2D img, vec2 uv, vec2 halfTexel, bool isHdr) {
+    vec2 cUv = clamp(uv, halfTexel, vec2(1.0) - halfTexel);
+    f16vec3 c = f16vec3(texture(img, cUv).rgb);
+    if (isHdr) {
+        f16vec3 p = max(c, f16vec3(0.0));
+        c = sqrt(p / (f16vec3(1.0) + p));
+    } else {
+        c = clamp(c, f16vec3(0.0), f16vec3(1.0));
+    }
+    return c;
+}
 
 const uint NOMV = 0x7BFF7BFFu;
 
@@ -180,10 +209,171 @@ void splat64(ivec2 q, int field, int keysrc, float amount, bool second) {
 
 void main() {
     ivec2 q = ivec2(gl_GlobalInvocationID.xy);
-    if (q.x >= pc.sz.x || q.y >= pc.sz.y) return;
+    bool inBounds = (q.x < pc.sz.x && q.y < pc.sz.y);
+
+    if (pc.mode == 13) {
+        bool fuseBridge = ((pc.pad & 2) != 0);
+        uvec4 localStats = uvec4(0u);
+        if (fuseBridge) {
+            if (gl_LocalInvocationIndex < 4u) sWgSum[gl_LocalInvocationIndex] = 0u;
+            barrier();
+        } else if (!inBounds) {
+            return;
+        }
+
+        if (inBounds) {
+            int i = idx(q);
+            uint64_t p0 = kv1[i], p1 = kv2[i];
+            uint k0 = uint(p0 >> 32), m0 = uint(p0 & uint64_t(0xFFFFFFFFu));
+            uint k1 = uint(p1 >> 32), m1 = uint(p1 & uint64_t(0xFFFFFFFFu));
+            bool ok0 = (k0 >= 1u && m0 != NOMV);
+            bool ok1 = (k1 >= 1u && m1 != NOMV);
+
+            vec2 mv0 = ok0 ? unpackHalf2x16(m0) : vec2(0.0);
+            vec2 mv1 = ok1 ? unpackHalf2x16(m1) : vec2(0.0);
+
+            // Farthest-depth background fallback for disoccluded holes (prevents foreground MV bleeding into holes)
+            bool useB = ((pc.which & 1) != 0);
+            vec2 fb0 = vec2(0.0);
+            if (!ok0) {
+                float bd0 = (pc.rev != 0) ? 1e30 : -1e30;
+                vec2 best0 = vec2(0.0);
+                bool got0 = false;
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        ivec2 n = clamp(q + ivec2(dx, dy), ivec2(0), pc.sz - 1);
+                        int j = idx(n);
+                        uint vj = useB ? vB[j] : vA[j];
+                        if (vj == 0u) continue;
+                        float dd = ddP[j];
+                        bool farther = (pc.rev != 0) ? (dd < bd0) : (dd > bd0);
+                        if (!got0 || farther) {
+                            bd0 = dd;
+                            best0 = useB ? fB[j] : fA[j];
+                            got0 = true;
+                        }
+                    }
+                }
+                bool f0ok = true;
+                fb0 = got0 ? sanitizeMv(0.5 * best0, f0ok) : vec2(0.0);
+            }
+
+            vec2 fb1 = vec2(0.0);
+            if (!ok1) {
+                float bd1 = (pc.rev != 0) ? 1e30 : -1e30;
+                vec2 best1 = dmv[i];
+                bool got1 = false;
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        ivec2 n = clamp(q + ivec2(dx, dy), ivec2(0), pc.sz - 1);
+                        int j = idx(n);
+                        float dd = ddC[j];
+                        bool farther = (pc.rev != 0) ? (dd < bd1) : (dd > bd1);
+                        if (!got1 || farther) {
+                            bd1 = dd;
+                            best1 = dmv[j];
+                            got1 = true;
+                        }
+                    }
+                }
+                bool f1ok = true;
+                fb1 = sanitizeMv(0.5 * best1, f1ok);
+            }
+
+            vec2 s0 = -(ok0 ? mv0 : fb0);
+            vec2 s1 = -(ok1 ? mv1 : fb1);
+            imageStore(uGameMvTex,  q, vec4(s0, s1));
+            imageStore(uGameValTex, q, vec4(ok0 ? 1.0 : 0.0, ok1 ? 1.0 : 0.0, 0.0, 0.0));
+
+            if (fuseBridge) {
+                bool isHdr = ((pc.pad & 4) != 0);
+                vec2 invS3 = 1.0 / vec2(pc.sz);
+                vec2 halfTexel = 0.5 * invS3;
+                vec2 uv = (vec2(q) + 0.5) * invS3;
+
+                f16vec3 c0  = samplePerceptual(uImg0, uv,      halfTexel, isHdr);
+                f16vec3 c1  = samplePerceptual(uImg1, uv,      halfTexel, isHdr);
+                f16vec3 ml0 = samplePerceptual(uImg0, uv + s0, halfTexel, isHdr);
+                f16vec3 ml1 = samplePerceptual(uImg1, uv + s1, halfTexel, isHdr);
+
+                f16vec3 gw0 = ok0 ? ml0 : c0;
+                f16vec3 gw1 = ok1 ? ml1 : c1;
+                float16_t v0 = ok0 ? float16_t(1.0) : float16_t(0.0);
+                float16_t v1 = ok1 ? float16_t(1.0) : float16_t(0.0);
+
+                const f16vec3 lw = f16vec3(float16_t(0.299), float16_t(0.587), float16_t(0.114));
+                float16_t y0   = dot(c0, lw);
+                float16_t y1   = dot(c1, lw);
+                float16_t yml0 = dot(ml0, lw);
+                float16_t yml1 = dot(ml1, lw);
+                float16_t ygw0 = ok0 ? yml0 : y0;
+                float16_t ygw1 = ok1 ? yml1 : y1;
+                float16_t dy01 = abs(y0 - y1);
+                float16_t warpErr = abs(yml0 - yml1);
+                float16_t weber = min(dy01 / (max(y0, y1) + float16_t(0.06)), float16_t(1.0));
+                bool isBroken = (!ok0 && !ok1) || (warpErr > float16_t(0.12) && dy01 > float16_t(0.06) && warpErr >= dy01 * float16_t(0.85));
+
+                localStats = uvec4(
+                    uint(float(dy01) * 255.0 + 0.5),
+                    uint(float(warpErr) * 255.0 + 0.5),
+                    uint(float(weber) * 255.0 + 0.5),
+                    isBroken ? 1u : 0u
+                );
+
+                uint base4 = uint(i) * 3u;
+                uS3In.data[base4 + 0u] = uvec4(
+                    packHalf2x16(vec2(gw0.r, gw0.g)),
+                    packHalf2x16(vec2(gw0.b, gw1.r)),
+                    packHalf2x16(vec2(gw1.g, gw1.b)),
+                    packHalf2x16(vec2(ml0.r, ml0.g)));
+                uS3In.data[base4 + 1u] = uvec4(
+                    packHalf2x16(vec2(ml0.b, ml1.r)),
+                    packHalf2x16(vec2(ml1.g, ml1.b)),
+                    packHalf2x16(vec2(v0,    v1)),
+                    packHalf2x16(vec2(c0.r,  c0.g)));
+                uS3In.data[base4 + 2u] = uvec4(
+                    packHalf2x16(vec2(c0.b,  c1.r)),
+                    packHalf2x16(vec2(c1.g,  c1.b)),
+                    packHalf2x16(vec2(dy01,  abs(ygw0 - ygw1))),
+                    packHalf2x16(vec2(abs(ygw0 - yml0), warpErr)));
+            } else if ((pc.pad & 1) != 0) {
+                splCpu[i] = uvec4(
+                    ok0 ? packHalf2x16(-mv0) : NOMV,
+                    ok1 ? packHalf2x16(-mv1) : NOMV,
+                    packHalf2x16(s0),
+                    packHalf2x16(s1));
+            }
+        }
+
+        if (fuseBridge) {
+            uvec4 sgSum = subgroupAdd(localStats);
+            if (subgroupElect()) {
+                if (sgSum.x != 0u) atomicAdd(sWgSum[0], sgSum.x);
+                if (sgSum.y != 0u) atomicAdd(sWgSum[1], sgSum.y);
+                if (sgSum.z != 0u) atomicAdd(sWgSum[2], sgSum.z);
+                if (sgSum.w != 0u) atomicAdd(sWgSum[3], sgSum.w);
+            }
+            barrier();
+            if (gl_LocalInvocationIndex == 0u) {
+                if (sWgSum[0] != 0u) atomicAdd(uCut.sumDy, sWgSum[0]);
+                if (sWgSum[1] != 0u) atomicAdd(uCut.sumWarpErr, sWgSum[1]);
+                if (sWgSum[2] != 0u) atomicAdd(uCut.sumWeber, sWgSum[2]);
+                if (sWgSum[3] != 0u) atomicAdd(uCut.brokenCnt, sWgSum[3]);
+            }
+        }
+        return;
+    }
+
+    if (!inBounds) return;
     int i = idx(q);
 
     if (pc.mode == 9) {
+        if ((pc.pad & 2) != 0 && i == 0) {
+            uCut.sumDy = 0u;
+            uCut.sumWarpErr = 0u;
+            uCut.sumWeber = 0u;
+            uCut.brokenCnt = 0u;
+        }
         if (pc.which != 0) ddP[i] = ddC[i];
         else dilate(1, q);
         dilate(0, q);
@@ -231,74 +421,5 @@ void main() {
     } else if (pc.mode == 11) {
         splat64(q, 1, 1, 0.5, false);
         splat64(q, 0, 0, 0.5, true);
-    } else if (pc.mode == 13) {
-        uint64_t p0 = kv1[i], p1 = kv2[i];
-        uint k0 = uint(p0 >> 32), m0 = uint(p0 & uint64_t(0xFFFFFFFFu));
-        uint k1 = uint(p1 >> 32), m1 = uint(p1 & uint64_t(0xFFFFFFFFu));
-        bool ok0 = (k0 >= 1u && m0 != NOMV);
-        bool ok1 = (k1 >= 1u && m1 != NOMV);
-
-        vec2 mv0 = ok0 ? unpackHalf2x16(m0) : vec2(0.0);
-        vec2 mv1 = ok1 ? unpackHalf2x16(m1) : vec2(0.0);
-
-        // Farthest-depth background fallback for disoccluded holes (prevents foreground MV bleeding into holes)
-        bool useB = ((pc.which & 1) != 0);
-        vec2 fb0 = vec2(0.0);
-        if (!ok0) {
-            float bd0 = (pc.rev != 0) ? 1e30 : -1e30;
-            vec2 best0 = vec2(0.0);
-            bool got0 = false;
-            for (int dy = -1; dy <= 1; dy++) {
-                for (int dx = -1; dx <= 1; dx++) {
-                    ivec2 n = clamp(q + ivec2(dx, dy), ivec2(0), pc.sz - 1);
-                    int j = idx(n);
-                    uint vj = useB ? vB[j] : vA[j];
-                    if (vj == 0u) continue;
-                    float dd = ddP[j];
-                    bool farther = (pc.rev != 0) ? (dd < bd0) : (dd > bd0);
-                    if (!got0 || farther) {
-                        bd0 = dd;
-                        best0 = useB ? fB[j] : fA[j];
-                        got0 = true;
-                    }
-                }
-            }
-            bool f0ok = true;
-            fb0 = got0 ? sanitizeMv(0.5 * best0, f0ok) : vec2(0.0);
-        }
-
-        vec2 fb1 = vec2(0.0);
-        if (!ok1) {
-            float bd1 = (pc.rev != 0) ? 1e30 : -1e30;
-            vec2 best1 = dmv[i];
-            bool got1 = false;
-            for (int dy = -1; dy <= 1; dy++) {
-                for (int dx = -1; dx <= 1; dx++) {
-                    ivec2 n = clamp(q + ivec2(dx, dy), ivec2(0), pc.sz - 1);
-                    int j = idx(n);
-                    float dd = ddC[j];
-                    bool farther = (pc.rev != 0) ? (dd < bd1) : (dd > bd1);
-                    if (!got1 || farther) {
-                        bd1 = dd;
-                        best1 = dmv[j];
-                        got1 = true;
-                    }
-                }
-            }
-            bool f1ok = true;
-            fb1 = sanitizeMv(0.5 * best1, f1ok);
-        }
-
-        vec2 s0 = -(ok0 ? mv0 : fb0);
-        vec2 s1 = -(ok1 ? mv1 : fb1);
-        imageStore(uGameMvTex,  q, vec4(s0, s1));
-        imageStore(uGameValTex, q, vec4(ok0 ? 1.0 : 0.0, ok1 ? 1.0 : 0.0, 0.0, 0.0));
-        if (pc.pad != 0) {
-            splCpu[i] = uvec4(
-                ok0 ? packHalf2x16(-mv0) : NOMV,
-                ok1 ? packHalf2x16(-mv1) : NOMV,
-                packHalf2x16(s0),
-                packHalf2x16(s1));
-        }
     }
 }

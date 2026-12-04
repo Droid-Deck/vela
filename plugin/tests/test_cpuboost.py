@@ -211,6 +211,68 @@ try:
         check("unknown mode refused", False)
     except ValueError:
         check("unknown mode refused", True)
+
+    # ---- Oryon 2+6 tests (shared-cluster policy6 and per-core policy6 + policy7 tie-break + multi cooling devices) ----
+    oryon_freqs = "1017600 1804800 2496000 3264000 3628800 4012800 4320000"
+    # Case A: Shared-cluster Oryon (policy0 3.53 GHz + policy6 4.32 GHz with related_cpus=6-7)
+    cf_shared = os.path.join(tmp, "cf_oryon_shared")
+    put(os.path.join(cf_shared, "policy0", "cpuinfo_max_freq"), 3532800)
+    put(os.path.join(cf_shared, "policy0", "related_cpus"), "0-5")
+    put(os.path.join(cf_shared, "policy6", "cpuinfo_max_freq"), 4320000)
+    put(os.path.join(cf_shared, "policy6", "scaling_available_frequencies"), oryon_freqs)
+    put(os.path.join(cf_shared, "policy6", "scaling_max_freq"), 3264000)
+    put(os.path.join(cf_shared, "policy6", "related_cpus"), "6-7")
+    th_or = os.path.join(tmp, "th_oryon")
+    put(os.path.join(th_or, "thermal_zone5", "type"), "cpu-1-0-thermal")
+    put(os.path.join(th_or, "thermal_zone5", "temp"), 67500)
+    put(os.path.join(th_or, "cooling_device0", "type"), "cpufreq-cpu6")
+    put(os.path.join(th_or, "cooling_device0", "cur_state"), 0)
+    put(os.path.join(th_or, "cooling_device1", "type"), "cpufreq-cpu7")
+    put(os.path.join(th_or, "cooling_device1", "cur_state"), 0)
+
+    p_shared = cpuboost.detect_prime_policies(cf_shared)
+    check("oryon shared: detects policy6 only", len(p_shared) == 1 and os.path.basename(p_shared[0]) == "policy6")
+    cb_os = cpuboost.CpuBoost(os.path.join(tmp, "s_os"), log=logs.append, cpufreq_dir=cf_shared,
+                              thermal=th_or, battery=bat, powerd_state=state, proc=proc, sg="",
+                              getaff=lambda t: set(aff[t]), setaff=lambda t, c: aff.__setitem__(t, set(c)))
+    check("oryon shared: prime_cpus == {6, 7}", cb_os.prime_cpus() == {6, 7})
+    check("oryon shared: helpers exclude cpu6 & cpu7", cb_os.helpers()["Xwayland"] == {3, 4, 5})
+    check("oryon shared: temp_c reads cpu-1-0-thermal", cb_os.temp_c() == 67.5)
+    check("oryon shared: mode_hz mild == 3628800", cb_os.mode_hz("mild") == 3628800)
+
+    # Case B: Per-core Oryon (policy6 AND policy7 both at 4.32 GHz max)
+    cf_percore = os.path.join(tmp, "cf_oryon_percore")
+    put(os.path.join(cf_percore, "policy0", "cpuinfo_max_freq"), 3532800)
+    put(os.path.join(cf_percore, "policy0", "related_cpus"), "0-5")
+    for pnum in (6, 7):
+        put(os.path.join(cf_percore, f"policy{pnum}", "cpuinfo_max_freq"), 4320000)
+        put(os.path.join(cf_percore, f"policy{pnum}", "scaling_available_frequencies"), oryon_freqs)
+        put(os.path.join(cf_percore, f"policy{pnum}", "scaling_max_freq"), 3264000)
+        put(os.path.join(cf_percore, f"policy{pnum}", "related_cpus"), str(pnum))
+
+    p_pc = cpuboost.detect_prime_policies(cf_percore)
+    check("oryon per-core: detects BOTH policy6 and policy7",
+          [os.path.basename(x) for x in p_pc] == ["policy6", "policy7"])
+    cb_pc = cpuboost.CpuBoost(os.path.join(tmp, "s_pc"), log=logs.append, cpufreq_dir=cf_percore,
+                              thermal=th_or, battery=bat, powerd_state=state, proc=proc, sg="",
+                              getaff=lambda t: set(aff[t]), setaff=lambda t, c: aff.__setitem__(t, set(c)))
+    check("oryon per-core: prime_cpus == {6, 7}", cb_pc.prime_cpus() == {6, 7})
+    check("oryon per-core: helpers exclude BOTH cpu6 & cpu7", cb_pc.helpers()["Xwayland"] == {3, 4, 5})
+    cb_pc.set_mode("200", "mild", {"200"})
+    cap6 = int(open(os.path.join(cf_percore, "policy6", "scaling_max_freq")).read())
+    cap7 = int(open(os.path.join(cf_percore, "policy7", "scaling_max_freq")).read())
+    check("oryon per-core: BOTH policy6 and policy7 boosted to 3628800", cap6 == 3628800 and cap7 == 3628800)
+    # Throttle ONLY cpu7 while cpu6 cooling_device0 stays 0 -> throttled() MUST be True!
+    put(os.path.join(th_or, "cooling_device0", "cur_state"), 0)
+    put(os.path.join(th_or, "cooling_device1", "cur_state"), 2)
+    put(os.path.join(cf_percore, "policy7", "scaling_max_freq"), 2496000)
+    check("oryon per-core: throttled() checks ALL prime cooling devices (cpu7 active)", cb_pc.throttled() is True)
+    cb_pc.guard(lambda: {"200"})
+    check("oryon per-core: guard keeps record while cpu7 throttled", cb_pc.data["applied"] and cb_pc.data["applied"]["hz"] == 3628800)
+    cb_pc.reconcile(set())
+    cap6_r = int(open(os.path.join(cf_percore, "policy6", "scaling_max_freq")).read())
+    cap7_r = int(open(os.path.join(cf_percore, "policy7", "scaling_max_freq")).read())
+    check("oryon per-core: release restores BOTH policy6 and policy7", cap6_r == 3264000 and cap7_r == 3264000)
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

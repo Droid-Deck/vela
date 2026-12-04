@@ -22,9 +22,10 @@
 #include "pack_mlfi_s1_spv.h"
 #include "pack_mlfi_qrgb_spv.h"
 #include "pack_mlfi_fused_spv.h"
+#include "pack_rife_spv.h"
 #include "decode_mlfi_s1_spv.h"
 #include "decode_mlfi_s3_spv.h"
-#include "hud_mask_spv.h"
+#include "decode_rife_spv.h"
 #include "bridge_mlfi_spv.h"
 #include "bridge_gamemv_spv.h"
 #include "warp_mlfi_spv.h"
@@ -122,6 +123,9 @@ struct NpuConn {
   int fd = -1;
   uint32_t nt = 0;
   uint64_t tot = 0, off[FSR4NPU_MAXT]{}, bytes[FSR4NPU_MAXT]{};
+  bool hasPp2 = false;
+  uint64_t inOff[2]{};
+  uint64_t outOff[2][FSR4NPU_MAXT]{};
   uint8_t* map = nullptr;
   VkBuffer buf = VK_NULL_HANDLE;
   VkDeviceMemory mem = VK_NULL_HANDLE;
@@ -193,6 +197,8 @@ struct FgSwapState {
   VkImage flowImg[2]{};
   VkDeviceMemory flowMem[2]{};
   VkImageView flowView[2]{};
+  bool flowInit = false;
+  bool flowValid = false;
 
   VkImage weightsImg[2]{};
   VkDeviceMemory weightsMem[2]{};
@@ -234,11 +240,17 @@ struct FgSwapState {
   VkSampler samp = VK_NULL_HANDLE;
   VkSampler sampNear = VK_NULL_HANDLE;
 
-  /* Dual AMD FSR 4.0.2 ML FG NPU connections (mlfi_s1 + mlfi_s3) + optional fused on-NPU (mlfi_fused_320_w8a8 / mlfi_fused) */
+  /* Dual AMD FSR 4.0.2 ML FG NPU connections (mlfi_s1 + mlfi_s3) + optional fused on-NPU (FG2 U8 / mlfi_fused_320_w8a8 / mlfi_fused) */
   NpuConn s1{}, s3{}, fused{};
   bool hasFusedNpu = false;
   int fusedFlowIdx = -1, fusedWtIdx = -1, fusedCutIdx = -1;
   uint32_t fusedInW = 320, fusedInH = 180, fusedWtW = 320, fusedWtH = 180;
+  uint32_t fusedS1W = 240, fusedS1H = 135;
+  bool fusedIsU8 = false;
+  bool fusedIsRife = false;
+  int liveFgQuality = -1; // -1 = env/default (Quality/RIFE), 0 = fast/eco (Proto C), 1 = quality (RIFE)
+  int activeLiveFgQuality = -1;
+  std::string fusedSockName;
   bool useMv64 = false;
 
   /* Hold-and-Present zero-copy real frame + Non-blocking T/2 (2x) or T/3+2T/3 (3x) Frame Pacer */
@@ -328,35 +340,33 @@ struct FgSwapState {
   double sumPresWait = 0.0;
 
   VkDescriptorPool dpool = VK_NULL_HANDLE;
-  VkDescriptorSetLayout dslPackS1 = VK_NULL_HANDLE, dslPackQrgb = VK_NULL_HANDLE, dslBridge = VK_NULL_HANDLE;
+  VkDescriptorSetLayout dslPackS1 = VK_NULL_HANDLE, dslPackRife = VK_NULL_HANDLE, dslPackQrgb = VK_NULL_HANDLE, dslBridge = VK_NULL_HANDLE;
   VkDescriptorSetLayout dslBridgeGm = VK_NULL_HANDLE;
-  VkDescriptorSetLayout dslDecS1 = VK_NULL_HANDLE, dslDecS3 = VK_NULL_HANDLE, dslHudMask = VK_NULL_HANDLE, dslWarp = VK_NULL_HANDLE;
+  VkDescriptorSetLayout dslDecS1 = VK_NULL_HANDLE, dslDecS3 = VK_NULL_HANDLE, dslDecRife = VK_NULL_HANDLE, dslWarp = VK_NULL_HANDLE;
   VkDescriptorSetLayout dslFgMv = VK_NULL_HANDLE;
-  VkPipelineLayout plPackS1 = VK_NULL_HANDLE, plPackQrgb = VK_NULL_HANDLE, plBridge = VK_NULL_HANDLE;
+  VkPipelineLayout plPackS1 = VK_NULL_HANDLE, plPackRife = VK_NULL_HANDLE, plPackQrgb = VK_NULL_HANDLE, plBridge = VK_NULL_HANDLE;
   VkPipelineLayout plBridgeGm = VK_NULL_HANDLE;
-  VkPipelineLayout plDecS1 = VK_NULL_HANDLE, plDecS3 = VK_NULL_HANDLE, plHudMask = VK_NULL_HANDLE, plWarp = VK_NULL_HANDLE;
+  VkPipelineLayout plDecS1 = VK_NULL_HANDLE, plDecS3 = VK_NULL_HANDLE, plDecRife = VK_NULL_HANDLE, plWarp = VK_NULL_HANDLE;
   VkPipelineLayout plFgMv = VK_NULL_HANDLE;
-  VkPipeline pPackS1 = VK_NULL_HANDLE, pPackFused = VK_NULL_HANDLE, pPackQrgb = VK_NULL_HANDLE, pBridge = VK_NULL_HANDLE;
+  VkPipeline pPackS1 = VK_NULL_HANDLE, pPackFused = VK_NULL_HANDLE, pPackRife = VK_NULL_HANDLE, pPackQrgb = VK_NULL_HANDLE, pBridge = VK_NULL_HANDLE;
   VkPipeline pBridgeGm = VK_NULL_HANDLE;
-  VkPipeline pDecS1 = VK_NULL_HANDLE, pDecS3 = VK_NULL_HANDLE, pHudMask = VK_NULL_HANDLE, pWarp = VK_NULL_HANDLE;
+  VkPipeline pDecS1 = VK_NULL_HANDLE, pDecS3 = VK_NULL_HANDLE, pDecRife = VK_NULL_HANDLE, pWarp = VK_NULL_HANDLE;
   VkPipeline pFgMv = VK_NULL_HANDLE;
 
-  VkDescriptorSet dsPackS1[4]{};
-  VkDescriptorSet dsPackFused[4]{};
+  VkDescriptorSet dsPackS1[4][2]{};
+  VkDescriptorSet dsPackFused[4][2]{};
   VkDescriptorSet dsPackQrgb[4]{};
-  VkDescriptorSet dsBridge[4]{};
-  VkDescriptorSet dsBridgeGm[4]{};
+  VkDescriptorSet dsBridge[4][2]{};
+  VkDescriptorSet dsBridgeGm[4][2]{};
   VkDescriptorSet dsDecS1[4][2]{};
   VkDescriptorSet dsDecS3[2]{};
   VkDescriptorSet dsDecS1Fused[4][2]{};
   VkDescriptorSet dsDecS3Fused[2]{};
-  VkDescriptorSet dsHudMask[4][2]{};
-  VkDescriptorSet dsHudMaskGm[4][2]{};
   VkDescriptorSet dsWarp[4][2]{};
   VkDescriptorSet dsWarpGm[4][2]{};
   std::vector<VkDescriptorSet> dsWarpDir[4][2];
   std::vector<VkDescriptorSet> dsWarpGmDir[4][2];
-  VkDescriptorSet dsFgMv[4]{};
+  VkDescriptorSet dsFgMv[4][2]{};
 
   VkCommandPool cmdPool = VK_NULL_HANDLE;
   VkCommandBuffer cbPack = VK_NULL_HANDLE;
@@ -409,6 +419,7 @@ struct FgSwapState {
   bool wDone = false;
   bool wNeedFenceWait = false;
   int wPair = 0;
+  int wNpuSlot = 0;
   bool wHasGameMv = false;
   bool wSkipS1 = false;
   bool wGpuBridgeGmDone = false;
@@ -1092,10 +1103,11 @@ static float buildMlfiS3Feat24(FgSwapState* s, int a, int b, const __fp16* flowP
   return (float)((dy0 + s->hLumaDiff[1] + s->hLumaDiff[2] + s->hLumaDiff[3]) / denom);
 }
 
-static bool runGpuBridge(FgSwapState* s, int pair, float* outMeanDy) {
+static bool runGpuBridge(FgSwapState* s, int pair, int slot, float* outMeanDy) {
   DevData* d = s->d;
   VkQueue q = s->presentQ;
   if (!d || !q || !s->cbBridge || !s->fenceBridge || !s->pBridge) return false;
+  int sl = slot & 1;
 
   d->resetFences(d->dev, 1, &s->fenceBridge);
   d->resetCb(s->cbBridge, 0);
@@ -1110,7 +1122,7 @@ static bool runGpuBridge(FgSwapState* s, int pair, float* outMeanDy) {
 
   VkBufferMemoryBarrier preBars[2] = {
     {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s1.buf, s->s1.off[1], s->s1.bytes[1]},
+     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s1.buf, s->s1.outOff[sl][1], s->s1.bytes[1]},
     {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->cutBuf, 0, 16},
@@ -1119,14 +1131,14 @@ static bool runGpuBridge(FgSwapState* s, int pair, float* outMeanDy) {
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 2, preBars, 0, nullptr);
 
   d->cmdBindPipe(s->cbBridge, VK_PIPELINE_BIND_POINT_COMPUTE, s->pBridge);
-  d->cmdBindDs(s->cbBridge, VK_PIPELINE_BIND_POINT_COMPUTE, s->plBridge, 0, 1, &s->dsBridge[pair], 0, nullptr);
+  d->cmdBindDs(s->cbBridge, VK_PIPELINE_BIND_POINT_COMPUTE, s->plBridge, 0, 1, &s->dsBridge[pair][sl], 0, nullptr);
   struct { int isHdrFloat, s3W, s3H, s3HPad; } pcBr{s->isHdrFloat, (int)s->s3W, (int)s->s3H, (int)s->s3HPad};
   d->cmdPushConst(s->cbBridge, s->plBridge, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcBr), &pcBr);
   d->cmdDispatch(s->cbBridge, (s->s3W + 15u) / 16u, (s->s3HPad + 15u) / 16u, 1);
 
   VkBufferMemoryBarrier postBars[2] = {
     {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
-     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s3.buf, s->s3.off[0], s->s3.bytes[0]},
+     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s3.buf, s->s3.inOff[sl], s->s3.bytes[0]},
     {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->cutBuf, 0, 16},
   };
@@ -1225,48 +1237,71 @@ static void schedulePacedPair(FgSwapState* s, uint32_t imgIdx1, VkSemaphore wait
   s->pcCv.notify_one();
 }
 
-static void runMlfiPipeline(FgSwapState* s, int pair, bool waitFenceFirst, bool hasGameMv, bool skipS1, bool gpuBridgeGmDone, bool useFused, bool forceCut) {
+static int runNpuSlot(NpuConn* c, int slot, int timeoutMs, double* outMs) {
+  double t0 = now_ms();
+  if (c->hasPp2) {
+    int sl = slot & 1;
+    int rc = fsr4npu_kick_slots(c->h, sl, sl);
+    if (rc == 0) rc = fsr4npu_wait(c->h, timeoutMs);
+    if (outMs) *outMs = now_ms() - t0;
+    return rc;
+  }
+  fsr4npu_stats st{};
+  int rc = fsr4npu_run(c->h, -1, timeoutMs, &st);
+  if (outMs) *outMs = st.exec_ns ? (st.exec_ns / 1e6) : (now_ms() - t0);
+  return rc;
+}
+
+static void runMlfiPipeline(FgSwapState* s, int pair, int npuSlot, bool waitFenceFirst, bool hasGameMv, bool skipS1, bool gpuBridgeGmDone, bool useFused, bool forceCut) {
   int rc = 0;
+  int sl = npuSlot & 1;
   double gpuQMs = 0.0;
   if (waitFenceFirst) {
     if (s->d->waitFences(s->d->dev, 1, &s->fencePack, VK_TRUE, 1000000000ULL) != VK_SUCCESS) rc = -2;
     else if (s->packSubmitMs > 0.0) gpuQMs = now_ms() - s->packSubmitMs;
   }
 
-  fsr4npu_stats st1{}, st3{};
   double s1Ms = 0.0, bridgeMs = 0.0, s3Ms = 0.0;
   bool isCut = forceCut;
   bool doSkipS1 = hasGameMv && skipS1;
 
   if (rc == 0 && !isCut && useFused && s->hasFusedNpu && s->fused.h) {
-    /* Single end-to-end fused NPU graph (mlfi_s1 + HTP GridSample bridge + mlfi_s3 -> 0.00 ms CPU bridge!) */
-    double t0 = now_ms();
-    rc = fsr4npu_run(s->fused.h, -1, 1000, &st3);
-    s3Ms = st3.exec_ns ? (st3.exec_ns / 1e6) : (now_ms() - t0);
+    /* Single end-to-end fused NPU graph (MIT RIFE v4.25-lite / FG2 U8 / legacy FP16 -> 0.00 ms CPU bridge!) */
     s->wLastBrCopyMs = 0.0;
     s->wLastBrNeonMs = 0.0;
-    if (rc == 0 && s->fusedCutIdx >= 0 && s->fused.map && s->cutThresh > 0.0f) {
-      static const bool kUseIoctlSync = (getenv("VELA_NPUFG_CUT_SYNC_IOCTL") && atoi(getenv("VELA_NPUFG_CUT_SYNC_IOCTL")) != 0);
-      const uint8_t* cutAddr = s->fused.map + s->fused.off[s->fusedCutIdx];
-      uint16_t rawH = 0;
-      if (kUseIoctlSync) {
-        dmabufSync(s->fused.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-        std::memcpy(&rawH, cutAddr, 2);
-        dmabufSync(s->fused.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
-      } else {
-        /* Single 64-byte cache-line dc civac avoids ~300us full-MB DMA_BUF_IOCTL_SYNC for a 2-byte scalar! */
-        invalidateCacheLine(cutAddr);
-        std::memcpy(&rawH, cutAddr, 2);
+    if (s->fusedIsRife) {
+      /* pack_rife.comp accumulated mean_dy into cutBuf on GPU -> check cut BEFORE running NPU (0ms NPU on cuts!) */
+      if (s->cutPtr && s->cutThresh > 0.0f) {
+        uint32_t sum = s->cutPtr[0];
+        float meanDy = (float)sum / ((float)s->fusedInW * (float)s->fusedInH * 255.0f);
+        if (std::isfinite(meanDy) && meanDy > s->cutThresh) isCut = true;
       }
-      __fp16 fh; std::memcpy(&fh, &rawH, 2);
-      float meanDy = (float)fh;
-      if (std::isfinite(meanDy) && meanDy > s->cutThresh) isCut = true;
+      if (!isCut) {
+        rc = runNpuSlot(&s->fused, sl, 1000, &s3Ms);
+      }
+    } else {
+      rc = runNpuSlot(&s->fused, sl, 1000, &s3Ms);
+      if (rc == 0 && s->fusedCutIdx >= 0 && s->fused.map && s->cutThresh > 0.0f) {
+        static const bool kUseIoctlSync = (getenv("VELA_NPUFG_CUT_SYNC_IOCTL") && atoi(getenv("VELA_NPUFG_CUT_SYNC_IOCTL")) != 0);
+        const uint8_t* cutAddr = s->fused.map + s->fused.outOff[sl][s->fusedCutIdx];
+        uint16_t rawH = 0;
+        if (kUseIoctlSync) {
+          dmabufSync(s->fused.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+          std::memcpy(&rawH, cutAddr, 2);
+          dmabufSync(s->fused.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+        } else {
+          /* Single 64-byte cache-line dc civac avoids ~300us full-MB DMA_BUF_IOCTL_SYNC for a 2-byte scalar! */
+          invalidateCacheLine(cutAddr);
+          std::memcpy(&rawH, cutAddr, 2);
+        }
+        __fp16 fh; std::memcpy(&fh, &rawH, 2);
+        float meanDy = (float)fh;
+        if (std::isfinite(meanDy) && meanDy > s->cutThresh) isCut = true;
+      }
     }
   } else {
     if (rc == 0 && !isCut && !doSkipS1) {
-      double t0 = now_ms();
-      rc = fsr4npu_run(s->s1.h, -1, 1000, &st1);
-      s1Ms = st1.exec_ns ? (st1.exec_ns / 1e6) : (now_ms() - t0);
+      rc = runNpuSlot(&s->s1, sl, 1000, &s1Ms);
     }
     if (rc == 0 && !isCut) {
       double b0 = now_ms();
@@ -1290,16 +1325,16 @@ static void runMlfiPipeline(FgSwapState* s, int pair, bool waitFenceFirst, bool 
         s->wLastBrCopyMs = 0.0;
         s->wLastBrNeonMs = 0.0;
       } else if (s->gpuBridge && !hasGameMv) {
-        if (!runGpuBridge(s, pair, &meanDy)) rc = -3;
+        if (!runGpuBridge(s, pair, sl, &meanDy)) rc = -3;
       } else {
         int a = pair, b = (pair + 1) % 4;
         if (!doSkipS1) dmabufSync(s->s1.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
         dmabufSync(s->s3.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
         meanDy = buildMlfiS3Feat24(
           s, a, b,
-          doSkipS1 ? nullptr : (const __fp16*)(s->s1.map + s->s1.off[1]),
+          doSkipS1 ? nullptr : (const __fp16*)(s->s1.map + s->s1.outOff[sl][1]),
           hasGameMv, doSkipS1,
-          (__fp16*)(s->s3.map + s->s3.off[0])
+          (__fp16*)(s->s3.map + s->s3.inOff[sl])
         );
         dmabufSync(s->s3.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
         if (!doSkipS1) dmabufSync(s->s1.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
@@ -1334,9 +1369,7 @@ static void runMlfiPipeline(FgSwapState* s, int pair, bool waitFenceFirst, bool 
               s->deadGameMvConsec = 0;
             }
           }
-          double t0 = now_ms();
-          rc = fsr4npu_run(s->s3.h, -1, 1000, &st3);
-          s3Ms = st3.exec_ns ? (st3.exec_ns / 1e6) : (now_ms() - t0);
+          rc = runNpuSlot(&s->s3, sl, 1000, &s3Ms);
         }
       }
     }
@@ -1364,6 +1397,7 @@ static void npuWorkerLoop(FgSwapState* s) {
     if (s->wStop) break;
     bool needWait = s->wNeedFenceWait;
     int pair = s->wPair;
+    int npuSlot = s->wNpuSlot;
     bool hasGm = s->wHasGameMv;
     bool skipS1 = s->wSkipS1;
     bool gpuBrGm = s->wGpuBridgeGmDone;
@@ -1371,20 +1405,21 @@ static void npuWorkerLoop(FgSwapState* s) {
     bool forceCut = s->wForceCut;
     lk.unlock();
 
-    runMlfiPipeline(s, pair, needWait, hasGm, skipS1, gpuBrGm, useFused, forceCut);
+    runMlfiPipeline(s, pair, npuSlot, needWait, hasGm, skipS1, gpuBrGm, useFused, forceCut);
     s->wCv.notify_all();
   }
 }
 
-static void kickNpuAsync(FgSwapState* s, int pair, bool waitFenceFirst, bool hasGameMv, bool skipS1, bool gpuBridgeGmDone, bool useFused, bool forceCut) {
+static void kickNpuAsync(FgSwapState* s, int pair, int npuSlot, bool waitFenceFirst, bool hasGameMv, bool skipS1, bool gpuBridgeGmDone, bool useFused, bool forceCut) {
   if (!s->asyncMode) {
-    runMlfiPipeline(s, pair, waitFenceFirst, hasGameMv, skipS1, gpuBridgeGmDone, useFused, forceCut);
+    runMlfiPipeline(s, pair, npuSlot, waitFenceFirst, hasGameMv, skipS1, gpuBridgeGmDone, useFused, forceCut);
     return;
   }
   {
     std::lock_guard<std::mutex> lk(s->wMu);
     s->wDone = false;
     s->wPair = pair;
+    s->wNpuSlot = npuSlot;
     s->wNeedFenceWait = waitFenceFirst;
     s->wHasGameMv = hasGameMv;
     s->wSkipS1 = skipS1;
@@ -1452,8 +1487,8 @@ static void presenterLoop(FgSwapState* s) {
     int p = job.parity;
     int pair = job.pair;
 
-    /* Step A + B (NO queueMu!): wait fencePack -> run NPU(N-1, N) */
-    runMlfiPipeline(s, pair, true, job.hasGameMv, job.skipS1,
+    /* Step A + B (NO queueMu!): wait fencePack -> run NPU(N-1, N) on pp2 slot p */
+    runMlfiPipeline(s, pair, p, true, job.hasGameMv, job.skipS1,
                     job.gpuBridgeGmDone, job.useFused, job.forceCut);
 
     bool canWarp = (s->wLastRc == 0) && (q != VK_NULL_HANDLE);
@@ -1495,96 +1530,103 @@ static void presenterLoop(FgSwapState* s) {
 
     /* Step D + E + F: record cbPresWarp[p] on dedicated presCmdPool -> submit -> waitFences (NO queueMu!) */
     bool genReady = false;
+    bool isUnbiased = usedFused && (s->fusedIsU8 || s->fusedIsRife);
+    bool isRife = usedFused && s->fusedIsRife;
     if (canWarp) {
       VkCommandBuffer cb = s->cbPresWarp[p];
-      d->resetFences(d->dev, 1, &s->fenceWarp[p]);
-      d->resetCb(cb, 0);
-      VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
-                                  VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-      d->beginCb(cb, &bi);
-
       bool doProfWarp = s->profEnabled && s->qpool && d->cmdResetQueryPool && d->cmdWriteTimestamp;
       uint32_t qb = (uint32_t)(6 + p * 4);
-      if (doProfWarp) {
-        d->cmdResetQueryPool(cb, s->qpool, qb, 4);
-        d->cmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qpool, qb + 0);
-      }
-
-      /* 1+2+3) Batched L2 invalidate + concurrent decode_s1 & decode_s3 (zero barrier between independent decodes!) */
+      bool doUpdHud = (s->hudGuardEnabled || !s->hudMaskValid);
+      bool doResetHud = !s->hudMaskValid;
       VkImage wtDst = (usedFused && s->weightsFusedImg[p]) ? s->weightsFusedImg[p] : s->weightsImg[p];
       int decW = usedFused ? (int)s->fusedWtW : (int)s->s3W;
       int decH = usedFused ? (int)s->fusedWtH : (int)s->s3H;
 
-      VkBufferMemoryBarrier npuInval[2]{};
-      uint32_t invCnt = 0;
-      if (usedFused) {
-        npuInval[invCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->fused.buf, s->fused.off[s->fusedFlowIdx], s->fused.bytes[s->fusedFlowIdx]};
-        npuInval[invCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->fused.buf, s->fused.off[s->fusedWtIdx], s->fused.bytes[s->fusedWtIdx]};
-      } else {
-        if (!skipS1) {
+      auto recordDecode = [&](float tFrac, bool usePrevFl, bool transitionHud) {
+        VkBufferMemoryBarrier npuInval[2]{};
+        uint32_t invCnt = 0;
+        if (usedFused) {
           npuInval[invCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s1.buf, s->s1.off[1], s->s1.bytes[1]};
+                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->fused.buf, s->fused.outOff[p][s->fusedFlowIdx], s->fused.bytes[s->fusedFlowIdx]};
+          npuInval[invCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->fused.buf, s->fused.outOff[p][s->fusedWtIdx], s->fused.bytes[s->fusedWtIdx]};
+        } else {
+          if (!skipS1) {
+            npuInval[invCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                  VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s1.buf, s->s1.outOff[p][1], s->s1.bytes[1]};
+          }
+          npuInval[invCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s3.buf, s->s3.outOff[p][1], s->s3.bytes[1]};
         }
-        npuInval[invCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s3.buf, s->s3.off[1], s->s3.bytes[1]};
-      }
-      VkImageMemoryBarrier decPre[2]{};
-      uint32_t decPreCnt = 0;
-      if (!skipS1) {
+        VkImageMemoryBarrier decPre[2]{};
+        uint32_t decPreCnt = 0;
+        if (!skipS1) {
+          decPre[decPreCnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_WRITE_BIT,
+                                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->flowImg[p], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        }
         decPre[decPreCnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_WRITE_BIT,
                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                               VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->flowImg[p], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-      }
-      decPre[decPreCnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_WRITE_BIT,
-                             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-                             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, wtDst, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-      d->cmdBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0, 0, nullptr, invCnt, npuInval, decPreCnt, decPre);
+                               VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, wtDst, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        d->cmdBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                      0, 0, nullptr, invCnt, npuInval, decPreCnt, decPre);
 
-      /* Dispatch decode_s1 (480x270 refined flow, if !skipS1) and decode_s3 back-to-back so Adreno overlaps both concurrently */
-      if (!skipS1) {
-        d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecS1);
-        VkDescriptorSet d1s = usedFused ? s->dsDecS1Fused[pair][p] : s->dsDecS1[pair][p];
-        d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecS1, 0, 1, &d1s, 0, nullptr);
-        struct { int outW, outH, isHdrFloat; } pcDec1{(int)s->W, (int)s->H, s->isHdrFloat};
-        d->cmdPushConst(cb, s->plDecS1, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcDec1), &pcDec1);
-        d->cmdDispatch(cb, (480 + 15) / 16, (270 + 15) / 16, 1);
-      }
+        if (!skipS1) {
+          d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecS1);
+          VkDescriptorSet d1s = usedFused ? s->dsDecS1Fused[pair][p] : s->dsDecS1[pair][p];
+          d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecS1, 0, 1, &d1s, 0, nullptr);
+          int decS1W = usedFused ? (int)s->fusedS1W : 240;
+          int decS1H = usedFused ? (int)s->fusedS1H : 135;
+          struct { int outW, outH, isHdrFloat, s1W, s1H, usePrevFlow; float t; } pcDec1{
+            (int)s->W, (int)s->H, s->isHdrFloat, decS1W, decS1H, (usePrevFl && !isCut) ? 1 : 0, tFrac
+          };
+          d->cmdPushConst(cb, s->plDecS1, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcDec1), &pcDec1);
+          d->cmdDispatch(cb, (480 + 15) / 16, (270 + 15) / 16, 1);
+        }
 
-      d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecS3);
-      VkDescriptorSet d3s = usedFused ? s->dsDecS3Fused[p] : s->dsDecS3[p];
-      d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecS3, 0, 1, &d3s, 0, nullptr);
-      struct { int s3W, s3H; } pcDec{decW, decH};
-      d->cmdPushConst(cb, s->plDecS3, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcDec), &pcDec);
-      d->cmdDispatch(cb, ((uint32_t)(decW / 2) + 15u) / 16u, ((uint32_t)decH + 15u) / 16u, 1);
+        if (isRife && s->pDecRife) {
+          d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecRife);
+          d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecRife, 0, 1, &s->dsDecS3Fused[p], 0, nullptr);
+          struct { int s3W, s3H, isU8; } pcDec{decW, decH, 1};
+          d->cmdPushConst(cb, s->plDecRife, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcDec), &pcDec);
+          d->cmdDispatch(cb, (((uint32_t)decW >> 2) + 15u) / 16u, ((uint32_t)decH + 15u) / 16u, 1);
+        } else {
+          d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecS3);
+          VkDescriptorSet d3s = usedFused ? s->dsDecS3Fused[p] : s->dsDecS3[p];
+          d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecS3, 0, 1, &d3s, 0, nullptr);
+          int decIsU8 = (usedFused && s->fusedIsU8) ? 1 : 0;
+          struct { int s3W, s3H, isU8; } pcDec{decW, decH, decIsU8};
+          d->cmdPushConst(cb, s->plDecS3, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcDec), &pcDec);
+          uint32_t decCols = decIsU8 ? ((uint32_t)decW >> 2) : ((uint32_t)decW >> 1);
+          d->cmdDispatch(cb, (decCols + 15u) / 16u, ((uint32_t)decH + 15u) / 16u, 1);
+        }
 
-      /* 4+5) Batched post-decode + pre-warp hudMaskImg transition in ONE barrier! */
-      bool doUpdHud = (s->hudGuardEnabled || !s->hudMaskValid);
-      bool doResetHud = !s->hudMaskValid;
-      VkImageMemoryBarrier decPost[3]{};
-      uint32_t decPostCnt = 0;
-      if (!skipS1) {
+        VkImageMemoryBarrier decPost[3]{};
+        uint32_t decPostCnt = 0;
+        if (!skipS1) {
+          decPost[decPostCnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                   VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->flowImg[p], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        }
         decPost[decPostCnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                                  VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->flowImg[p], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-      }
-      decPost[decPostCnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                               VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, wtDst, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-      decPost[decPostCnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                               VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->hudMaskImg[p], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-      d->cmdBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0, 0, nullptr, 0, nullptr, decPostCnt, decPost);
+                                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, wtDst, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        if (transitionHud) {
+          decPost[decPostCnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                                   VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->hudMaskImg[p], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        }
+        d->cmdBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                      0, 0, nullptr, 0, nullptr, decPostCnt, decPost);
+      };
 
-      auto recordPresWarpTarget = [&](uint32_t dstIdx, float tFrac, bool markProf, bool updHud) {
+      auto recordPresWarpTarget = [&](uint32_t dstIdx, float tFrac, bool markProf, bool updHud, bool nativeT, bool forceCutCopy = false) {
         bool doDir = s->canDirectWarp && dstIdx < s->realViews.size();
+        bool effCut = isCut || forceCutCopy;
         struct { int outW, outH, swapRB, flags; float t; } pcW{
           (int)s->W, (int)s->H, doDir ? s->swapRB : s->swapRBGen,
-          (isCut ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (hasGm ? 4 : 0) | (s->hudGuardEnabled ? 8 : 0) |
-          (updHud ? 16 : 0) | (doResetHud ? 32 : 0),
+          (effCut ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (hasGm ? 4 : 0) | (s->hudGuardEnabled ? 8 : 0) |
+          (updHud ? 16 : 0) | (doResetHud ? 32 : 0) | (isUnbiased ? 64 : 0) | (isRife ? 128 : 0) | (nativeT ? 256 : 0),
           tFrac
         };
         if (doDir) {
@@ -1625,41 +1667,114 @@ static void presenterLoop(FgSwapState* s) {
         }
       };
 
+      VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                  VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
       bool doDirect = s->canDirectWarp && genIdx < s->realViews.size();
-      if (do3x) {
-        recordPresWarpTarget(genIdx, 1.0f / 3.0f, true, doUpdHud);
-        if (!doDirect) {
-          imgBar(d, cb, s->genImg[p], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-                 VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+      if (do3x && isRife && !isCut && s->fused.map) {
+        /* Native 3x MFG RIFE: Pass 1 (t=1/3) already ran on NPU -> decode+warp genIdx -> patch t=2/3 -> NPU Pass 2 -> decode+warp genIdx2! */
+        d->resetFences(d->dev, 1, &s->fenceWarp[p]);
+        d->resetCb(cb, 0);
+        d->beginCb(cb, &bi);
+        if (doProfWarp) {
+          d->cmdResetQueryPool(cb, s->qpool, qb, 4);
+          d->cmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qpool, qb + 0);
         }
-        recordPresWarpTarget(genIdx2, 2.0f / 3.0f, false, false);
-      } else {
-        recordPresWarpTarget(genIdx, 0.5f, true, doUpdHud);
-      }
-      imgBar(d, cb, s->hudMaskImg[p], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-      if (doUpdHud) s->hudMaskValid = true;
-      if (doProfWarp) d->cmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qpool, qb + 3);
-      d->endCb(cb);
+        recordDecode(1.0f / 3.0f, s->flowValid, true);
+        recordPresWarpTarget(genIdx, 1.0f / 3.0f, true, doUpdHud, true);
+        imgBar(d, cb, s->hudMaskImg[p], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        if (doProfWarp) d->cmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qpool, qb + 3);
+        d->endCb(cb);
 
-      VkSemaphore wSems[2] = { s->semAcq[p], s->semAcq2[p] };
-      VkPipelineStageFlags wStg[2] = {
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
-      };
-      uint32_t wCnt = do3x ? 2u : 1u;
-      VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, wCnt, wSems, wStg, 1, &cb, 0, nullptr};
-      VkResult sr;
-      {
-        std::lock_guard<std::mutex> qlk(d->queueMu);
-        sr = d->queueSubmit(q, 1, &si, s->fenceWarp[p]);
-      }
-      if (sr == VK_SUCCESS) {
-        genReady = true;
+        VkPipelineStageFlags wStg1 = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSubmitInfo si1{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1, &s->semAcq[p], &wStg1, 1, &cb, 0, nullptr};
+        VkResult sr1;
+        {
+          std::lock_guard<std::mutex> qlk(d->queueMu);
+          sr1 = d->queueSubmit(q, 1, &si1, s->fenceWarp[p]);
+        }
+
+        /* Overlapped with GPU Pass 1 warp: update channel 6 (t) of inOff[p] from 85 (1/3) -> 170 (2/3) (~0.04 ms) */
+        const size_t rifeInBytes = (size_t)s->fusedInW * (size_t)s->fusedInH * 7u;
+        uint8_t* inPtr = s->fused.map + s->fused.inOff[p];
+        dmabufSync(s->fused.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+        for (size_t off = 6; off < rifeInBytes; off += 7) inPtr[off] = 170u;
+        dmabufSync(s->fused.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+
+        if (sr1 == VK_SUCCESS && d->waitFences(d->dev, 1, &s->fenceWarp[p], VK_TRUE, 1000000000ULL) == VK_SUCCESS) {
+          double s3Ms2 = 0.0;
+          int rc2 = runNpuSlot(&s->fused, p, 1000, &s3Ms2);
+          s->wLastS3Ms += s3Ms2;
+
+          d->resetFences(d->dev, 1, &s->fenceWarp[p]);
+          d->resetCb(cb, 0);
+          d->beginCb(cb, &bi);
+          if (rc2 == 0) {
+            recordDecode(2.0f / 3.0f, s->flowValid, false);
+          }
+          recordPresWarpTarget(genIdx2, 2.0f / 3.0f, false, false, true, rc2 != 0);
+          d->endCb(cb);
+
+          VkPipelineStageFlags wStg2 = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+          VkSubmitInfo si2{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1, &s->semAcq2[p], &wStg2, 1, &cb, 0, nullptr};
+          VkResult sr2;
+          {
+            std::lock_guard<std::mutex> qlk(d->queueMu);
+            sr2 = d->queueSubmit(q, 1, &si2, s->fenceWarp[p]);
+          }
+          if (sr2 == VK_SUCCESS) {
+            genReady = true;
+            if (doUpdHud) s->hudMaskValid = true;
+            s->flowValid = (rc2 == 0);
+          }
+        }
+      } else {
+        d->resetFences(d->dev, 1, &s->fenceWarp[p]);
+        d->resetCb(cb, 0);
+        d->beginCb(cb, &bi);
+        if (doProfWarp) {
+          d->cmdResetQueryPool(cb, s->qpool, qb, 4);
+          d->cmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qpool, qb + 0);
+        }
+        recordDecode(0.5f, s->flowValid, true);
+        if (do3x) {
+          recordPresWarpTarget(genIdx, 1.0f / 3.0f, true, doUpdHud, false);
+          if (!doDirect) {
+            imgBar(d, cb, s->genImg[p], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+          }
+          recordPresWarpTarget(genIdx2, 2.0f / 3.0f, false, false, false);
+        } else {
+          recordPresWarpTarget(genIdx, 0.5f, true, doUpdHud, isRife);
+        }
+        imgBar(d, cb, s->hudMaskImg[p], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        if (doUpdHud) s->hudMaskValid = true;
+        if (doProfWarp) d->cmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qpool, qb + 3);
+        d->endCb(cb);
+
+        VkSemaphore wSems[2] = { s->semAcq[p], s->semAcq2[p] };
+        VkPipelineStageFlags wStg[2] = {
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
+        };
+        uint32_t wCnt = do3x ? 2u : 1u;
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, wCnt, wSems, wStg, 1, &cb, 0, nullptr};
+        VkResult sr;
+        {
+          std::lock_guard<std::mutex> qlk(d->queueMu);
+          sr = d->queueSubmit(q, 1, &si, s->fenceWarp[p]);
+        }
+        if (sr == VK_SUCCESS) {
+          genReady = true;
+          s->flowValid = (!skipS1 && !isCut);
+        }
       }
     } else {
       s->hudMaskValid = false;
+      s->flowValid = false;
     }
 
     /* Hand off completed submit to Stage-2 outThread (NEVER blocks NPU/Game Thread on fenceWarp/Present!) */
@@ -2038,6 +2153,30 @@ static bool importNpuDmabuf(DevData* d, const std::string& sockName, NpuConn* c)
   return true;
 }
 
+static bool allocNpuSlots(NpuConn* c, const fsr4npu_info& info) {
+  static const bool kWantPp2 = !(getenv("VELA_NPUFG_PP2") && atoi(getenv("VELA_NPUFG_PP2")) == 0);
+  uint64_t in1 = 0, out1 = 0;
+  int ar = -1;
+  if (kWantPp2) {
+    ar = fsr4npu_alloc_pp2(c->h, 1, &c->fd, &c->tot, c->off, &in1, &out1);
+  }
+  if (ar != 0) {
+    in1 = 0; out1 = 0;
+    ar = fsr4npu_alloc(c->h, 1, &c->fd, &c->tot, c->off);
+    if (ar != 0) return false;
+  }
+  c->nt = info.ntensors;
+  for (uint32_t k = 0; k < info.ntensors && k < FSR4NPU_MAXT; k++) c->bytes[k] = info.bytes[k];
+  c->hasPp2 = (in1 != 0 && out1 != 0);
+  c->inOff[0] = c->off[0];
+  c->inOff[1] = c->hasPp2 ? in1 : c->off[0];
+  for (uint32_t k = 0; k < info.ntensors && k < FSR4NPU_MAXT; k++) {
+    c->outOff[0][k] = c->off[k];
+    c->outOff[1][k] = (c->hasPp2 && k >= 1) ? (out1 + (c->off[k] - c->off[1])) : c->off[k];
+  }
+  return true;
+}
+
 static bool connectNpu(DevData* d, const std::string& sockName, uint64_t wantIn, uint64_t wantOut, NpuConn* c) {
   fsr4npu_info info{};
   if (fsr4npu_connect(sockName.c_str(), 1500, &c->h, &info) != 0) {
@@ -2048,50 +2187,73 @@ static bool connectNpu(DevData* d, const std::string& sockName, uint64_t wantIn,
     LOGF("Graph @%s tensor size mismatch (%llu/%llu vs %llu/%llu)", sockName.c_str(),
          (unsigned long long)info.bytes[0], (unsigned long long)info.bytes[1],
          (unsigned long long)wantIn, (unsigned long long)wantOut);
+    fsr4npu_close(c->h); c->h = nullptr;
     return false;
   }
-  if (fsr4npu_alloc(c->h, 1, &c->fd, &c->tot, c->off) != 0) {
+  if (!allocNpuSlots(c, info)) {
     LOGF("fsr4npu_alloc failed on @%s", sockName.c_str());
+    fsr4npu_close(c->h); c->h = nullptr;
     return false;
   }
-  c->nt = info.ntensors;
-  for (uint32_t k = 0; k < info.ntensors && k < FSR4NPU_MAXT; k++) c->bytes[k] = info.bytes[k];
   return importNpuDmabuf(d, sockName, c);
 }
 
-static bool connectNpuFused(DevData* d, const std::string& sockName, NpuConn* c,
+static bool connectNpuFused(DevData* d, const std::string& sockName, int timeoutMs, NpuConn* c,
                             int* outFlowIdx, int* outWtIdx, int* outCutIdx,
-                            uint32_t* outInW, uint32_t* outInH, uint32_t* outWtW, uint32_t* outWtH) {
+                            uint32_t* outInW, uint32_t* outInH, uint32_t* outWtW, uint32_t* outWtH,
+                            uint32_t* outS1W, uint32_t* outS1H, bool* outIsU8, bool* outIsRife) {
   fsr4npu_info info{};
-  if (fsr4npu_connect(sockName.c_str(), 600, &c->h, &info) != 0) return false;
-  constexpr uint64_t kIn320 = 180ULL * 320 * 6 * 2;
-  constexpr uint64_t kWt320 = 180ULL * 320 * 5 * 2;
-  constexpr uint64_t kIn480 = 270ULL * 480 * 6 * 2;
-  constexpr uint64_t kWt480 = 272ULL * 480 * 5 * 2;
-  constexpr uint64_t kFl    = 135ULL * 240 * 4 * 2;
-  uint32_t inW = 0, inH = 0, wtW = 0, wtH = 0;
+  if (fsr4npu_connect(sockName.c_str(), timeoutMs, &c->h, &info) != 0) return false;
+  constexpr uint64_t kInRife320 = 192ULL * 320 * 7 * 1;
+  constexpr uint64_t kFlRife320 = 192ULL * 320 * 4 * 2;
+  constexpr uint64_t kMkRife320 = 192ULL * 320 * 1 * 1;
+  constexpr uint64_t kIn192U8   = 112ULL * 192 * 6 * 1;
+  constexpr uint64_t kWt192U8   = 112ULL * 192 * 5 * 1;
+  constexpr uint64_t kIn256U8   = 144ULL * 256 * 6 * 1;
+  constexpr uint64_t kWt256U8   = 144ULL * 256 * 5 * 1;
+  constexpr uint64_t kIn320     = 180ULL * 320 * 6 * 2;
+  constexpr uint64_t kWt320     = 180ULL * 320 * 5 * 2;
+  constexpr uint64_t kIn480     = 270ULL * 480 * 6 * 2;
+  constexpr uint64_t kWt480     = 272ULL * 480 * 5 * 2;
+  constexpr uint64_t kFl240     = 135ULL * 240 * 4 * 2;
+  constexpr uint64_t kFl160     =  90ULL * 160 * 4 * 2;
+  constexpr uint64_t kFl128     =  72ULL * 128 * 4 * 2;
+  uint32_t inW = 0, inH = 0, wtW = 0, wtH = 0, s1W = 0, s1H = 0;
   uint64_t wantWt = 0;
-  if (info.bytes[0] == kIn320) {
-    inW = 320; inH = 180; wtW = 320; wtH = 180; wantWt = kWt320;
+  bool isU8 = false;
+  bool isRife = false;
+  if (info.bytes[0] == kInRife320) {
+    inW = 320; inH = 192; wtW = 320; wtH = 192; wantWt = kMkRife320; isU8 = true; isRife = true;
+  } else if (info.bytes[0] == kIn192U8) {
+    inW = 192; inH = 112; wtW = 192; wtH = 112; wantWt = kWt192U8; isU8 = true;
+  } else if (info.bytes[0] == kIn256U8) {
+    inW = 256; inH = 144; wtW = 256; wtH = 144; wantWt = kWt256U8; isU8 = true;
+  } else if (info.bytes[0] == kIn320) {
+    inW = 320; inH = 180; wtW = 320; wtH = 180; wantWt = kWt320; isU8 = false;
   } else if (info.bytes[0] == kIn480) {
-    inW = 480; inH = 270; wtW = 480; wtH = 270; wantWt = kWt480;
+    inW = 480; inH = 270; wtW = 480; wtH = 270; wantWt = kWt480; isU8 = false;
   } else {
     fsr4npu_close(c->h); c->h = nullptr; return false;
   }
   if (info.ntensors < 3) { fsr4npu_close(c->h); c->h = nullptr; return false; }
   int fi = -1, wi = -1, ci = -1;
   for (uint32_t k = 1; k < info.ntensors && k < FSR4NPU_MAXT; k++) {
-    if (info.bytes[k] == kFl) fi = (int)k;
-    else if (info.bytes[k] == wantWt) wi = (int)k;
-    else if (info.bytes[k] == 2) ci = (int)k;
+    if (isRife && info.bytes[k] == kFlRife320) { fi = (int)k; s1W = 320; s1H = 192; }
+    else if (info.bytes[k] == kFl240)          { fi = (int)k; s1W = 240; s1H = 135; }
+    else if (info.bytes[k] == kFl160)          { fi = (int)k; s1W = 160; s1H = 90; }
+    else if (info.bytes[k] == kFl128)          { fi = (int)k; s1W = 128; s1H = 72; }
+    else if (info.bytes[k] == wantWt)          { wi = (int)k; }
+    else if (info.bytes[k] == 2)               { ci = (int)k; }
   }
   if (fi < 0 || wi < 0) { fsr4npu_close(c->h); c->h = nullptr; return false; }
-  if (fsr4npu_alloc(c->h, 1, &c->fd, &c->tot, c->off) != 0) { fsr4npu_close(c->h); c->h = nullptr; return false; }
-  c->nt = info.ntensors;
-  for (uint32_t k = 0; k < info.ntensors && k < FSR4NPU_MAXT; k++) c->bytes[k] = info.bytes[k];
+  if (!allocNpuSlots(c, info)) { fsr4npu_close(c->h); c->h = nullptr; return false; }
   if (!importNpuDmabuf(d, sockName, c)) return false;
   *outFlowIdx = fi; *outWtIdx = wi; *outCutIdx = ci;
   *outInW = inW; *outInH = inH; *outWtW = wtW; *outWtH = wtH;
+  *outS1W = s1W; *outS1H = s1H; *outIsU8 = isU8; *outIsRife = isRife;
+  LOGF("Connected fused NPU @%s (%s): in=%ux%u s1=%ux%u wt=%ux%u tensors(fl=%d wt=%d cut=%d) pp2=%d tot=%lluB",
+       sockName.c_str(), isRife ? "RIFE-U8" : (isU8 ? "FG2-U8" : "FP16"), inW, inH, s1W, s1H, wtW, wtH,
+       fi, wi, ci, (int)c->hasPp2, (unsigned long long)c->tot);
   return true;
 }
 
@@ -2123,7 +2285,7 @@ static void writeFgStatus(const std::string& path, const char* state, uint32_t W
   rename(tmp.c_str(), path.c_str());
 }
 
-static bool readLiveFgEnabled(const std::string& path, int* optGamemv = nullptr, int* optProf = nullptr, int* optJit = nullptr, int* optPace = nullptr, int* optMult = nullptr, int* optCap = nullptr, int* optHud = nullptr, int* optOneFrame = nullptr) {
+static bool readLiveFgEnabled(const std::string& path, int* optGamemv = nullptr, int* optProf = nullptr, int* optJit = nullptr, int* optPace = nullptr, int* optMult = nullptr, int* optCap = nullptr, int* optHud = nullptr, int* optOneFrame = nullptr, int* optFgQuality = nullptr) {
   FILE* f = fopen(path.c_str(), "r");
   if (!f) return false;
   bool on = false;
@@ -2153,6 +2315,10 @@ static bool readLiveFgEnabled(const std::string& path, int* optGamemv = nullptr,
       *optHud = (atoi(p + 4) != 0) ? 1 : 0;
     } else if (optOneFrame && strncmp(p, "oneframe=", 9) == 0) {
       *optOneFrame = (atoi(p + 9) != 0) ? 1 : 0;
+    } else if (optFgQuality && (strncmp(p, "fg_quality=", 11) == 0 || strncmp(p, "quality=", 8) == 0)) {
+      const char* v = (strncmp(p, "fg_quality=", 11) == 0) ? (p + 11) : (p + 8);
+      if (strncmp(v, "fast", 4) == 0 || strncmp(v, "eco", 3) == 0 || v[0] == '0') *optFgQuality = 0;
+      else if (strncmp(v, "quality", 7) == 0 || strncmp(v, "rife", 4) == 0 || v[0] == '1') *optFgQuality = 1;
     }
   }
   fclose(f);
@@ -2179,8 +2345,9 @@ static bool pollLiveFg(FgSwapState* s, bool force) {
     s->liveHasStat = true;
     s->liveMtime = st.st_mtim;
     s->liveSize = st.st_size;
-    int gm = -1, pr = -1, jt = -1, pc = -1, ml = -1, cp = 0, hd = -1, of = -1;
-    s->wantActive = readLiveFgEnabled(s->livePath, &gm, &pr, &jt, &pc, &ml, &cp, &hd, &of);
+    int gm = -1, pr = -1, jt = -1, pc = -1, ml = -1, cp = 0, hd = -1, of = -1, fq = -1;
+    s->wantActive = readLiveFgEnabled(s->livePath, &gm, &pr, &jt, &pc, &ml, &cp, &hd, &of, &fq);
+    if (fq >= 0) s->liveFgQuality = fq;
     if (gm >= 0) {
       s->gameMvEnabled = (gm != 0);
       if (s->d) { std::lock_guard<std::mutex> mlk(s->d->fgMeta.mu); s->d->fgMeta.enabled = s->gameMvEnabled; }
@@ -2301,30 +2468,33 @@ static void teardownFgResources(DevData* d, FgSwapState* s) {
   s->cbPack = VK_NULL_HANDLE;
   if (s->pPackS1) { d->destroyPipe(d->dev, s->pPackS1, nullptr); s->pPackS1 = VK_NULL_HANDLE; }
   if (s->pPackFused) { d->destroyPipe(d->dev, s->pPackFused, nullptr); s->pPackFused = VK_NULL_HANDLE; }
+  if (s->pPackRife) { d->destroyPipe(d->dev, s->pPackRife, nullptr); s->pPackRife = VK_NULL_HANDLE; }
   if (s->pPackQrgb) { d->destroyPipe(d->dev, s->pPackQrgb, nullptr); s->pPackQrgb = VK_NULL_HANDLE; }
   if (s->pBridge) { d->destroyPipe(d->dev, s->pBridge, nullptr); s->pBridge = VK_NULL_HANDLE; }
   if (s->pBridgeGm) { d->destroyPipe(d->dev, s->pBridgeGm, nullptr); s->pBridgeGm = VK_NULL_HANDLE; }
   if (s->pDecS1) { d->destroyPipe(d->dev, s->pDecS1, nullptr); s->pDecS1 = VK_NULL_HANDLE; }
   if (s->pDecS3) { d->destroyPipe(d->dev, s->pDecS3, nullptr); s->pDecS3 = VK_NULL_HANDLE; }
-  if (s->pHudMask) { d->destroyPipe(d->dev, s->pHudMask, nullptr); s->pHudMask = VK_NULL_HANDLE; }
+  if (s->pDecRife) { d->destroyPipe(d->dev, s->pDecRife, nullptr); s->pDecRife = VK_NULL_HANDLE; }
   if (s->pWarp) { d->destroyPipe(d->dev, s->pWarp, nullptr); s->pWarp = VK_NULL_HANDLE; }
   if (s->pFgMv) { d->destroyPipe(d->dev, s->pFgMv, nullptr); s->pFgMv = VK_NULL_HANDLE; }
   if (s->plPackS1) { d->destroyPl(d->dev, s->plPackS1, nullptr); s->plPackS1 = VK_NULL_HANDLE; }
+  if (s->plPackRife) { d->destroyPl(d->dev, s->plPackRife, nullptr); s->plPackRife = VK_NULL_HANDLE; }
   if (s->plPackQrgb) { d->destroyPl(d->dev, s->plPackQrgb, nullptr); s->plPackQrgb = VK_NULL_HANDLE; }
   if (s->plBridge) { d->destroyPl(d->dev, s->plBridge, nullptr); s->plBridge = VK_NULL_HANDLE; }
   if (s->plBridgeGm) { d->destroyPl(d->dev, s->plBridgeGm, nullptr); s->plBridgeGm = VK_NULL_HANDLE; }
   if (s->plDecS1) { d->destroyPl(d->dev, s->plDecS1, nullptr); s->plDecS1 = VK_NULL_HANDLE; }
   if (s->plDecS3) { d->destroyPl(d->dev, s->plDecS3, nullptr); s->plDecS3 = VK_NULL_HANDLE; }
-  if (s->plHudMask) { d->destroyPl(d->dev, s->plHudMask, nullptr); s->plHudMask = VK_NULL_HANDLE; }
+  if (s->plDecRife) { d->destroyPl(d->dev, s->plDecRife, nullptr); s->plDecRife = VK_NULL_HANDLE; }
   if (s->plWarp) { d->destroyPl(d->dev, s->plWarp, nullptr); s->plWarp = VK_NULL_HANDLE; }
   if (s->plFgMv) { d->destroyPl(d->dev, s->plFgMv, nullptr); s->plFgMv = VK_NULL_HANDLE; }
   if (s->dslPackS1) { d->destroyDsl(d->dev, s->dslPackS1, nullptr); s->dslPackS1 = VK_NULL_HANDLE; }
+  if (s->dslPackRife) { d->destroyDsl(d->dev, s->dslPackRife, nullptr); s->dslPackRife = VK_NULL_HANDLE; }
   if (s->dslPackQrgb) { d->destroyDsl(d->dev, s->dslPackQrgb, nullptr); s->dslPackQrgb = VK_NULL_HANDLE; }
   if (s->dslBridge) { d->destroyDsl(d->dev, s->dslBridge, nullptr); s->dslBridge = VK_NULL_HANDLE; }
   if (s->dslBridgeGm) { d->destroyDsl(d->dev, s->dslBridgeGm, nullptr); s->dslBridgeGm = VK_NULL_HANDLE; }
   if (s->dslDecS1) { d->destroyDsl(d->dev, s->dslDecS1, nullptr); s->dslDecS1 = VK_NULL_HANDLE; }
   if (s->dslDecS3) { d->destroyDsl(d->dev, s->dslDecS3, nullptr); s->dslDecS3 = VK_NULL_HANDLE; }
-  if (s->dslHudMask) { d->destroyDsl(d->dev, s->dslHudMask, nullptr); s->dslHudMask = VK_NULL_HANDLE; }
+  if (s->dslDecRife) { d->destroyDsl(d->dev, s->dslDecRife, nullptr); s->dslDecRife = VK_NULL_HANDLE; }
   if (s->dslWarp) { d->destroyDsl(d->dev, s->dslWarp, nullptr); s->dslWarp = VK_NULL_HANDLE; }
   if (s->dslFgMv) { d->destroyDsl(d->dev, s->dslFgMv, nullptr); s->dslFgMv = VK_NULL_HANDLE; }
   for (VkImageView v : s->realViews) {
@@ -2369,6 +2539,8 @@ static void teardownFgResources(DevData* d, FgSwapState* s) {
   }
   s->hudMaskInit = false;
   s->hudMaskValid = false;
+  s->flowInit = false;
+  s->flowValid = false;
   for (int i = 0; i < 4; i++) {
     if (s->gameMvView[i]) { d->destroyImageView(d->dev, s->gameMvView[i], nullptr); s->gameMvView[i] = VK_NULL_HANDLE; }
     if (s->gameMvImg[i]) { d->destroyImage(d->dev, s->gameMvImg[i], nullptr); s->gameMvImg[i] = VK_NULL_HANDLE; }
@@ -2390,6 +2562,8 @@ static void teardownFgResources(DevData* d, FgSwapState* s) {
   destroyNpuConn(d, &s->fused);
   s->hasFusedNpu = false;
   s->fusedFlowIdx = s->fusedWtIdx = s->fusedCutIdx = -1;
+  s->fusedS1W = 240; s->fusedS1H = 135; s->fusedIsU8 = false; s->fusedIsRife = false;
+  s->fusedSockName.clear();
   s->useMv64 = false;
   s->useHeldReal = false;
   s->heldRealIdx = UINT32_MAX;
@@ -2451,9 +2625,8 @@ static bool ensureS3Connected(DevData* d, FgSwapState* s) {
     LOGF("Lazy connect @%s failed; keeping fused path for GameMV", s->lazyS3Sock.c_str());
     return false;
   }
-  VkDescriptorBufferInfo dbS3In{s->s3.buf, s->s3.off[0], s->s3.bytes[0]};
-  VkDescriptorBufferInfo dbS3Out{s->s3.buf, s->s3.off[1], s->s3.bytes[1]};
   for (int p = 0; p < 2; p++) {
+    VkDescriptorBufferInfo dbS3Out{s->s3.buf, s->s3.outOff[p][1], s->s3.bytes[1]};
     VkDescriptorImageInfo diW{VK_NULL_HANDLE, s->weightsView[p], VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet w2[2] = {
       {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS3[p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS3Out, nullptr},
@@ -2462,10 +2635,18 @@ static bool ensureS3Connected(DevData* d, FgSwapState* s) {
     d->updateDs(d->dev, 2, w2, 0, nullptr);
   }
   for (int i = 0; i < 4; i++) {
-    VkWriteDescriptorSet wGm{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridgeGm[i], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS3In, nullptr};
-    d->updateDs(d->dev, 1, &wGm, 0, nullptr);
+    for (int p = 0; p < 2; p++) {
+      VkDescriptorBufferInfo dbS3In{s->s3.buf, s->s3.inOff[p], s->s3.bytes[0]};
+      VkWriteDescriptorSet wGm[2]{};
+      uint32_t wCnt = 0;
+      wGm[wCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridgeGm[i][p], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS3In, nullptr};
+      if (s->useMv64) {
+        wGm[wCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[i][p], 17, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS3In, nullptr};
+      }
+      d->updateDs(d->dev, wCnt, wGm, 0, nullptr);
+    }
   }
-  LOGF("Lazy-connected @%s for GameMV S3", s->lazyS3Sock.c_str());
+  LOGF("Lazy-connected @%s for GameMV S3 (pp2=%d)", s->lazyS3Sock.c_str(), (int)s->s3.hasPp2);
   return true;
 }
 
@@ -2475,6 +2656,8 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   s->s1.fd = -1; s->s3.fd = -1; s->fused.fd = -1;
   s->hasFusedNpu = false;
   s->fusedFlowIdx = s->fusedWtIdx = s->fusedCutIdx = -1;
+  s->fusedS1W = 240; s->fusedS1H = 135; s->fusedIsU8 = false; s->fusedIsRife = false;
+  s->fusedSockName.clear();
   s->asyncMode = true;
   s->wStop = false; s->wPending = false; s->wDone = false; s->wNeedFenceWait = false;
   s->hStop = false; s->hGen = 0; s->hDoneCount = 0;
@@ -2493,15 +2676,23 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   std::string sockS1 = (s1Env && s1Env[0]) ? s1Env : (pfx + "mlfi_s1");
   std::string sockS3 = (s3Env && s3Env[0]) ? s3Env : (pfx + "mlfi_s3");
   std::string sockS3Fast = pfx + "mlfi_s3_320";
-  std::string sockFused320 = (fusedEnv && fusedEnv[0]) ? fusedEnv : (pfx + "mlfi_fused_320_w8a8");
-  std::string sockFused = (fusedEnv && fusedEnv[0]) ? fusedEnv : (pfx + "mlfi_fused");
-  /* Prefer single-call mlfi_fused_320_w8a8 (~7.59ms end-to-end on NPU, 0.00ms GPU/CPU bridge,
-   * 0.00 MB VTCM spill, full 240x144 s1 + 320x180 GridSample + 320x180 s3!).
-   * Fall back to split mlfi_s1 + gpuBridge + mlfi_s3_320 if unavailable or VELA_NPUFG_FUSED=0. */
+  std::string sockFusedRife = pfx + "rife425_lite_320_pyr_gs16";
+  std::string sockFusedFg2C = pfx + "mlfi_fg2_192_s160_3lvl_u8";
+  std::string sockFusedFg2D = pfx + "mlfi_fg2_192_s128_3lvl_u8";
+  std::string sockFused320  = (fusedEnv && fusedEnv[0]) ? fusedEnv : (pfx + "mlfi_fused_320_w8a8");
+  std::string sockFused     = (fusedEnv && fusedEnv[0]) ? fusedEnv : (pfx + "mlfi_fused");
+  /* Prefer MIT Practical-RIFE v4.25-lite (rife425_lite_320_pyr_gs16, 320x192, native 2x/3x MFG) as Quality default,
+   * with AMD FG2 Proto C/D (0 B spill on all 4 SoCs incl. low4) as Fast/Eco mode (VELA_FG_FAST=1 / fg_quality=fast)
+   * and seamless fallback to NPU Package 30 mlfi_fused_320_w8a8 (~7.5 ms) if newer sockets aren't present. */
   const char* fusedModeEnv = getenv("VELA_NPUFG_FUSED");
-  int fusedMode = fusedModeEnv ? atoi(fusedModeEnv) : 1; // 0=off, 1=fast 320 fused (default), 2=allow legacy 480 fused
+  int fusedMode = fusedModeEnv ? atoi(fusedModeEnv) : 1; // 0=off, 1=RIFE/FG2 U8 -> 320 fused (default), 2=allow legacy 480 fused
   bool wantFused = (fusedMode != 0);
   bool wantLegacyFused = (fusedMode >= 2);
+  const char* qEnv = getenv("VELA_FG_QUALITY");
+  if (!qEnv || !qEnv[0]) qEnv = getenv("VELA_NPUFG_QUALITY");
+  bool wantFusedFast = (getenv("VELA_FG_FAST") && atoi(getenv("VELA_FG_FAST")) != 0) ||
+                       (getenv("VELA_NPUFG_FUSED_FAST") && atoi(getenv("VELA_NPUFG_FUSED_FAST")) != 0) ||
+                       (qEnv && (strncmp(qEnv, "fast", 4) == 0 || strncmp(qEnv, "eco", 3) == 0));
   bool wantS3Fast = !(getenv("VELA_NPUFG_S3_320") && atoi(getenv("VELA_NPUFG_S3_320")) == 0);
   if (getenv("VELA_NPUFG_ASYNC") && atoi(getenv("VELA_NPUFG_ASYNC")) == 0) s->asyncMode = false;
   if (const char* ct = getenv("VELA_NPUFG_CUT_THRESH"); ct && ct[0]) s->cutThresh = (float)atof(ct);
@@ -2538,8 +2729,9 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
     s->baseFpsCap = (c >= 20 && c <= 120) ? c : 0;
   }
   if (s->liveMode) {
-    int gm = -1, pr = -1, jt = -1, pc = -1, ml = -1, cp = 0, hd = -1, of = -1;
-    readLiveFgEnabled(s->livePath, &gm, &pr, &jt, &pc, &ml, &cp, &hd, &of);
+    int gm = -1, pr = -1, jt = -1, pc = -1, ml = -1, cp = 0, hd = -1, of = -1, fq = -1;
+    readLiveFgEnabled(s->livePath, &gm, &pr, &jt, &pc, &ml, &cp, &hd, &of, &fq);
+    if (fq >= 0) s->liveFgQuality = fq;
     if (gm >= 0) s->gameMvEnabled = (gm != 0);
     if (pr >= 0) s->profEnabled = (pr != 0);
     if (jt >= 0 && (jt != 0) != s->lowLatJit) {
@@ -2562,12 +2754,40 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
     s->baseFpsCap = cp;
   }
 
+  if (s->liveFgQuality == 0) wantFusedFast = true;
+  else if (s->liveFgQuality == 1) wantFusedFast = false;
+  s->activeLiveFgQuality = s->liveFgQuality;
+
+  auto tryConnectFused = [&](const std::string& cand, int timeoutMs) -> bool {
+    if (connectNpuFused(d, cand, timeoutMs, &s->fused, &s->fusedFlowIdx, &s->fusedWtIdx, &s->fusedCutIdx,
+                        &s->fusedInW, &s->fusedInH, &s->fusedWtW, &s->fusedWtH,
+                        &s->fusedS1W, &s->fusedS1H, &s->fusedIsU8, &s->fusedIsRife)) {
+      s->fusedSockName = cand;
+      return true;
+    }
+    return false;
+  };
   if (wantFused) {
-    s->hasFusedNpu = connectNpuFused(d, sockFused320, &s->fused, &s->fusedFlowIdx, &s->fusedWtIdx, &s->fusedCutIdx,
-                                     &s->fusedInW, &s->fusedInH, &s->fusedWtW, &s->fusedWtH);
-    if (!s->hasFusedNpu && wantLegacyFused && sockFused != sockFused320) {
-      s->hasFusedNpu = connectNpuFused(d, sockFused, &s->fused, &s->fusedFlowIdx, &s->fusedWtIdx, &s->fusedCutIdx,
-                                       &s->fusedInW, &s->fusedInH, &s->fusedWtW, &s->fusedWtH);
+    if (fusedEnv && fusedEnv[0]) {
+      s->hasFusedNpu = tryConnectFused(fusedEnv, 600);
+    } else if (wantFusedFast) {
+      /* Fast/Eco mode: Proto C (3.36ms, 0 B spill) -> Proto D (2.71ms) -> RIFE -> Pkg30 320 */
+      s->hasFusedNpu = tryConnectFused(sockFusedFg2C, 200);
+      if (!s->hasFusedNpu) s->hasFusedNpu = tryConnectFused(sockFusedFg2D, 100);
+      if (!s->hasFusedNpu) s->hasFusedNpu = tryConnectFused(sockFusedRife, 200);
+      if (!s->hasFusedNpu) s->hasFusedNpu = tryConnectFused(sockFused320, 600);
+      if (!s->hasFusedNpu && wantLegacyFused && sockFused != sockFused320) {
+        s->hasFusedNpu = tryConnectFused(sockFused, 300);
+      }
+    } else {
+      /* Quality default: MIT RIFE v4.25-lite (320x192, native 2x/3x MFG) -> Proto C -> Proto D -> Pkg30 320 */
+      s->hasFusedNpu = tryConnectFused(sockFusedRife, 250);
+      if (!s->hasFusedNpu) s->hasFusedNpu = tryConnectFused(sockFusedFg2C, 200);
+      if (!s->hasFusedNpu) s->hasFusedNpu = tryConnectFused(sockFusedFg2D, 100);
+      if (!s->hasFusedNpu) s->hasFusedNpu = tryConnectFused(sockFused320, 600);
+      if (!s->hasFusedNpu && wantLegacyFused && sockFused != sockFused320) {
+        s->hasFusedNpu = tryConnectFused(sockFused, 300);
+      }
     }
   }
   // Serialize device queues when a background thread submits/presents (1-frame presenter, pacerThread, or non-fused GPU bridge).
@@ -2599,8 +2819,7 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
     okS1 = connectNpu(d, sockS1, 144ULL * 240 * 6 * 2, 144ULL * 240 * 4 * 2, &s->s1);
   }
   if (!okS1 && !s->hasFusedNpu) {
-    s->hasFusedNpu = connectNpuFused(d, sockFused, &s->fused, &s->fusedFlowIdx, &s->fusedWtIdx, &s->fusedCutIdx,
-                                     &s->fusedInW, &s->fusedInH, &s->fusedWtW, &s->fusedWtH);
+    s->hasFusedNpu = tryConnectFused(sockFused, 600);
   }
   if (!okS1 && !s->hasFusedNpu) return false;
 
@@ -2744,6 +2963,8 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   }
   s->hudMaskInit = false;
   s->hudMaskValid = false;
+  s->flowInit = false;
+  s->flowValid = false;
 
   /* GameMV 4-slot splat output textures + 1x1 dummy validity texture + workspace SSBO + host-cached splCpuBuf */
   s->mvW = s->gpuBridgeGm ? 320 : 480;
@@ -2848,7 +3069,7 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
 
   VkDescriptorPoolSize dps[] = {
     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1792},
-    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256},
+    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 384},
     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 512},
   };
   VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 512, 3, dps};
@@ -2880,6 +3101,15 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   VkDescriptorSetLayoutCreateInfo d1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, bPackS1};
   d->createDsl(d->dev, &d1, nullptr, &s->dslPackS1);
 
+  VkDescriptorSetLayoutBinding bPackRife[4] = {
+    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+  };
+  VkDescriptorSetLayoutCreateInfo d1r{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, bPackRife};
+  d->createDsl(d->dev, &d1r, nullptr, &s->dslPackRife);
+
   VkDescriptorSetLayoutBinding bPackQ[2] = {
     {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -2908,13 +3138,14 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   VkDescriptorSetLayoutCreateInfo dBrGm{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 6, bBridgeGm};
   d->createDsl(d->dev, &dBrGm, nullptr, &s->dslBridgeGm);
 
-  VkDescriptorSetLayoutBinding bDecS1[4] = {
+  VkDescriptorSetLayoutBinding bDecS1[5] = {
     {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
   };
-  VkDescriptorSetLayoutCreateInfo d3s1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, bDecS1};
+  VkDescriptorSetLayoutCreateInfo d3s1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 5, bDecS1};
   d->createDsl(d->dev, &d3s1, nullptr, &s->dslDecS1);
 
   VkDescriptorSetLayoutBinding bDec[2] = {
@@ -2924,15 +3155,13 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   VkDescriptorSetLayoutCreateInfo d3{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, bDec};
   d->createDsl(d->dev, &d3, nullptr, &s->dslDecS3);
 
-  VkDescriptorSetLayoutBinding bHud[5] = {
-    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-    {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-    {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-    {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-    {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+  VkDescriptorSetLayoutBinding bDecRife[3] = {
+    {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
   };
-  VkDescriptorSetLayoutCreateInfo dHud{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 5, bHud};
-  d->createDsl(d->dev, &dHud, nullptr, &s->dslHudMask);
+  VkDescriptorSetLayoutCreateInfo d3r{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, bDecRife};
+  d->createDsl(d->dev, &d3r, nullptr, &s->dslDecRife);
 
   VkDescriptorSetLayoutBinding bWarp[8] = {
     {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -2947,12 +3176,14 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   VkDescriptorSetLayoutCreateInfo d4{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 8, bWarp};
   d->createDsl(d->dev, &d4, nullptr, &s->dslWarp);
 
-  VkDescriptorSetLayoutBinding bFgMv[17]{};
+  VkDescriptorSetLayoutBinding bFgMv[19]{};
   if (s->useMv64) {
     for (uint32_t b = 0; b <= 9; b++) bFgMv[b] = {b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     for (uint32_t b = 10; b <= 12; b++) bFgMv[b] = {b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     for (uint32_t b = 13; b <= 14; b++) bFgMv[b] = {b, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    VkDescriptorSetLayoutCreateInfo dMv{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 15, bFgMv};
+    for (uint32_t b = 15; b <= 16; b++) bFgMv[b] = {b, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    for (uint32_t b = 17; b <= 18; b++) bFgMv[b] = {b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo dMv{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 19, bFgMv};
     d->createDsl(d->dev, &dMv, nullptr, &s->dslFgMv);
   } else {
     for (uint32_t b = 0; b <= 11; b++) bFgMv[b] = {b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -2962,29 +3193,30 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
     d->createDsl(d->dev, &dMv, nullptr, &s->dslFgMv);
   }
 
-  VkPushConstantRange pcrP{VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
+  VkPushConstantRange pcrP{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
   VkPushConstantRange pcrBrGm{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
-  VkPushConstantRange pcrDecS1{VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
-  VkPushConstantRange pcrDecS3{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
-  VkPushConstantRange pcrHud{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+  VkPushConstantRange pcrDecS1{VK_SHADER_STAGE_COMPUTE_BIT, 0, 28};
+  VkPushConstantRange pcrDecS3{VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
   VkPushConstantRange pcrW{VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
   VkPushConstantRange pcrMv{VK_SHADER_STAGE_COMPUTE_BIT, 0, 48};
   VkPipelineLayoutCreateInfo plPS1{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslPackS1, 1, &pcrP};
+  VkPipelineLayoutCreateInfo plPRife{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslPackRife, 1, &pcrP};
   VkPipelineLayoutCreateInfo plPQ{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslPackQrgb, 1, &pcrP};
   VkPipelineLayoutCreateInfo plBr{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslBridge, 1, &pcrBrGm};
   VkPipelineLayoutCreateInfo plBrGm{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslBridgeGm, 1, &pcrBrGm};
   VkPipelineLayoutCreateInfo plDS1{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslDecS1, 1, &pcrDecS1};
   VkPipelineLayoutCreateInfo plDS3{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslDecS3, 1, &pcrDecS3};
-  VkPipelineLayoutCreateInfo plHud{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslHudMask, 1, &pcrHud};
+  VkPipelineLayoutCreateInfo plDRife{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslDecRife, 1, &pcrDecS3};
   VkPipelineLayoutCreateInfo plW{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslWarp, 1, &pcrW};
   VkPipelineLayoutCreateInfo plMv{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslFgMv, 1, &pcrMv};
   d->createPl(d->dev, &plPS1, nullptr, &s->plPackS1);
+  d->createPl(d->dev, &plPRife, nullptr, &s->plPackRife);
   d->createPl(d->dev, &plPQ, nullptr, &s->plPackQrgb);
   d->createPl(d->dev, &plBr, nullptr, &s->plBridge);
   d->createPl(d->dev, &plBrGm, nullptr, &s->plBridgeGm);
   d->createPl(d->dev, &plDS1, nullptr, &s->plDecS1);
   d->createPl(d->dev, &plDS3, nullptr, &s->plDecS3);
-  d->createPl(d->dev, &plHud, nullptr, &s->plHudMask);
+  d->createPl(d->dev, &plDRife, nullptr, &s->plDecRife);
   d->createPl(d->dev, &plW, nullptr, &s->plWarp);
   d->createPl(d->dev, &plMv, nullptr, &s->plFgMv);
 
@@ -2998,28 +3230,37 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
     d->destroyShaderModule(d->dev, sm, nullptr);
   };
   mkPipe(pack_mlfi_s1_spv, sizeof(pack_mlfi_s1_spv), s->plPackS1, &s->pPackS1);
-  if (s->hasFusedNpu) mkPipe(pack_mlfi_fused_spv, sizeof(pack_mlfi_fused_spv), s->plPackS1, &s->pPackFused);
+  if (s->hasFusedNpu) {
+    if (s->fusedIsRife) {
+      mkPipe(pack_rife_spv, sizeof(pack_rife_spv), s->plPackRife, &s->pPackRife);
+      mkPipe(decode_rife_spv, sizeof(decode_rife_spv), s->plDecRife, &s->pDecRife);
+    } else {
+      mkPipe(pack_mlfi_fused_spv, sizeof(pack_mlfi_fused_spv), s->plPackS1, &s->pPackFused);
+    }
+  }
   mkPipe(pack_mlfi_qrgb_spv, sizeof(pack_mlfi_qrgb_spv), s->plPackQrgb, &s->pPackQrgb);
   mkPipe(kBridgeMlfiSpv, sizeof(kBridgeMlfiSpv), s->plBridge, &s->pBridge);
   mkPipe(bridge_gamemv_spv, sizeof(bridge_gamemv_spv), s->plBridgeGm, &s->pBridgeGm);
   mkPipe(decode_mlfi_s1_spv, sizeof(decode_mlfi_s1_spv), s->plDecS1, &s->pDecS1);
   mkPipe(decode_mlfi_s3_spv, sizeof(decode_mlfi_s3_spv), s->plDecS3, &s->pDecS3);
-  mkPipe(hud_mask_spv, sizeof(hud_mask_spv), s->plHudMask, &s->pHudMask);
   if (s->useMv64) mkPipe(fg10_mv64_spv, sizeof(fg10_mv64_spv), s->plFgMv, &s->pFgMv);
   else            mkPipe(fg10_mv_spv,   sizeof(fg10_mv_spv),   s->plFgMv, &s->pFgMv);
   if (s->use10BitWarp)    mkPipe(warp_mlfi_10bit_spv, sizeof(warp_mlfi_10bit_spv), s->plWarp, &s->pWarp);
   else if (s->useHdrWarp) mkPipe(warp_mlfi_hdr_spv,   sizeof(warp_mlfi_hdr_spv),   s->plWarp, &s->pWarp);
   else                    mkPipe(warp_mlfi_spv,       sizeof(warp_mlfi_spv),       s->plWarp, &s->pWarp);
 
-  VkDescriptorBufferInfo dbS1In{s->s1.buf, s->s1.off[0], s->s1.bytes[0]};
-  VkDescriptorBufferInfo dbS1Out{s->s1.buf, s->s1.off[1], s->s1.bytes[1]};
-  VkDescriptorBufferInfo dbS3In{s->s3.buf, s->s3.off[0], s->s3.bytes[0]};
-  VkDescriptorBufferInfo dbS3Out{s->s3.buf, s->s3.off[1], s->s3.bytes[1]};
-  VkDescriptorBufferInfo dbFusedIn{}, dbFusedFlow{}, dbFusedWt{};
-  if (s->hasFusedNpu) {
-    dbFusedIn   = {s->fused.buf, s->fused.off[0], s->fused.bytes[0]};
-    dbFusedFlow = {s->fused.buf, s->fused.off[s->fusedFlowIdx], s->fused.bytes[s->fusedFlowIdx]};
-    dbFusedWt   = {s->fused.buf, s->fused.off[s->fusedWtIdx], s->fused.bytes[s->fusedWtIdx]};
+  VkDescriptorBufferInfo dbS1In[2]{}, dbS1Out[2]{}, dbS3In[2]{}, dbS3Out[2]{};
+  VkDescriptorBufferInfo dbFusedIn[2]{}, dbFusedFlow[2]{}, dbFusedWt[2]{};
+  for (int p = 0; p < 2; p++) {
+    dbS1In[p]  = {s->s1.buf, s->s1.inOff[p], s->s1.bytes[0]};
+    dbS1Out[p] = {s->s1.buf, s->s1.outOff[p][1], s->s1.bytes[1]};
+    dbS3In[p]  = {s->s3.buf, s->s3.inOff[p], s->s3.bytes[0]};
+    dbS3Out[p] = {s->s3.buf, s->s3.outOff[p][1], s->s3.bytes[1]};
+    if (s->hasFusedNpu) {
+      dbFusedIn[p]   = {s->fused.buf, s->fused.inOff[p], s->fused.bytes[0]};
+      dbFusedFlow[p] = {s->fused.buf, s->fused.outOff[p][s->fusedFlowIdx], s->fused.bytes[s->fusedFlowIdx]};
+      dbFusedWt[p]   = {s->fused.buf, s->fused.outOff[p][s->fusedWtIdx], s->fused.bytes[s->fusedWtIdx]};
+    }
   }
   VkDescriptorBufferInfo dbCut{s->cutBuf, 0, 16};
   VkDescriptorBufferInfo dbMvWork[11]{};
@@ -3034,7 +3275,7 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
     d->allocDs(d->dev, &da2, &s->dsDecS3[p]);
     if (s->s3.buf != VK_NULL_HANDLE) {
       VkWriteDescriptorSet w2[2] = {
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS3[p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS3Out, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS3[p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS3Out[p], nullptr},
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS3[p], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diW, nullptr, nullptr},
       };
       d->updateDs(d->dev, 2, w2, 0, nullptr);
@@ -3042,13 +3283,24 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
 
     if (s->hasFusedNpu) {
       VkDescriptorImageInfo diWF{VK_NULL_HANDLE, s->weightsFusedView[p] ? s->weightsFusedView[p] : s->weightsView[p], VK_IMAGE_LAYOUT_GENERAL};
-      VkDescriptorSetAllocateInfo da2f{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslDecS3};
-      d->allocDs(d->dev, &da2f, &s->dsDecS3Fused[p]);
-      VkWriteDescriptorSet w2f[2] = {
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS3Fused[p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbFusedWt, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS3Fused[p], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diWF, nullptr, nullptr},
-      };
-      d->updateDs(d->dev, 2, w2f, 0, nullptr);
+      if (s->fusedIsRife) {
+        VkDescriptorSetAllocateInfo da2r{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslDecRife};
+        d->allocDs(d->dev, &da2r, &s->dsDecS3Fused[p]);
+        VkWriteDescriptorSet w2r[3] = {
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS3Fused[p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbFusedWt[p], nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS3Fused[p], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diWF, nullptr, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS3Fused[p], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbFusedFlow[p], nullptr},
+        };
+        d->updateDs(d->dev, 3, w2r, 0, nullptr);
+      } else {
+        VkDescriptorSetAllocateInfo da2f{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslDecS3};
+        d->allocDs(d->dev, &da2f, &s->dsDecS3Fused[p]);
+        VkWriteDescriptorSet w2f[2] = {
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS3Fused[p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbFusedWt[p], nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS3Fused[p], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diWF, nullptr, nullptr},
+        };
+        d->updateDs(d->dev, 2, w2f, 0, nullptr);
+      }
     }
   }
 
@@ -3059,27 +3311,30 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
 
     for (int p = 0; p < 2; p++) {
       VkDescriptorImageInfo diFl{VK_NULL_HANDLE, s->flowView[p], VK_IMAGE_LAYOUT_GENERAL};
+      VkDescriptorImageInfo diPrevFl{s->samp, s->flowView[p ^ 1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
       if (s->s1.buf) {
         VkDescriptorSetAllocateInfo da1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslDecS1};
         d->allocDs(d->dev, &da1, &s->dsDecS1[i][p]);
-        VkWriteDescriptorSet w1[4] = {
-          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS1Out, nullptr},
+        VkWriteDescriptorSet w1[5] = {
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS1Out[p], nullptr},
           {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1[i][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diFl, nullptr, nullptr},
           {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1[i][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
           {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1[i][p], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1[i][p], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diPrevFl, nullptr, nullptr},
         };
-        d->updateDs(d->dev, 4, w1, 0, nullptr);
+        d->updateDs(d->dev, 5, w1, 0, nullptr);
       }
       if (s->hasFusedNpu) {
         VkDescriptorSetAllocateInfo da1f{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslDecS1};
         d->allocDs(d->dev, &da1f, &s->dsDecS1Fused[i][p]);
-        VkWriteDescriptorSet w1f[4] = {
-          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1Fused[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbFusedFlow, nullptr},
+        VkWriteDescriptorSet w1f[5] = {
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1Fused[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbFusedFlow[p], nullptr},
           {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1Fused[i][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diFl, nullptr, nullptr},
           {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1Fused[i][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
           {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1Fused[i][p], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1Fused[i][p], 4, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diPrevFl, nullptr, nullptr},
         };
-        d->updateDs(d->dev, 4, w1f, 0, nullptr);
+        d->updateDs(d->dev, 5, w1f, 0, nullptr);
       }
     }
 
@@ -3092,72 +3347,95 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
     };
     d->updateDs(d->dev, 2, wQ, 0, nullptr);
 
-    if (s->s1.buf) {
-      VkDescriptorSetAllocateInfo daS1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslPackS1};
-      d->allocDs(d->dev, &daS1, &s->dsPackS1[i]);
-      VkWriteDescriptorSet wS1[3] = {
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackS1[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackS1[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackS1[i], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS1In, nullptr},
-      };
-      d->updateDs(d->dev, 3, wS1, 0, nullptr);
-
-      VkDescriptorSetAllocateInfo daBr{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslBridge};
-      d->allocDs(d->dev, &daBr, &s->dsBridge[i]);
-      VkWriteDescriptorSet wBr[5] = {
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridge[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridge[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridge[i], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS1Out, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridge[i], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS3In, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridge[i], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbCut, nullptr},
-      };
-      d->updateDs(d->dev, 5, wBr, 0, nullptr);
-    }
-
-    if (s->hasFusedNpu) {
-      VkDescriptorSetAllocateInfo daPf{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslPackS1};
-      d->allocDs(d->dev, &daPf, &s->dsPackFused[i]);
-      VkWriteDescriptorSet wPf[3] = {
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFused[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFused[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFused[i], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbFusedIn, nullptr},
-      };
-      d->updateDs(d->dev, 3, wPf, 0, nullptr);
-    }
-
-    /* Static bindings for fg10_mv/fg10_mv64; sampler bindings updated dynamically per frame from fgMeta */
-    VkDescriptorSetAllocateInfo daMv{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslFgMv};
-    d->allocDs(d->dev, &daMv, &s->dsFgMv[i]);
     VkDescriptorImageInfo diGmOut{VK_NULL_HANDLE, s->gameMvView[i], VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo diGvOut{VK_NULL_HANDLE, s->gameValView[i], VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet wMv[14]{};
-    uint32_t wMvCnt = 0;
-    for (int k = 0; k < mvWorkCnt; k++) {
-      wMv[wMvCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[i], (uint32_t)k, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbMvWork[k], nullptr};
-    }
-    uint32_t bSpl = s->useMv64 ? 9u : 11u;
-    uint32_t bImg0 = s->useMv64 ? 13u : 15u;
-    wMv[wMvCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[i], bSpl, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbSplCpu, nullptr};
-    wMv[wMvCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[i], bImg0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diGmOut, nullptr, nullptr};
-    wMv[wMvCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[i], bImg0 + 1u, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diGvOut, nullptr, nullptr};
-    d->updateDs(d->dev, wMvCnt, wMv, 0, nullptr);
-
     VkDescriptorImageInfo diGmSamp{s->samp, s->gameMvView[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo diGvNear{s->sampNear, s->gameValView[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
-    VkDescriptorSetAllocateInfo daBrGm{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslBridgeGm};
-    d->allocDs(d->dev, &daBrGm, &s->dsBridgeGm[i]);
-    VkWriteDescriptorSet wBrGm[6]{};
-    uint32_t wBrGmCnt = 0;
-    wBrGm[wBrGmCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridgeGm[i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr};
-    wBrGm[wBrGmCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridgeGm[i], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr};
-    wBrGm[wBrGmCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridgeGm[i], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diGmSamp, nullptr, nullptr};
-    wBrGm[wBrGmCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridgeGm[i], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diGvNear, nullptr, nullptr};
-    if (s->s3.buf != VK_NULL_HANDLE) {
-      wBrGm[wBrGmCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridgeGm[i], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS3In, nullptr};
+    for (int p = 0; p < 2; p++) {
+      if (s->s1.buf) {
+        VkDescriptorSetAllocateInfo daS1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslPackS1};
+        d->allocDs(d->dev, &daS1, &s->dsPackS1[i][p]);
+        VkWriteDescriptorSet wS1[3] = {
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackS1[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackS1[i][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackS1[i][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS1In[p], nullptr},
+        };
+        d->updateDs(d->dev, 3, wS1, 0, nullptr);
+
+        VkDescriptorSetAllocateInfo daBr{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslBridge};
+        d->allocDs(d->dev, &daBr, &s->dsBridge[i][p]);
+        VkWriteDescriptorSet wBr[5] = {
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridge[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridge[i][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridge[i][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS1Out[p], nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridge[i][p], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS3In[p], nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridge[i][p], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbCut, nullptr},
+        };
+        d->updateDs(d->dev, 5, wBr, 0, nullptr);
+      }
+
+      if (s->hasFusedNpu) {
+        if (s->fusedIsRife) {
+          VkDescriptorSetAllocateInfo daPr{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslPackRife};
+          d->allocDs(d->dev, &daPr, &s->dsPackFused[i][p]);
+          VkWriteDescriptorSet wPr[4] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFused[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFused[i][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFused[i][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbFusedIn[p], nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFused[i][p], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbCut, nullptr},
+          };
+          d->updateDs(d->dev, 4, wPr, 0, nullptr);
+        } else {
+          VkDescriptorSetAllocateInfo daPf{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslPackS1};
+          d->allocDs(d->dev, &daPf, &s->dsPackFused[i][p]);
+          VkWriteDescriptorSet wPf[3] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFused[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFused[i][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFused[i][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbFusedIn[p], nullptr},
+          };
+          d->updateDs(d->dev, 3, wPf, 0, nullptr);
+        }
+      }
+
+      /* Static bindings for fg10_mv/fg10_mv64 (+ fused bridge_gamemv bindings 15..18 for mv64); MV/depth samplers updated per frame */
+      VkDescriptorSetAllocateInfo daMv{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslFgMv};
+      d->allocDs(d->dev, &daMv, &s->dsFgMv[i][p]);
+      VkWriteDescriptorSet wMv[18]{};
+      uint32_t wMvCnt = 0;
+      for (int k = 0; k < mvWorkCnt; k++) {
+        wMv[wMvCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[i][p], (uint32_t)k, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbMvWork[k], nullptr};
+      }
+      uint32_t bSpl = s->useMv64 ? 9u : 11u;
+      uint32_t bImg0 = s->useMv64 ? 13u : 15u;
+      wMv[wMvCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[i][p], bSpl, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbSplCpu, nullptr};
+      wMv[wMvCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[i][p], bImg0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diGmOut, nullptr, nullptr};
+      wMv[wMvCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[i][p], bImg0 + 1u, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diGvOut, nullptr, nullptr};
+      if (s->useMv64) {
+        wMv[wMvCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[i][p], 15u, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr};
+        wMv[wMvCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[i][p], 16u, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr};
+        if (s->s3.buf != VK_NULL_HANDLE) {
+          wMv[wMvCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[i][p], 17u, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS3In[p], nullptr};
+        }
+        wMv[wMvCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[i][p], 18u, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbCut, nullptr};
+      }
+      d->updateDs(d->dev, wMvCnt, wMv, 0, nullptr);
+
+      VkDescriptorSetAllocateInfo daBrGm{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslBridgeGm};
+      d->allocDs(d->dev, &daBrGm, &s->dsBridgeGm[i][p]);
+      VkWriteDescriptorSet wBrGm[6]{};
+      uint32_t wBrGmCnt = 0;
+      wBrGm[wBrGmCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridgeGm[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr};
+      wBrGm[wBrGmCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridgeGm[i][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr};
+      wBrGm[wBrGmCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridgeGm[i][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diGmSamp, nullptr, nullptr};
+      wBrGm[wBrGmCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridgeGm[i][p], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diGvNear, nullptr, nullptr};
+      if (s->s3.buf != VK_NULL_HANDLE) {
+        wBrGm[wBrGmCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridgeGm[i][p], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS3In[p], nullptr};
+      }
+      wBrGm[wBrGmCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridgeGm[i][p], 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbCut, nullptr};
+      d->updateDs(d->dev, wBrGmCnt, wBrGm, 0, nullptr);
     }
-    wBrGm[wBrGmCnt++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsBridgeGm[i], 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbCut, nullptr};
-    d->updateDs(d->dev, wBrGmCnt, wBrGm, 0, nullptr);
+
     for (int p = 0; p < 2; p++) {
       VkDescriptorImageInfo diFl{s->samp, s->flowView[p], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
       VkDescriptorImageInfo diWt{s->samp, s->weightsView[p], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -3165,27 +3443,6 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
       VkDescriptorImageInfo diGen{VK_NULL_HANDLE, s->genView[p], VK_IMAGE_LAYOUT_GENERAL};
       VkDescriptorImageInfo diHudPrev{s->samp, s->hudMaskView[p ^ 1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
       VkDescriptorImageInfo diHudOut{VK_NULL_HANDLE, s->hudMaskView[p], VK_IMAGE_LAYOUT_GENERAL};
-
-      VkDescriptorSetAllocateInfo daHud{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslHudMask};
-      d->allocDs(d->dev, &daHud, &s->dsHudMask[i][p]);
-      VkWriteDescriptorSet wHud[5] = {
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsHudMask[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsHudMask[i][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsHudMask[i][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diFl, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsHudMask[i][p], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diHudPrev, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsHudMask[i][p], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diHudOut, nullptr, nullptr},
-      };
-      d->updateDs(d->dev, 5, wHud, 0, nullptr);
-
-      d->allocDs(d->dev, &daHud, &s->dsHudMaskGm[i][p]);
-      VkWriteDescriptorSet wHudGm[5] = {
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsHudMaskGm[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsHudMaskGm[i][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsHudMaskGm[i][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diGmSamp, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsHudMaskGm[i][p], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diHudPrev, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsHudMaskGm[i][p], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diHudOut, nullptr, nullptr},
-      };
-      d->updateDs(d->dev, 5, wHudGm, 0, nullptr);
 
       VkDescriptorSetAllocateInfo daW{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslWarp};
       d->allocDs(d->dev, &daW, &s->dsWarp[i][p]);
@@ -3322,12 +3579,15 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
     d->fgMeta.activeSwaps++;
   }
   double dtHz = s->refreshDurationNs > 0 ? (1e9 / (double)s->refreshDurationNs) : 0.0;
-  LOGF("ACTIVE! AMD FSR 4.0.2 ML FrameGen %ux%u fmt=%d hdrF=%d warp=%s(dir=%d) mult=%dx s3=%ux%u mv=%ux%u(mv64=%d) 1f=%d held=%d pace=%d dt=%d(%.1fHz) pm=%d fused=%d hud=%d(%ux%u) @%s + @%s (async=%d, bridge=%s, gmBr=%s, gamemv=%d, skipS1=%d, copy=%d/%d, swapRB=%d, cut=%.2f, lowLat=%d, %zu swapchain imgs)",
+  LOGF("ACTIVE! FrameGen 2.0 %ux%u fmt=%d hdrF=%d warp=%s(dir=%d) mult=%dx s3=%ux%u mv=%ux%u(mv64=%d) 1f=%d held=%d pace=%d dt=%d(%.1fHz) pm=%d fused=%d(%s:%ux%u/s1=%ux%u/%s,pp2=%d) hud=%d(%ux%u) @%s + @%s (async=%d, bridge=%s, gmBr=%s, gamemv=%d, skipS1=%d, copy=%d/%d, swapRB=%d, cut=%.2f, lowLat=%d, %zu swapchain imgs)",
        s->W, s->H, (int)s->fmt, s->isHdrFloat, s->use10BitWarp ? "10bit" : (s->useHdrWarp ? "hdr16f" : "sdr8"),
        (int)s->canDirectWarp, s->fgMult, s->s3W, s->s3H, s->mvW, s->mvH, (int)s->useMv64, (int)s->use1Frame, (int)s->useHeldReal, (int)s->pacerEnabled,
-       (int)s->displayTimingActive, dtHz, (int)s->presentMode, (int)s->hasFusedNpu, (int)s->hudGuardEnabled, hudW, hudH,
+       (int)s->displayTimingActive, dtHz, (int)s->presentMode, (int)s->hasFusedNpu,
+       s->hasFusedNpu ? s->fusedSockName.c_str() : "none", s->fusedInW, s->fusedInH, s->fusedS1W, s->fusedS1H,
+       s->fusedIsRife ? "rife-u8" : (s->fusedIsU8 ? "u8" : "fp16"), (int)s->fused.hasPp2,
+       (int)s->hudGuardEnabled, hudW, hudH,
        sockS1.c_str(), sockS3.c_str(),
-       (int)s->asyncMode, s->gpuBridge ? "gpu" : "cpu", s->gpuBridgeGm ? "gpu-inpack" : "cpu",
+       (int)s->asyncMode, s->gpuBridge ? "gpu" : "cpu", s->gpuBridgeGm ? (s->useMv64 ? "fused-mv64" : "gpu-inpack") : "cpu",
        (int)s->gameMvEnabled, (int)s->skipS1OnGameMv,
        (int)s->canCopy, (int)s->canCopyGen, s->canDirectWarp ? s->swapRB : s->swapRBGen, s->cutThresh, (int)s->lowLatJit, s->realImgs.size());
   return true;
@@ -3822,10 +4082,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         s->lastStatusWrite = now_ms();
         writeFgStatus(s->statusPath, "standby", s->W, s->H, s->fgMult, 0.0, 0.0, 0.0, false);
       }
-    } else if (want && s->active && s->live1FrameOpt >= 0 && ((s->live1FrameOpt != 0) != s->use1Frame)) {
+    } else if (want && s->active &&
+               ((s->live1FrameOpt >= 0 && ((s->live1FrameOpt != 0) != s->use1Frame)) ||
+                (s->liveFgQuality >= 0 && s->liveFgQuality != s->activeLiveFgQuality))) {
       teardownFgResources(d, s);
       if (initFgNpu(d, s)) {
-        LOGF("LIVE ONEFRAME = %d", (int)s->use1Frame);
+        LOGF("LIVE RECONNECT: oneframe=%d quality=%s (%s)", (int)s->use1Frame,
+             s->fusedIsRife ? "rife" : (s->fusedIsU8 ? "fast-u8" : "legacy"),
+             s->fusedSockName.c_str());
       } else {
         teardownFgResources(d, s);
         s->retryAfterMs = now_ms() + 2000.0;
@@ -4031,6 +4295,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       drainPresenter(s);
       s->needSeedHist = true;
       s->hudMaskValid = false;
+      s->flowValid = false;
       VkResult pr = lockedPresent(d, s, q, pPI);
       s->realFrames++;
       applyBaseCapOrJit(s, 0.0);
@@ -4074,10 +4339,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     }
     if (nextHasGameMv && nextSkipS1 && !ensureS3Connected(d, s)) nextHasGameMv = false;
     bool doGpuBridgeGm = nextHasGameMv && nextSkipS1 && s->gpuBridgeGm && s->pBridgeGm;
-    bool doFused = kickNext && !(nextHasGameMv && nextSkipS1) && s->hasFusedNpu && s->pPackFused;
+    bool fuseGmBridge = doGpuBridgeGm && s->useMv64 && (s->mvW == s->s3W) && (s->mvH == s->s3H) && (s->s3HPad == s->s3H) && (s->s3.buf != VK_NULL_HANDLE);
+    bool doFused = kickNext && !(nextHasGameMv && nextSkipS1) && s->hasFusedNpu &&
+                   (s->fusedIsRife ? (s->pPackRife != VK_NULL_HANDLE) : (s->pPackFused != VK_NULL_HANDLE));
     bool needPackS1 = kickNext && !(nextHasGameMv && nextSkipS1) && !doFused && (s->s1.buf != VK_NULL_HANDLE);
     bool needQrgbCur = (!doGpuBridgeGm && !doFused) && (!s->gpuBridge || (nextHasGameMv && !doGpuBridgeGm));
     bool needQrgbPrev = needQrgbCur && kickNext && !s->qRgbValid[nextPair];
+    int inSlot = p;
 
     if (nextHasGameMv) {
       VkDescriptorImageInfo diM{s->sampNear, gmMvView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -4085,9 +4353,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       VkDescriptorImageInfo diDP{s->sampNear, gmDepPView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
       uint32_t bSamp = s->useMv64 ? 10u : 12u;
       VkWriteDescriptorSet wDyn[3] = {
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[nextPair], bSamp + 0u, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diM, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[nextPair], bSamp + 1u, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diDC, nullptr, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[nextPair], bSamp + 2u, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diDP, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[nextPair][inSlot], bSamp + 0u, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diM, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[nextPair][inSlot], bSamp + 1u, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diDC, nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[nextPair][inSlot], bSamp + 2u, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diDP, nullptr, nullptr},
       };
       d->updateDs(d->dev, 3, wDyn, 0, nullptr);
     }
@@ -4102,8 +4370,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       d->cmdResetQueryPool(s->cbPack, s->qpool, 0, 6);
       d->cmdWriteTimestamp(s->cbPack, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qpool, 0);
     }
-    if (!s->dummyValInit || !s->hudMaskInit) {
-      VkImageMemoryBarrier initBars[3]{};
+    if (!s->dummyValInit || !s->hudMaskInit || !s->flowInit) {
+      VkImageMemoryBarrier initBars[5]{};
       uint32_t initCnt = 0;
       if (!s->dummyValInit) {
         initBars[initCnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_READ_BIT,
@@ -4119,6 +4387,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         }
         s->hudMaskInit = true;
         s->hudMaskValid = false;
+      }
+      if (!s->flowInit) {
+        for (int m = 0; m < 2; m++) {
+          initBars[initCnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_READ_BIT,
+                                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                 VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->flowImg[m], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        }
+        s->flowInit = true;
+        s->flowValid = false;
       }
       d->cmdBarrier(s->cbPack, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     0, 0, nullptr, 0, nullptr, initCnt, initBars);
@@ -4174,7 +4451,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     }
 
     if (nextHasGameMv) {
-      if (doGpuBridgeGm) {
+      if (doGpuBridgeGm && !fuseGmBridge) {
         if (d->cmdFillBuffer) d->cmdFillBuffer(s->cbPack, s->cutBuf, 0, 16, 0);
         else if (s->cutPtr) { for (int k = 0; k < 4; k++) s->cutPtr[k] = 0; }
       }
@@ -4189,7 +4466,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       d->cmdBarrier(s->cbPack, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     0, 0, nullptr, 0, nullptr, 2, gmPre);
       d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pFgMv);
-      d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plFgMv, 0, 1, &s->dsFgMv[nextPair], 0, nullptr);
+      d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plFgMv, 0, 1, &s->dsFgMv[nextPair][inSlot], 0, nullptr);
       struct FgMvPc {
         int szX, szY, rszX, rszY;
         int mode, which, rev, hasDepth;
@@ -4203,7 +4480,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       pcMv.scalex = (gmFlags & VELA_FG_F_MV_NORM_UV) ? gmScaleX : (gmScaleX / (float)gmRW);
       pcMv.scaley = (gmFlags & VELA_FG_F_MV_NORM_UV) ? gmScaleY : (gmScaleY / (float)gmRH);
       pcMv.flip = (gmFlags & VELA_FG_F_FLIP_Y) ? 1 : 0;
-      pcMv.pad = doGpuBridgeGm ? 0 : 1;
+      pcMv.pad = fuseGmBridge ? (2 | (s->isHdrFloat ? 4 : 0)) : (doGpuBridgeGm ? 0 : 1);
       VkMemoryBarrier compBar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
       uint32_t mvGx = (s->mvW + 15) / 16, mvGy = (s->mvH + 15) / 16;
@@ -4244,18 +4521,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     if (doProfPack) d->cmdWriteTimestamp(s->cbPack, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qpool, 4);
 
     if (doGpuBridgeGm || doFused || needPackS1) {
-      /* GPU-side ordering: ensure previous frame's cbPresWarp decode finishes reading NPU buffers before overwriting inputs! */
+      /* GPU-side ordering for single-slot NPU buffers only (pp2 uses disjoint slots p vs p^1 -> zero stall!) */
       VkBufferMemoryBarrier preNpu[3]{};
       uint32_t preCnt = 0;
-      if (doGpuBridgeGm && s->s3.buf) {
+      if (doGpuBridgeGm && !fuseGmBridge && s->s3.buf && !s->s3.hasPp2) {
         preNpu[preCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s3.buf, 0, VK_WHOLE_SIZE};
       }
-      if (doFused && s->fused.buf) {
+      if (doFused && s->fused.buf && !s->fused.hasPp2) {
         preNpu[preCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->fused.buf, 0, VK_WHOLE_SIZE};
       }
-      if (needPackS1 && s->s1.buf) {
+      if (needPackS1 && s->s1.buf && !s->s1.hasPp2) {
         preNpu[preCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s1.buf, 0, VK_WHOLE_SIZE};
       }
@@ -4265,7 +4542,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       }
     }
 
-    if (doGpuBridgeGm) {
+    if (doGpuBridgeGm && !fuseGmBridge) {
       VkBufferMemoryBarrier cutPre{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
                                    VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
                                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
@@ -4273,19 +4550,37 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       d->cmdBarrier(s->cbPack, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &cutPre, 0, nullptr);
       d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pBridgeGm);
-      d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plBridgeGm, 0, 1, &s->dsBridgeGm[nextPair], 0, nullptr);
+      d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plBridgeGm, 0, 1, &s->dsBridgeGm[nextPair][inSlot], 0, nullptr);
       struct { int isHdrFloat, s3W, s3H, s3HPad; } pcBrGm{s->isHdrFloat, (int)s->s3W, (int)s->s3H, (int)s->s3HPad};
       d->cmdPushConst(s->cbPack, s->plBridgeGm, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcBrGm), &pcBrGm);
       d->cmdDispatch(s->cbPack, (s->s3W + 15u) / 16u, (s->s3HPad + 15u) / 16u, 1);
     } else if (doFused) {
-      d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pPackFused);
-      d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plPackS1, 0, 1, &s->dsPackFused[nextPair], 0, nullptr);
-      struct { int isHdrFloat, inW, inH; } pcPf{s->isHdrFloat, (int)s->fusedInW, (int)s->fusedInH};
-      d->cmdPushConst(s->cbPack, s->plPackS1, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcPf), &pcPf);
-      d->cmdDispatch(s->cbPack, (s->fusedInW + 15u) / 16u, (s->fusedInH + 15u) / 16u, 1);
+      if (s->fusedIsRife) {
+        if (d->cmdFillBuffer) d->cmdFillBuffer(s->cbPack, s->cutBuf, 0, 16, 0);
+        else if (s->cutPtr) { for (int k = 0; k < 4; k++) s->cutPtr[k] = 0; }
+        VkBufferMemoryBarrier cutPre{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+                                     VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+                                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->cutBuf, 0, 16};
+        d->cmdBarrier(s->cbPack, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &cutPre, 0, nullptr);
+        d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pPackRife);
+        d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plPackRife, 0, 1, &s->dsPackFused[nextPair][inSlot], 0, nullptr);
+        float tPack = (s->fgMult >= 3 && s->realImgs.size() >= 7) ? (1.0f / 3.0f) : 0.5f;
+        struct { int isHdrFloat, inW, inH; float t; } pcPr{s->isHdrFloat, (int)s->fusedInW, (int)s->fusedInH, tPack};
+        d->cmdPushConst(s->cbPack, s->plPackRife, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcPr), &pcPr);
+        d->cmdDispatch(s->cbPack, ((s->fusedInW >> 2) + 15u) / 16u, (s->fusedInH + 15u) / 16u, 1);
+      } else {
+        d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pPackFused);
+        d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plPackS1, 0, 1, &s->dsPackFused[nextPair][inSlot], 0, nullptr);
+        struct { int isHdrFloat, inW, inH, isU8; } pcPf{s->isHdrFloat, (int)s->fusedInW, (int)s->fusedInH, s->fusedIsU8 ? 1 : 0};
+        d->cmdPushConst(s->cbPack, s->plPackS1, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcPf), &pcPf);
+        uint32_t pfW = s->fusedIsU8 ? (s->fusedInW >> 1) : s->fusedInW;
+        d->cmdDispatch(s->cbPack, (pfW + 15u) / 16u, (s->fusedInH + 15u) / 16u, 1);
+      }
     } else if (needPackS1) {
       d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pPackS1);
-      d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plPackS1, 0, 1, &s->dsPackS1[nextPair], 0, nullptr);
+      d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plPackS1, 0, 1, &s->dsPackS1[nextPair][inSlot], 0, nullptr);
       d->cmdPushConst(s->cbPack, s->plPackS1, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &s->isHdrFloat);
       d->cmdDispatch(s->cbPack, (240 + 15) / 16, (144 + 15) / 16, 1);
     }
@@ -4294,7 +4589,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       s->packTsValid = true;
     }
 
-    VkBufferMemoryBarrier bbs[4];
+    VkBufferMemoryBarrier bbs[5];
     uint32_t bbCnt = 0;
     if (needQrgbCur) {
       bbs[bbCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
@@ -4310,15 +4605,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     }
     if (doGpuBridgeGm) {
       bbs[bbCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
-                      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s3.buf, s->s3.off[0], s->s3.bytes[0]};
+                      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s3.buf, s->s3.inOff[inSlot], s->s3.bytes[0]};
       bbs[bbCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
                       VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->cutBuf, 0, 16};
     } else if (doFused) {
       bbs[bbCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
-                      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->fused.buf, s->fused.off[0], s->fused.bytes[0]};
+                      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->fused.buf, s->fused.inOff[inSlot], s->fused.bytes[0]};
+      if (s->fusedIsRife) {
+        bbs[bbCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+                        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->cutBuf, 0, 16};
+      }
     } else if (needPackS1) {
       bbs[bbCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
-                      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s1.buf, s->s1.off[0], s->s1.bytes[0]};
+                      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s1.buf, s->s1.inOff[inSlot], s->s1.bytes[0]};
     }
     if (bbCnt > 0) {
       d->cmdBarrier(s->cbPack, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, bbCnt, bbs, 0, nullptr);
@@ -4516,10 +4815,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
   }
   if (nextHasGameMv && nextSkipS1 && !ensureS3Connected(d, s)) nextHasGameMv = false;
   bool doGpuBridgeGm = nextHasGameMv && nextSkipS1 && s->gpuBridgeGm && s->pBridgeGm;
-  bool doFused = kickNext && !(nextHasGameMv && nextSkipS1) && s->hasFusedNpu && s->pPackFused;
+  bool fuseGmBridge = doGpuBridgeGm && s->useMv64 && (s->mvW == s->s3W) && (s->mvH == s->s3H) && (s->s3HPad == s->s3H) && (s->s3.buf != VK_NULL_HANDLE);
+  bool doFused = kickNext && !(nextHasGameMv && nextSkipS1) && s->hasFusedNpu &&
+                 (s->fusedIsRife ? (s->pPackRife != VK_NULL_HANDLE) : (s->pPackFused != VK_NULL_HANDLE));
   bool needPackS1 = kickNext && !(nextHasGameMv && nextSkipS1) && !doFused && (s->s1.buf != VK_NULL_HANDLE);
   bool needQrgbCur = (!doGpuBridgeGm && !doFused) && (!s->gpuBridge || (nextHasGameMv && !doGpuBridgeGm));
   bool needQrgbPrev = needQrgbCur && kickNext && !s->qRgbValid[nextPair];
+  int inSlot = p ^ 1;
 
   if (nextHasGameMv) {
     VkDescriptorImageInfo diM{s->sampNear, gmMvView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -4527,9 +4829,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     VkDescriptorImageInfo diDP{s->sampNear, gmDepPView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     uint32_t bSamp = s->useMv64 ? 10u : 12u;
     VkWriteDescriptorSet wDyn[3] = {
-      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[nextPair], bSamp + 0u, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diM, nullptr, nullptr},
-      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[nextPair], bSamp + 1u, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diDC, nullptr, nullptr},
-      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[nextPair], bSamp + 2u, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diDP, nullptr, nullptr},
+      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[nextPair][inSlot], bSamp + 0u, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diM, nullptr, nullptr},
+      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[nextPair][inSlot], bSamp + 1u, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diDC, nullptr, nullptr},
+      {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsFgMv[nextPair][inSlot], bSamp + 2u, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diDP, nullptr, nullptr},
     };
     d->updateDs(d->dev, 3, wDyn, 0, nullptr);
   }
@@ -4545,8 +4847,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     d->cmdWriteTimestamp(s->cbPack, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qpool, 0);
   }
 
-  if (!s->dummyValInit || !s->hudMaskInit) {
-    VkImageMemoryBarrier initBars[3]{};
+  if (!s->dummyValInit || !s->hudMaskInit || !s->flowInit) {
+    VkImageMemoryBarrier initBars[5]{};
     uint32_t initCnt = 0;
     if (!s->dummyValInit) {
       initBars[initCnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_READ_BIT,
@@ -4562,6 +4864,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       }
       s->hudMaskInit = true;
       s->hudMaskValid = false;
+    }
+    if (!s->flowInit) {
+      for (int m = 0; m < 2; m++) {
+        initBars[initCnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_READ_BIT,
+                               VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->flowImg[m], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+      }
+      s->flowInit = true;
+      s->flowValid = false;
     }
     d->cmdBarrier(s->cbPack, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                   0, 0, nullptr, 0, nullptr, initCnt, initBars);
@@ -4612,16 +4923,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     uint32_t invCnt = 0;
     if (readyUsedFused) {
       npuInval[invCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->fused.buf, s->fused.off[s->fusedFlowIdx], s->fused.bytes[s->fusedFlowIdx]};
+                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->fused.buf, s->fused.outOff[p][s->fusedFlowIdx], s->fused.bytes[s->fusedFlowIdx]};
       npuInval[invCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->fused.buf, s->fused.off[s->fusedWtIdx], s->fused.bytes[s->fusedWtIdx]};
+                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->fused.buf, s->fused.outOff[p][s->fusedWtIdx], s->fused.bytes[s->fusedWtIdx]};
     } else {
       if (!readySkipS1) {
         npuInval[invCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s1.buf, s->s1.off[1], s->s1.bytes[1]};
+                              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s1.buf, s->s1.outOff[p][1], s->s1.bytes[1]};
       }
       npuInval[invCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s3.buf, s->s3.off[1], s->s3.bytes[1]};
+                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s3.buf, s->s3.outOff[p][1], s->s3.bytes[1]};
     }
     VkImageMemoryBarrier decPre[2]{};
     uint32_t decPreCnt = 0;
@@ -4640,17 +4951,31 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecS1);
       VkDescriptorSet d1s = readyUsedFused ? s->dsDecS1Fused[readyPair][p] : s->dsDecS1[readyPair][p];
       d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecS1, 0, 1, &d1s, 0, nullptr);
-      struct { int outW, outH, isHdrFloat; } pcDec1{(int)s->W, (int)s->H, s->isHdrFloat};
+      int decS1W = readyUsedFused ? (int)s->fusedS1W : 240;
+      int decS1H = readyUsedFused ? (int)s->fusedS1H : 135;
+      struct { int outW, outH, isHdrFloat, s1W, s1H, usePrevFlow; float t; } pcDec1{
+        (int)s->W, (int)s->H, s->isHdrFloat, decS1W, decS1H, (s->flowValid && !readyCut) ? 1 : 0, 0.5f
+      };
       d->cmdPushConst(s->cbPack, s->plDecS1, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcDec1), &pcDec1);
       d->cmdDispatch(s->cbPack, (480 + 15) / 16, (270 + 15) / 16, 1);
     }
 
-    d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecS3);
-    VkDescriptorSet d3s = readyUsedFused ? s->dsDecS3Fused[p] : s->dsDecS3[p];
-    d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecS3, 0, 1, &d3s, 0, nullptr);
-    struct { int s3W, s3H; } pcDec{decW, decH};
-    d->cmdPushConst(s->cbPack, s->plDecS3, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcDec), &pcDec);
-    d->cmdDispatch(s->cbPack, ((uint32_t)(decW / 2) + 15u) / 16u, ((uint32_t)decH + 15u) / 16u, 1);
+    if (readyUsedFused && s->fusedIsRife) {
+      d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecRife);
+      d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecRife, 0, 1, &s->dsDecS3Fused[p], 0, nullptr);
+      struct { int s3W, s3H, isU8; } pcDec{decW, decH, 1};
+      d->cmdPushConst(s->cbPack, s->plDecRife, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcDec), &pcDec);
+      d->cmdDispatch(s->cbPack, (((uint32_t)decW >> 2) + 15u) / 16u, ((uint32_t)decH + 15u) / 16u, 1);
+    } else {
+      d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecS3);
+      VkDescriptorSet d3s = readyUsedFused ? s->dsDecS3Fused[p] : s->dsDecS3[p];
+      d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecS3, 0, 1, &d3s, 0, nullptr);
+      int decIsU8 = (readyUsedFused && s->fusedIsU8) ? 1 : 0;
+      struct { int s3W, s3H, isU8; } pcDec{decW, decH, decIsU8};
+      d->cmdPushConst(s->cbPack, s->plDecS3, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcDec), &pcDec);
+      uint32_t decCols = decIsU8 ? ((uint32_t)decW >> 2) : ((uint32_t)decW >> 1);
+      d->cmdDispatch(s->cbPack, (decCols + 15u) / 16u, ((uint32_t)decH + 15u) / 16u, 1);
+    }
 
     VkImageMemoryBarrier decPost[2]{};
     uint32_t decPostCnt = 0;
@@ -4664,12 +4989,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
                              VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, wtDst, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     d->cmdBarrier(s->cbPack, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                   0, 0, nullptr, 0, nullptr, decPostCnt, decPost);
+    s->flowValid = (!readySkipS1 && !readyCut);
   }
   if (doProfPack) d->cmdWriteTimestamp(s->cbPack, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qpool, 3);
 
   if (nextHasGameMv) {
     /* Depth-dilated GameMV 320x180 splatting with 2-pass jump-flood hole-fill (step=1, 3) */
-    if (doGpuBridgeGm) {
+    if (doGpuBridgeGm && !fuseGmBridge) {
       if (d->cmdFillBuffer) d->cmdFillBuffer(s->cbPack, s->cutBuf, 0, 16, 0);
       else if (s->cutPtr) { for (int k = 0; k < 4; k++) s->cutPtr[k] = 0; }
     }
@@ -4684,13 +5010,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     d->cmdBarrier(s->cbPack, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                   0, 0, nullptr, 0, nullptr, 2, gmPre);
     d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pFgMv);
-    d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plFgMv, 0, 1, &s->dsFgMv[nextPair], 0, nullptr);
+    d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plFgMv, 0, 1, &s->dsFgMv[nextPair][inSlot], 0, nullptr);
 
     struct FgMvPc {
       int szX, szY, rszX, rszY;
       int mode, which, rev, hasDepth;
       float scalex, scaley;
-      int flip, pad; // pad: 1 = write splCpuBuf for CPU bridge, 0 = skip 2MB write (GPU bridge)
+      int flip, pad; // bit0: write splCpu, bit1: fused S3 bridge (+ zero uCut), bit2: isHdrFloat
     } pcMv{};
     pcMv.szX = (int)s->mvW; pcMv.szY = (int)s->mvH;
     pcMv.rszX = (int)gmRW; pcMv.rszY = (int)gmRH;
@@ -4699,7 +5025,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     pcMv.scalex = (gmFlags & VELA_FG_F_MV_NORM_UV) ? gmScaleX : (gmScaleX / (float)gmRW);
     pcMv.scaley = (gmFlags & VELA_FG_F_MV_NORM_UV) ? gmScaleY : (gmScaleY / (float)gmRH);
     pcMv.flip = (gmFlags & VELA_FG_F_FLIP_Y) ? 1 : 0;
-    pcMv.pad = doGpuBridgeGm ? 0 : 1;
+    pcMv.pad = fuseGmBridge ? (2 | (s->isHdrFloat ? 4 : 0)) : (doGpuBridgeGm ? 0 : 1);
 
     VkMemoryBarrier compBar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
@@ -4752,7 +5078,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
   }
   if (doProfPack) d->cmdWriteTimestamp(s->cbPack, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->qpool, 4);
 
-  if (doGpuBridgeGm) {
+  if (doGpuBridgeGm && !fuseGmBridge) {
     /* In-cbPack GPU GameMV -> Stage 3 bridge (~0.14ms GPU @ 320x180, 0.00ms CPU, zero queueMu!) */
     VkBufferMemoryBarrier cutPre{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
                                  VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
@@ -4761,19 +5087,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     d->cmdBarrier(s->cbPack, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &cutPre, 0, nullptr);
     d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pBridgeGm);
-    d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plBridgeGm, 0, 1, &s->dsBridgeGm[nextPair], 0, nullptr);
+    d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plBridgeGm, 0, 1, &s->dsBridgeGm[nextPair][inSlot], 0, nullptr);
     struct { int isHdrFloat, s3W, s3H, s3HPad; } pcBrGm{s->isHdrFloat, (int)s->s3W, (int)s->s3H, (int)s->s3HPad};
     d->cmdPushConst(s->cbPack, s->plBridgeGm, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcBrGm), &pcBrGm);
     d->cmdDispatch(s->cbPack, (s->s3W + 15u) / 16u, (s->s3HPad + 15u) / 16u, 1);
   } else if (doFused) {
-    d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pPackFused);
-    d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plPackS1, 0, 1, &s->dsPackFused[nextPair], 0, nullptr);
-    struct { int isHdrFloat, inW, inH; } pcPf{s->isHdrFloat, (int)s->fusedInW, (int)s->fusedInH};
-    d->cmdPushConst(s->cbPack, s->plPackS1, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcPf), &pcPf);
-    d->cmdDispatch(s->cbPack, (s->fusedInW + 15u) / 16u, (s->fusedInH + 15u) / 16u, 1);
+    if (s->fusedIsRife) {
+      if (d->cmdFillBuffer) d->cmdFillBuffer(s->cbPack, s->cutBuf, 0, 16, 0);
+      else if (s->cutPtr) { for (int k = 0; k < 4; k++) s->cutPtr[k] = 0; }
+      VkBufferMemoryBarrier cutPre{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+                                   VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
+                                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                                   VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->cutBuf, 0, 16};
+      d->cmdBarrier(s->cbPack, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &cutPre, 0, nullptr);
+      d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pPackRife);
+      d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plPackRife, 0, 1, &s->dsPackFused[nextPair][inSlot], 0, nullptr);
+      struct { int isHdrFloat, inW, inH; float t; } pcPr{s->isHdrFloat, (int)s->fusedInW, (int)s->fusedInH, 0.5f};
+      d->cmdPushConst(s->cbPack, s->plPackRife, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcPr), &pcPr);
+      d->cmdDispatch(s->cbPack, ((s->fusedInW >> 2) + 15u) / 16u, (s->fusedInH + 15u) / 16u, 1);
+    } else {
+      d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pPackFused);
+      d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plPackS1, 0, 1, &s->dsPackFused[nextPair][inSlot], 0, nullptr);
+      struct { int isHdrFloat, inW, inH, isU8; } pcPf{s->isHdrFloat, (int)s->fusedInW, (int)s->fusedInH, s->fusedIsU8 ? 1 : 0};
+      d->cmdPushConst(s->cbPack, s->plPackS1, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcPf), &pcPf);
+      uint32_t pfW = s->fusedIsU8 ? (s->fusedInW >> 1) : s->fusedInW;
+      d->cmdDispatch(s->cbPack, (pfW + 15u) / 16u, (s->fusedInH + 15u) / 16u, 1);
+    }
   } else if (needPackS1) {
     d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pPackS1);
-    d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plPackS1, 0, 1, &s->dsPackS1[nextPair], 0, nullptr);
+    d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plPackS1, 0, 1, &s->dsPackS1[nextPair][inSlot], 0, nullptr);
     d->cmdPushConst(s->cbPack, s->plPackS1, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &s->isHdrFloat);
     d->cmdDispatch(s->cbPack, (240 + 15) / 16, (144 + 15) / 16, 1);
   }
@@ -4782,7 +5125,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     s->packTsValid = true;
   }
 
-  VkBufferMemoryBarrier bbs[4];
+  VkBufferMemoryBarrier bbs[5];
   uint32_t bbCnt = 0;
   if (needQrgbCur) {
     bbs[bbCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
@@ -4798,15 +5141,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
   }
   if (doGpuBridgeGm) {
     bbs[bbCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
-                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s3.buf, s->s3.off[0], s->s3.bytes[0]};
+                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s3.buf, s->s3.inOff[inSlot], s->s3.bytes[0]};
     bbs[bbCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
                     VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->cutBuf, 0, 16};
   } else if (doFused) {
     bbs[bbCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
-                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->fused.buf, s->fused.off[0], s->fused.bytes[0]};
+                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->fused.buf, s->fused.inOff[inSlot], s->fused.bytes[0]};
+    if (s->fusedIsRife) {
+      bbs[bbCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+                      VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->cutBuf, 0, 16};
+    }
   } else if (needPackS1) {
     bbs[bbCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
-                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s1.buf, s->s1.off[0], s->s1.bytes[0]};
+                    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s1.buf, s->s1.inOff[inSlot], s->s1.bytes[0]};
   }
   if (bbCnt > 0) {
     d->cmdBarrier(s->cbPack, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, bbCnt, bbs, 0, nullptr);
@@ -4850,12 +5197,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
            VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
+    bool isRife = readyUsedFused && s->fusedIsRife;
+    bool isUnbiased = isRife || (readyUsedFused && s->fusedIsU8);
     auto recordWarpTarget = [&](uint32_t dstIdx, float tFrac, bool markProf, bool updHud) {
       bool doDir = s->canDirectWarp && dstIdx < s->realViews.size();
+      bool isNativeT = isRife && !do3x;
       struct { int outW, outH, swapRB, flags; float t; } pcW{
         (int)s->W, (int)s->H, doDir ? s->swapRB : s->swapRBGen,
         (readyCut ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (readyHasGameMv ? 4 : 0) | (s->hudGuardEnabled ? 8 : 0) |
-        (updHud ? 16 : 0) | (doResetHud ? 32 : 0),
+        (updHud ? 16 : 0) | (doResetHud ? 32 : 0) |
+        (isUnbiased ? 64 : 0) | (isRife ? 128 : 0) | (isNativeT ? 256 : 0),
         tFrac
       };
       if (doDir) {
@@ -4951,12 +5302,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     s->warpInFlight[p] = true;
   } else {
     s->hudMaskValid = false;
+    s->flowValid = false;
   }
 
   /* 6. Kick background worker (waits fencePack -> [fused | s1/bridge | GameMV] -> ZERO CPU stall!) */
   if (kickNext) {
     s->pendingPair = nextPair;
-    kickNpuAsync(s, nextPair, true, nextHasGameMv, nextSkipS1, doGpuBridgeGm, doFused, nextForceCut);
+    kickNpuAsync(s, nextPair, inSlot, true, nextHasGameMv, nextSkipS1, doGpuBridgeGm, doFused, nextForceCut);
   } else {
     d->waitFences(d->dev, 1, &s->fencePack, VK_TRUE, 1000000000ULL);
   }

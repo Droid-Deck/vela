@@ -1,0 +1,31 @@
+#version 450
+// T-NPUSR v2: Extract L0 luma image (<= 480x300, R8_UNORM) from virtual render image via 4-tap bilinear box.
+// Runs in cbPack right after pack_s2d4 while vImg is hot in Adreno L2 (~0.02 ms).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, r8) writeonly uniform image2D uDstLuma;
+
+layout(push_constant) uniform PC {
+    int dstW;
+    int dstH;
+    float invW;
+    float invH;
+} pc;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= pc.dstW || gid.y >= pc.dstH) return;
+
+    vec2 uv = (vec2(gid) + 0.5) * vec2(pc.invW, pc.invH);
+    vec2 q = vec2(pc.invW, pc.invH) * 0.25;
+
+    vec3 c0 = textureLod(uSrc, uv + vec2(-q.x, -q.y), 0.0).rgb;
+    vec3 c1 = textureLod(uSrc, uv + vec2( q.x, -q.y), 0.0).rgb;
+    vec3 c2 = textureLod(uSrc, uv + vec2(-q.x,  q.y), 0.0).rgb;
+    vec3 c3 = textureLod(uSrc, uv + vec2( q.x,  q.y), 0.0).rgb;
+    vec3 rgb = 0.25 * (c0 + c1 + c2 + c3);
+
+    float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
+    imageStore(uDstLuma, gid, vec4(clamp(luma, 0.0, 1.0), 0.0, 0.0, 0.0));
+}

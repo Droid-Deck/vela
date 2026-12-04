@@ -26,9 +26,21 @@ layout(push_constant) uniform PC {
     int outW;
     int outH;
     int swapRB;
-    int flags; // bit0: sceneCut, bit1: isHdrFloat (no [0,1] clamp!), bit2: hasGameMv, bit3: hudGuardOn, bit4: updateHudMask, bit5: resetHudMask
+    int flags; // bit0: sceneCut, bit1: isHdrFloat (no [0,1] clamp!), bit2: hasGameMv, bit3: hudGuardOn, bit4: updateHudMask, bit5: resetHudMask, bit6: isUnbiased, bit7: isRife, bit8: isNativeT
     float t;
 } pc;
+
+shared uvec2 sTile[8][8];
+
+uvec2 packRgb16(f16vec3 c) {
+    return uvec2(packHalf2x16(vec2(c.r, c.g)), packHalf2x16(vec2(c.b, 0.0)));
+}
+
+f16vec3 unpackRgb16(uvec2 p) {
+    vec2 rg = unpackHalf2x16(p.x);
+    vec2 b0 = unpackHalf2x16(p.y);
+    return f16vec3(rg.x, rg.y, b0.x);
+}
 
 float16_t max3h(f16vec3 v) {
     return max(v.r, max(v.g, v.b));
@@ -104,11 +116,15 @@ void main() {
     ivec2 hudSz = (ivec2(pc.outW, pc.outH) + 1) >> 1;
     bool isQuadLeader = (((gid.x | gid.y) & 1) == 0) && (hgid.x < hudSz.x) && (hgid.y < hudSz.y);
 
-    bool sceneCut = (pc.flags & 1) != 0;
-    bool isHdr    = (pc.flags & 2) != 0;
-    bool hudOn    = (pc.flags & 8) != 0;
-    bool updHud   = (pc.flags & 16) != 0;
-    bool resetHud = (pc.flags & 32) != 0;
+    bool sceneCut   = (pc.flags & 1) != 0;
+    bool isHdr      = (pc.flags & 2) != 0;
+    bool hasGameMv  = (pc.flags & 4) != 0;
+    bool hudOn      = (pc.flags & 8) != 0;
+    bool updHud     = (pc.flags & 16) != 0;
+    bool resetHud   = (pc.flags & 32) != 0;
+    bool isUnbiased = (pc.flags & 64) != 0;
+    bool isRife     = (pc.flags & 128) != 0;
+    bool isNativeT  = (pc.flags & 256) != 0;
 
     f16vec3 outRgb;
     if (sceneCut) {
@@ -123,7 +139,7 @@ void main() {
         vec2 texSize = vec2(pc.outW, pc.outH);
         vec2 invSize = 1.0 / texSize;
         vec2 uv = (vec2(pgid) + 0.5) * invSize;
-        bool is3x = abs(pc.t - 0.5) > 0.01;
+        bool is3x = (!isNativeT) && (abs(pc.t - 0.5) > 0.01);
 
         vec4 fl = texture(uFlowTex, uv);
         vec2 flSampleUv = uv;
@@ -136,11 +152,13 @@ void main() {
         float16_t s0 = float16_t(2.0) * t;
         float16_t s1 = float16_t(2.0) * (float16_t(1.0) - t);
 
-        f16vec4 wr = f16vec4(texture(uWeightsTex, uv));
+        f16vec4 wr = f16vec4(texture(uWeightsTex, flSampleUv));
         float16_t wsum4 = wr.x + wr.y + wr.z + wr.w;
         float16_t w4 = max(float16_t(0.0), float16_t(1.0) - wsum4);
-        wr.xz *= s1;
-        wr.yw *= s0;
+        if (!isNativeT) {
+            wr.xz *= s1;
+            wr.yw *= s0;
+        }
         float16_t ws = wr.x + wr.y + wr.z + wr.w + w4;
         float16_t invWs = (ws > float16_t(0.05)) ? (float16_t(1.0) / ws) : float16_t(0.0);
         f16vec4 w = wr * invWs;
@@ -241,8 +259,8 @@ void main() {
             }
 
             // Anti-ringing 5-tap Catmull-Rom ported to scRGB / HDR16F!
-            float crMvMin = (pc.outW >= 1600) ? 4.0e-6 : 2.0e-6;
-            float16_t crEdgeMin = (pc.outW >= 1600) ? float16_t(0.075) : float16_t(0.045);
+            float crMvMin = isUnbiased ? 1.0e-6 : ((pc.outW >= 1600) ? 4.0e-6 : 2.0e-6);
+            float16_t crEdgeMin = isUnbiased ? float16_t(0.030) : ((pc.outW >= 1600) ? float16_t(0.075) : float16_t(0.045));
             if (mvMag2 > crMvMin && max(hHere, max(h0, h1)) < float16_t(0.12)) {
                 float16_t edgeE = max(max3h(abs(ml0 - i0)), max(max3h(abs(ml1 - i1)), max3h(abs(ml0 - ml1)))) * invDenomH;
                 if (edgeE > crEdgeMin) {
@@ -269,8 +287,8 @@ void main() {
         float16_t warpDisagree = float16_t(abs(dot(vec3(ml0) - vec3(ml1), lwF)) / warpDenom);
         float16_t occHard = smoothsteph(float16_t(0.05), float16_t(0.16), warpDisagree);
 
-        if ((pc.flags & 4) != 0) {
-            f16vec2 val = f16vec2(texture(uGameValTex, uv).rg);
+        if (hasGameMv) {
+            f16vec2 val = f16vec2(texture(uGameValTex, flSampleUv).rg);
             bool v0 = (val.x > float16_t(0.5)) && !(oob0 && !oob1);
             bool v1 = (val.y > float16_t(0.5)) && !(oob1 && !oob0);
             if (v0 != v1) {
@@ -303,13 +321,16 @@ void main() {
                 }
             }
         } else {
+            float mvPx = (mvMag2 > 1e-8) ? max(length(fl0 * texSize), length(fl1 * texSize)) : 0.0;
+            float16_t warpDiff = float16_t(float(max3h(abs(ml0 - ml1))) / warpDenom);
             if (mvMag2 > 1e-8) {
-                float mvPx = max(length(fl0 * texSize), length(fl1 * texSize));
-                if (mvPx > 10.0) {
-                    float16_t warpDiff = float16_t(float(max3h(abs(ml0 - ml1))) / warpDenom);
-                    float16_t fastMv = float16_t(smoothstep(10.0, 24.0, mvPx));
-                    float16_t warpGood = smoothsteph(float16_t(0.015), float16_t(0.065), staticDiff - warpDiff);
-                    float16_t supp = fastMv * warpGood * float16_t(0.90);
+                float mvThr = isUnbiased ? 2.0 : 10.0;
+                if (mvPx > mvThr) {
+                    float16_t fastMv = isUnbiased ? float16_t(smoothstep(2.0, 8.0, mvPx)) : float16_t(smoothstep(10.0, 24.0, mvPx));
+                    float16_t warpGood = isUnbiased
+                        ? smoothsteph(float16_t(0.008), float16_t(0.045), staticDiff - warpDiff)
+                        : smoothsteph(float16_t(0.015), float16_t(0.065), staticDiff - warpDiff);
+                    float16_t supp = fastMv * warpGood * (isUnbiased ? float16_t(0.95) : float16_t(0.90));
                     if (supp > float16_t(0.001)) {
                         float16_t removed = (w.x + w.y + w4) * supp;
                         float16_t keep = float16_t(1.0) - supp;
@@ -357,6 +378,46 @@ void main() {
                 }
             }
             outRgb = (w.x + w4 * (float16_t(1.0) - t)) * i0 + (w.y + w4 * t) * i1 + w.z * ml0 + w.w * ml1;
+
+            // RIFE Static/HUD Deadzone
+            if (isRife && staticDiff < float16_t(0.018) && mvPx < 0.85) {
+                float16_t dz = (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.018), staticDiff))
+                             * float16_t(1.0 - smoothstep(0.35, 0.85, mvPx));
+                outRgb = mix(outRgb, iMix, dz);
+            }
+
+            // Agent 2 Exp E2: strictly [nmin, nmax]-clamped 5-tap anti-ringing sharpness restoration (preserves full scRGB HDR!)
+            if (isUnbiased) {
+                ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+                sTile[lid.y][lid.x] = packRgb16(outRgb);
+                barrier();
+                float16_t sharpGain = isRife ? float16_t(0.08) : float16_t(0.24);
+                float16_t sharpGate = float16_t(smoothstep(1.5, 5.0, mvPx))
+                                    * (float16_t(1.0) - occ)
+                                    * (float16_t(1.0) - smoothsteph(float16_t(0.04), float16_t(0.12), warpDiff))
+                                    * (float16_t(1.0) - smoothsteph(float16_t(0.15), float16_t(0.45), hHere));
+                if (sharpGate > float16_t(0.005)) {
+                    float16_t wsW = w.z + w.w;
+                    float16_t p1 = (wsW > float16_t(0.05)) ? (w.w / wsW) : t;
+                    f16vec3 nbL = (lid.x > 0) ? unpackRgb16(sTile[lid.y][lid.x - 1])
+                                              : mix(f16vec3(texture(uImg0, clamp(uv0 - vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0))).rgb),
+                                                    f16vec3(texture(uImg1, clamp(uv1 - vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0))).rgb), p1);
+                    f16vec3 nbR = (lid.x < 7) ? unpackRgb16(sTile[lid.y][lid.x + 1])
+                                              : mix(f16vec3(texture(uImg0, clamp(uv0 + vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0))).rgb),
+                                                    f16vec3(texture(uImg1, clamp(uv1 + vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0))).rgb), p1);
+                    f16vec3 nbU = (lid.y > 0) ? unpackRgb16(sTile[lid.y - 1][lid.x])
+                                              : mix(f16vec3(texture(uImg0, clamp(uv0 - vec2(0.0, invSize.y), vec2(0.0), vec2(1.0))).rgb),
+                                                    f16vec3(texture(uImg1, clamp(uv1 - vec2(0.0, invSize.y), vec2(0.0), vec2(1.0))).rgb), p1);
+                    f16vec3 nbD = (lid.y < 7) ? unpackRgb16(sTile[lid.y + 1][lid.x])
+                                              : mix(f16vec3(texture(uImg0, clamp(uv0 + vec2(0.0, invSize.y), vec2(0.0), vec2(1.0))).rgb),
+                                                    f16vec3(texture(uImg1, clamp(uv1 + vec2(0.0, invSize.y), vec2(0.0), vec2(1.0))).rgb), p1);
+                    f16vec3 avg4 = float16_t(0.25) * (nbL + nbR + nbU + nbD);
+                    f16vec3 hf   = outRgb - avg4;
+                    f16vec3 nmin = min(outRgb, min(min(nbL, nbR), min(nbU, nbD)));
+                    f16vec3 nmax = max(outRgb, max(max(nbL, nbR), max(nbU, nbD)));
+                    outRgb = clamp(outRgb + hf * (sharpGain * sharpGate), nmin, nmax);
+                }
+            }
         }
 
         if (hudOn && mvMag2 > 2.25e-6) {

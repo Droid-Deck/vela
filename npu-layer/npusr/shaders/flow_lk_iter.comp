@@ -1,0 +1,159 @@
+#version 450
+// T-NPUSR v2: Symmetric-gradient Lucas-Kanade + adaptive Tikhonov + cornerness-weighted Jacobi HS pass.
+// 8x8 workgroup with 16x16 cooperative LM tile (4 px/thread, 0 idle lanes, <5 KB LM):
+//   - winRad=3 (7x7 window, no gauss3) on coarse levels L4/L3
+//   - winRad=2 (5x5 window, optional 3x3 gauss3 in LM) on fine levels L2/L1/L0
+// Matches Track 2 Option A-HQ algorithm (0.25px -> 64+px zero-deadzone continuous tracking).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uCurLuma;
+layout(set = 0, binding = 1) uniform sampler2D uPrevLuma;
+layout(set = 0, binding = 2) uniform sampler2D uFlowIn;
+layout(set = 0, binding = 3, rg16f) writeonly uniform image2D uFlowOut;
+
+layout(push_constant) uniform PC {
+    int w;
+    int h;
+    int winRad;  // 3 for L4/L3, 2 for L2/L1/L0
+    int flags;   // bit 0: initZero (L4 iter 0), bit 1: doGauss (L1/L0)
+    float invW;
+    float invH;
+} pc;
+
+shared float sCur[16][16];
+shared float sWrp[16][16];
+shared float sCurS[16][16];
+shared float sWrpS[16][16];
+shared vec2 sMv[10][10];
+
+void main() {
+    ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 maxCoord = ivec2(pc.w - 1, pc.h - 1);
+    vec2 invSize = vec2(pc.invW, pc.invH);
+    bool initZero = ((pc.flags & 1) != 0);
+    bool doGauss  = ((pc.flags & 2) != 0);
+
+    // 1) Cooperative 16x16 load (256 px / 64 threads = exact 4 loads/thread, uniform control flow)
+    uint tid = gl_LocalInvocationIndex;
+    for (uint k = 0u; k < 4u; k++) {
+        uint idx = tid + k * 64u;
+        int ty = int(idx >> 4u);
+        int tx = int(idx & 15u);
+        ivec2 p = clamp(wgOrigin + ivec2(tx - 4, ty - 4), ivec2(0), maxCoord);
+        vec2 uv = (vec2(p) + 0.5) * invSize;
+        sCur[ty][tx] = textureLod(uCurLuma, uv, 0.0).r;
+        vec2 mvP = initZero ? vec2(0.0) : textureLod(uFlowIn, uv, 0.0).rg;
+        sWrp[ty][tx] = textureLod(uPrevLuma, uv + mvP, 0.0).r;
+        if (tx >= 3 && tx <= 12 && ty >= 3 && ty <= 12) {
+            sMv[ty - 3][tx - 3] = mvP;
+        }
+    }
+    barrier();
+
+    // 2) Optional 3x3 [1,2,1]/4 separable Gaussian smoothing in LM (levels L1, L0)
+    if (doGauss) {
+        for (uint k = 0u; k < 4u; k++) {
+            uint idx = tid + k * 64u;
+            int ty = int(idx >> 4u);
+            int tx = int(idx & 15u);
+            if (tx >= 1 && tx <= 14 && ty >= 1 && ty <= 14) {
+                float c0 = sCur[ty - 1][tx - 1] + 2.0 * sCur[ty - 1][tx] + sCur[ty - 1][tx + 1];
+                float c1 = sCur[ty    ][tx - 1] + 2.0 * sCur[ty    ][tx] + sCur[ty    ][tx + 1];
+                float c2 = sCur[ty + 1][tx - 1] + 2.0 * sCur[ty + 1][tx] + sCur[ty + 1][tx + 1];
+                sCurS[ty][tx] = (c0 + 2.0 * c1 + c2) * 0.0625;
+
+                float w0 = sWrp[ty - 1][tx - 1] + 2.0 * sWrp[ty - 1][tx] + sWrp[ty - 1][tx + 1];
+                float w1 = sWrp[ty    ][tx - 1] + 2.0 * sWrp[ty    ][tx] + sWrp[ty    ][tx + 1];
+                float w2 = sWrp[ty + 1][tx - 1] + 2.0 * sWrp[ty + 1][tx] + sWrp[ty + 1][tx + 1];
+                sWrpS[ty][tx] = (w0 + 2.0 * w1 + w2) * 0.0625;
+            }
+        }
+        barrier();
+    }
+
+    // 3) Symmetric-gradient Lucas-Kanade structure tensor over (2*r+1)^2 window
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int cx = lx + 4;
+    int cy = ly + 4;
+    int r = pc.winRad;
+    vec2 mvCenter = sMv[ly + 1][lx + 1];
+
+    float Sxx = 0.0, Syy = 0.0, Sxy = 0.0, bx = 0.0, by = 0.0;
+    if (doGauss) {
+        // r == 2 guaranteed when doGauss != 0 -> gx,gy in [2..13], gx+-1 in [1..14]
+        for (int dy = -2; dy <= 2; dy++) {
+            int gy = cy + dy;
+            for (int dx = -2; dx <= 2; dx++) {
+                int gx = cx + dx;
+                float IxC = 0.5 * (sCurS[gy][gx + 1] - sCurS[gy][gx - 1]);
+                float IyC = 0.5 * (sCurS[gy + 1][gx] - sCurS[gy - 1][gx]);
+                float IxP = 0.5 * (sWrpS[gy][gx + 1] - sWrpS[gy][gx - 1]);
+                float IyP = 0.5 * (sWrpS[gy + 1][gx] - sWrpS[gy - 1][gx]);
+                float Ix = 0.5 * (IxC + IxP);
+                float Iy = 0.5 * (IyC + IyP);
+                float It = sCurS[gy][gx] - sWrpS[gy][gx];
+                Sxx += Ix * Ix;
+                Syy += Iy * Iy;
+                Sxy += Ix * Iy;
+                bx  += Ix * It;
+                by  += Iy * It;
+            }
+        }
+    } else {
+        // r in {2, 3} -> gx,gy in [1..14], gx+-1 in [0..15]
+        for (int dy = -r; dy <= r; dy++) {
+            int gy = cy + dy;
+            for (int dx = -r; dx <= r; dx++) {
+                int gx = cx + dx;
+                float IxC = 0.5 * (sCur[gy][gx + 1] - sCur[gy][gx - 1]);
+                float IyC = 0.5 * (sCur[gy + 1][gx] - sCur[gy - 1][gx]);
+                float IxP = 0.5 * (sWrp[gy][gx + 1] - sWrp[gy][gx - 1]);
+                float IyP = 0.5 * (sWrp[gy + 1][gx] - sWrp[gy - 1][gx]);
+                float Ix = 0.5 * (IxC + IxP);
+                float Iy = 0.5 * (IyC + IyP);
+                float It = sCur[gy][gx] - sWrp[gy][gx];
+                Sxx += Ix * Ix;
+                Syy += Iy * Iy;
+                Sxy += Ix * Iy;
+                bx  += Ix * It;
+                by  += Iy * It;
+            }
+        }
+    }
+
+    float invN = 1.0 / float((2 * r + 1) * (2 * r + 1));
+    Sxx *= invN; Syy *= invN; Sxy *= invN; bx *= invN; by *= invN;
+
+    float trace = Sxx + Syy;
+    float reg = max(0.06 * trace, 1e-4);
+    float SxxR = Sxx + reg;
+    float SyyR = Syy + reg;
+    float det = SxxR * SyyR - Sxy * Sxy;
+    float invDet = 1.0 / max(det, 1e-10);
+
+    float du = clamp((SyyR * bx - Sxy * by) * invDet, -1.5, 1.5);
+    float dv = clamp((-Sxy * bx + SxxR * by) * invDet, -1.5, 1.5);
+    float conf = smoothstep(4e-5, 4e-4, trace);
+    vec2 mvNew = mvCenter + vec2(du * conf * pc.invW, dv * conf * pc.invH);
+
+    // 4) Cornerness-weighted 3x3 Horn-Schunck Jacobi smoothness in LM
+    float corner = clamp((Sxx * Syy - Sxy * Sxy) / max(trace * trace, 1e-10), 0.0, 0.25) * 4.0;
+    float smoothW = (1.0 - 0.85 * corner * conf) * 0.45;
+
+    barrier();
+    sMv[ly + 1][lx + 1] = mvNew;
+    barrier();
+
+    vec2 mvAvg = (
+        sMv[ly    ][lx    ] + sMv[ly    ][lx + 1] + sMv[ly    ][lx + 2] +
+        sMv[ly + 1][lx    ] + sMv[ly + 1][lx + 1] + sMv[ly + 1][lx + 2] +
+        sMv[ly + 2][lx    ] + sMv[ly + 2][lx + 1] + sMv[ly + 2][lx + 2]
+    ) * (1.0 / 9.0);
+    vec2 mvOut = clamp(mix(mvNew, mvAvg, smoothW), vec2(-0.5), vec2(0.5));
+
+    ivec2 gid = wgOrigin + ivec2(lx, ly);
+    if (gid.x < pc.w && gid.y < pc.h) {
+        imageStore(uFlowOut, gid, vec4(mvOut, 0.0, 0.0));
+    }
+}

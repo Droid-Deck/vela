@@ -45,6 +45,9 @@ NPU_EXACT = (0, 1)
 # fastup15=0 set by hand in <settings>/live/<appid>.json ("fastup15": 0) = plain Fast UP (env VELA_FAST_UP15=0 does the same and wins).
 # fastup15=1 (the old opt-in) = the default, kept as it is. The panel never writes the key, a panel change keeps it.
 FAST_UP15 = (0, 1)
+# FSR 4 Fast fractional neural grid (provider fv_npu.hpp fast_grid_setting): 0=Auto (1080p default), 810=1440x810 Quality,
+# 720=1280x720 Balanced, 648=1152x648 Performance. Read live by amd_fidelityfx_upscaler_vk.dll from /tmp/vela-live/<appid>.ini.
+FAST_GRID = (0, 810, 720, 648)
 
 
 def _tmp_line(line):
@@ -73,6 +76,9 @@ def clean(values):
             out[k] = int(v)
         elif k == "fastup15" and str(v) in ("0", "1") and not isinstance(v, (float, bool)):
             out[k] = int(v)
+        elif k == "fastgrid" and str(v).isdigit() and not isinstance(v, (float, bool)) and int(v) in FAST_GRID:
+            if int(v) != 0:
+                out[k] = int(v)
     return out
 
 

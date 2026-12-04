@@ -717,7 +717,7 @@ class Reporter:
     def relay(self):
         url = str(self.cfg().get("relay_url") or DEFAULT_RELAY).strip()
         # HTTPS only; plain http only to this device (tests, a local relay)
-        if url.startswith("https://") or re.match(r"^http://(127\.0\.0\.1|localhost)(:\d+)?/", url + "/"):
+        if url.startswith("https://") or re.match(r"^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?/", url + "/"):
             return url
         return ""
 

@@ -1,29 +1,29 @@
 #!/bin/sh
-# Vela NPU system part, package 30: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR (CuNNy 2x & 1.5x SSAA, QuickSRNet) & ML FrameGen on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
+# Vela NPU system part, package 31: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR (CuNNy 2x & 1.5x SSAA incl. 1440p/1600p, QuickSRNet) & ML FrameGen 2.0 on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
 # Snapdragon 8 Gen 3, SM8650; Snapdragon 8 Elite, SM8750, experimental; Snapdragon 8 Elite Gen 5, SM8850, experimental).
 # Needs sudo ONCE (it adds a system extension, a udev rule and system services). Run in Desktop mode -> Konsole, game closed:
 #   curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh | sudo sh
 # What it does:
-#   1. downloads vela-npu-sysext-30.raw (NPU daemon, 17 One-View v3 FSR 4 graphs, 13 Universal NPU SR graphs incl. CuNNy-4x24-NVL 2x & 1.5x SSAA & 0-spill SESR-M11, 5 AMD FSR 4.0.2 ML FrameGen graphs across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
+#   1. downloads vela-npu-sysext-31.raw (NPU daemon, 18 One-View v3 FSR 4 graphs incl. 1440p, 15 Universal NPU SR graphs incl. CuNNy-4x24-NVL 2x/1.5x/1440p/1600p & 0-spill SESR-M11, 5 ML FrameGen graphs incl. MIT Practical-RIFE v4.25-lite & 0-spill U8 FG 2.0 across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
 #      Qualcomm AI Engine Direct (QNN) runtime 2.47.0.260601, unmodified) and checks its sha256;
 #   2. reads the DSP shell and C++ runtime (3 files) read-only from your device's own dsp partition;
 #   3. installs both as systemd system extensions in /var/lib/extensions (nothing in armadaOS is overwritten), enables the
 #      NPU daemon, and checks each graph with a fixed input. Prints "Vela NPU: OK" or "Vela NPU: FAILED" + the reason.
-# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-30.raw>, --force.
+# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-31.raw>, --force.
 # The image carries the QNN runtime (no SDK download); library search paths: /usr/lib64/vela-npu only; root:root, umask 022.
 set -u
 umask 022
-VER=30
-# TAG: the release that carries vela-npu-sysext-30.raw (Vela 0.16.4; the image is attached to that release as an asset)
-TAG=v0.16.4
+VER=31
+# TAG: the release that carries vela-npu-sysext-31.raw (Vela 0.17.0; the image is attached to that release as an asset)
+TAG=v0.17.0
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
-IMAGE_SHA256=df92f9008d118cc59733f83430fe68e79d3e54d6bdebec4b61c34abb241309f8
+IMAGE_SHA256=cdf871a3c149d12cc4a1be29516c376d2ef7f911eac575aea537a3d6d4cce605
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.
 UNIT=vela-npu.service
-GRAPHS="nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf4_exact nf4_k1h_452 nf4up_k1h_452 nf4_k1h_405 nf4up_k1h_405 nf4_k1h_400 nf4up_k1h_400 nf4_k1h_324 nf4up_k1h_324 nf4_k1h_270 nf4up_k1h_270"
+GRAPHS="nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf4_exact nf4_k1h_452 nf4up_k1h_452 nf4_k1h_405 nf4up_k1h_405 nf4_k1h_400 nf4up_k1h_400 nf4_k1h_324 nf4up_k1h_324 nf4_k1h_270 nf4up_k1h_270 nf4_k1h_720_1440p"
 # Older packages: one unit per graph, or on-demand slots. All of these are stopped before the image is swapped.
 OLD_UNITS="vela-npu@nf4_exact.service vela-npu@nf4_k1h.service vela-npu@nf4_k1h_360.service vela-npu@nf4_k1h_450.service vela-npu@nf4up_k1h.service vela-npu@nf4up_k1h_450.service vela-npu@nf4up_k1h_360.service vela-npu-up.service"
 # DSP files from the device's dsp partition (/cdsp/<name>): the hashes of the tested Retroid Pocket 6; another hash = a warning
@@ -49,7 +49,8 @@ fsr4npud_nf4up_k1h_400 69f1dabc545fdf37
 fsr4npud_nf4_k1h_324 dec923ebae7a35f5
 fsr4npud_nf4up_k1h_324 15ca7785a6ee6948
 fsr4npud_nf4_k1h_270 5a76587576c92b85
-fsr4npud_nf4up_k1h_270 5476224eea85c06c"
+fsr4npud_nf4up_k1h_270 5476224eea85c06c
+fsr4npud_nf4_k1h_720_1440p f8486e96a78c5741"
 # SM8750: the HTP v79 graphs, from the x86 HTP simulator of the QNN SDK (it reproduces the 17 SM8550 hashes above);
 # on the device a daemon also passes when it runs on the NPU without a bit-exact hash (see step 6)
 WANT_SM8750="fsr4npud_nf4up_k1h 4a698e9a5ff430c6
@@ -68,7 +69,8 @@ fsr4npud_nf4up_k1h_400 69f1dabc545fdf37
 fsr4npud_nf4_k1h_324 dec923ebae7a35f5
 fsr4npud_nf4up_k1h_324 15ca7785a6ee6948
 fsr4npud_nf4_k1h_270 5a76587576c92b85
-fsr4npud_nf4up_k1h_270 5476224eea85c06c"
+fsr4npud_nf4up_k1h_270 5476224eea85c06c
+fsr4npud_nf4_k1h_720_1440p f8486e96a78c5741"
 # ANF (package 18), HTP v73 graphs, checked on the Snapdragon 8 Gen 2 and 8 Gen 3 (the v73 graphs on the HTP v75 runtime): the output hash of phase 0 of each graph family on the
 # fixed ramp input (fsr4npu-check, no --phases). These are the x86 HTP simulator's hashes; the 8 Gen 2 device gave the same hash in
 # every phase of every family it ran (ANF/IMPL1.md, "Device vs simulator").
@@ -187,6 +189,42 @@ ExecStart=/usr/bin/systemctl start --no-block $UNIT
 WantedBy=multi-user.target
 UNIT
 mv -f "$B.tmp" "$B"
+# Install locked-down 1-click updater helper so Vela can update the NPU package from Gaming Mode without Desktop Mode or re-entering sudo password.
+mkdir -p /var/lib/vela-npu && chown root:root /var/lib/vela-npu && chmod 0755 /var/lib/vela-npu
+cat > /var/lib/vela-npu/vela-npu-update.sh.tmp <<'UPD'
+#!/bin/sh
+# Locked-down Vela NPU updater invoked by the Vela Decky plugin via sudo -n.
+# Strictly pulls from https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh (zero arbitrary args).
+set -eu
+if [ "${1:-}" = "--check" ] && [ $# -eq 1 ]; then
+  echo "VELA_NPU_UPDATER_READY"
+  exit 0
+fi
+[ $# -eq 0 ] || { echo "usage: vela-npu-update.sh [--check]" >&2; exit 2; }
+[ "$(id -u)" = 0 ] || { echo "must run as root" >&2; exit 1; }
+URL="https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh"
+TMP=$(mktemp /tmp/vela-npu-upd.XXXXXX) || exit 1
+trap 'rm -f "$TMP"' EXIT
+echo "== 0. downloading latest Vela NPU installer from GitHub"
+curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 -o "$TMP" "$URL" || { echo "Vela NPU: FAILED - download failed ($URL)"; exit 1; }
+head -n 1 "$TMP" | grep -qx "#!/bin/sh" || { echo "Vela NPU: FAILED - invalid installer header"; exit 1; }
+grep -q "https://github.com/zrprod9-cmyk/vela/releases/download/" "$TMP" || { echo "Vela NPU: FAILED - unexpected installer origin"; exit 1; }
+chmod 0700 "$TMP"
+exec /bin/sh "$TMP"
+UPD
+chown root:root /var/lib/vela-npu/vela-npu-update.sh.tmp && chmod 0755 /var/lib/vela-npu/vela-npu-update.sh.tmp
+mv -f /var/lib/vela-npu/vela-npu-update.sh.tmp /var/lib/vela-npu/vela-npu-update.sh
+if [ -d /etc/sudoers.d ] && command -v visudo >/dev/null 2>&1; then
+  printf '%s ALL=(root) NOPASSWD: /var/lib/vela-npu/vela-npu-update.sh "", /var/lib/vela-npu/vela-npu-update.sh --check\n' "$USER_NAME" > "$W/vela-npu-update.sudoers"
+  chmod 0440 "$W/vela-npu-update.sudoers" && chown root:root "$W/vela-npu-update.sudoers"
+  if visudo -cf "$W/vela-npu-update.sudoers" >/dev/null 2>&1; then
+    mv -f "$W/vela-npu-update.sudoers" /etc/sudoers.d/vela-npu-update
+    say "  in-plugin 1-click NPU updater enabled (/etc/sudoers.d/vela-npu-update)"
+  else
+    rm -f "$W/vela-npu-update.sudoers"
+    say "  WARNING: skipped sudoers rule (visudo validation failed)"
+  fi
+fi
 systemctl daemon-reload
 systemctl enable $UNIT vela-npu-boot.service >/dev/null 2>&1 || fail "systemctl enable failed"
 systemctl restart vela-npu-setup.service || fail "vela-npu-setup.service failed (journalctl -u vela-npu-setup)"
@@ -248,7 +286,7 @@ $g FAILED ${h:-none}"; fi
   if mkdir -p "$(dirname "$ANF_FILE")" 2>/dev/null && printf '%s\n' "$ANF_TXT" > "$ANF_FILE" 2>/dev/null; then chown "$USER_NAME" "$(dirname "$ANF_FILE")" "$ANF_FILE" 2>/dev/null || true; fi
 else say "  ANF graphs are not checked on $CHIP (Adreno Neural Fusion runs on the Snapdragon 8 Gen 2 and 8 Gen 3 only for now)"; fi
 say "  Universal NPU Upscaler & AMD FSR 4.0.2 ML FrameGen graphs (on-demand QNN HTP)"
-for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast mlfi_s3_320 mlfi_fused_320_w8a8; do s=fsr4npud_$g
+for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 mlfi_fg2_192_s128_3lvl_u8 rife425_lite_320_pyr_gs16; do s=fsr4npud_$g
   ok=0; tries=0; o=""
   while [ $tries -lt 3 ]; do tries=$((tries + 1))
     o=$(runuser -u "$USER_NAME" -- /usr/lib64/vela-npu/fsr4npu-check --name "$s" --runs 5 2>&1) || true
@@ -262,7 +300,7 @@ for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 qsr_m2x_540_d
   else
     reason=$(echo "$o" | grep -m1 "^FAIL" || echo "$o" | tail -n 1)
     jlog=$(journalctl -b -u "$UNIT" --no-pager -n 15 2>/dev/null | grep -E "rc 0x|FAIL|failed|timeout|timed out" | tail -n 1 | sed 's/.*fsr4npud\[[0-9]*\]: *//')
-    if [ "$g" = "mlfi_fused_320_w8a8" ] && { [ "$CHIP" = SM8750 ] || [ "$CHIP" = SM8850 ]; }; then
+    if { [ "$g" = "mlfi_fused_320_w8a8" ] || [ "$g" = "mlfi_fg2_192_s160_3lvl_u8" ] || [ "$g" = "mlfi_fg2_192_s128_3lvl_u8" ] || [ "$g" = "rife425_lite_320_pyr_gs16" ]; } && { [ "$CHIP" = SM8750 ] || [ "$CHIP" = SM8850 ]; }; then
       say "  WARN $g (optional optical-flow FG skipped on experimental $CHIP; service $up${reason:+: $reason})"
       [ -n "$jlog" ] && say "       daemon log: $jlog"
     else

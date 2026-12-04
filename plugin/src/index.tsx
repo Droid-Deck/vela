@@ -7,7 +7,8 @@ import { LuScanEye } from "react-icons/lu";
 import { makePoll, makeSerial } from "./serial";
 import { Check, RED, S3State, statusOf, YELLOW } from "./status";
 import {
-  hintText, Key, MODEL_IDS, MODEL_NAME, MODEL_TAG, ModelId, NAME, REPORT_REASONS, ReportReason, reportWhy, t, updateError, VERSION,
+  getActiveLang, getLangPref, hintText, Key, LANG_OPTIONS, langLabel, LangPref, MODEL_IDS, MODEL_NAME, ModelId, modelTag,
+  NAME, REPORT_REASONS, ReportReason, reportWhy, setLangPref, t, tOr, updateError, VERSION,
 } from "./strings";
 
 declare const SteamClient: any;
@@ -47,14 +48,19 @@ type NpuConflict = {
 };
 type SrModelId = "off" | "cunny" | "qsr";
 type SrResId = "game" | "480p" | "540p" | "648p" | "720p";
+type FgQualityId = "quality" | "fast";
 type SrModelInfo = { id: "cunny" | "qsr"; name: string; tag: string; ready: boolean };
 type NpuExtraState = {
   sr: SrModelId | "sesr" | "quality" | "ultra" | "performance";
   sr_res?: SrResId;
+  sr_temporal?: boolean;
+  sr_sharp?: number;
   sr_models?: SrModelInfo[];
   fg: boolean;
   fg_mult?: number;
   fg_cap?: number;
+  fg_quality?: FgQualityId;
+  fg_rife_ready?: boolean;
   gs_fps_limit?: number;
   gs_refresh?: number;
   sr_layer: boolean;
@@ -91,6 +97,7 @@ type GameState = {
   run_secs?: number | null;
   vk_dlss?: boolean;
   dx12_choice?: boolean;
+  lang?: LangPref;
 };
 type Pending = { key: string; appid: string; why: string[] };
 type ReportPanel = { configured: boolean; rate_left: number; auto_prompt: boolean; pending: Pending | null };
@@ -103,6 +110,23 @@ type UpdateState = {
   enabled: boolean; current: string; latest: string | null; available: boolean; checked_at: number | null; error: string | null;
 };
 type Install = { url: string; name: string; version: string; hash: string; install_type: number };
+type NpuUpdateJob = {
+  state: "idle" | "running" | "ok" | "ok_npu_off" | "error";
+  stage: string;
+  error: string | null;
+  exit_code: number | null;
+  lines: string[];
+};
+type NpuUpdateStatus = {
+  installed_pkg: number | null;
+  latest_pkg: number | null;
+  latest_tag: string | null;
+  raw_size: number | null;
+  has_update: boolean;
+  passwordless: boolean;
+  job: NpuUpdateJob;
+};
+type NpuUpdateStartRes = { ok: boolean; need_password?: boolean; error?: string; passwordless?: boolean; already_running?: boolean };
 
 function wrap<A extends any[], T>(name: string) {
   const fn = callable<A, Res<T>>(name);
@@ -115,9 +139,12 @@ function wrap<A extends any[], T>(name: string) {
 const api = {
   game: wrap<[appid: string, window: string | null, launch: string | null], GameState>("game_state"),
   applyModel: wrap<[appid: string, model: string, launch: string | null, resolution: string | null], Switched>("apply_model"),
+  setFastGrid: wrap<[appid: string, grid: number], { fastgrid: number }>("set_fast_grid"),
   setTargetOverride: wrap<[appid: string, exe: string | null, proxyDll: string | null, launch: string | null, resolution: string | null], { launch_options: string | null; resolution?: string | null; changed: boolean; reapplied: boolean }>("set_target_override"),
-  applyNpuSr: wrap<[appid: string, mode: string | null, launch: string | null, res?: string | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_npu_sr"),
-  applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: number | null, cap?: number | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
+  applyNpuSr: wrap<[appid: string, mode: string | null, launch: string | null, res?: string | null, temporal?: boolean | null, sharp?: number | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_npu_sr"),
+  applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: number | null, cap?: number | null, quality?: FgQualityId | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
+  getSettings: wrap<[], { lang: LangPref }>("get_settings"),
+  setLang: wrap<[code: LangPref], { lang: LangPref }>("set_lang"),
   fixConflict: wrap<[appid: string, tokens: string[], launch: string | null], { launch_options: string | null }>("fix_conflict"),
   llfgOff: wrap<[appid: string, launch: string | null], Switched>("llfg_off"),
   launchFix: wrap<[appid: string, launch: string | null], { launch_options: string | null }>("launch_fix"),
@@ -129,6 +156,8 @@ const api = {
   updateCheck: wrap<[], UpdateState>("update_check"),
   updateEnable: wrap<[on: boolean], UpdateState>("update_enable"),
   updatePrepare: wrap<[], Install>("update_prepare"),
+  npuUpdateStatus: wrap<[refresh: boolean], NpuUpdateStatus>("npu_update_status"),
+  npuUpdateStart: wrap<[password: string], NpuUpdateStartRes>("npu_update_start"),
 };
 
 // one-time fixes of a game set up by an older Vela, once per game while the plugin is loaded
@@ -202,10 +231,10 @@ const appName = (appid: string, fallback?: string) => {
 
 // ---- design tokens & helpers ----------------------------------------------------------------------------------------
 type TabId = "upscale" | "fg" | "system";
-const TABS: readonly { id: TabId; label: string }[] = [
-  { id: "upscale", label: "Upscale" },
-  { id: "fg", label: "FrameGen" },
-  { id: "system", label: "System" },
+const TABS: readonly { id: TabId; labelKey: Key }[] = [
+  { id: "upscale", labelKey: "ui.tab.upscale" },
+  { id: "fg", labelKey: "ui.tab.fg" },
+  { id: "system", labelKey: "ui.tab.system" },
 ];
 
 type PillTone = "green" | "blue" | "amber" | "muted";
@@ -533,15 +562,15 @@ function ReportBox({ game, rp, onDone }: { game: { appid: string; name: string }
     return (
       <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 7 }}>
         <div style={{ borderRadius: 7, padding: "7px 9px", background: "rgba(245,158,11,0.14)", border: "1px solid rgba(245,158,11,0.32)" }}>
-          <div style={{ fontSize: 12, fontWeight: 600, color: "#fcd34d" }}>Last run ended early ({name})</div>
+          <div style={{ fontSize: 12, fontWeight: 600, color: "#fcd34d" }}>{t("ui.report.endedEarly", { name })}</div>
           {p.why.length > 0 && <div style={{ fontSize: 11, color: "#cbd5e1", marginTop: 2 }}>{p.why.map(reportWhy).join(" · ")}</div>}
           <Focusable style={{ display: "flex", gap: 6, marginTop: 7 }} flow-children="row">
             <VelaBtn variant="primary" style={{ flex: 1 }}
               onClick={() => start({ appid: p.appid, name, log: p.key }, crashy ? "crash" : "fsr")}>
-              Send log
+              {t("ui.report.sendLog")}
             </VelaBtn>
             <VelaBtn style={{ width: "auto", flexShrink: 0 }} onClick={() => answer(false)}>
-              Dismiss
+              {t("ui.report.dismiss")}
             </VelaBtn>
           </Focusable>
           <div style={{ marginTop: 5 }}>
@@ -669,6 +698,118 @@ function UpdateBanner({ up }: { up: Updates }) {
   );
 }
 
+function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => void }) {
+  const [st, setSt] = useState<NpuUpdateStatus | null>(null);
+  const [askPw, setAskPw] = useState(false);
+  const [pw, setPw] = useState("");
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  const pollStatus = (refreshRemote = false) => {
+    api.npuUpdateStatus(refreshRemote).then((s) => {
+      setSt((prev) => {
+        if (prev?.job.state === "running" && (s.job.state === "ok" || s.job.state === "ok_npu_off")) {
+          onDone();
+        }
+        return s;
+      });
+    }).catch(() => undefined);
+  };
+
+  useEffect(() => {
+    if (!visible) return;
+    pollStatus(false);
+  }, [visible]);
+
+  const running = st?.job.state === "running";
+  useEffect(() => {
+    if (!visible || !running) return;
+    const h = setInterval(() => pollStatus(false), 1200);
+    return () => clearInterval(h);
+  }, [visible, running]);
+
+  const trigger = async (pass: string) => {
+    setErrMsg(null);
+    try {
+      const r = await api.npuUpdateStart(pass);
+      if (r.need_password) {
+        setAskPw(true);
+        return;
+      }
+      if (!r.ok) {
+        if (r.error === "game_running") setErrMsg(t("npu_upd.errGame"));
+        else setErrMsg(t("npu_upd.errFail", { e: r.error ?? "?" }));
+        return;
+      }
+      setPw("");
+      setAskPw(false);
+      pollStatus(false);
+    } catch (e: any) {
+      setErrMsg(t("npu_upd.errFail", { e: String(e?.message ?? e) }));
+    }
+  };
+
+  const inst = st?.installed_pkg;
+  const latest = st?.latest_pkg;
+  const stageKey = st?.job.stage ? `npu_upd.stage.${st.job.stage}` : "";
+  const stageText = stageKey ? tOr(stageKey, t("npu_upd.running")) : t("npu_upd.running");
+  let btnLabel = t("npu_upd.installAny");
+  if (running) btnLabel = stageText;
+  else if (inst == null) btnLabel = latest ? t("npu_upd.install", { v: latest }) : t("npu_upd.installAny");
+  else if (st?.has_update && latest) btnLabel = t("npu_upd.update", { v: latest });
+  else btnLabel = t("npu_upd.reinstall");
+
+  const jobErr = st?.job.state === "error"
+    ? (st.job.error === "bad_password" ? t("npu_upd.errPw") : t("npu_upd.errFail", { e: st.job.error ?? "?" }))
+    : null;
+
+  return (
+    <Focusable style={{ ...CARD, display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12 }}>
+        <span style={{ color: "#94a3b8" }}>{t("npu_upd.pkg")}</span>
+        <span style={{ color: inst != null ? "#e2e8f0" : DOT_MUTED, fontFamily: "monospace", fontWeight: 600 }}>
+          {inst != null ? t("npu_upd.installed", { v: inst }) : t("npu_upd.none")}
+          {st?.has_update && latest ? ` → v${latest}` : ""}
+        </span>
+      </div>
+      {!askPw ? (
+        <VelaBtn
+          variant={st?.has_update || inst == null ? "primary" : "action"}
+          busy={running}
+          onClick={() => trigger("")}
+        >
+          {btnLabel}
+        </VelaBtn>
+      ) : (
+        <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+          <TextField
+            label={t("npu_upd.pwLabel")}
+            bIsPassword
+            value={pw}
+            disabled={running}
+            onChange={(e: any) => setPw(String(e?.target?.value ?? "").slice(0, 128))}
+          />
+          <div style={{ ...SMALL, color: "#94a3b8" }}>{t("npu_upd.pwHint")}</div>
+          <Focusable style={{ display: "flex", gap: 6 }} flow-children="row">
+            <VelaBtn variant="primary" busy={running} onClick={() => trigger(pw)} style={{ flex: 1 }}>
+              {t("npu_upd.confirm")}
+            </VelaBtn>
+            <VelaBtn onClick={() => { setAskPw(false); setPw(""); setErrMsg(null); }} style={{ flex: 1 }}>
+              {t("npu_upd.cancel")}
+            </VelaBtn>
+          </Focusable>
+        </Focusable>
+      )}
+      {running && st?.job.lines.length ? (
+        <div style={{ ...SMALL, color: "#7dd3fc", fontFamily: "monospace", ...ELLIPSIS }}>
+          {st.job.lines[st.job.lines.length - 1]}
+        </div>
+      ) : null}
+      {st?.job.state === "ok" && <div style={{ ...SMALL, color: "#4ade80", fontWeight: 600 }}>✓ {t("npu_upd.done")}</div>}
+      {(errMsg || jobErr) && <div style={{ ...SMALL, color: "#fcd34d" }}>{errMsg ?? jobErr}</div>}
+    </Focusable>
+  );
+}
+
 function UpdateSection({ up }: { up: Updates }) {
   const st = up.st;
   const err = up.manual === "done" && st?.error ? updateError(st.error) : null;
@@ -683,7 +824,7 @@ function UpdateSection({ up }: { up: Updates }) {
         onChange={(on: boolean) => up.enable(on)}
       />
       <VelaBtn busy={up.manual === "checking"} onClick={up.checkNow}>
-        {up.manual === "checking" ? t("up.checking") : upToDate ? "✓ Up to date" : t("up.checkNow")}
+        {up.manual === "checking" ? t("up.checking") : upToDate ? t("ui.upToDate") : t("up.checkNow")}
       </VelaBtn>
       {err && <div style={{ ...SMALL, color: "#fcd34d" }}>{err}</div>}
       {!st?.available && up.msg && <div style={{ ...SMALL, color: "#fcd34d" }}>{up.msg}</div>}
@@ -704,6 +845,25 @@ function Content() {
   const [busy, setBusy] = useState(false);
   const [targetOpen, setTargetOpen] = useState(false);
   const [srResRestart, setSrResRestart] = useState<string | null>(null);
+  const [lang, setLang] = useState<LangPref>(getLangPref());
+  const [langOpen, setLangOpen] = useState(false);
+
+  useEffect(() => {
+    if (!visible) return;
+    api.getSettings().then((s) => {
+      if (s?.lang) {
+        setLangPref(s.lang);
+        setLang(s.lang);
+      }
+    }).catch(() => undefined);
+  }, [visible]);
+
+  const pickLang = (next: LangPref) => {
+    setLangPref(next);
+    setLang(next);
+    setLangOpen(false);
+    api.setLang(next).catch(() => undefined);
+  };
 
   useEffect(() => {
     setTargetOpen(false);
@@ -796,17 +956,21 @@ function Content() {
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
     await setOverride(r.resolution);
   }, queued);
-  const pickNpuSr = (mode: SrModelId, srRes?: SrResId) => run(async () => {
+  const pickFastGrid = (grid: number) => run(async () => {
+    if (!game) return;
+    await api.setFastGrid(game.appid, grid);
+  });
+  const pickNpuSr = (mode: SrModelId | null, srRes?: SrResId, srTemporal?: boolean, srSharp?: number) => run(async () => {
     if (!game) return;
     const launch = await launchOptions(game.appid);
-    const r = await api.applyNpuSr(game.appid, mode, launch, srRes ?? null);
+    const r = await api.applyNpuSr(game.appid, mode, launch, srRes ?? null, srTemporal ?? null, srSharp ?? null);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
     if (r.resolution) await setOverride(r.resolution);
   });
-  const toggleNpuFg = (fgOn: boolean, mult?: number, cap?: number) => run(async () => {
+  const toggleNpuFg = (fgOn: boolean, mult?: number, cap?: number, quality?: FgQualityId) => run(async () => {
     if (!game) return;
     const launch = await launchOptions(game.appid);
-    const r = await api.applyNpuFg(game.appid, fgOn, launch, mult ?? null, cap ?? null);
+    const r = await api.applyNpuFg(game.appid, fgOn, launch, mult ?? null, cap ?? null, quality ?? null);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
   });
   const fixConflictTokens = (tokens: string[]) => run(async () => {
@@ -853,9 +1017,10 @@ function Content() {
       srTokensFixed = `${game.appid}:fg`;
       const fgMult = gs.npu_extra.fg_mult ?? 2;
       const fgCap = gs.npu_extra.fg_cap ?? 0;
+      const fgQual = gs.npu_extra.fg_quality ?? null;
       setTimeout(() => run(async () => {
         const launch = await launchOptions(game.appid);
-        const r = await api.applyNpuFg(game.appid, true, launch, fgMult, fgCap);
+        const r = await api.applyNpuFg(game.appid, true, launch, fgMult, fgCap, fgQual);
         if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
       }, true), 0);
     }
@@ -863,10 +1028,11 @@ function Content() {
       srTokensFixed = game.appid;
       const srMode = gs.npu_extra.sr;
       const srRes = gs.npu_extra.sr_res ?? null;
+      const srSharp = typeof gs.npu_extra.sr_sharp === "number" ? gs.npu_extra.sr_sharp : null;
       const wasRunning = !!gs.running;
       setTimeout(() => run(async () => {
         const launch = await launchOptions(game.appid);
-        const r = await api.applyNpuSr(game.appid, srMode, launch, srRes);
+        const r = await api.applyNpuSr(game.appid, srMode, launch, srRes, null, srSharp);
         if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
         if (r.resolution) {
           await setOverride(r.resolution);
@@ -922,7 +1088,7 @@ function Content() {
   // Suppress stale GAMESCOPE_FPS_LIMIT X11 atom when live telemetry proves the game is running above it (VELA-TTCPQX)
   const fgSteamCap = !!(ready && gs?.running && nx && nx.fg && gsLim > 0 && gsLim <= 60
     && !(fgTelShown > gsLim + 5) && !(fgTelBase > (gsLim / fgMultNow) + 5));
-  let srPillText = "Upscale: Off";
+  let srPillText = t("ui.pill.srOff");
   let srPillTone: PillTone = "muted";
   if (ready && gs) {
     if (supported && model !== "off") {
@@ -944,13 +1110,13 @@ function Content() {
         srPillText = `${srTitle} ↻`;
         srPillTone = "amber";
       } else if (srConflicts.length > 0) {
-        srPillText = `${srShort} · Conflict`;
+        srPillText = `${srShort} · ${t("ui.pill.conflict")}`;
         srPillTone = "amber";
       } else if (srSurfCap) {
-        srPillText = `${srShort} · Surface cap`;
+        srPillText = `${srShort} · ${t("ui.pill.surfCap")}`;
         srPillTone = "amber";
       } else if (srNpuErr) {
-        srPillText = `${srShort} · NPU error`;
+        srPillText = `${srShort} · ${t("ui.pill.npuErr")}`;
         srPillTone = "amber";
       } else if (srIdleRes && srTel) {
         srPillText = `${srShort} · ${srTel.inH}p`;
@@ -963,12 +1129,12 @@ function Content() {
         srPillTone = "green";
       }
     } else if (srNeedsRestart) {
-      srPillText = "Upscale: Off ↻";
+      srPillText = t("ui.pill.srOffRestart");
       srPillTone = "amber";
     }
   }
 
-  let fgPillText = "FG: Off";
+  let fgPillText = t("ui.pill.fgOff");
   let fgPillTone: PillTone = "muted";
   if (ready && gs && nx) {
     if (nx.fg) {
@@ -977,10 +1143,10 @@ function Content() {
         fgPillText = `FG ${mult}× ↻`;
         fgPillTone = "amber";
       } else if (fgConflicts.length > 0) {
-        fgPillText = `FG · Conflict`;
+        fgPillText = `FG · ${t("ui.pill.conflict")}`;
         fgPillTone = "amber";
       } else if (gs.running && fgTel?.state === "low_fps") {
-        fgPillText = `FG · Low FPS`;
+        fgPillText = `FG · ${t("ui.pill.lowFps")}`;
         fgPillTone = "amber";
       } else if (gs.running && fgTel?.state === "active" && fgTel.shownFps > 0) {
         fgPillText = `FG ${mult}× · ${Math.round(fgTel.shownFps)} FPS`;
@@ -990,7 +1156,7 @@ function Content() {
         fgPillTone = "blue";
       }
     } else if (fgNeedsRestart) {
-      fgPillText = "FG: Off ↻";
+      fgPillText = t("ui.pill.fgOffRestart");
       fgPillTone = "amber";
     }
   }
@@ -1002,27 +1168,27 @@ function Content() {
 
   // Header status indicator
   let headerDot = DOT_MUTED;
-  let headerStatus = "Ready";
+  let headerStatus = t("ui.status.ready");
   if (ready && gs) {
     const anyActive = (supported && model !== "off") || !!(nx && (nx.sr !== "off" || nx.fg));
     if (needRestart) {
       headerDot = DOT_AMBER;
-      headerStatus = "Restart game";
+      headerStatus = t("ui.status.restart");
     } else if (status?.dot === RED) {
       headerDot = DOT_RED;
-      headerStatus = "Check files";
+      headerStatus = t("ui.status.checkFiles");
     } else if (hasConflict) {
       headerDot = DOT_AMBER;
-      headerStatus = "Conflict";
+      headerStatus = t("ui.status.conflict");
     } else if ((supported && on && status?.dot === YELLOW) || srSurfCap || srNpuErr) {
       headerDot = DOT_AMBER;
-      headerStatus = "Attention";
+      headerStatus = t("ui.status.attention");
     } else if (gs.running) {
       headerDot = anyActive ? DOT_GREEN : DOT_MUTED;
-      headerStatus = anyActive ? "Active" : "Running";
+      headerStatus = anyActive ? t("ui.status.active") : t("ui.status.running");
     } else {
       headerDot = anyActive ? DOT_GREEN : DOT_MUTED;
-      headerStatus = "Ready";
+      headerStatus = t("ui.status.ready");
     }
   }
 
@@ -1033,15 +1199,15 @@ function Content() {
         {list.map((c) => (
           <Focusable key={c.id} style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
             <div style={AMBER_PILL}>
-              <div style={{ fontWeight: 700, marginBottom: 2 }}>Conflict: {c.title}</div>
+              <div style={{ fontWeight: 700, marginBottom: 2 }}>{t("ui.conflict.title", { title: c.title })}</div>
               <div>{c.detail}</div>
               {gs?.running && c.tokens.length > 0 && (
-                <div style={{ marginTop: 3, opacity: 0.9 }}>Restart the game after removing it.</div>
+                <div style={{ marginTop: 3, opacity: 0.9 }}>{t("ui.conflict.restart")}</div>
               )}
             </div>
             {c.tokens.length > 0 && (
               <VelaBtn busy={busy} onClick={() => fixConflictTokens(c.tokens)}>
-                Remove {c.title} from launch options
+                {t("ui.conflict.remove", { title: c.title })}
               </VelaBtn>
             )}
           </Focusable>
@@ -1053,7 +1219,7 @@ function Content() {
   // ---- Tab 1: Upscale ----
   const renderUpscaleTab = (): ReactNode => {
     if (!game) {
-      return <div style={{ ...CARD, textAlign: "center", fontSize: 12, color: "#94a3b8", padding: "14px 12px" }}>Open a game or its library page to configure upscaling.</div>;
+      return <div style={{ ...CARD, textAlign: "center", fontSize: 12, color: "#94a3b8", padding: "14px 12px" }}>{t("ui.upscale.noGame")}</div>;
     }
     if (!ready || !gs) {
       return <div style={{ ...CARD, fontSize: 12, color: "#94a3b8" }}>{err ?? t("t.loading")}</div>;
@@ -1063,18 +1229,25 @@ function Content() {
       const availModels: SrModelInfo[] = nx.sr_models && nx.sr_models.length > 0
         ? nx.sr_models
         : [
-            ...(nx.sr_cunny_ready ? [{ id: "cunny" as const, name: "CuNNy", tag: "Recommended · ~1.6 ms", ready: true }] : []),
-            { id: "qsr", name: "QuickSRNet", tag: "Extra sharp · ~2.4 ms", ready: !!nx.sr_ready },
+            ...(nx.sr_cunny_ready ? [{ id: "cunny" as const, name: "CuNNy", tag: t("npu_extra.sr.cunnyTag"), ready: true }] : []),
+            { id: "qsr", name: "QuickSRNet", tag: t("npu_extra.sr.qsrTag"), ready: !!nx.sr_ready },
           ];
       const modelTiles: { id: SrModelId; name: string; tag: string; ok: boolean }[] = [
-        { id: "off", name: "Off", tag: "Native", ok: true },
-        ...availModels.map((m) => ({ id: m.id as SrModelId, name: m.name, tag: m.tag, ok: m.ready })),
+        { id: "off", name: t("off_title"), tag: modelTag("off"), ok: true },
+        ...availModels.map((m) => ({
+          id: m.id as SrModelId,
+          name: m.name,
+          tag: m.id === "cunny" ? t("npu_extra.sr.cunnyTag") : m.id === "qsr" ? t("npu_extra.sr.qsrTag") : m.tag,
+          ok: m.ready,
+        })),
       ];
+      const curSharp = typeof nx.sr_sharp === "number" ? nx.sr_sharp : 2;
+      const sharpLevels: readonly number[] = [0, 1, 2, 3];
       return (
         <Focusable style={{ display: "flex", flexDirection: "column", gap: compact ? 6 : 7 }} flow-children="column">
           {compact && (
             <div style={{ ...SECTION_LABEL, paddingTop: 6, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
-              Universal NPU Upscale (DX11 / fallback)
+              {t("npu_extra.sr.fallbackHead")}
             </div>
           )}
           {chunkPairs(modelTiles).map((pair, idx) => (
@@ -1096,42 +1269,71 @@ function Content() {
               })}
             </Focusable>
           ))}
+          {srModel !== "off" && (
+            <VelaToggleRow
+              label={t("npu_extra.sr.temporal")}
+              description={t("npu_extra.sr.temporalDesc")}
+              checked={!!nx.sr_temporal}
+              busy={busy}
+              onChange={(v: boolean) => pickNpuSr(srModel, srRes, v)}
+            />
+          )}
+          {srModel !== "off" && (
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+                <span style={SECTION_LABEL}>{t("npu_extra.sr.sharp")}</span>
+                <span style={{ fontSize: 10.5, color: "#94a3b8" }}>{t("npu_extra.sr.sharpLive")}</span>
+              </div>
+              <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
+                {sharpLevels.map((lvl) => {
+                  const lit = curSharp === lvl;
+                  return (
+                    <VelaBtn key={lvl} variant="tile" active={lit} busy={busy}
+                      onClick={() => !lit && pickNpuSr(srModel, srRes, !!nx.sr_temporal, lvl)}
+                      style={{ padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
+                      {t(`npu_extra.sr.sharp.${lvl}` as Key)}
+                    </VelaBtn>
+                  );
+                })}
+              </Focusable>
+            </Focusable>
+          )}
           {busy ? (
             <div style={HINT_LINE}>{t("t.busy")}</div>
           ) : srNeedsRestart ? (
             <div style={AMBER_PILL}>↻ {srModel !== "off" ? t("npu_extra.sr.restartOn") : t("npu_extra.sr.restartOff")}</div>
           ) : srResRestart === game.appid && gs.running ? (
-            <div style={AMBER_PILL}>↻ Steam resolution reset to Default — restart the game to fix display scaling.</div>
+            <div style={AMBER_PILL}>↻ {t("npu_extra.sr.resReset")}</div>
           ) : !nx.sr_ready && srModel === "off" ? (
             <div style={AMBER_PILL}>
               {nx.sr_installed
-                ? "NPU service is not running — check the System tab."
+                ? t("npu_extra.sr.svcDown")
                 : t("npu_extra.sr.needPkg")}
             </div>
           ) : srSurfCap && srTel ? (
             <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
               <div style={AMBER_PILL}>
-                Display locked to {srTel.inW}×{srTel.inH} (max {srTel.outW}×{srTel.outH}) — reset Steam resolution to Default and pick a lower resolution in the game's settings.
+                {t("npu_extra.sr.surfCap", { inW: srTel.inW, inH: srTel.inH, outW: srTel.outW, outH: srTel.outH })}
               </div>
               <VelaBtn busy={busy} onClick={() => run(async () => { await setOverride("Default"); })}>
-                Reset Steam resolution to Default
+                {t("npu_extra.sr.resetRes")}
               </VelaBtn>
             </Focusable>
           ) : srNpuErr ? (
             <div style={AMBER_PILL}>
-              NPU upscaler could not connect to the NPU service — check the System tab.
+              {t("npu_extra.sr.npuErr")}
             </div>
           ) : srIdleRes && srTel ? (
             <div style={AMBER_PILL}>
-              Game at {srTel.inW}×{srTel.inH} — lower the resolution in the game's video settings (use Fullscreen or Windowed, not Borderless) to start upscaling.
+              {t("npu_extra.sr.idleRes", { inW: srTel.inW, inH: srTel.inH })}
             </div>
           ) : gs.running && srModel !== "off" && srTel?.state === "active" ? (
             <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>
-              ● Active · {srTel.graph?.startsWith("cunny_") ? "CuNNy" : srTel.graph?.startsWith("qsr_") ? "QuickSRNet" : srModel === "cunny" ? "CuNNy" : "QuickSRNet"} · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
+              ● {t("npu_extra.sr.active")} · {srTel.graph?.startsWith("cunny_") ? "CuNNy" : srTel.graph?.startsWith("qsr_") ? "QuickSRNet" : srModel === "cunny" ? "CuNNy" : "QuickSRNet"} · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
             </div>
           ) : srModel !== "off" ? (
             <div style={HINT_LINE}>
-              Leave Steam resolution on Default and lower the resolution in the game's settings (Fullscreen/Windowed, e.g. 720p or 540p) — Vela will upscale it to native on the NPU.
+              {t("npu_extra.sr.hint")}
             </div>
           ) : null}
           {renderConflicts(srConflicts)}
@@ -1146,11 +1348,11 @@ function Content() {
       const hasDllChoices = !tg.static_fsr2 && (tg.proxy_options?.length ?? 0) > 1;
       if (!cands.length && !hasDllChoices) return null;
       const custom = !!(tg.exe_override || tg.proxy_override);
-      const exeShort = tg.exe ? (tg.exe.split("/").pop() ?? tg.exe) : "None";
+      const exeShort = tg.exe ? (tg.exe.split("/").pop() ?? tg.exe) : t("target.none");
       const summary = tg.static_fsr2 ? exeShort : `${exeShort} · ${tg.proxy_dll}`;
       const autoCand = cands.find((c) => c.auto);
       const dllChoices: { id: string | null; label: string }[] = [
-        { id: null, label: "Auto (dxgi.dll)" },
+        { id: null, label: `${t("pic.auto")} (dxgi.dll)` },
         ...(tg.proxy_options ?? []).filter((d) => d !== "dxgi.dll").map((d) => ({ id: d, label: d })),
       ];
       const fmtSize = (sz: number) => sz >= 1024 * 1024 ? `${Math.round(sz / (1024 * 1024))} MB` : `${Math.max(1, Math.round(sz / 1024))} KB`;
@@ -1163,7 +1365,7 @@ function Content() {
             onClick={() => setTargetOpen((o) => !o)}
             style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "6px 9px", fontSize: 11.5 }}
           >
-            <span style={{ fontWeight: 600, flexShrink: 0 }}>{custom ? "Target · Manual" : "Target · Auto"}</span>
+            <span style={{ fontWeight: 600, flexShrink: 0 }}>{custom ? t("target.manual") : t("target.auto")}</span>
             <span style={{ fontSize: 10.5, color: custom ? "#e0f2fe" : "#94a3b8", ...ELLIPSIS }}>
               {summary} {targetOpen ? "▾" : "▸"}
             </span>
@@ -1171,11 +1373,11 @@ function Content() {
           {targetOpen && (
             <Focusable style={{ ...CARD, display: "flex", flexDirection: "column", gap: 7 }} flow-children="column">
               {locked && (
-                <div style={AMBER_PILL}>Close the game to change the target executable or proxy DLL.</div>
+                <div style={AMBER_PILL}>{t("target.closeFirst")}</div>
               )}
               {cands.length > 0 && (
                 <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
-                  <div style={SECTION_LABEL}>Game Executable</div>
+                  <div style={SECTION_LABEL}>{t("target.exe")}</div>
                   <VelaBtn
                     variant="tile"
                     active={!tg.exe_override}
@@ -1185,16 +1387,16 @@ function Content() {
                     style={{ padding: "6px 9px" }}
                   >
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
-                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "#fff" }}>Auto</span>
+                      <span style={{ fontSize: 11.5, fontWeight: 700, color: "#fff" }}>{t("pic.auto")}</span>
                       {!tg.exe_override && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc" }}>✓</span>}
                     </div>
                     <div style={{ fontSize: 10, color: !tg.exe_override ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>
-                      {autoCand ? autoCand.rel : "Automatic detection"}
+                      {autoCand ? autoCand.rel : t("target.autoDetect")}
                     </div>
                   </VelaBtn>
                   {cands.map((c) => {
                     const lit = tg.exe_override === c.rel;
-                    const dir = c.rel.includes("/") ? c.rel.slice(0, c.rel.lastIndexOf("/")) : "Game root";
+                    const dir = c.rel.includes("/") ? c.rel.slice(0, c.rel.lastIndexOf("/")) : t("target.gameRoot");
                     return (
                       <VelaBtn
                         key={c.rel}
@@ -1210,7 +1412,7 @@ function Content() {
                           {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
                         </div>
                         <div style={{ fontSize: 10, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>
-                          {dir} · {fmtSize(c.size)}{c.auto ? " · Auto" : ""}
+                          {dir} · {fmtSize(c.size)}{c.auto ? ` · ${t("pic.auto")}` : ""}
                         </div>
                       </VelaBtn>
                     );
@@ -1219,7 +1421,7 @@ function Content() {
               )}
               {hasDllChoices && (
                 <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
-                  <div style={SECTION_LABEL}>Proxy DLL</div>
+                  <div style={SECTION_LABEL}>{t("target.proxyDll")}</div>
                   {chunkPairs(dllChoices).map((pair, idx) => (
                     <Focusable key={idx} style={{ display: "flex", gap: 5 }} flow-children="row">
                       {pair.map((d) => {
@@ -1258,7 +1460,7 @@ function Content() {
       if (busy) {
         foot = <div style={HINT_LINE}>{t("t.busy")}</div>;
       } else if (kitNeedsRestart) {
-        foot = <div style={AMBER_PILL}>↻ Restart game to apply</div>;
+        foot = <div style={AMBER_PILL}>↻ {t("ui.restartApply")}</div>;
       } else if (on && gs.handoff) {
         foot = <div style={AMBER_PILL}>↻ {t("learned.launcherOpen")}</div>;
       } else if (on && gs.hint) {
@@ -1276,14 +1478,12 @@ function Content() {
         if (onNpu && typeof htpMs === "number" && htpMs > 0) parts.push(`${htpMs.toFixed(1)} ms`);
         foot = <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>● {parts.join(" · ")}</div>;
       } else if (on && gs.vk_dlss) {
-        foot = <div style={HINT_LINE}>Select <strong style={{ color: "#e2e8f0" }}>DLSS</strong> in game settings.</div>;
+        foot = <div style={HINT_LINE}>{t("ui.pickDlss")}</div>;
       } else if (gs.check.dx11_only && gs.dx12_choice) {
-        foot = <div style={HINT_LINE}>Choose DirectX 12 at launch if available.</div>;
+        foot = <div style={HINT_LINE}>{t("ui.pickDx12")}</div>;
       } else if (on) {
         const hasXess = (gs.scan?.inputs ?? []).includes("XeSS");
-        foot = hasXess
-          ? <div style={HINT_LINE}>Select <strong style={{ color: "#e2e8f0" }}>DLSS</strong>, <strong style={{ color: "#e2e8f0" }}>XeSS</strong> or <strong style={{ color: "#e2e8f0" }}>FSR</strong> in game settings.</div>
-          : <div style={HINT_LINE}>Select <strong style={{ color: "#e2e8f0" }}>DLSS</strong> or <strong style={{ color: "#e2e8f0" }}>FSR</strong> in game settings.</div>;
+        foot = <div style={HINT_LINE}>{hasXess ? t("ui.pickDlssXessFsr") : t("ui.pickDlssFsr")}</div>;
       }
       return (
         <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
@@ -1292,7 +1492,7 @@ function Content() {
             style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "8px 11px" }}>
             <span style={{ fontSize: 13, fontWeight: 700, color: "#fff" }}>{t("off_title")}</span>
             <span style={{ fontSize: 11, fontWeight: offAct ? 600 : 400, color: offAct ? "#e0f2fe" : "#94a3b8" }}>
-              {offAct ? `✓ ${MODEL_TAG.off}` : MODEL_TAG.off}
+              {offAct ? `✓ ${modelTag("off")}` : modelTag("off")}
             </span>
           </VelaBtn>
           {chunkPairs(offeredModels).map((pair, idx) => (
@@ -1300,7 +1500,7 @@ function Content() {
               {pair.map((m) => {
                 const lit = model === m;
                 const ok = !!offered.get(m);
-                const sub = ok ? MODEL_TAG[m] : why.get(m) === "chip_no_fsr4" ? "Needs 8 Gen 2+" : t("not_in_build");
+                const sub = ok ? modelTag(m) : why.get(m) === "chip_no_fsr4" ? t("ui.needs8g2") : t("not_in_build");
                 return (
                   <VelaBtn key={m} variant="tile" active={lit} disabled={!ok} busy={busy} preferredFocus={lit}
                     onClick={() => !lit && pick(m)}>
@@ -1316,11 +1516,43 @@ function Content() {
               })}
             </Focusable>
           ))}
+          {model === "fsr4fast" && (!s3?.log?.output || s3.log.output === "1920x1080") && (() => {
+            const curGrid = s3?.live?.fastgrid ?? 0;
+            const gridOpts: readonly { id: number; label: string; note: string }[] = [
+              { id: 0, label: t("fastgrid.auto"), note: t("fastgrid.autoNote") },
+              { id: 810, label: t("fastgrid.810"), note: t("fastgrid.810Note") },
+              { id: 720, label: t("fastgrid.720"), note: t("fastgrid.720Note") },
+              { id: 648, label: t("fastgrid.648"), note: t("fastgrid.648Note") },
+            ];
+            return (
+              <Focusable style={{ display: "flex", flexDirection: "column", gap: 5, paddingTop: 4 }} flow-children="column">
+                <div style={SECTION_LABEL}>{t("fastgrid.label")}</div>
+                {chunkPairs(gridOpts).map((pair, idx) => (
+                  <Focusable key={idx} style={{ display: "flex", gap: 6 }} flow-children="row">
+                    {pair.map((g) => {
+                      const lit = curGrid === g.id;
+                      return (
+                        <VelaBtn key={g.id} variant="tile" active={lit} busy={busy}
+                          onClick={() => !lit && pickFastGrid(g.id)}
+                          style={{ padding: "6px 9px" }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                            <span style={{ fontSize: 11.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{g.label}</span>
+                            {lit && <span style={{ fontSize: 10.5, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
+                          </div>
+                          <div style={{ fontSize: 10, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>{g.note}</div>
+                        </VelaBtn>
+                      );
+                    })}
+                  </Focusable>
+                ))}
+              </Focusable>
+            );
+          })()}
           {foot}
           {model === "off" && nx && !blocked && (nx.sr_layer || nx.sr !== "off") && renderUniversalSr(true)}
           {model !== "off" && nx && nx.sr !== "off" && (
             <VelaBtn busy={busy} onClick={() => pickNpuSr("off")}>
-              Disable Universal Upscale
+              {t("ui.disableUniversal")}
             </VelaBtn>
           )}
           {renderTargetOverride()}
@@ -1339,7 +1571,7 @@ function Content() {
             <div style={{ fontSize: 12.5, fontWeight: 600, color: "#fff" }}>{status?.text ?? t("not_supported")}</div>
             {status?.sub && <div style={SMALL}>{status.sub}</div>}
             {fsr1 && !nx?.sr_ready && !nx?.fg_ready && (
-              <div style={SMALL}>Steam FSR 1: Quick Access → Performance → Scaling Filter.</div>
+              <div style={SMALL}>{t("ui.steamFsr1Short")}</div>
             )}
           </div>
           {renderTargetOverride()}
@@ -1359,7 +1591,7 @@ function Content() {
   // ---- Tab 2: FrameGen ----
   const renderFgTab = (): ReactNode => {
     if (!game) {
-      return <div style={{ ...CARD, textAlign: "center", fontSize: 12, color: "#94a3b8", padding: "14px 12px" }}>Open a game to enable FrameGen.</div>;
+      return <div style={{ ...CARD, textAlign: "center", fontSize: 12, color: "#94a3b8", padding: "14px 12px" }}>{t("ui.fg.noGame")}</div>;
     }
     if (!ready || !gs) {
       return <div style={{ ...CARD, fontSize: 12, color: "#94a3b8" }}>{err ?? t("t.loading")}</div>;
@@ -1373,19 +1605,24 @@ function Content() {
       );
     }
     const fgDesc = !(nx.fg_ready || nx.fg)
-      ? (nx.fg_installed ? "NPU service not running — check System tab" : t("npu_extra.fg.needPkg"))
+      ? (nx.fg_installed ? t("npu_extra.fg.svcDown") : t("npu_extra.fg.needPkg"))
       : fgNeedsRestart
-        ? "Pending restart"
+        ? t("npu_extra.fg.pendingRestart")
         : nx.fg
           ? (gs.running && fgTel?.state === "low_fps"
-            ? `Paused (${Math.round(fgTel.baseFps)} base FPS)`
+            ? t("npu_extra.fg.paused", { fps: Math.round(fgTel.baseFps) })
             : gs.running && fgTel?.state === "active" && fgTel.shownFps > 0
               ? `${Math.round(fgTel.baseFps)} → ${Math.round(fgTel.shownFps)} FPS · ${fgTel.npuMs.toFixed(1)} ms`
-              : (gs.running ? "Active" : "Ready"))
-          : "Off";
+              : (gs.running ? t("npu_extra.fg.desc") : t("npu_extra.st.ready")))
+          : t("npu_extra.fg.descLiveOff");
     const curMult = (nx.fg_mult ?? 2) >= 3 ? 3 : 2;
     const curCap = nx.fg_cap ?? 0;
+    const curQual: FgQualityId = nx.fg_quality === "fast" ? "fast" : "quality";
     const capOpts: readonly number[] = [0, 30, 40, 45, 60];
+    const qualOpts: readonly { id: FgQualityId; title: string; note: string }[] = [
+      { id: "quality", title: t("npu_extra.fg.quality"), note: t("npu_extra.fg.qualityNote") },
+      { id: "fast", title: t("npu_extra.fg.fast"), note: t("npu_extra.fg.fastNote") },
+    ];
     return (
       <Focusable style={{ display: "flex", flexDirection: "column", gap: 7 }} flow-children="column">
         <VelaToggleRow
@@ -1419,10 +1656,33 @@ function Content() {
         )}
         {nx.fg && (
           <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+            <div style={SECTION_LABEL}>{t("npu_extra.fg.modeLabel")}</div>
+            <Focusable style={{ display: "flex", gap: 6 }} flow-children="row">
+              {qualOpts.map((q) => {
+                const lit = curQual === q.id;
+                return (
+                  <VelaBtn key={q.id} variant="tile" active={lit} busy={busy}
+                    onClick={() => !lit && toggleNpuFg(true, curMult, curCap, q.id)}
+                    style={{ padding: "7px 10px" }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                      <span style={{ fontSize: 12.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{q.title}</span>
+                      {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
+                    </div>
+                    <div style={{ fontSize: 10.5, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>
+                      {q.note}
+                    </div>
+                  </VelaBtn>
+                );
+              })}
+            </Focusable>
+          </Focusable>
+        )}
+        {nx.fg && (
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
-              <span style={SECTION_LABEL}>Base FPS Cap</span>
+              <span style={SECTION_LABEL}>{t("npu_extra.fg.baseCap")}</span>
               <span style={{ fontSize: 11, color: curCap > 0 ? "#7dd3fc" : "#94a3b8", fontWeight: curCap > 0 ? 600 : 400 }}>
-                {curCap > 0 ? `${curCap} → ${curCap * curMult} FPS` : "Uncapped"}
+                {curCap > 0 ? `${curCap} → ${curCap * curMult} FPS` : t("npu_extra.fg.uncapped")}
               </span>
             </div>
             <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
@@ -1432,24 +1692,37 @@ function Content() {
                   <VelaBtn key={c} variant="tile" active={lit} busy={busy}
                     onClick={() => !lit && toggleNpuFg(true, curMult, c)}
                     style={{ padding: "6px 2px", textAlign: "center", fontSize: 11.5, fontWeight: lit ? 700 : 600 }}>
-                    {c === 0 ? "Off" : String(c)}
+                    {c === 0 ? t("off_title") : String(c)}
                   </VelaBtn>
                 );
               })}
             </Focusable>
             <div style={HINT_LINE}>
-              Set Steam FPS limit to 120/Off and cap here.
+              {t("npu_extra.fg.capHint")}
             </div>
           </Focusable>
         )}
         {fgSteamCap && (
           <div style={AMBER_PILL}>
-            Steam Frame Limit is {nx.gs_fps_limit} FPS{(nx.gs_refresh ?? 0) > (nx.gs_fps_limit ?? 0) ? ` (${nx.gs_refresh} Hz screen)` : ""} — {curMult}× FrameGen is capped to ~{Math.round((nx.gs_fps_limit ?? 60) / curMult)} real FPS. Set Frame Limit to {(nx.gs_refresh ?? 0) >= 90 ? nx.gs_refresh : "Off"} in Steam Quick Access → Performance.
+            {(nx.gs_refresh ?? 0) > (nx.gs_fps_limit ?? 0)
+              ? t("npu_extra.fg.steamCapHz", {
+                  lim: nx.gs_fps_limit ?? 60,
+                  hz: nx.gs_refresh ?? 60,
+                  mult: curMult,
+                  real: Math.round((nx.gs_fps_limit ?? 60) / curMult),
+                  target: (nx.gs_refresh ?? 0) >= 90 ? String(nx.gs_refresh) : t("off_title"),
+                })
+              : t("npu_extra.fg.steamCap", {
+                  lim: nx.gs_fps_limit ?? 60,
+                  mult: curMult,
+                  real: Math.round((nx.gs_fps_limit ?? 60) / curMult),
+                  target: (nx.gs_refresh ?? 0) >= 90 ? String(nx.gs_refresh) : t("off_title"),
+                })}
           </div>
         )}
         {gs.running && nx.fg && fgTel?.state === "low_fps" && (
           <div style={AMBER_PILL}>
-            Paused ({Math.round(fgTel.baseFps)} base FPS) — needs 25+ base FPS (lower graphics or raise Steam FPS limit)
+            {t("npu_extra.fg.pausedHint", { fps: Math.round(fgTel.baseFps) })}
           </div>
         )}
         {renderConflicts(fgConflicts)}
@@ -1464,18 +1737,20 @@ function Content() {
   // ---- Tab 3: System ----
   const renderSystemTab = (): ReactNode => {
     const svc = s3?.npu?.service;
-    let npuLabel = "● Ready";
+    let npuLabel = `● ${t("sys.npuReady")}`;
     let npuColor = DOT_GREEN;
     if (svc?.unit_state === "failed" && !svc.running) {
-      npuLabel = "● Service failed";
+      npuLabel = `● ${t("sys.npuFailed")}`;
       npuColor = DOT_AMBER;
     } else if (svc?.installed === false) {
-      npuLabel = "● Not installed";
+      npuLabel = `● ${t("sys.npuNotInstalled")}`;
       npuColor = DOT_MUTED;
     } else if (ready && nx && !nx.sr_ready && !nx.fg_ready && svc?.running === false) {
-      npuLabel = "● Unavailable";
+      npuLabel = `● ${t("sys.npuUnavailable")}`;
       npuColor = DOT_AMBER;
     }
+    const activeNative = langLabel(getActiveLang());
+    const langSummary = lang === "auto" ? `${t("lang.auto")} · ${activeNative}` : langLabel(lang);
     return (
       <Focusable style={{ display: "flex", flexDirection: "column", gap: 8 }} flow-children="column">
         <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 5, fontSize: 12 }}>
@@ -1484,10 +1759,50 @@ function Content() {
             <span style={{ color: npuColor, fontWeight: 600 }}>{npuLabel}</span>
           </div>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <span style={{ color: "#94a3b8" }}>Version</span>
+            <span style={{ color: "#94a3b8" }}>{t("sys.version")}</span>
             <span style={{ color: "#e2e8f0", fontFamily: "monospace" }}>{up.st?.current ?? VERSION}</span>
           </div>
         </div>
+        <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+          <VelaBtn
+            variant="action"
+            active={langOpen}
+            onClick={() => setLangOpen((o) => !o)}
+            style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "7px 10px", fontSize: 12 }}
+          >
+            <span style={{ fontWeight: 600, flexShrink: 0 }}>{t("lang.label")}</span>
+            <span style={{ fontSize: 11, color: langOpen ? "#e0f2fe" : "#94a3b8", ...ELLIPSIS }}>
+              {langSummary} {langOpen ? "▾" : "▸"}
+            </span>
+          </VelaBtn>
+          {langOpen && (
+            <Focusable style={{ ...CARD, display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
+              {chunkPairs(LANG_OPTIONS).map((pair, idx) => (
+                <Focusable key={idx} style={{ display: "flex", gap: 5 }} flow-children="row">
+                  {pair.map((opt) => {
+                    const lit = lang === opt.id;
+                    const label = opt.id === "auto" ? t("lang.auto") : opt.label;
+                    return (
+                      <VelaBtn
+                        key={opt.id}
+                        variant="tile"
+                        active={lit}
+                        onClick={() => pickLang(opt.id)}
+                        style={{ padding: "6px 8px" }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                          <span style={{ fontSize: 11, fontWeight: lit ? 700 : 600, color: "#fff", ...ELLIPSIS }}>{label}</span>
+                          {lit && <span style={{ fontSize: 10.5, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
+                        </div>
+                      </VelaBtn>
+                    );
+                  })}
+                </Focusable>
+              ))}
+            </Focusable>
+          )}
+        </Focusable>
+        <NpuUpdateCard visible={visible} onDone={() => { refresh().catch(() => undefined); }} />
         <UpdateSection up={up} />
         {ready && game && gs && (
           <ReportBox game={game} rp={gs.report} onDone={() => { refresh().catch(() => undefined); }} />
@@ -1504,7 +1819,7 @@ function Content() {
         <PanelSectionRow>
           <div style={{ ...CARD, padding: "7px 9px", marginBottom: 6 }}>
             {!game ? (
-              <div style={{ fontSize: 12.5, fontWeight: 600, color: "#fff" }}>No game open</div>
+              <div style={{ fontSize: 12.5, fontWeight: 600, color: "#fff" }}>{t("ui.noGame")}</div>
             ) : (
               <>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -1513,7 +1828,7 @@ function Content() {
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 10.5, flexShrink: 0, color: needRestart ? "#fcd34d" : "#cbd5e1" }}>
                     <TabDot color={ready ? headerDot : DOT_MUTED} />
-                    <span>{ready ? headerStatus : "Loading"}</span>
+                    <span>{ready ? headerStatus : t("ui.loading")}</span>
                   </div>
                 </div>
                 {ready && (
@@ -1545,7 +1860,7 @@ function Content() {
                   onClick={() => setTab(tb.id)}
                   style={{ padding: "6px 6px", gap: 4 }}
                 >
-                  <span style={ELLIPSIS}>{tb.label}</span>
+                  <span style={ELLIPSIS}>{t(tb.labelKey)}</span>
                   {dotColor && <TabDot color={dotColor} />}
                 </VelaBtn>
               );

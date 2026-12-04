@@ -84,13 +84,14 @@ def _parse_cpu_list(text):
     return cpus
 
 
-def detect_prime_policy(cpufreq_dir=CPUFREQ_DIR):
-    """Find the highest-frequency cpufreq policy* directory (policy7 on SM8550/8650, policy6 on Oryon 2+6 SM8750/8850)."""
-    best = None   # (max_khz, policy_num, full_path)
+def detect_prime_policies(cpufreq_dir=CPUFREQ_DIR):
+    """Find all highest-frequency cpufreq policy* directories (e.g. [policy7] on SM8550/8650, [policy6] on shared-cluster
+    Oryon, or [policy6, policy7] on per-core Oryon 2+6 sharing the same max clock)."""
+    found = []   # (max_khz, policy_num, full_path)
     try:
         names = os.listdir(cpufreq_dir)
     except OSError:
-        return os.path.join(cpufreq_dir, "policy7")
+        return [os.path.join(cpufreq_dir, "policy7")]
     for name in names:
         if not (name.startswith("policy") and name[6:].isdigit()):
             continue
@@ -99,10 +100,18 @@ def detect_prime_policy(cpufreq_dir=CPUFREQ_DIR):
         if not mx:
             fs = [int(x) for x in _read(os.path.join(p, "scaling_available_frequencies")).split() if x.isdigit()]
             mx = max(fs) if fs else _int(_read(os.path.join(p, "scaling_max_freq")))
-        cand = (mx, int(name[6:]), p)
-        if best is None or cand > best:
-            best = cand
-    return best[2] if best else os.path.join(cpufreq_dir, "policy7")
+        found.append((mx, int(name[6:]), p))
+    if not found:
+        return [os.path.join(cpufreq_dir, "policy7")]
+    top_mx = max(item[0] for item in found)
+    floor_mx = int(top_mx * 0.99) if top_mx > 0 else 0
+    matched = sorted(((num, p) for mx, num, p in found if mx >= floor_mx), key=lambda item: item[0])
+    return [p for _, p in matched] if matched else [os.path.join(cpufreq_dir, "policy7")]
+
+
+def detect_prime_policy(cpufreq_dir=CPUFREQ_DIR):
+    """Find the primary highest-frequency cpufreq policy* directory (policy7 on SM8550/8650, policy6 on Oryon 2+6 SM8750/8850)."""
+    return detect_prime_policies(cpufreq_dir)[0]
 
 
 class CpuBoost:
@@ -111,8 +120,12 @@ class CpuBoost:
                  clock=time.monotonic, getaff=None, setaff=None, cpufreq_dir=CPUFREQ_DIR):
         self.path = os.path.join(settings_dir, FILE)
         self.log = log
-        self.policy = policy if policy is not None else detect_prime_policy(cpufreq_dir)
-        self._policy_name = os.path.basename(self.policy.rstrip("/\\")) or "policy7"
+        if policy is not None:
+            self.policies = [policy] if isinstance(policy, str) else list(policy)
+        else:
+            self.policies = detect_prime_policies(cpufreq_dir)
+        self.policy = self.policies[0]
+        self._policy_name = "/".join(os.path.basename(p.rstrip("/\\")) or "policy7" for p in self.policies)
         self.thermal, self.battery, self.powerd_state, self.proc = thermal, battery, powerd_state, proc
         self._run = runner
         self._sg = sg if sg is not None else (shutil.which("sg") or "")
@@ -122,7 +135,7 @@ class CpuBoost:
         self._setaff = setaff or getattr(os, "sched_setaffinity", None)
         self._last_err = None
         self._zones = None
-        self._cdev = None
+        self._cdevs = None
         self._cool_since = None
         self.data = self._load()
 
@@ -155,15 +168,25 @@ class CpuBoost:
                       if x.isdigit())
 
     def prime_cpus(self):
-        """CPU indices belonging to the Prime policy ({7} on SM8550/8650, {6, 7} on Oryon 2+6 SM8750/8850)."""
-        for fn in ("related_cpus", "affected_cpus"):
-            cpus = _parse_cpu_list(_read(os.path.join(self.policy, fn)))
-            if cpus:
-                return cpus
-        if self._policy_name.startswith("policy") and self._policy_name[6:].isdigit():
-            n = int(self._policy_name[6:])
-            return {6, 7} if n == 6 else {n}
-        return {7}
+        """CPU indices belonging to all Prime policies ({7} on SM8550/8650, {6, 7} on Oryon 2+6 SM8750/8850)."""
+        cpus = set()
+        for pol in self.policies:
+            found = set()
+            for fn in ("related_cpus", "affected_cpus"):
+                found = _parse_cpu_list(_read(os.path.join(pol, fn)))
+                if found:
+                    break
+            if found:
+                cpus.update(found)
+            else:
+                pname = os.path.basename(pol.rstrip("/\\"))
+                if pname.startswith("policy") and pname[6:].isdigit():
+                    n = int(pname[6:])
+                    if n == 6 and len(self.policies) == 1:
+                        cpus.update({6, 7})
+                    else:
+                        cpus.add(n)
+        return cpus or {7}
 
     def helpers(self):
         """Per-helper CPU affinity masks, always excluding Prime cores so Oryon cpu6/cpu7 stay free for the game."""
@@ -189,7 +212,9 @@ class CpuBoost:
         return below[-1] if below else fs[0]
 
     def cap(self):
-        return _int(_read(os.path.join(self.policy, "scaling_max_freq")))
+        caps = [_int(_read(os.path.join(p, "scaling_max_freq"))) for p in self.policies]
+        valid = [c for c in caps if c > 0]
+        return min(valid) if valid else 0
 
     def temp_c(self):
         """max of the prime cpu* and cpuss* zones (by type), in C; None when none is readable."""
@@ -210,18 +235,17 @@ class CpuBoost:
         return max(ts) / 1000.0 if ts else None
 
     def throttled(self):
-        """The kernel's cpufreq-cpu<prime> cooling device is active (cur_state > 0)."""
-        if self._cdev is None:
-            self._cdev = ""
+        """Any kernel cpufreq-cpu<prime> cooling device is active (cur_state > 0)."""
+        if self._cdevs is None:
+            self._cdevs = []
             want = {f"cpufreq-cpu{c}" for c in self.prime_cpus()}
             try:
                 for c in sorted(os.listdir(self.thermal)):
                     if c.startswith("cooling_device") and _read(os.path.join(self.thermal, c, "type")) in want:
-                        self._cdev = os.path.join(self.thermal, c, "cur_state")
-                        break
+                        self._cdevs.append(os.path.join(self.thermal, c, "cur_state"))
             except OSError:
                 pass
-        return bool(self._cdev) and _int(_read(self._cdev)) > 0
+        return any(_int(_read(p)) > 0 for p in self._cdevs)
 
     def profile(self):
         for line in _read(self.powerd_state).splitlines():
@@ -249,12 +273,14 @@ class CpuBoost:
             return ""
 
     def writable(self):
-        p = os.path.join(self.policy, "scaling_max_freq")
-        return os.path.exists(p) and (os.access(p, os.W_OK) or bool(self._sg and self._sg_group(p)))
+        for pol in self.policies:
+            p = os.path.join(pol, "scaling_max_freq")
+            if not (os.path.exists(p) and (os.access(p, os.W_OK) or bool(self._sg and self._sg_group(p)))):
+                return False
+        return bool(self.policies)
 
-    def _write(self, khz):
-        """policy7 scaling_max_freq <- khz; through `sg <group>` when the plain write is refused (the gpufloor helper)."""
-        path = os.path.join(self.policy, "scaling_max_freq")
+    def _write_one(self, path, khz):
+        """Write khz to one policy's scaling_max_freq; through `sg <group>` when the plain write is refused."""
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(f"{int(khz)}\n")
@@ -280,6 +306,14 @@ class CpuBoost:
             self.log(f"cpuboost: cannot write {path}: {err}")
             self._last_err = err
         return False
+
+    def _write(self, khz):
+        """Write khz to all Prime policies' scaling_max_freq."""
+        ok = True
+        for pol in self.policies:
+            if not self._write_one(os.path.join(pol, "scaling_max_freq"), khz):
+                ok = False
+        return ok
 
     def _step(self, khz, up):
         fs = self.freqs()

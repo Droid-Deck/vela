@@ -12,7 +12,7 @@ layout(push_constant) uniform PC {
     int W;       // must be multiple of 4 (e.g. 1920, 1280)
     int H;       // e.g. 1080, 720
     int swapRB;  // 1 for BGRA8 swapchain
-    int rcas;    // 0 = raw exact, 1 = subtle halo-clamped RCAS
+    int rcas;    // 0 = Off (raw), 1 = Low, 2 = Medium (default), 3 = High
 } pc;
 
 // 18 rows x 66 cols of packed RGB8 (0x00BBGGRR) = 4,752 bytes on-chip Adreno LM
@@ -49,7 +49,7 @@ vec3 unpackRgb(uint p) {
     return vec3(float(p & 0xFFu), float((p >> 8u) & 0xFFu), float((p >> 16u) & 0xFFu)) * s;
 }
 
-vec3 applyRcas(vec3 e, vec3 b, vec3 d, vec3 f, vec3 h) {
+vec3 applyRcas(vec3 e, vec3 b, vec3 d, vec3 f, vec3 h, float minLobe, float normMul, float haloEps) {
     vec3 mn4 = min(min(b, d), min(f, h));
     vec3 mx4 = max(max(b, d), max(f, h));
     vec3 mn = min(mn4, e);
@@ -57,9 +57,9 @@ vec3 applyRcas(vec3 e, vec3 b, vec3 d, vec3 f, vec3 h) {
     vec3 hitMin = mn / max(4.0 * mx4, vec3(1e-4));
     vec3 hitMax = (1.0 - mx) / max(4.0 * mn4 - 4.0, vec3(-1e-4));
     vec3 lobeRGB = max(-hitMin, hitMax);
-    float lobe = clamp(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), -0.18, 0.0) * 0.55;
+    float lobe = clamp(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), minLobe, 0.0) * normMul;
     vec3 sharp = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
-    return clamp(sharp, mn4 - vec3(0.012), mx4 + vec3(0.012));
+    return clamp(sharp, mn4 - vec3(haloEps), mx4 + vec3(haloEps));
 }
 
 void main() {
@@ -76,7 +76,7 @@ void main() {
         loadQuadPacked(gx, y, stride, c0, c1, c2, c3);
     }
 
-    if (pc.rcas == 0) {
+    if (pc.rcas <= 0) {
         if (!inBounds) return;
         vec3 p0 = unpackRgb(c0), p1 = unpackRgb(c1), p2 = unpackRgb(c2), p3 = unpackRgb(c3);
         if (pc.swapRB != 0) { p0 = p0.bgr; p1 = p1.bgr; p2 = p2.bgr; p3 = p3.bgr; }
@@ -132,10 +132,14 @@ void main() {
         vec3 pL = (x0 > 0) ? unpackRgb(sTile[sy][sx - 1]) : p0;
         vec3 pR = (x0 + 4 < pc.W) ? unpackRgb(sTile[sy][sx + 4]) : p3;
 
-        vec3 q0 = applyRcas(p0, b0, pL, p1, h0);
-        vec3 q1 = applyRcas(p1, b1, p0, p2, h1);
-        vec3 q2 = applyRcas(p2, b2, p1, p3, h2);
-        vec3 q3 = applyRcas(p3, b3, p2, pR, h3);
+        float minLobe = (pc.rcas == 1) ? -0.12 : ((pc.rcas >= 3) ? -0.24 : -0.18);
+        float normMul = (pc.rcas == 1) ?  0.28 : ((pc.rcas >= 3) ?  0.82 :  0.55);
+        float haloEps = (pc.rcas == 1) ? 0.008 : ((pc.rcas >= 3) ? 0.018 : 0.012);
+
+        vec3 q0 = applyRcas(p0, b0, pL, p1, h0, minLobe, normMul, haloEps);
+        vec3 q1 = applyRcas(p1, b1, p0, p2, h1, minLobe, normMul, haloEps);
+        vec3 q2 = applyRcas(p2, b2, p1, p3, h2, minLobe, normMul, haloEps);
+        vec3 q3 = applyRcas(p3, b3, p2, pR, h3, minLobe, normMul, haloEps);
         p0 = q0; p1 = q1; p2 = q2; p3 = q3;
     }
 

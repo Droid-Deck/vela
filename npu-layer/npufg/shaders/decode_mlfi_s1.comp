@@ -1,8 +1,8 @@
 #version 450
-// Upgraded ML FG Stage 1 Flow Decode + 480x270 Edge-Aware Photometric Refinement
-// Reads coarse 240x135 FP16 flow_px SSBO -> 5-tap cross median (kills W8A8 speckle) ->
-// 480x270 edge-gated 2x2 corner pick + wide neighbor recovery + 2-scale symmetric sub-pixel refinement ->
-// tile-local 5-tap cross median -> 480x270 RGBA16F uFlowTex (normalized UV offsets).
+// Upgraded ML FG Stage 1 Flow Decode + 480x270 Edge-Aware Photometric Refinement + Agent 2 Exp D Temporal Flow Prior
+// Reads coarse s1W x s1H (320x192 RIFE, 240x135, 160x90, or 128x72) FP16 flow_px SSBO -> 5-tap cross median ->
+// 480x270 edge-gated 2x2 corner pick + advected/direct temporal flow prior + wide neighbor recovery +
+// 2-scale sub-pixel refinement -> tile-local 5-tap cross median -> 480x270 RGBA16F uFlowTex (normalized UV offsets).
 #if defined(GL_AMD_gpu_shader_half_float)
 #extension GL_AMD_gpu_shader_half_float : require
 #elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
@@ -19,17 +19,22 @@ layout(set = 0, binding = 0, std430) readonly buffer S1OutBuf {
 layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D uFlowTex;
 layout(set = 0, binding = 2) uniform mediump sampler2D uImg0;
 layout(set = 0, binding = 3) uniform mediump sampler2D uImg1;
+layout(set = 0, binding = 4) uniform sampler2D uPrevFlowTex;
 
 layout(push_constant) uniform PC {
     int outW;
     int outH;
     int isHdrFloat;
+    int s1W;
+    int s1H;
+    int usePrevFlow;
+    float t;
 } pc;
 
-// Coarse 240x135 tile with halo: 8x8 active + 3-cell halo on each side = 14x14 (196 entries <= 256 threads)
-shared vec4 sRaw[14][14];
-// Median-filtered coarse 240x135 tile: 8x8 active + 2-cell halo = 12x12 (144 entries)
-shared vec4 sMed[12][12];
+// Coarse s1W x s1H tile with halo: up to 13x13 active (for 320x192 -> 480x270) + 3-cell halo = 20x20 (400 entries)
+shared vec4 sRaw[20][20];
+// Median-filtered coarse tile: up to 13x13 active + 2-cell halo = 18x18 (324 entries)
+shared vec4 sMed[18][18];
 // Refined 480x270 output tile for final 5-tap cross median (16x16)
 shared vec4 sOut[16][16];
 
@@ -98,28 +103,32 @@ void main() {
     ivec2 wg = ivec2(gl_WorkGroupID.xy);
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
 
-    // 1) Cooperative load of 14x14 coarse 240x135 flow tile into shared memory
-    int baseCx = wg.x * 8 - 3;
-    int baseCy = wg.y * 8 - 3;
-    if (lid < 196) {
-        int ty = lid / 14;
-        int tx = lid - ty * 14;
-        int cx = clamp(baseCx + tx, 0, 239);
-        int cy = clamp(baseCy + ty, 0, 134);
-        uvec2 raw = uIn.data[cy * 240 + cx];
+    int s1W = (pc.s1W > 0) ? pc.s1W : 240;
+    int s1H = (pc.s1H > 0) ? pc.s1H : 135;
+    ivec2 baseOrig = ivec2((wg.x * 16 * s1W) / 480, (wg.y * 16 * s1H) / 270);
+
+    // 1) Cooperative load of 20x20 coarse s1W x s1H flow tile into shared memory (supports up to 320x192!)
+    int baseCx = baseOrig.x - 3;
+    int baseCy = baseOrig.y - 3;
+    vec2 inv = vec2(1.0 / float(s1W), 1.0 / float(s1H));
+    for (int idx = lid; idx < 400; idx += 256) {
+        int ty = idx / 20;
+        int tx = idx - ty * 20;
+        int cx = clamp(baseCx + tx, 0, s1W - 1);
+        int cy = clamp(baseCy + ty, 0, s1H - 1);
+        uvec2 raw = uIn.data[cy * s1W + cx];
         vec2 f0 = unpackHalf2x16(raw.x);
         vec2 f1 = unpackHalf2x16(raw.y);
         if (any(isnan(f0)) || any(isinf(f0))) f0 = vec2(0.0);
         if (any(isnan(f1)) || any(isinf(f1))) f1 = vec2(0.0);
-        vec2 inv = vec2(1.0 / 240.0, 1.0 / 135.0);
         sRaw[ty][tx] = vec4(f0 * inv, f1 * inv);
     }
     barrier();
 
-    // 2) Cooperative 5-tap cross median on coarse 240x135 -> kills W8A8 quantization speckle
-    if (lid < 144) {
-        int ty = lid / 12;
-        int tx = lid - ty * 12;
+    // 2) Cooperative 5-tap cross median on coarse s1W x s1H -> kills W8A8 quantization speckle
+    for (int idx = lid; idx < 324; idx += 256) {
+        int ty = idx / 18;
+        int tx = idx - ty * 18;
         int ry = ty + 1;
         int rx = tx + 1;
         sMed[ty][tx] = med5v(sRaw[ry][rx], sRaw[ry][rx - 1], sRaw[ry][rx + 1], sRaw[ry - 1][rx], sRaw[ry + 1][rx]);
@@ -130,15 +139,15 @@ void main() {
     ivec2 pgid = min(gid, ivec2(479, 269));
     vec2 uv = (vec2(pgid) + 0.5) * vec2(1.0 / 480.0, 1.0 / 270.0);
 
-    // Map 480x270 pixel center to coarse 240x135 grid inside sMed (origin = wg*8 - 2)
-    vec2 cPos = clamp(uv * vec2(240.0, 135.0) - 0.5, vec2(0.0), vec2(238.999, 133.999));
+    // Map 480x270 pixel center to coarse s1W x s1H grid inside sMed (origin = baseOrig - 2)
+    vec2 cPos = clamp(uv * vec2(float(s1W), float(s1H)) - 0.5, vec2(0.0), vec2(float(s1W) - 1.001, float(s1H) - 1.001));
     ivec2 c0 = ivec2(floor(cPos));
-    ivec2 c1 = min(c0 + ivec2(1), ivec2(239, 134));
+    ivec2 c1 = min(c0 + ivec2(1), ivec2(s1W - 1, s1H - 1));
     vec2 f = cPos - vec2(c0);
 
-    ivec2 medOrig = wg * 8 - ivec2(2);
-    ivec2 m0 = clamp(c0 - medOrig, ivec2(0), ivec2(11));
-    ivec2 m1 = clamp(c1 - medOrig, ivec2(0), ivec2(11));
+    ivec2 medOrig = baseOrig - ivec2(2);
+    ivec2 m0 = clamp(c0 - medOrig, ivec2(0), ivec2(17));
+    ivec2 m1 = clamp(c1 - medOrig, ivec2(0), ivec2(17));
 
     vec4 fa = sMed[m0.y][m0.x];
     vec4 fb = sMed[m0.y][m1.x];
@@ -149,6 +158,8 @@ void main() {
     vec2 outSz = vec2(max(pc.outW, 320), max(pc.outH, 180));
     vec2 invOut = 1.0 / outSz;
     bool isHdr = (pc.isHdrFloat != 0);
+    float tFrac = (pc.t > 0.01 && pc.t < 0.99) ? pc.t : 0.5;
+    bool isMid = abs(tFrac - 0.5) <= 0.01;
 
     vec4 fMax = max(max(fa, fb), max(fc, fd));
     vec4 fMin = min(min(fa, fb), min(fc, fd));
@@ -159,65 +170,106 @@ void main() {
 
     vec4 bestFl = fbil;
 
+    // Agent 2 Exp D: prepare advected & direct temporal flow prior from frame N-1 (disabled on sceneCut / frame 0)
+    vec4 prevFl = vec4(0.0);
+    vec4 fPrevAdv = vec4(0.0);
+    bool hasPrevCand = false;
+    if (inBounds && pc.usePrevFlow != 0) {
+        prevFl = texture(uPrevFlowTex, uv);
+        vec2 pVel = prevFl.zw - prevFl.xy;
+        vec2 uvAdv = clamp(uv - pVel, vec2(0.0), vec2(1.0));
+        fPrevAdv = texture(uPrevFlowTex, uvAdv);
+        if (!isMid) {
+            vec2 vAdv = fPrevAdv.zw - fPrevAdv.xy;
+            fPrevAdv = vec4(-tFrac * vAdv, (1.0 - tFrac) * vAdv);
+            prevFl   = vec4(-tFrac * pVel, (1.0 - tFrac) * pVel);
+        }
+        float pMv = max(
+            max(length(prevFl.xy * outSz), length(prevFl.zw * outSz)),
+            max(length(fPrevAdv.xy * outSz), length(fPrevAdv.zw * outSz))
+        );
+        hasPrevCand = (pMv > 2.0);
+    }
+
+    bool isActive = (mvPx > 1.8 || spread > 1.8);
+
     // Early-out on static/near-static flat blocks (zero texture bandwidth!)
-    if (inBounds && (mvPx > 1.8 || spread > 1.8)) {
+    if (inBounds && (isActive || hasPrevCand)) {
         vec2 tapStep = invOut * 2.0;
         float bestE = patchSad5(uv, bestFl, tapStep, isHdr);
 
-        // A) Symmetrized midpoint candidate (fixes W8A8 asymmetry between fl0 and fl1)
-        vec2 vSym = 0.5 * (fbil.xy - fbil.zw);
-        vec4 fSym = vec4(vSym, -vSym);
-        float eSym = patchSad5(uv, fSym, tapStep, isHdr);
-        if (eSym < bestE * 0.96 && (bestE - eSym) > 0.0005) {
-            bestFl = fSym;
-            bestE = eSym;
-        }
+        if (isActive) {
+            // A) Collinear / symmetrized midpoint candidate (fixes W8A8 asymmetry between fl0 and fl1)
+            vec2 vTot = fbil.zw - fbil.xy;
+            vec4 fSym = vec4(-tFrac * vTot, (1.0 - tFrac) * vTot);
+            float eSym = patchSad5(uv, fSym, tapStep, isHdr);
+            if (eSym < bestE * 0.96 && (bestE - eSym) > 0.0005) {
+                bestFl = fSym;
+                bestE = eSym;
+            }
 
-        // B) Edge-gated 2x2 corner snapping (crisp silhouettes without 1080p speckle)
-        if (spread > 1.8) {
-            vec4 corners[4] = vec4[4](fa, fb, fc, fd);
-            for (int k = 0; k < 4; k++) {
-                float ec = patchSad5(uv, corners[k], tapStep, isHdr);
-                if (ec < bestE * 0.88 && (bestE - ec) > 0.003) { bestFl = corners[k]; bestE = ec; }
+            // B) Edge-gated 2x2 corner snapping (crisp silhouettes without 1080p speckle)
+            if (spread > 1.8) {
+                vec4 corners[4] = vec4[4](fa, fb, fc, fd);
+                for (int k = 0; k < 4; k++) {
+                    float ec = patchSad5(uv, corners[k], tapStep, isHdr);
+                    if (ec < bestE * 0.88 && (bestE - ec) > 0.003) { bestFl = corners[k]; bestE = ec; }
+                }
             }
         }
 
-        // C) Wide +/-2 coarse-cell spatial neighbor recovery when residual is still high
-        if (bestE > 0.012) {
-            ivec2 ci = clamp(ivec2(round(cPos)) - medOrig, ivec2(2), ivec2(9));
-            vec4 nbrs[4] = vec4[4](
-                sMed[ci.y][ci.x - 2],
-                sMed[ci.y][ci.x + 2],
-                sMed[ci.y - 2][ci.x],
-                sMed[ci.y + 2][ci.x]
-            );
-            for (int k = 0; k < 4; k++) {
-                float en = patchSad5(uv, nbrs[k], tapStep, isHdr);
-                if (en < bestE * 0.72 && (bestE - en) > 0.006) { bestFl = nbrs[k]; bestE = en; }
+        // B2) Agent 2 Exp D Temporal Flow Prior: test advected fPrevAdv and direct prevFl
+        if (pc.usePrevFlow != 0) {
+            vec4 tCands[2] = vec4[2](fPrevAdv, prevFl);
+            for (int k = 0; k < 2; k++) {
+                float cmv = max(length(tCands[k].xy * outSz), length(tCands[k].zw * outSz));
+                if (isActive || cmv > 2.0) {
+                    float et = patchSad5(uv, tCands[k], tapStep, isHdr);
+                    if (et < bestE * 0.82 && (bestE - et) > 0.003) { bestFl = tCands[k]; bestE = et; }
+                }
             }
         }
 
-        // D) 2-scale symmetric sub-pixel refinement (+/-3.0 px, +/-1.25 px at outW x outH)
-        mvPx = max(length(bestFl.xy * outSz), length(bestFl.zw * outSz));
-        const vec2 dirs[4] = vec2[4](vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0));
-        if (mvPx > 2.5 && bestE > 0.005) {
-            vec2 step1 = invOut * 3.0;
-            vec4 baseFl = bestFl;
-            for (int k = 0; k < 4; k++) {
-                vec2 d = dirs[k] * step1;
-                vec4 cand = baseFl + vec4(d, -d);
-                float e = patchSad5(uv, cand, tapStep, isHdr);
-                if (e < bestE * 0.88 && (bestE - e) > 0.0012) { bestFl = cand; bestE = e; }
+        if (isActive) {
+            // C) Wide +/-2 coarse-cell spatial neighbor recovery when residual is still high
+            if (bestE > 0.012) {
+                ivec2 ci = clamp(ivec2(round(cPos)) - medOrig, ivec2(2), ivec2(15));
+                vec4 nbrs[4] = vec4[4](
+                    sMed[ci.y][ci.x - 2],
+                    sMed[ci.y][ci.x + 2],
+                    sMed[ci.y - 2][ci.x],
+                    sMed[ci.y + 2][ci.x]
+                );
+                for (int k = 0; k < 4; k++) {
+                    float en = patchSad5(uv, nbrs[k], tapStep, isHdr);
+                    if (en < bestE * 0.72 && (bestE - en) > 0.006) { bestFl = nbrs[k]; bestE = en; }
+                }
             }
-        }
-        if (mvPx > 2.5 && bestE > 0.003) {
-            vec2 step2 = invOut * 1.25;
-            vec4 baseFl = bestFl;
-            for (int k = 0; k < 4; k++) {
-                vec2 d = dirs[k] * step2;
-                vec4 cand = baseFl + vec4(d, -d);
-                float e = patchSad5(uv, cand, tapStep, isHdr);
-                if (e < bestE * 0.90 && (bestE - e) > 0.0008) { bestFl = cand; bestE = e; }
+
+            // D) 2-scale sub-pixel refinement (+/-3.0 px, +/-1.25 px at outW x outH)
+            mvPx = max(length(bestFl.xy * outSz), length(bestFl.zw * outSz));
+            const vec2 dirs[4] = vec2[4](vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0));
+            float k0 = 2.0 * tFrac;
+            float k1 = 2.0 * (1.0 - tFrac);
+            if (mvPx > 2.5 && bestE > 0.005) {
+                vec2 step1 = invOut * 3.0;
+                vec4 baseFl = bestFl;
+                for (int k = 0; k < 4; k++) {
+                    vec2 d = dirs[k] * step1;
+                    vec4 cand = baseFl + vec4(d * k0, -d * k1);
+                    float e = patchSad5(uv, cand, tapStep, isHdr);
+                    if (e < bestE * 0.88 && (bestE - e) > 0.0012) { bestFl = cand; bestE = e; }
+                }
+            }
+            if (mvPx > 2.5 && bestE > 0.003) {
+                vec2 step2 = invOut * 1.25;
+                vec4 baseFl = bestFl;
+                for (int k = 0; k < 4; k++) {
+                    vec2 d = dirs[k] * step2;
+                    vec4 cand = baseFl + vec4(d * k0, -d * k1);
+                    float e = patchSad5(uv, cand, tapStep, isHdr);
+                    if (e < bestE * 0.90 && (bestE - e) > 0.0008) { bestFl = cand; bestE = e; }
+                }
             }
         }
     }

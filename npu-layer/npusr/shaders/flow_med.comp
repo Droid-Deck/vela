@@ -1,0 +1,56 @@
+#version 450
+// T-NPUSR v2: Branchless 5-tap cross median filter on RG16F optical flow (10x10 shared LM tile).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uFlowIn;
+layout(set = 0, binding = 1, rg16f) writeonly uniform image2D uFlowOut;
+
+layout(push_constant) uniform PC {
+    int w;
+    int h;
+    float invW;
+    float invH;
+} pc;
+
+shared vec2 sF[10][10];
+
+float median5(float a, float b, float c, float d, float e) {
+    float t;
+    t = min(a, b); b = max(a, b); a = t;
+    t = min(c, d); d = max(c, d); c = t;
+    a = max(a, c);
+    d = min(b, d);
+    return max(min(a, d), min(max(a, d), e));
+}
+
+void main() {
+    ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+    ivec2 maxCoord = ivec2(pc.w - 1, pc.h - 1);
+    vec2 invSize = vec2(pc.invW, pc.invH);
+
+    uint tid = gl_LocalInvocationIndex;
+    for (uint idx = tid; idx < 100u; idx += 64u) {
+        int ty = int(idx / 10u);
+        int tx = int(idx - uint(ty) * 10u);
+        ivec2 p = clamp(wgOrigin + ivec2(tx, ty), ivec2(0), maxCoord);
+        sF[ty][tx] = textureLod(uFlowIn, (vec2(p) + 0.5) * invSize, 0.0).rg;
+    }
+    barrier();
+
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= pc.w || gid.y >= pc.h) return;
+
+    int lx = int(gl_LocalInvocationID.x) + 1;
+    int ly = int(gl_LocalInvocationID.y) + 1;
+    vec2 c = sF[ly][lx];
+    vec2 l = sF[ly][lx - 1];
+    vec2 r = sF[ly][lx + 1];
+    vec2 u = sF[ly - 1][lx];
+    vec2 d = sF[ly + 1][lx];
+
+    vec2 med = vec2(
+        median5(c.x, l.x, r.x, u.x, d.x),
+        median5(c.y, l.y, r.y, u.y, d.y)
+    );
+    imageStore(uFlowOut, gid, vec4(clamp(med, vec2(-0.5), vec2(0.5)), 0.0, 0.0));
+}

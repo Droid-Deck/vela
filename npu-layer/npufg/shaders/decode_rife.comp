@@ -1,0 +1,45 @@
+#version 450
+// Decodes MIT Practical-RIFE v4.25-lite NPU outputs:
+//   - mask_u8 [1, s3H, s3W, 1] UFIXED_POINT_8 (4 pixels per uint via unpackUnorm4x8)
+//   - flow_px [1, s3H, s3W, 4] FP16 (checked for NaN/Inf safety; decoded to 480x270 in decode_mlfi_s1.comp)
+// Writes weightsImg (s3W x s3H RGBA8) as (0, 0, mask_u8, 255 - mask_u8) -> 100% drop-in compatible with warp_mlfi*.comp!
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer RifeMaskBuf {
+    uint data[];
+} uMask;
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D uWeightsTex;
+layout(set = 0, binding = 2, std430) readonly buffer RifeFlowBuf {
+    uvec2 data[];
+} uFlowIn;
+
+layout(push_constant) uniform PC {
+    int s3W;
+    int s3H;
+    int isU8;
+} pc;
+
+vec4 packRifeWeight(float m, uvec2 rawFl) {
+    vec2 f0 = unpackHalf2x16(rawFl.x);
+    vec2 f1 = unpackHalf2x16(rawFl.y);
+    if (any(isnan(f0)) || any(isinf(f0)) || any(isnan(f1)) || any(isinf(f1))) {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    float mc = clamp(m, 0.0, 1.0);
+    return vec4(0.0, 0.0, mc, 1.0 - mc);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int quadW = pc.s3W >> 2;
+    if (gid.x >= quadW || gid.y >= pc.s3H) return;
+
+    vec4 mv = unpackUnorm4x8(uMask.data[uint(gid.y) * uint(quadW) + uint(gid.x)]);
+    int x0 = gid.x * 4;
+    uint fBase = uint(gid.y) * uint(pc.s3W) + uint(x0);
+
+    imageStore(uWeightsTex, ivec2(x0 + 0, gid.y), packRifeWeight(mv.x, uFlowIn.data[fBase + 0u]));
+    imageStore(uWeightsTex, ivec2(x0 + 1, gid.y), packRifeWeight(mv.y, uFlowIn.data[fBase + 1u]));
+    imageStore(uWeightsTex, ivec2(x0 + 2, gid.y), packRifeWeight(mv.z, uFlowIn.data[fBase + 2u]));
+    imageStore(uWeightsTex, ivec2(x0 + 3, gid.y), packRifeWeight(mv.w, uFlowIn.data[fBase + 3u]));
+}

@@ -22,8 +22,10 @@ import live  # noqa: E402
 import nofg  # noqa: E402
 import npu  # noqa: E402
 import npu_extra  # noqa: E402
+import npu_updater  # noqa: E402
 import presets  # noqa: E402
 import report  # noqa: E402
+import ui_settings as user_settings_mod  # noqa: E402
 import sgsr3  # noqa: E402
 import velakit  # noqa: E402
 import updater  # noqa: E402
@@ -70,6 +72,7 @@ class Plugin:
         home, settings = decky.DECKY_USER_HOME, decky.DECKY_PLUGIN_SETTINGS_DIR
         carry_settings(settings)
         self.up = upscale.Upscaler(settings, home, log=decky.logger.info)
+        self.user_settings = user_settings_mod.Settings(settings, log=decky.logger.info)
         self.s3 = sgsr3.Sgsr3(os.path.join(ASSETS, "sgsr3"), home, settings, log=decky.logger.info)
         # 0.8.20: the kit reaches the game through vela-launch's overlay, nothing goes into the game folder; the Armada
         # wrapper (plugin.json) when armada-game-launch runs plugin wrappers, else one launcher token in Steam's options;
@@ -137,6 +140,7 @@ class Plugin:
         # the update check: GitHub's latest Vela release, once a day at most (py_modules/updater.py)
         self.upd = updater.Updater(settings, os.path.dirname(os.path.abspath(__file__)), log=decky.logger.info,
                                    ssl_context=report.ssl_context)
+        self.npu_upd = npu_updater.NpuUpdater(settings, log=decky.logger.info, ssl_context=report.ssl_context)
         # 0.8.15: the panel lost the window pick, the stretch, the render pick, the NPU toggle, the NPU mode and the advanced
         # section; the clocks they left go back to Vela's defaults once (no control for them any more)
         self._win_restart = set()  # games whose Steam window the panel put back to 1920x1080 while they ran
@@ -475,7 +479,27 @@ class Plugin:
         chip = getattr(self, "chip", None)
         if chip is not None:  # 0.8.16: device: {soc, gpu, npu_arch, ...}
             out["device"] = device.state(self.dev, chip)
+        us = getattr(self, "user_settings", None)
+        out["lang"] = us.get_lang() if us is not None else user_settings_mod.DEFAULT_LANG
         return out
+
+    # ---- UI settings (language persistence, py_modules/settings.py) ----
+
+    def _get_settings(self):
+        us = getattr(self, "user_settings", None)
+        return us.get_all() if us is not None else {"lang": user_settings_mod.DEFAULT_LANG}
+
+    def _set_lang(self, code):
+        us = getattr(self, "user_settings", None)
+        if us is None:
+            return {"lang": user_settings_mod.normalize_lang(code)}
+        return {"lang": us.set_lang(code)}
+
+    async def get_settings(self):
+        return await self._run(self._get_settings)
+
+    async def set_lang(self, code):
+        return await self._run(self._set_lang, str(code))
 
     # ---- 0.8.16: "Report a problem" (py_modules/report.py) ----
 
@@ -517,7 +541,31 @@ class Plugin:
 
     async def update_check(self):
         """The panel's "Check now": ask GitHub at once, also when the automatic check is off."""
-        return await self._run(self.upd.check, True, lock=False)
+        res = await self._run(self.upd.check, True, lock=False)
+        nu = getattr(self, "npu_upd", None)
+        if nu is not None:
+            await self._run(nu.check_latest, True, lock=False)
+        return res
+
+    async def npu_update_status(self, refresh=False):
+        """Return installed/latest NPU package status, passwordless readiness, and live install job state."""
+        nu = getattr(self, "npu_upd", None)
+        if nu is None:
+            return {"installed_pkg": None, "latest_pkg": None, "latest_tag": None, "raw_size": None,
+                    "has_update": False, "passwordless": False, "job": {"state": "idle", "stage": "", "error": None, "exit_code": None, "lines": []}}
+        return await self._run(nu.status, bool(refresh), lock=False)
+
+    async def npu_update_start(self, password=""):
+        """Start 1-click NPU package install/update in Gaming Mode (passwordless if helper enabled, else 1-time sudo -S)."""
+        nu = getattr(self, "npu_upd", None)
+        if nu is None:
+            return {"ok": False, "error": "not_ready"}
+        return await self._run(
+            nu.start,
+            password if password else None,
+            bool(gameutil.running_appids()),
+            lock=False,
+        )
 
     async def update_enable(self, on):
         return await self._run(self.upd.set_enabled, bool(on), lock=False)
@@ -1055,13 +1103,27 @@ class Plugin:
             launch_options, resolution,
         )
 
-    def _apply_npu_extra(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None, sr_res=None):
+    def _set_fast_grid(self, appid, grid):
+        g = 0 if grid in (None, "", "0", 0) else int(grid)
+        if g not in live.FAST_GRID:
+            raise ValueError(f"unknown fastgrid {grid!r}")
+        lv = self.live.set(appid, {"fastgrid": g if g else None})
+        return {"fastgrid": lv.get("fastgrid", 0), "live": lv}
+
+    async def set_fast_grid(self, appid, grid):
+        return await self._run(self._set_fast_grid, str(appid), grid)
+
+    def _apply_npu_extra(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None,
+                         sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None):
         if launch_options is None:
             raise RuntimeError(sgsr3.NOT_READ)
         nx = getattr(self, "npu_extra", None)
         if nx is None:
             raise RuntimeError("npu_extra is not initialized")
-        new_launch = nx.apply(appid, launch_options, sr=sr, fg=fg, fg_mult=fg_mult, fg_cap=fg_cap, sr_res=sr_res)
+        new_launch = nx.apply(
+            appid, launch_options, sr=sr, fg=fg, fg_mult=fg_mult, fg_cap=fg_cap,
+            sr_res=sr_res, sr_temporal=sr_temporal, sr_sharp=sr_sharp, fg_quality=fg_quality,
+        )
         if isinstance(new_launch, str):
             self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
         running = appid in gameutil.running_appids()
@@ -1088,18 +1150,23 @@ class Plugin:
             resolution = npu_extra.steam_resolution_for(st["sr"], st.get("sr_res", "auto"))
         return {"launch_options": new_launch, "npu_extra": st, "resolution": resolution}
 
-    async def apply_npu_sr(self, appid, mode, launch_options, res=None):
+    async def apply_npu_sr(self, appid, mode, launch_options, res=None, temporal=None, sharp=None):
         return await self._run(
             self._apply_npu_extra, str(appid), launch_options,
             None if mode is None else str(mode), None, None, None,
             None if res is None else str(res),
+            None if temporal is None else bool(temporal),
+            None if sharp is None else int(sharp),
+            None,
         )
 
-    async def apply_npu_fg(self, appid, on, launch_options, mult=None, cap=None):
+    async def apply_npu_fg(self, appid, on, launch_options, mult=None, cap=None, quality=None):
         return await self._run(
             self._apply_npu_extra, str(appid), launch_options, None, bool(on),
             None if mult is None else int(mult),
             None if cap is None else int(cap),
+            None, None, None,
+            None if quality is None else str(quality),
         )
 
     def _fix_conflict(self, appid, tokens, launch_options):

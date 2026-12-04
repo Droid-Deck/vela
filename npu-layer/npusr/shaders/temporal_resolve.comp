@@ -17,7 +17,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D uSrCur;
 layout(set = 0, binding = 1) uniform sampler2D uHistPrev;
 layout(set = 0, binding = 2) uniform sampler2D uFlow;
-layout(set = 0, binding = 3, rgba8) writeonly uniform image2D uHistCur;
+layout(set = 0, binding = 3, rgb10_a2) writeonly uniform image2D uHistCur;
 layout(set = 0, binding = 4, rgba8) writeonly uniform image2D uFinalOut;
 
 layout(push_constant) uniform PC {
@@ -174,15 +174,17 @@ void main() {
     vec2 invSize = vec2(1.0) / texSize;
     vec2 uv = (vec2(gid) + 0.5) * invSize;
 
-    // Optional optical flow lookup with 1-step midpoint advection
+    // GPU Pyramid LK-HS optical flow lookup + spatial flow gradient
     vec2 mv = vec2(0.0);
     float16_t flowGradPx = float16_t(0.0);
     if (pc.hasFlow != 0) {
-        vec2 mv0 = texture(uFlow, uv).rg;
-        vec2 midUv = clamp(uv + 0.5 * mv0, vec2(0.0), vec2(1.0));
-        vec2 mv1 = texture(uFlow, midUv).rg;
-        mv = mv1 * pc.flowScale;
-        flowGradPx = float16_t(length((mv1 - mv0) * texSize));
+        mv = textureLod(uFlow, uv, 0.0).rg * pc.flowScale;
+        vec2 fStep = vec2(1.0) / vec2(textureSize(uFlow, 0));
+        vec2 gx = (textureLod(uFlow, uv + vec2(fStep.x, 0.0), 0.0).rg -
+                   textureLod(uFlow, uv - vec2(fStep.x, 0.0), 0.0).rg) * (0.5 * pc.flowScale);
+        vec2 gy = (textureLod(uFlow, uv + vec2(0.0, fStep.y), 0.0).rg -
+                   textureLod(uFlow, uv - vec2(0.0, fStep.y), 0.0).rg) * (0.5 * pc.flowScale);
+        flowGradPx = float16_t(length(vec4(gx * texSize, gy * texSize)));
     }
 
     vec2 prevUv = uv + mv;
@@ -198,22 +200,25 @@ void main() {
 
         float16_t motionFac = clamp(speedPx * float16_t(0.06) + flowGradPx * float16_t(0.14), float16_t(0.0), float16_t(1.0));
         float16_t gamma = (pc.hasFlow != 0)
-            ? mix(float16_t(1.25), float16_t(1.0), motionFac)
+            ? mix(float16_t(1.15), float16_t(0.90), motionFac)
             : float16_t(1.0);
 
         f16vec3 boxMin = max(mn, mu - gamma * sigma);
         f16vec3 boxMax = min(mx, mu + gamma * sigma);
         f16vec3 clippedHistYcc = clipAABB(boxMin, boxMax, curYcc, rawHistYcc);
 
-        // Disocclusion, scene-cut, and motion rejection
+        // Disocclusion, scene-cut, and motion rejection (Track 2 v2)
         float16_t lumaDiff = abs(curYcc.x - rawHistYcc.x);
         float16_t clipDist = length(rawHistYcc - clippedHistYcc);
         float16_t reject;
         if (pc.hasFlow != 0) {
-            float16_t rLuma = smoothsteph(float16_t(0.08), float16_t(0.28), lumaDiff);
-            float16_t rClip = smoothsteph(float16_t(0.06), float16_t(0.24), clipDist);
-            float16_t rEdge = smoothsteph(float16_t(1.5),  float16_t(6.0),  flowGradPx);
-            reject = max(max(rLuma, rClip), rEdge * float16_t(0.65));
+            float16_t sigmaY = max(sigma.x, float16_t(0.012));
+            float16_t rLuma = smoothsteph(float16_t(0.06),  float16_t(0.22), lumaDiff);
+            float16_t rClip = smoothsteph(float16_t(0.045), float16_t(0.18), clipDist);
+            float16_t rEdge = smoothsteph(float16_t(1.2),   float16_t(5.0),  flowGradPx);
+            float16_t rZ    = smoothsteph(float16_t(2.5),   float16_t(6.0),  lumaDiff / sigmaY)
+                            * smoothsteph(float16_t(0.025), float16_t(0.08), lumaDiff);
+            reject = max(max(rLuma, rClip), max(rEdge * float16_t(0.70), rZ * float16_t(0.85)));
         } else {
             // Zero-motion static-region TAA fallback: reject any moving pixel aggressively
             float16_t rLuma = smoothsteph(float16_t(0.025), float16_t(0.11), lumaDiff);

@@ -14,7 +14,7 @@ export type S3Log = {
   fsr4_why?: string | null; sgsr2_instead?: string | null;
   not_offered?: string | null; npu?: NpuLog | null;
 };
-export type Live = { model?: string; npu?: number; npuexact?: number };
+export type Live = { model?: string; npu?: number; npuexact?: number; fastgrid?: number };
 export type NpuStatus = {
   service?: { installed?: boolean; running?: boolean; unit_state?: string | null } | null;
   layer?: { daemon?: boolean | null; jobs?: number | null; htp_ms?: number | null } | null;

@@ -32,8 +32,12 @@ LEGACY_MODELS = ("ai", "p2b", "sr", "sany", "student", "v1f", "v1")
 OUT_1080 = "1920x1080"
 OUT_720 = "1280x720"
 OUT_900 = "1600x900"
+OUT_1440 = "2560x1440"
+OUT_1600 = "2560x1600"
 # 0.8.21: outputs with graphs from NPU package 14 on (npu.SIZE_SOCKETS, npu.UP_SOCKETS)
 SIZE_OUTPUTS = ("1600x904", "1440x810", "1280x800", "1152x648", "960x540")
+# Tablet / external display high-res outputs (2560x1440, 2560x1600)
+HIRES_OUTPUTS = (OUT_1440, OUT_1600)
 # the game kinds (gamecheck.verdict) the panel can set up
 # DX11FSR (0.8.23): a DirectX 11 game is kind fsr4 too (gamecheck dx11_only); the 0.8.22 kind sgsr2 is gone
 KINDS = ("fsr4", "static")
@@ -91,11 +95,13 @@ def npu_graph_up(output, service, ultra=False):
         return bool(service.get("k1h450_running"))
     if output in SIZE_OUTPUTS:
         return bool((service.get("size_running") or {}).get(output))
+    if output in HIRES_OUTPUTS:
+        return bool((service.get("hires_running") or {}).get(output))
     return bool(service.get("k1h_running") or service.get("full_running"))
 
 
 # the outputs the NPU graphs run (FSR 4 and FSR 4 Fast); any other output runs FSR 4 on the GPU
-NPU_OUTPUTS = (OUT_1080, OUT_900, OUT_720) + SIZE_OUTPUTS
+NPU_OUTPUTS = (OUT_1080, OUT_900, OUT_720) + SIZE_OUTPUTS + HIRES_OUTPUTS
 
 
 def npu_runs(p, log, npu_state, output):
@@ -203,7 +209,8 @@ def hint(p, st):
         if out in SIZE_OUTPUTS and not svc.get("sizes_graph") and not npu_graph_up(out, svc, ultra):
             return {"id": "npu_update_sizes"}
         # an output with no graph at all runs on the GPU (game_res below): the service is judged by the screen's graph
-        if not npu_graph_up(out if out in NPU_OUTPUTS else SCREEN, svc, ultra):
+        eff_out = out if (out in NPU_OUTPUTS and (out not in HIRES_OUTPUTS or svc.get("hires_graph") or npu_graph_up(out, svc, ultra))) else SCREEN
+        if not npu_graph_up(eff_out, svc, ultra):
             # without the Qualcomm runtime (missing = an incomplete install of the NPU image) the
             # daemons cannot start -> the installer again; a failed unit -> reboot, then reinstall; else not started yet
             if svc.get("qnn") is False:

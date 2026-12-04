@@ -1,0 +1,30 @@
+#version 450
+// T-NPUSR v2: 2x area downsample for 5-level R8_UNORM luma pyramid (L0->L1->L2->L3->L4).
+// Uses 4-tap bilinear box at +-0.25 dst texels so odd dimensions (135->68, 34->17, 75->38) stay anti-aliased.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrcLuma;
+layout(set = 0, binding = 1, r8) writeonly uniform image2D uDstLuma;
+
+layout(push_constant) uniform PC {
+    int dstW;
+    int dstH;
+    float invW;
+    float invH;
+} pc;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= pc.dstW || gid.y >= pc.dstH) return;
+
+    vec2 uv = (vec2(gid) + 0.5) * vec2(pc.invW, pc.invH);
+    vec2 q = vec2(pc.invW, pc.invH) * 0.25;
+
+    float l = 0.25 * (
+        textureLod(uSrcLuma, uv + vec2(-q.x, -q.y), 0.0).r +
+        textureLod(uSrcLuma, uv + vec2( q.x, -q.y), 0.0).r +
+        textureLod(uSrcLuma, uv + vec2(-q.x,  q.y), 0.0).r +
+        textureLod(uSrcLuma, uv + vec2( q.x,  q.y), 0.0).r
+    );
+    imageStore(uDstLuma, gid, vec4(clamp(l, 0.0, 1.0), 0.0, 0.0, 0.0));
+}
