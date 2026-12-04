@@ -1,24 +1,19 @@
 # Changelog
 
-## 0.18.0 — 2026-12-04 (with NPU Package 33)
+## 0.18.0 (2026-12-04, with NPU Package 33)
 
-- **FrameGen 2.2 — Native `4× MFG` (`30 → 120 FPS`), Multi-`t` RIFE Fix, Lower Input Lag & Cleaner HUD/Motion:**
-  - Added native **4× Multi-Frame Generation (`30 → 120 FPS` / `36 → 144 Hz`)** using `rife425_lite_256x160_pyr_gs16` (`~3.3 ms` NPU on SM8550, `0 B` VTCM spill on `v73 / v79 / v81`, `0 MB` extra VRAM) with live `2× / 3× / 4×` switching in the FrameGen tab.
-  - **Fixed multi-`t` RIFE quantization clamping in `3×` and `4×` MFG:** re-quantized both `288×160` (`2×/3×`) and `256×160` (`4×`) RIFE graphs on real-game multi-`t` calibration spanning `t ∈ {0.25, 0.333, 0.50, 0.667, 0.75}` (fixing single-`t=0.5` calibration that previously clamped `t=2/3` and `t=3/4` to `t=0.5`), repaired a QAIRT `Concat` precision bug on `288×160`, and eliminated `5.22 MB` VTCM spill on `v81` (`P=4`).
-  - **Significantly lower input lag & smoother pacing:** added streaming `SubOutJob` submission, `pp2` `outSlot` ping-pong, Bresenham frame pacer, `Gen0 PresentId` anchoring (`waitPidShift=0`), and `DXVK/VKD3D` swapchain latency `2 → 1` (`3×` hold `81.7 → ~19–42 ms`, `4×` hold `95.1 → ~22.8 ms`).
-  - **Cleaner motion, sharper static UI & faster GPU warp:** upgraded warp shaders to `BSv3` band-split blending (fixing static-UI pop-in ghosting in games like *DREDGE*), `240×135` AoS forward-splat disocclusion (`splat_flow.comp`), `H3_v2` semi-transparent HUD & subtitle guard, single-source Catmull-Rom, Wave64 `subgroupAll(isStatic)` early-out, and halved `decode_mlfi_s1` LDS (`15.7 → 7.8 KB`), running 1080p GPU warp in `~2.86–3.17 ms @ 680 MHz`.
-  - **GameMV & HDR10 / scRGB pipeline overhaul:** added native-`t` 3×/4× GameMV sub-frame splatting with descending 4-pass JFA (`8→4→2→1`), DRS depth-dilation fix (`textureSize`), `H3_v2` HUD guard, and zero-stall `outSlot` ping-pong for GameMV; upgraded `warp_mlfi_hdr.comp` to signed perceptual-space decision metrics, FP32 Catmull-Rom, `±65000` clamping, and per-channel band-split padding, plus `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT` gating and PQ-scaled `uiPop` in `warp_mlfi_10bit.comp`.
-- **Universal NPU SR v2.2 — `CuNNy 4×32` Default, New `CuNNy Quality (8×32)`, Expanded Resolutions & Critical Fixes:**
-  - Upgraded default CuNNy to **`CuNNy 4×32`** (`540p → 1080p` `~2.3 ms`, `720p → 1080p` `~4.8 ms`) and added a **`CuNNy Quality (8×32)`** tier (`540p → 1080p` `~3.4 ms`, `720p → 1080p` `~6.1 ms`), plus native **`16:10` `600p/800p → 1200p`** (`cunny4x32_m2x_600_d2s2`, `cunny4x32_m15x_800_d2s3`) and bit-exact Crouton-aligned **`1440p 1.5×`** (`cunny_m15x_960_1712_d2s3`).
-  - **Fixed frosted / darkened 1 px bottom-edge strip in CuNNy** ([#14](https://github.com/zrprod9-cmyk/vela/issues/14), e.g. *Dying Light 1* on Odin 3) via zero-cost 1 px border clamping in all four `unpack_*d2s2/d2s3` shaders.
-  - **Fixed native `1080p` games falsely upscaling to `2560×1440` on `1080p` screens:** gated `1440p` / `1600p` / `1200p` upscaling strictly on real display resolution (`is1440Disp` / `is1600Disp` / `is1200Disp`) so `1080p` games stay clean passthrough on `1080p` handhelds.
-  - **Fixed `RGBA16F` scRGB HDR clipping:** `npusr` now cleanly passes through floating-point HDR swapchains (`hdr_bypass`) instead of clipping >80-nit highlights into 8-bit buffers.
-- **Dead-Daemon Freeze Fix, Simultaneous `SR + FG` Co-Scheduling & Stability Hardening (NPU Package 33):**
-  - **Fixed `1 FPS` freeze when `vela-npu.service` is stopped or unavailable:** both `npufg` and `npusr` now perform a `< 0.05 ms` `/proc/net/unix` listener check with exponential reconnect backoff (`2 → 4 → 8 → 15 s`), dropping immediately to `0 ms` passthrough instead of stalling in reconnect or swapchain-recreation loops.
-  - **Simultaneous `NPU SR + NPU FrameGen` co-scheduling (`fsr4npud`):** recognized RIFE clients in FG priority scheduling, added a 250 ms occupancy ring governor, immediate `sleep=0` sync on entering dual-client mode (`SR + FG`), `--max-loaded 6 --max-loaded-graphs 48`, `SM8650P` / `QCS8650` (`soc_id 657/658`) detection in `install-vela-npu.sh`, and automatic `/tmp/vela-npu-upd.*` cleanup.
-  - **FSR 4 (`libVkLayer_VELA_npu.so`):** raised `VELA_NPU_E1_SLEEP_PCT` (`85% → 92%`) and added GPU ALU backoff in `vela_npu_wait.comp` to trim polling overhead.
-  - **Stability & edge-case fixes:** mutex-protected `warpQ` submits, deadlock-free `fenceWarp` timeout handling, non-intrusive `warpQ` priority probing (never elevating the game's render queue), safe `oneframe=1` handling on `<5`-image swapchains, VRR-safe `obsRefreshNs` median/EMA with upward unlatch, `hudMaskImg` layout/parity fix for `4× MFG` (`k==2`), `isQuadLeader` bounds check for `1366×768` / `1600×900` / `854×480`, non-blocking live-switch SR probe, and separate `fgTokensFixed` / `srTokensFixed` panel guards.
-  - **NPU Package 33 verification:** all **189 binaries** audited across `v73 / low4 / v79 / v81` (`0` errors, `24/24` HTP SIM OK, `0 B` VTCM spill on `v73 / v79 / v81` for all RIFE & Wave 2/3 CuNNy graphs) and live-verified on real hardware (*Cyberpunk 2077* DX12 `3× MFG`, *DREDGE* DX11 `2×/4× MFG`).
+- **4× Frame Generation (`30 → 120 FPS`):** added a `4×` mode alongside `2×` and `3×` in the FrameGen tab (switchable live) for 120 Hz and 144 Hz screens, with no extra VRAM usage.
+- **Much smoother `3×` and `4×` motion:** fixed a timing bug where generated frames in `3×` and `4×` modes bunched toward the middle instead of spacing evenly between real frames.
+- **Lower input lag & cleaner UI:** noticeably snappier controls across `2×`, `3×`, and `4×` FrameGen, less ghosting on fast motion and UI pop-ins (like menus and icons in *DREDGE*), sharper subtitles and semi-transparent HUD elements, and lower GPU usage.
+- **Better HDR & motion-vector games:** improved image quality, brightness handling, and HUD protection in HDR games and games that provide motion vectors.
+- **Sharper Universal NPU Upscaling + new Quality mode:** upgraded the default **CuNNy** upscaler for cleaner detail, added a higher-detail **CuNNy Quality** option switchable live in the Upscale tab, and added native `16:10` (`1200p`) and improved `1440p` support.
+- **Better Upscaling + FrameGen together:** improved how the NPU shares time between upscaling and frame generation so both run smoothly side by side.
+- **Bug fixes:**
+  - **Fixed `1 FPS` freeze when the NPU service isn't running:** games now fall back cleanly to normal rendering instead of stalling.
+  - **Fixed the thin dark/frosted line at the bottom edge of the screen** with CuNNy upscaling (e.g. *Dying Light* on Odin 3, [#14](https://github.com/zrprod9-cmyk/vela/issues/14)).
+  - **Fixed native `1080p` games being upscaled to `1440p`** on `1080p` displays when Universal Upscaling was left enabled.
+  - **Fixed clipped highlights in HDR games** with Universal Upscaling enabled (HDR games now pass through cleanly instead of being clamped).
+  - Various stability fixes for VRR screens, `1366×768` / `1600×900` / `854×480` resolutions, extra Snapdragon 8 Gen 3 chip variants, and cleaner temp-file cleanup after updates.
 
 ## 0.17.0 — 2026-12-04 (with NPU Package 31)
 
