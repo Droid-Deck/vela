@@ -10,6 +10,7 @@ OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 SPECS = [
     ("pack_s2d4",             "kPackS2d4Spv"),
+    ("pack_s2d4_fast",        "kPackS2d4FastSpv"),
     ("pack_rgb8",             "pack_rgb8_spv"),
     ("unpack_rgb8",           "unpack_rgb8_spv"),
     ("unpack_rgba8",          "unpack_rgba8_spv"),

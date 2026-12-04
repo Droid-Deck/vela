@@ -78,13 +78,21 @@ void main() {
     bool inBounds = (ix < pc.inW && iy < pc.inH);
     ivec2 dstSz = imageSize(uDst);
 
+    int ox = ix * 2;
+    int oy = iy * 2;
+    int outW = min(pc.inW * 2, dstSz.x);
+    int outH = min(pc.inH * 2, dstSz.y);
+
     uvec4 q = uvec4(0u);
     if (inBounds) {
         q = uSrc.data[iy * pc.inW + ix];
+        // Replicate 1px interior row/col onto outer 1px perimeter (eliminates zero-pad dark border)
+        if (iy == 0)                                 { q.x = q.z; q.y = q.w; }
+        if (iy == pc.inH - 1 || oy + 1 >= outH - 1)  { q.z = q.x; q.w = q.y; }
+        if (ix == 0)                                 { q.x = q.y; q.z = q.w; }
+        if (ix == pc.inW - 1 || ox + 1 >= outW - 1)  { q.y = q.x; q.w = q.z; }
     }
 
-    int ox = ix * 2;
-    int oy = iy * 2;
     if (pc.rcas <= 0) {
         if (!inBounds) return;
         storeRgb(ivec2(ox + 0, oy + 0), unpackRgb(q.x), dstSz);
@@ -104,24 +112,52 @@ void main() {
     int cx = min(ix, pc.inW - 1);
     int cy = min(iy, pc.inH - 1);
     if (ly == 0) {
-        uvec4 uq = uSrc.data[max(cy - 1, 0) * pc.inW + cx];
-        sTile[0][sx + 0] = uq.z; // bottom row of block above
-        sTile[0][sx + 1] = uq.w;
+        if (cy == 0) {
+            sTile[0][sx + 0] = q.x;
+            sTile[0][sx + 1] = q.y;
+        } else {
+            uvec4 uq = uSrc.data[(cy - 1) * pc.inW + cx];
+            if (cx == 0) uq.z = uq.w;
+            if (cx == pc.inW - 1 || ox + 1 >= outW - 1) uq.w = uq.z;
+            sTile[0][sx + 0] = uq.z; // bottom row of block above
+            sTile[0][sx + 1] = uq.w;
+        }
     }
     if (ly == 15) {
-        uvec4 dq = uSrc.data[min(cy + 1, pc.inH - 1) * pc.inW + cx];
-        sTile[33][sx + 0] = dq.x; // top row of block below
-        sTile[33][sx + 1] = dq.y;
+        if (cy == pc.inH - 1) {
+            sTile[33][sx + 0] = q.z;
+            sTile[33][sx + 1] = q.w;
+        } else {
+            uvec4 dq = uSrc.data[(cy + 1) * pc.inW + cx];
+            if (cx == 0) dq.x = dq.y;
+            if (cx == pc.inW - 1 || ox + 1 >= outW - 1) dq.y = dq.x;
+            sTile[33][sx + 0] = dq.x; // top row of block below
+            sTile[33][sx + 1] = dq.y;
+        }
     }
     if (lx == 0) {
-        uvec4 lq = uSrc.data[cy * pc.inW + max(cx - 1, 0)];
-        sTile[sy + 0][0] = lq.y; // right col of block left
-        sTile[sy + 1][0] = lq.w;
+        if (cx == 0) {
+            sTile[sy + 0][0] = q.x;
+            sTile[sy + 1][0] = q.z;
+        } else {
+            uvec4 lq = uSrc.data[cy * pc.inW + (cx - 1)];
+            if (cy == 0) lq.y = lq.w;
+            if (cy == pc.inH - 1 || oy + 1 >= outH - 1) lq.w = lq.y;
+            sTile[sy + 0][0] = lq.y; // right col of block left
+            sTile[sy + 1][0] = lq.w;
+        }
     }
     if (lx == 15) {
-        uvec4 rq = uSrc.data[cy * pc.inW + min(cx + 1, pc.inW - 1)];
-        sTile[sy + 0][33] = rq.x; // left col of block right
-        sTile[sy + 1][33] = rq.z;
+        if (cx == pc.inW - 1) {
+            sTile[sy + 0][33] = q.y;
+            sTile[sy + 1][33] = q.w;
+        } else {
+            uvec4 rq = uSrc.data[cy * pc.inW + (cx + 1)];
+            if (cy == 0) rq.x = rq.z;
+            if (cy == pc.inH - 1 || oy + 1 >= outH - 1) rq.z = rq.x;
+            sTile[sy + 0][33] = rq.x; // left col of block right
+            sTile[sy + 1][33] = rq.z;
+        }
     }
 
     barrier();
@@ -142,8 +178,6 @@ void main() {
     f16vec3 r0 = unpackRgb(sTile[sy + 0][sx + 2]);
     f16vec3 r1 = unpackRgb(sTile[sy + 1][sx + 2]);
 
-    int outW = min(pc.inW * 2, dstSz.x);
-    int outH = min(pc.inH * 2, dstSz.y);
     bool topOk = (oy > 0);
     bool botOk = (oy + 1 < outH - 1);
     bool lftOk = (ox > 0);

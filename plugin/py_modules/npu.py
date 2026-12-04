@@ -174,6 +174,15 @@ def _tail(path, since=0.0):
 
 # ---- the system component ---------------------------------------------------------------------------------------
 
+# Qualcomm FastRPC cDSP device nodes (Issue #10: missing when kernel/firmware lacks cDSP support)
+CDSP_NODES = ("/dev/fastrpc-cdsp", "/dev/fastrpc-cdsp-secure")
+
+
+def cdsp_present(nodes=CDSP_NODES):
+    """True when at least one Qualcomm FastRPC cDSP device node exists in /dev."""
+    return any(os.path.exists(p) for p in nodes)
+
+
 def socket_listening(proc_net_unix="/proc/net/unix", name=K1H_SOCKET):
     """The daemon's abstract socket is bound: read from /proc, nothing connects to the daemon."""
     try:
@@ -206,7 +215,7 @@ def unit_active(unit=UNIT):
 
 class Npu:
     def __init__(self, assets_dir, home, settings_dir, log=print, proc_net_unix="/proc/net/unix",
-                 systemctl=unit_active, graph_dir=GRAPH_DIR, chip=None):
+                 systemctl=unit_active, graph_dir=GRAPH_DIR, chip=None, cdsp_nodes=CDSP_NODES):
         self.assets = assets_dir                  # <plugin>/assets/npu
         # 0.8.16: device.policy() of this console's chip; None = no chip gate (behaves as on SM8550)
         self.chip = chip
@@ -217,6 +226,7 @@ class Npu:
         self._proc = proc_net_unix
         self._systemctl = systemctl
         self._graph_dir = graph_dir
+        self._cdsp_nodes = tuple(cdsp_nodes)
         self._svc = None
         self._svc_at = 0.0
         self._unit_err_logged = None
@@ -236,7 +246,11 @@ class Npu:
             units = dict.fromkeys(OLD_UNITS, UNIT) if pkg14 else OLD_UNITS
             # systemctl only when the component is there and no daemon listens: the reason for the panel
             state = "active" if running else self._unit_state(pkg14) if installed else None
+            chip_supported = self.chip is None or bool(self.chip.get("npu") or self.chip.get("fsr4"))
+            cdsp_missing = (not running) and chip_supported and not cdsp_present(self._cdsp_nodes)
+            reason = "no_cdsp" if cdsp_missing else None
             self._svc = {"installed": installed, "running": running, "unit_state": state,
+                         "cdsp_missing": cdsp_missing, "reason": reason,
                          "qnn": running or os.path.isfile(os.path.join(self._graph_dir, QNN_LIB)),
                          "full_running": socket_listening(self._proc, FULL_SOCKET) or socket_listening(self._proc, K1H_SOCKET),
                          "k1h_running": socket_listening(self._proc, K1H_SOCKET),

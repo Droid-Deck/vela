@@ -15,19 +15,18 @@ layout(push_constant) uniform PC {
 
 vec3 toNpu(vec3 c) {
     if (pc.isHdrFloat == 0) return clamp(c, 0.0, 1.0);
-    vec3 p = max(c, vec3(0.0));
+    vec3 p = mix(vec3(0.0), min(c, vec3(65000.0)), greaterThan(c, vec3(0.0)));
     return sqrt(p / (vec3(1.0) + p));
 }
 
 vec3 box4(sampler2D tex, vec2 uv) {
     vec2 d = vec2(0.25 / 240.0, 0.25 / 135.0);
-    vec3 avg = 0.25 * (
-        texture(tex, uv + vec2(-d.x, -d.y)).rgb +
-        texture(tex, uv + vec2( d.x, -d.y)).rgb +
-        texture(tex, uv + vec2(-d.x,  d.y)).rgb +
-        texture(tex, uv + vec2( d.x,  d.y)).rgb
+    return 0.25 * (
+        toNpu(texture(tex, uv + vec2(-d.x, -d.y)).rgb) +
+        toNpu(texture(tex, uv + vec2( d.x, -d.y)).rgb) +
+        toNpu(texture(tex, uv + vec2(-d.x,  d.y)).rgb) +
+        toNpu(texture(tex, uv + vec2( d.x,  d.y)).rgb)
     );
-    return toNpu(avg);
 }
 
 void main() {

@@ -37,10 +37,10 @@ f16vec3 samplePerceptual(mediump sampler2D img, vec2 uv, vec2 halfTexel) {
     vec2 cUv = clamp(uv, halfTexel, vec2(1.0) - halfTexel);
     f16vec3 c = f16vec3(texture(img, cUv).rgb);
     if (pc.isHdrFloat != 0) {
-        f16vec3 p = max(c, f16vec3(0.0));
+        f16vec3 p = mix(f16vec3(0.0), min(c, f16vec3(32768.0)), greaterThan(c, f16vec3(0.0)));
         c = sqrt(p / (f16vec3(1.0) + p));
     } else {
-        c = clamp(c, f16vec3(0.0), f16vec3(1.0));
+        c = mix(f16vec3(0.0), min(c, f16vec3(1.0)), greaterThan(c, f16vec3(0.0)));
     }
     return c;
 }
@@ -70,8 +70,8 @@ void main() {
 
             f16vec3 c0  = samplePerceptual(uImg0, uv, halfTexel);
             f16vec3 c1  = samplePerceptual(uImg1, uv, halfTexel);
-            f16vec3 ml0 = samplePerceptual(uImg0, uv + fl.xy, halfTexel);
-            f16vec3 ml1 = samplePerceptual(uImg1, uv + fl.zw, halfTexel);
+            f16vec3 ml0 = (dot(fl.xy, fl.xy) < 1e-10) ? c0 : samplePerceptual(uImg0, uv + fl.xy, halfTexel);
+            f16vec3 ml1 = (dot(fl.zw, fl.zw) < 1e-10) ? c1 : samplePerceptual(uImg1, uv + fl.zw, halfTexel);
 
             f16vec3 gw0 = ok0 ? ml0 : c0;
             f16vec3 gw1 = ok1 ? ml1 : c1;

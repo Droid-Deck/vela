@@ -46,10 +46,10 @@ type NpuConflict = {
   detail: string;
   tokens: string[];
 };
-type SrModelId = "off" | "cunny" | "qsr";
-type SrResId = "game" | "480p" | "540p" | "648p" | "720p";
+type SrModelId = "off" | "cunny" | "cunny_hq" | "qsr";
+type SrResId = "game" | "480p" | "540p" | "600p" | "648p" | "720p" | "800p";
 type FgQualityId = "quality" | "fast";
-type SrModelInfo = { id: "cunny" | "qsr"; name: string; tag: string; ready: boolean };
+type SrModelInfo = { id: "cunny" | "cunny_hq" | "qsr"; name: string; tag: string; ready: boolean };
 type NpuExtraState = {
   sr: SrModelId | "sesr" | "quality" | "ultra" | "performance";
   sr_res?: SrResId;
@@ -69,6 +69,7 @@ type NpuExtraState = {
   fg_installed: boolean;
   sr_ready: boolean;
   sr_cunny_ready?: boolean;
+  sr_cunny_hq_ready?: boolean;
   sr_ultra_ready?: boolean;
   fg_ready: boolean;
   active: boolean;
@@ -168,6 +169,7 @@ let launchKept = "";
 let layerFixed = "";
 let windowFixed = "";
 let srTokensFixed = "";
+let fgTokensFixed = "";
 let srResFixed = "";
 
 // ---- Steam helpers --------------------------------------------------------------------------------------------------
@@ -1013,8 +1015,8 @@ function Content() {
       layerFixed = game.appid;
       setTimeout(() => pick("off", true), 0);
     }
-    if (gs.npu_extra && gs.npu_extra.fg && gs.npu_extra.fg_tokens_stale && !busy && srTokensFixed !== `${game.appid}:fg`) {
-      srTokensFixed = `${game.appid}:fg`;
+    if (gs.npu_extra && gs.npu_extra.fg && gs.npu_extra.fg_tokens_stale && !busy && fgTokensFixed !== game.appid) {
+      fgTokensFixed = game.appid;
       const fgMult = gs.npu_extra.fg_mult ?? 2;
       const fgCap = gs.npu_extra.fg_cap ?? 0;
       const fgQual = gs.npu_extra.fg_quality ?? null;
@@ -1052,6 +1054,8 @@ function Content() {
 
   // ---- derived game state ----
   const s3 = ready && gs ? gs.sgsr3 : null;
+  const npuSvc = s3?.npu?.service;
+  const cdspMissing = !!(npuSvc?.cdsp_missing || npuSvc?.reason === "no_cdsp");
   const on = !!(s3 && s3.installed);
   const kind = ready && gs ? gs.check.kind : "none";
   const supported = !!(ready && gs && kind !== "none" && !gs.layer_on);
@@ -1075,14 +1079,15 @@ function Content() {
   const srConflicts = allConflicts.filter((c) => c.scope === "sr" || c.scope === "both");
   const fgConflicts = allConflicts.filter((c) => c.scope === "fg" || c.scope === "both");
   const hasConflict = allConflicts.length > 0;
-  const srModel: SrModelId = nx?.sr === "cunny" || nx?.sr === "sesr" || nx?.sr === "ultra" ? "cunny"
+  const srModel: SrModelId = nx?.sr === "cunny_hq" ? "cunny_hq"
+    : nx?.sr === "cunny" || nx?.sr === "sesr" || nx?.sr === "ultra" ? "cunny"
     : nx?.sr && nx.sr !== "off" ? "qsr" : "off";
   const srRes: SrResId = (nx?.sr_res && nx.sr_res !== ("auto" as any)) ? nx.sr_res : "game";
   const srSurfCap = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "surf_cap");
   const srNpuErr = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "npu_err");
   const srIdleRes = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && !srSurfCap && !srNpuErr && srTel.state === "idle_res");
   const gsLim = nx?.gs_fps_limit ?? 0;
-  const fgMultNow = (nx?.fg_mult ?? 2) >= 3 ? 3 : 2;
+  const fgMultNow = (nx?.fg_mult ?? 2) >= 4 ? 4 : (nx?.fg_mult ?? 2) >= 3 ? 3 : 2;
   const fgTelShown = fgTel?.state === "active" ? (fgTel.shownFps ?? 0) : 0;
   const fgTelBase = fgTel?.state === "active" ? (fgTel.baseFps ?? 0) : 0;
   // Suppress stale GAMESCOPE_FPS_LIMIT X11 atom when live telemetry proves the game is running above it (VELA-TTCPQX)
@@ -1101,9 +1106,10 @@ function Content() {
       srPillText = `${mName}${tag}`;
       srPillTone = kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? "amber" : "green";
     } else if (nx && srModel !== "off") {
-      const srTitle = srModel === "cunny" ? "CuNNy" : "QuickSRNet";
-      const srShort = srModel === "cunny" ? "CuNNy" : "QSR";
-      const activeGraphShort = srTel?.graph?.startsWith("cunny_") ? "CuNNy"
+      const srTitle = srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "cunny" ? "CuNNy" : "QuickSRNet";
+      const srShort = srModel === "cunny_hq" ? "CuNNy HQ" : srModel === "cunny" ? "CuNNy" : "QSR";
+      const activeGraphShort = (srTel?.graph?.startsWith("cunny_8x32_") || srTel?.graph?.startsWith("cunny8x32_")) ? "CuNNy HQ"
+        : (srTel?.graph?.startsWith("cunny_") || srTel?.graph?.startsWith("cunny4x32_")) ? "CuNNy"
         : srTel?.graph?.startsWith("qsr_") ? "QSR"
         : srTel?.graph?.startsWith("sesr_") ? "SESR" : srShort;
       if (srNeedsRestart) {
@@ -1138,7 +1144,7 @@ function Content() {
   let fgPillTone: PillTone = "muted";
   if (ready && gs && nx) {
     if (nx.fg) {
-      const mult = (nx.fg_mult ?? 2) >= 3 ? 3 : 2;
+      const mult = (nx.fg_mult ?? 2) >= 4 ? 4 : (nx.fg_mult ?? 2) >= 3 ? 3 : 2;
       if (fgNeedsRestart) {
         fgPillText = `FG ${mult}× ↻`;
         fgPillTone = "amber";
@@ -1230,14 +1236,15 @@ function Content() {
         ? nx.sr_models
         : [
             ...(nx.sr_cunny_ready ? [{ id: "cunny" as const, name: "CuNNy", tag: t("npu_extra.sr.cunnyTag"), ready: true }] : []),
+            ...(nx.sr_cunny_hq_ready ? [{ id: "cunny_hq" as const, name: t("npu_extra.sr.cunnyHq"), tag: t("npu_extra.sr.cunnyHqTag"), ready: true }] : []),
             { id: "qsr", name: "QuickSRNet", tag: t("npu_extra.sr.qsrTag"), ready: !!nx.sr_ready },
           ];
       const modelTiles: { id: SrModelId; name: string; tag: string; ok: boolean }[] = [
         { id: "off", name: t("off_title"), tag: modelTag("off"), ok: true },
         ...availModels.map((m) => ({
           id: m.id as SrModelId,
-          name: m.name,
-          tag: m.id === "cunny" ? t("npu_extra.sr.cunnyTag") : m.id === "qsr" ? t("npu_extra.sr.qsrTag") : m.tag,
+          name: m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : m.name,
+          tag: m.id === "cunny" ? t("npu_extra.sr.cunnyTag") : m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHqTag") : m.id === "qsr" ? t("npu_extra.sr.qsrTag") : m.tag,
           ok: m.ready,
         })),
       ];
@@ -1306,9 +1313,11 @@ function Content() {
             <div style={AMBER_PILL}>↻ {t("npu_extra.sr.resReset")}</div>
           ) : !nx.sr_ready && srModel === "off" ? (
             <div style={AMBER_PILL}>
-              {nx.sr_installed
-                ? t("npu_extra.sr.svcDown")
-                : t("npu_extra.sr.needPkg")}
+              {cdspMissing
+                ? t("sys.npuNoCdspNote")
+                : nx.sr_installed
+                  ? t("npu_extra.sr.svcDown")
+                  : t("npu_extra.sr.needPkg")}
             </div>
           ) : srSurfCap && srTel ? (
             <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
@@ -1329,7 +1338,7 @@ function Content() {
             </div>
           ) : gs.running && srModel !== "off" && srTel?.state === "active" ? (
             <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>
-              ● {t("npu_extra.sr.active")} · {srTel.graph?.startsWith("cunny_") ? "CuNNy" : srTel.graph?.startsWith("qsr_") ? "QuickSRNet" : srModel === "cunny" ? "CuNNy" : "QuickSRNet"} · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
+              ● {t("npu_extra.sr.active")} · {(srTel.graph?.startsWith("cunny_8x32_") || srTel.graph?.startsWith("cunny8x32_")) ? t("npu_extra.sr.cunnyHq") : (srTel.graph?.startsWith("cunny_") || srTel.graph?.startsWith("cunny4x32_")) ? "CuNNy" : srTel.graph?.startsWith("qsr_") ? "QuickSRNet" : srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "cunny" ? "CuNNy" : "QuickSRNet"} · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
             </div>
           ) : srModel !== "off" ? (
             <div style={HINT_LINE}>
@@ -1464,7 +1473,8 @@ function Content() {
       } else if (on && gs.handoff) {
         foot = <div style={AMBER_PILL}>↻ {t("learned.launcherOpen")}</div>;
       } else if (on && gs.hint) {
-        foot = <div style={AMBER_PILL}>→ {hintText(gs.hint)}</div>;
+        const isNpuSvcHint = ["npu_failed", "npu_service", "npu_unknown", "npu_install"].includes(gs.hint.id);
+        foot = <div style={AMBER_PILL}>→ {cdspMissing && isNpuSvcHint ? t("hint.npu_no_cdsp") : hintText(gs.hint)}</div>;
       } else if (gs.learned && !gs.learned.confirmed && !on) {
         foot = <div style={AMBER_PILL}>{t("learned.folder", { folder: gs.learned.folder })}</div>;
       } else if (on && status && (status.dot === YELLOW || status.dot === RED)) {
@@ -1605,7 +1615,7 @@ function Content() {
       );
     }
     const fgDesc = !(nx.fg_ready || nx.fg)
-      ? (nx.fg_installed ? t("npu_extra.fg.svcDown") : t("npu_extra.fg.needPkg"))
+      ? (cdspMissing ? t("sys.npuNoCdsp") : nx.fg_installed ? t("npu_extra.fg.svcDown") : t("npu_extra.fg.needPkg"))
       : fgNeedsRestart
         ? t("npu_extra.fg.pendingRestart")
         : nx.fg
@@ -1615,10 +1625,10 @@ function Content() {
               ? `${Math.round(fgTel.baseFps)} → ${Math.round(fgTel.shownFps)} FPS · ${fgTel.npuMs.toFixed(1)} ms`
               : (gs.running ? t("npu_extra.fg.desc") : t("npu_extra.st.ready")))
           : t("npu_extra.fg.descLiveOff");
-    const curMult = (nx.fg_mult ?? 2) >= 3 ? 3 : 2;
+    const curMult = (nx.fg_mult ?? 2) >= 4 ? 4 : (nx.fg_mult ?? 2) >= 3 ? 3 : 2;
     const curCap = nx.fg_cap ?? 0;
     const curQual: FgQualityId = nx.fg_quality === "fast" ? "fast" : "quality";
-    const capOpts: readonly number[] = [0, 30, 40, 45, 60];
+    const capOpts: readonly number[] = [0, 30, 36, 40, 45, 60];
     const qualOpts: readonly { id: FgQualityId; title: string; note: string }[] = [
       { id: "quality", title: t("npu_extra.fg.quality"), note: t("npu_extra.fg.qualityNote") },
       { id: "fast", title: t("npu_extra.fg.fast"), note: t("npu_extra.fg.fastNote") },
@@ -1634,20 +1644,24 @@ function Content() {
           preferredFocus={true}
           onChange={(v: boolean) => toggleNpuFg(v)}
         />
+        {cdspMissing && !nx.fg_ready && !nx.fg && (
+          <div style={AMBER_PILL}>{t("sys.npuNoCdspNote")}</div>
+        )}
         {nx.fg && (
-          <Focusable style={{ display: "flex", gap: 6 }} flow-children="row">
-            {([2, 3] as const).map((m) => {
+          <Focusable style={{ display: "flex", gap: 5 }} flow-children="row">
+            {([2, 3, 4] as const).map((m) => {
               const lit = curMult === m;
+              const multKey: Key = m === 2 ? "npu_extra.fg.mult2" : m === 3 ? "npu_extra.fg.mult3" : "npu_extra.fg.mult4";
               return (
                 <VelaBtn key={m} variant="tile" active={lit} busy={busy}
                   onClick={() => !lit && toggleNpuFg(true, m)}
-                  style={{ padding: "7px 10px" }}>
+                  style={{ padding: "7px 8px" }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                     <span style={{ fontSize: 13, fontWeight: 700, color: "#fff" }}>{m}×</span>
                     {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc" }}>✓</span>}
                   </div>
-                  <div style={{ fontSize: 10.5, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>
-                    {m === 2 ? t("npu_extra.fg.mult2") : t("npu_extra.fg.mult3")}
+                  <div style={{ fontSize: 10, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>
+                    {t(multKey)}
                   </div>
                 </VelaBtn>
               );
@@ -1663,12 +1677,12 @@ function Content() {
                 return (
                   <VelaBtn key={q.id} variant="tile" active={lit} busy={busy}
                     onClick={() => !lit && toggleNpuFg(true, curMult, curCap, q.id)}
-                    style={{ padding: "7px 10px" }}>
+                    style={{ padding: "7px 9px" }}>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
                       <span style={{ fontSize: 12.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{q.title}</span>
                       {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
                     </div>
-                    <div style={{ fontSize: 10.5, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>
+                    <div style={{ fontSize: 10, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2, lineHeight: 1.25 }}>
                       {q.note}
                     </div>
                   </VelaBtn>
@@ -1685,13 +1699,13 @@ function Content() {
                 {curCap > 0 ? `${curCap} → ${curCap * curMult} FPS` : t("npu_extra.fg.uncapped")}
               </span>
             </div>
-            <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
+            <Focusable style={{ display: "flex", gap: 3 }} flow-children="row">
               {capOpts.map((c) => {
                 const lit = curCap === c;
                 return (
                   <VelaBtn key={c} variant="tile" active={lit} busy={busy}
                     onClick={() => !lit && toggleNpuFg(true, curMult, c)}
-                    style={{ padding: "6px 2px", textAlign: "center", fontSize: 11.5, fontWeight: lit ? 700 : 600 }}>
+                    style={{ flex: c === 0 ? 1.35 : 1, padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600, ...ELLIPSIS }}>
                     {c === 0 ? t("off_title") : String(c)}
                   </VelaBtn>
                 );
@@ -1739,7 +1753,10 @@ function Content() {
     const svc = s3?.npu?.service;
     let npuLabel = `● ${t("sys.npuReady")}`;
     let npuColor = DOT_GREEN;
-    if (svc?.unit_state === "failed" && !svc.running) {
+    if (cdspMissing) {
+      npuLabel = `● ${t("sys.npuNoCdsp")}`;
+      npuColor = DOT_AMBER;
+    } else if (svc?.unit_state === "failed" && !svc.running) {
       npuLabel = `● ${t("sys.npuFailed")}`;
       npuColor = DOT_AMBER;
     } else if (svc?.installed === false) {
@@ -1758,6 +1775,11 @@ function Content() {
             <span style={{ color: "#94a3b8" }}>NPU</span>
             <span style={{ color: npuColor, fontWeight: 600 }}>{npuLabel}</span>
           </div>
+          {cdspMissing && (
+            <div style={{ ...AMBER_PILL, fontSize: 11, marginTop: 2 }}>
+              {t("sys.npuNoCdspNote")}
+            </div>
+          )}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span style={{ color: "#94a3b8" }}>{t("sys.version")}</span>
             <span style={{ color: "#e2e8f0", fontFamily: "monospace" }}>{up.st?.current ?? VERSION}</span>

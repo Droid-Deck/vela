@@ -2,7 +2,7 @@
 // PWR1 plan rows 5-6: in async mode (F_ASYNC) the worker sleeps through a share of the shortest recent submit->E1 time, then polls the
 // event: 8 tight polls, then steps (Ghostrunner: 47-55 polls per frame). The share and the step are environment variables now, the
 // defaults are the shipped ones (85 %, 100 us) until the CPUW kit decides. Exact mode (no F_ASYNC) is not changed (70 %, 20 us, 200 tight).
-//   VELA_NPU_E1_SLEEP_PCT  async sleep share in % of the low submit->E1 (default 85; 50..99 accepted, else the default)
+//   VELA_NPU_E1_SLEEP_PCT  async sleep share in % of the low submit->E1 (default 92; 50..99 accepted, else the default)
 //   VELA_NPU_E1_STEP_US    async poll step in us after the tight polls (default 100; 20..2000 accepted, else the default)
 //   VELA_NPU_LIVE_FILE     CPUW2 (KIT_TIME_RULES: several variants in one game launch): a file the worker reads again when its
 //                          time changes (checked every NPU_LIVE_EVERY jobs, one stat). Lines key=value:
@@ -16,7 +16,7 @@
 static const int NPU_LIVE_EVERY = 64;   // jobs between two looks at the live file (~1 s at 60 fps)
 
 struct NpuPollCfg {
-  double asyncShare = 0.85;      // shipped
+  double asyncShare = 0.92;      // Wave 2: cuts E1 busy-spin CPU wakeups (~3x fewer polls/frame)
   long asyncStepNs = 100000L;    // shipped
   int asyncTight = 8;            // not configurable (the kit measures share and step only)
   static constexpr double kExactShare = 0.70;

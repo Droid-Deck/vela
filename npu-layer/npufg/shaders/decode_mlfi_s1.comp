@@ -31,12 +31,21 @@ layout(push_constant) uniform PC {
     float t;
 } pc;
 
-// Coarse s1W x s1H tile with halo: up to 13x13 active (for 320x192 -> 480x270) + 3-cell halo = 20x20 (400 entries)
-shared vec4 sRaw[20][20];
-// Median-filtered coarse tile: up to 13x13 active + 2-cell halo = 18x18 (324 entries)
-shared vec4 sMed[18][18];
-// Refined 480x270 output tile for final 5-tap cross median (16x16)
-shared vec4 sOut[16][16];
+// FG 2.2 LDS Halving (15,680 B -> 7,840 B/WG): packed FP16 uvec2 doubles Adreno 740 occupancy 2 -> 4 WG/SP!
+// Coarse s1W x s1H tile with halo: up to 13x13 active (for 320x192 / 288x160 / 256x160 -> 480x270) + 3-cell halo = 20x20 (3,200 B)
+shared uvec2 sRaw[20][20];
+// Median-filtered coarse tile: up to 13x13 active + 2-cell halo = 18x18 (2,592 B)
+shared uvec2 sMed[18][18];
+// Refined 480x270 output tile for final 5-tap cross median (16x16, 2,048 B)
+shared uvec2 sOut[16][16];
+
+uvec2 packV4(vec4 v) {
+    return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
+vec4 unpackV4(uvec2 p) {
+    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+}
 
 float med5f(float a, float b, float c, float d, float e) {
     float mn, mx;
@@ -60,9 +69,9 @@ vec4 med5v(vec4 v0, vec4 v1, vec4 v2, vec4 v3, vec4 v4) {
     );
 }
 
-vec3 toneMapHdr(vec3 c) {
-    c = max(c, vec3(0.0));
-    return c / (vec3(1.0) + c);
+f16vec3 toneMapHdrH(f16vec3 c) {
+    f16vec3 p = mix(f16vec3(0.0), min(c, f16vec3(32768.0)), greaterThan(c, f16vec3(0.0)));
+    return sqrt(p / (f16vec3(1.0) + p));
 }
 
 float patchSad5(vec2 uv, vec4 fl, vec2 tapStep, bool isHdr) {
@@ -73,27 +82,27 @@ float patchSad5(vec2 uv, vec4 fl, vec2 tapStep, bool isHdr) {
     vec2 o0 = vec2(tapStep.x, 0.0);
     vec2 o1 = vec2(0.0, tapStep.y);
 
-    vec3 a0 = texture(uImg0, u0).rgb;
-    vec3 b0 = texture(uImg1, u1).rgb;
-    vec3 a1 = texture(uImg0, u0 - o0).rgb;
-    vec3 b1 = texture(uImg1, u1 - o0).rgb;
-    vec3 a2 = texture(uImg0, u0 + o0).rgb;
-    vec3 b2 = texture(uImg1, u1 + o0).rgb;
-    vec3 a3 = texture(uImg0, u0 - o1).rgb;
-    vec3 b3 = texture(uImg1, u1 - o1).rgb;
-    vec3 a4 = texture(uImg0, u0 + o1).rgb;
-    vec3 b4 = texture(uImg1, u1 + o1).rgb;
+    f16vec3 a0 = f16vec3(texture(uImg0, u0).rgb);
+    f16vec3 b0 = f16vec3(texture(uImg1, u1).rgb);
+    f16vec3 a1 = f16vec3(texture(uImg0, u0 - o0).rgb);
+    f16vec3 b1 = f16vec3(texture(uImg1, u1 - o0).rgb);
+    f16vec3 a2 = f16vec3(texture(uImg0, u0 + o0).rgb);
+    f16vec3 b2 = f16vec3(texture(uImg1, u1 + o0).rgb);
+    f16vec3 a3 = f16vec3(texture(uImg0, u0 - o1).rgb);
+    f16vec3 b3 = f16vec3(texture(uImg1, u1 - o1).rgb);
+    f16vec3 a4 = f16vec3(texture(uImg0, u0 + o1).rgb);
+    f16vec3 b4 = f16vec3(texture(uImg1, u1 + o1).rgb);
 
     if (isHdr) {
-        a0 = toneMapHdr(a0); b0 = toneMapHdr(b0);
-        a1 = toneMapHdr(a1); b1 = toneMapHdr(b1);
-        a2 = toneMapHdr(a2); b2 = toneMapHdr(b2);
-        a3 = toneMapHdr(a3); b3 = toneMapHdr(b3);
-        a4 = toneMapHdr(a4); b4 = toneMapHdr(b4);
+        a0 = toneMapHdrH(a0); b0 = toneMapHdrH(b0);
+        a1 = toneMapHdrH(a1); b1 = toneMapHdrH(b1);
+        a2 = toneMapHdrH(a2); b2 = toneMapHdrH(b2);
+        a3 = toneMapHdrH(a3); b3 = toneMapHdrH(b3);
+        a4 = toneMapHdrH(a4); b4 = toneMapHdrH(b4);
     }
 
-    vec3 d = abs(a0 - b0) + abs(a1 - b1) + abs(a2 - b2) + abs(a3 - b3) + abs(a4 - b4);
-    float sad = (d.r + d.g + d.b) * (1.0 / 15.0);
+    f16vec3 d = abs(a0 - b0) + abs(a1 - b1) + abs(a2 - b2) + abs(a3 - b3) + abs(a4 - b4);
+    float sad = float(d.r + d.g + d.b) * (1.0 / 15.0);
     return sad + (oob ? 0.5 : 0.0);
 }
 
@@ -121,7 +130,7 @@ void main() {
         vec2 f1 = unpackHalf2x16(raw.y);
         if (any(isnan(f0)) || any(isinf(f0))) f0 = vec2(0.0);
         if (any(isnan(f1)) || any(isinf(f1))) f1 = vec2(0.0);
-        sRaw[ty][tx] = vec4(f0 * inv, f1 * inv);
+        sRaw[ty][tx] = packV4(vec4(f0 * inv, f1 * inv));
     }
     barrier();
 
@@ -131,7 +140,13 @@ void main() {
         int tx = idx - ty * 18;
         int ry = ty + 1;
         int rx = tx + 1;
-        sMed[ty][tx] = med5v(sRaw[ry][rx], sRaw[ry][rx - 1], sRaw[ry][rx + 1], sRaw[ry - 1][rx], sRaw[ry + 1][rx]);
+        sMed[ty][tx] = packV4(med5v(
+            unpackV4(sRaw[ry][rx]),
+            unpackV4(sRaw[ry][rx - 1]),
+            unpackV4(sRaw[ry][rx + 1]),
+            unpackV4(sRaw[ry - 1][rx]),
+            unpackV4(sRaw[ry + 1][rx])
+        ));
     }
     barrier();
 
@@ -149,10 +164,10 @@ void main() {
     ivec2 m0 = clamp(c0 - medOrig, ivec2(0), ivec2(17));
     ivec2 m1 = clamp(c1 - medOrig, ivec2(0), ivec2(17));
 
-    vec4 fa = sMed[m0.y][m0.x];
-    vec4 fb = sMed[m0.y][m1.x];
-    vec4 fc = sMed[m1.y][m0.x];
-    vec4 fd = sMed[m1.y][m1.x];
+    vec4 fa = unpackV4(sMed[m0.y][m0.x]);
+    vec4 fb = unpackV4(sMed[m0.y][m1.x]);
+    vec4 fc = unpackV4(sMed[m1.y][m0.x]);
+    vec4 fd = unpackV4(sMed[m1.y][m1.x]);
     vec4 fbil = mix(mix(fa, fb, f.x), mix(fc, fd, f.x), f.y);
 
     vec2 outSz = vec2(max(pc.outW, 320), max(pc.outH, 180));
@@ -235,10 +250,10 @@ void main() {
             if (bestE > 0.012) {
                 ivec2 ci = clamp(ivec2(round(cPos)) - medOrig, ivec2(2), ivec2(15));
                 vec4 nbrs[4] = vec4[4](
-                    sMed[ci.y][ci.x - 2],
-                    sMed[ci.y][ci.x + 2],
-                    sMed[ci.y - 2][ci.x],
-                    sMed[ci.y + 2][ci.x]
+                    unpackV4(sMed[ci.y][ci.x - 2]),
+                    unpackV4(sMed[ci.y][ci.x + 2]),
+                    unpackV4(sMed[ci.y - 2][ci.x]),
+                    unpackV4(sMed[ci.y + 2][ci.x])
                 );
                 for (int k = 0; k < 4; k++) {
                     float en = patchSad5(uv, nbrs[k], tapStep, isHdr);
@@ -275,7 +290,7 @@ void main() {
     }
 
     // 3) Final tile-local 5-tap cross median at 480x270 (zero extra pass!)
-    sOut[lid2.y][lid2.x] = bestFl;
+    sOut[lid2.y][lid2.x] = packV4(bestFl);
     barrier();
 
     if (inBounds) {
@@ -286,11 +301,11 @@ void main() {
         if (gid.x + 1 >= 480) lx1 = lid2.x;
         if (gid.y + 1 >= 270) ly1 = lid2.y;
         vec4 finalFl = med5v(
-            sOut[lid2.y][lid2.x],
-            sOut[lid2.y][lx0],
-            sOut[lid2.y][lx1],
-            sOut[ly0][lid2.x],
-            sOut[ly1][lid2.x]
+            unpackV4(sOut[lid2.y][lid2.x]),
+            unpackV4(sOut[lid2.y][lx0]),
+            unpackV4(sOut[lid2.y][lx1]),
+            unpackV4(sOut[ly0][lid2.x]),
+            unpackV4(sOut[ly1][lid2.x])
         );
         imageStore(uFlowTex, gid, finalFl);
     }

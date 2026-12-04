@@ -138,6 +138,9 @@ else:
         "npu_failed_svc": {**gs({**LOG0, "sgsr3": True, "mode": "fsr4", "npu": {"state": "on", "mode": "exact", "reason": None}}),
                            "sgsr3": {**gs(LOG0)["sgsr3"], "log": {**LOG0, "sgsr3": True, "mode": "fsr4", "npu": {"state": "on", "mode": "exact", "reason": None}},
                                      "npu": {"service": {"installed": True, "running": False, "unit_state": "failed"}, "layer": None}}},
+        "npu_no_cdsp": {**gs({**LOG0, "sgsr3": True, "mode": "fsr4", "npu": {"state": "fallback", "mode": None, "reason": "nodaemon"}}),
+                        "sgsr3": {**gs(LOG0)["sgsr3"], "log": {**LOG0, "sgsr3": True, "mode": "fsr4", "npu": {"state": "fallback", "mode": None, "reason": "nodaemon"}},
+                                  "npu": {"service": {"installed": True, "running": False, "unit_state": "failed", "cdsp_missing": True, "reason": "no_cdsp"}, "layer": None}}},
     }
     if c.returncode == 0:
         drv = os.path.join(out, "drv.js")
@@ -185,6 +188,9 @@ else:
         check("B16 WAIT_LONG_S is 300 s", WAIT == 300)
         check("B17 failed NPU service never shows green 'on the NPU'",
               R.get("npu_failed_svc", {}).get("dot") == "#e0b040" and "on the GPU" in (lines("npu_failed_svc")[0] or ""))
+        check("B18 missing /dev/fastrpc-cdsp shows dedicated cDSP reason on GPU fallback",
+              R.get("npu_no_cdsp", {}).get("dot") == "#e0b040" and "on the GPU" in (lines("npu_no_cdsp")[0] or "")
+              and "/dev/fastrpc-cdsp" in (lines("npu_no_cdsp")[2] or ""))
 
 # ---- the texts: generic, plain, the panel shows them
 check("C1 DX11FSR: no 'DX11 = SGSR 2 only' text; no text says FSR 4 / FSR 3 need DirectX 12", "dx11.only" not in en and

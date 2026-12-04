@@ -197,9 +197,11 @@ void main() {
     int H = pc.blkH * 4;
     ivec2 srcSz = textureSize(uSrc, 0);
     bool exact = (srcSz.x == W && srcSz.y == H);
+    bool padClampX = (!exact && srcSz.y == H && srcSz.x < W && (W - srcSz.x) <= 8);
+    int maxSrcX = srcSz.x - 1;
     vec2 invSize = vec2(1.0 / float(W), 1.0 / float(H));
 
-    bool useFxaa = exact && (pc.preAA != 0);
+    bool useFxaa = (exact || padClampX) && (pc.preAA != 0);
     if (useFxaa) {
         // Uniform workgroup-wide cooperative load into 34x34 shared LM (1,156 px / 64 threads = ~18 fetches/thread)
         int wgX = int(gl_WorkGroupID.x) * 32;
@@ -208,7 +210,7 @@ void main() {
         for (int idx = tid; idx < 34 * 34; idx += 64) {
             int ty = idx / 34;
             int tx = idx - ty * 34;
-            int gx = clamp(wgX + tx - 1, 0, W - 1);
+            int gx = clamp(wgX + tx - 1, 0, maxSrcX);
             int gy = clamp(wgY + ty - 1, 0, H - 1);
             vec3 rgb = texelFetch(uSrc, ivec2(gx, gy), 0).rgb;
             sRgb[ty][tx] = packUnorm4x8(vec4(rgb, 1.0));
@@ -234,9 +236,9 @@ void main() {
         for (int dx = 0; dx < 4; dx++) {
             int x = x0 + dx;
             if (useFxaa) {
-                p[dx] = fetchFxaaCached(x, y, lx * 4 + dx + 1, sy, invSize);
-            } else if (exact) {
-                p[dx] = packUnorm4x8(vec4(texelFetch(uSrc, ivec2(x, y), 0).rgb, 1.0));
+                p[dx] = fetchFxaaCached(min(x, maxSrcX), y, lx * 4 + dx + 1, sy, invSrcSize);
+            } else if (exact || padClampX) {
+                p[dx] = packUnorm4x8(vec4(texelFetch(uSrc, ivec2(min(x, maxSrcX), y), 0).rgb, 1.0));
             } else {
                 vec2 uv = (vec2(float(x), float(y)) + 0.5) * invSize;
                 f16vec3 c = sampleCatmullRom5(uv, srcSize, invSrcSize);

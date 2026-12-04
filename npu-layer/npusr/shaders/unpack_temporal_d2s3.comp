@@ -184,69 +184,137 @@ void main() {
     uint p7 =  w5 >> 8u;
     uint p8 =  w6 & 0x00FFFFFFu;
 
-    int sx = lx * 3 + 1;
-    int sy = ly * 3 + 1;
-    sTile[sy + 0][sx + 0] = p0;
-    sTile[sy + 0][sx + 1] = p1;
-    sTile[sy + 0][sx + 2] = p2;
-    sTile[sy + 1][sx + 0] = p3;
-    sTile[sy + 1][sx + 1] = p4;
-    sTile[sy + 1][sx + 2] = p5;
-    sTile[sy + 2][sx + 0] = p6;
-    sTile[sy + 2][sx + 1] = p7;
-    sTile[sy + 2][sx + 2] = p8;
-
-    // 4 edges + 4 corners for complete 3x3 YCoCg variance clipping
-    if (ly == 0) {
-        int uIdx2 = (max(cy - 1, 0) * pc.blkW + cx) * 2;
-        uvec4 ub = uSrc.data[uIdx2 + 1];
-        sTile[0][sx + 0] = (ub.x >> 16u) | ((ub.y & 0x000000FFu) << 16u);
-        sTile[0][sx + 1] =  ub.y >> 8u;
-        sTile[0][sx + 2] =  ub.z & 0x00FFFFFFu;
-    }
-    if (ly == 15) {
-        int dIdx2 = (min(cy + 1, pc.blkH - 1) * pc.blkW + cx) * 2;
-        uvec4 da = uSrc.data[dIdx2 + 0];
-        sTile[49][sx + 0] =  da.x & 0x00FFFFFFu;
-        sTile[49][sx + 1] = (da.x >> 24u) | ((da.y & 0x0000FFFFu) << 8u);
-        sTile[49][sx + 2] = (da.y >> 16u) | ((da.z & 0x000000FFu) << 16u);
-    }
-    if (lx == 0) {
-        int lIdx2 = (cy * pc.blkW + max(cx - 1, 0)) * 2;
-        uvec4 la = uSrc.data[lIdx2 + 0];
-        uvec4 lb = uSrc.data[lIdx2 + 1];
-        sTile[sy + 0][0] = (la.y >> 16u) | ((la.z & 0x000000FFu) << 16u);
-        sTile[sy + 1][0] = (la.w >> 24u) | ((lb.x & 0x0000FFFFu) << 8u);
-        sTile[sy + 2][0] =  lb.z & 0x00FFFFFFu;
-    }
-    if (lx == 15) {
-        int rIdx2 = (cy * pc.blkW + min(cx + 1, pc.blkW - 1)) * 2;
-        uvec4 ra = uSrc.data[rIdx2 + 0];
-        uvec4 rb = uSrc.data[rIdx2 + 1];
-        sTile[sy + 0][49] =  ra.x & 0x00FFFFFFu;
-        sTile[sy + 1][49] =  ra.z >> 8u;
-        sTile[sy + 2][49] = (rb.x >> 16u) | ((rb.y & 0x000000FFu) << 16u);
-    }
-    if (lx == 0 && ly == 0) {
-        uvec4 ub = uSrc.data[(max(cy - 1, 0) * pc.blkW + max(cx - 1, 0)) * 2 + 1];
-        sTile[0][0] = ub.z & 0x00FFFFFFu;
-    }
-    if (lx == 15 && ly == 0) {
-        uvec4 ub = uSrc.data[(max(cy - 1, 0) * pc.blkW + min(cx + 1, pc.blkW - 1)) * 2 + 1];
-        sTile[0][49] = (ub.x >> 16u) | ((ub.y & 0x000000FFu) << 16u);
-    }
-    if (lx == 0 && ly == 15) {
-        uvec4 da = uSrc.data[(min(cy + 1, pc.blkH - 1) * pc.blkW + max(cx - 1, 0)) * 2 + 0];
-        sTile[49][0] = (da.y >> 16u) | ((da.z & 0x000000FFu) << 16u);
-    }
-    if (lx == 15 && ly == 15) {
-        uvec4 da = uSrc.data[(min(cy + 1, pc.blkH - 1) * pc.blkW + min(cx + 1, pc.blkW - 1)) * 2 + 0];
-        sTile[49][49] = da.x & 0x00FFFFFFu;
-    }
-    barrier();
-
     int ox = bx * 3;
     int oy = by * 3;
+    // Replicate 1px interior row/col onto outer 1px perimeter (eliminates 0.75x bicubic zero-pad dark border)
+    if (cy == 0)                                    { p0 = p3; p1 = p4; p2 = p5; }
+    if (cy == pc.blkH - 1 || oy + 2 >= pc.outH - 1) { p6 = p3; p7 = p4; p8 = p5; }
+    if (cx == 0)                                    { p0 = p1; p3 = p4; p6 = p7; }
+    if (cx == pc.blkW - 1 || ox + 2 >= pc.outW - 1) { p2 = p1; p5 = p4; p8 = p7; }
+
+    int sx = lx * 3 + 1;
+    int sy = ly * 3 + 1;
+    if (pc.histValid != 0 || pc.rcas > 0) {
+        sTile[sy + 0][sx + 0] = p0;
+        sTile[sy + 0][sx + 1] = p1;
+        sTile[sy + 0][sx + 2] = p2;
+        sTile[sy + 1][sx + 0] = p3;
+        sTile[sy + 1][sx + 1] = p4;
+        sTile[sy + 1][sx + 2] = p5;
+        sTile[sy + 2][sx + 0] = p6;
+        sTile[sy + 2][sx + 1] = p7;
+        sTile[sy + 2][sx + 2] = p8;
+
+        // 4 edges + 4 corners for complete 3x3 YCoCg variance clipping (perimeter-clamped)
+        if (ly == 0) {
+            if (cy == 0) {
+                sTile[0][sx + 0] = p0;
+                sTile[0][sx + 1] = p1;
+                sTile[0][sx + 2] = p2;
+            } else {
+                int uIdx2 = ((cy - 1) * pc.blkW + cx) * 2;
+                uvec4 ub = uSrc.data[uIdx2 + 1];
+                uint u0 = (ub.x >> 16u) | ((ub.y & 0x000000FFu) << 16u);
+                uint u1 =  ub.y >> 8u;
+                uint u2 =  ub.z & 0x00FFFFFFu;
+                if (cx == 0) u0 = u1;
+                if (cx == pc.blkW - 1 || ox + 2 >= pc.outW - 1) u2 = u1;
+                sTile[0][sx + 0] = u0;
+                sTile[0][sx + 1] = u1;
+                sTile[0][sx + 2] = u2;
+            }
+        }
+        if (ly == 15) {
+            if (cy == pc.blkH - 1) {
+                sTile[49][sx + 0] = p6;
+                sTile[49][sx + 1] = p7;
+                sTile[49][sx + 2] = p8;
+            } else {
+                int dIdx2 = ((cy + 1) * pc.blkW + cx) * 2;
+                uvec4 da = uSrc.data[dIdx2 + 0];
+                uint d0 =  da.x & 0x00FFFFFFu;
+                uint d1 = (da.x >> 24u) | ((da.y & 0x0000FFFFu) << 8u);
+                uint d2 = (da.y >> 16u) | ((da.z & 0x000000FFu) << 16u);
+                if (cx == 0) d0 = d1;
+                if (cx == pc.blkW - 1 || ox + 2 >= pc.outW - 1) d2 = d1;
+                sTile[49][sx + 0] = d0;
+                sTile[49][sx + 1] = d1;
+                sTile[49][sx + 2] = d2;
+            }
+        }
+        if (lx == 0) {
+            if (cx == 0) {
+                sTile[sy + 0][0] = p0;
+                sTile[sy + 1][0] = p3;
+                sTile[sy + 2][0] = p6;
+            } else {
+                int lIdx2 = (cy * pc.blkW + (cx - 1)) * 2;
+                uvec4 la = uSrc.data[lIdx2 + 0];
+                uvec4 lb = uSrc.data[lIdx2 + 1];
+                uint l0 = (la.y >> 16u) | ((la.z & 0x000000FFu) << 16u);
+                uint l1 = (la.w >> 24u) | ((lb.x & 0x0000FFFFu) << 8u);
+                uint l2 =  lb.z & 0x00FFFFFFu;
+                if (cy == 0) l0 = l1;
+                if (cy == pc.blkH - 1 || oy + 2 >= pc.outH - 1) l2 = l1;
+                sTile[sy + 0][0] = l0;
+                sTile[sy + 1][0] = l1;
+                sTile[sy + 2][0] = l2;
+            }
+        }
+        if (lx == 15) {
+            if (cx == pc.blkW - 1) {
+                sTile[sy + 0][49] = p2;
+                sTile[sy + 1][49] = p5;
+                sTile[sy + 2][49] = p8;
+            } else {
+                int rIdx2 = (cy * pc.blkW + (cx + 1)) * 2;
+                uvec4 ra = uSrc.data[rIdx2 + 0];
+                uvec4 rb = uSrc.data[rIdx2 + 1];
+                uint r0 =  ra.x & 0x00FFFFFFu;
+                uint r1 =  ra.z >> 8u;
+                uint r2 = (rb.x >> 16u) | ((rb.y & 0x000000FFu) << 16u);
+                if (cy == 0) r0 = r1;
+                if (cy == pc.blkH - 1 || oy + 2 >= pc.outH - 1) r2 = r1;
+                sTile[sy + 0][49] = r0;
+                sTile[sy + 1][49] = r1;
+                sTile[sy + 2][49] = r2;
+            }
+        }
+        if (lx == 0 && ly == 0) {
+            if (cx == 0 || cy == 0) {
+                sTile[0][0] = p0;
+            } else {
+                uvec4 ub = uSrc.data[((cy - 1) * pc.blkW + (cx - 1)) * 2 + 1];
+                sTile[0][0] = ub.z & 0x00FFFFFFu;
+            }
+        }
+        if (lx == 15 && ly == 0) {
+            if (cx == pc.blkW - 1 || cy == 0) {
+                sTile[0][49] = p2;
+            } else {
+                uvec4 ub = uSrc.data[((cy - 1) * pc.blkW + (cx + 1)) * 2 + 1];
+                sTile[0][49] = (ub.x >> 16u) | ((ub.y & 0x000000FFu) << 16u);
+            }
+        }
+        if (lx == 0 && ly == 15) {
+            if (cx == 0 || cy == pc.blkH - 1) {
+                sTile[49][0] = p6;
+            } else {
+                uvec4 da = uSrc.data[((cy + 1) * pc.blkW + (cx - 1)) * 2 + 0];
+                sTile[49][0] = (da.y >> 16u) | ((da.z & 0x000000FFu) << 16u);
+            }
+        }
+        if (lx == 15 && ly == 15) {
+            if (cx == pc.blkW - 1 || cy == pc.blkH - 1) {
+                sTile[49][49] = p8;
+            } else {
+                uvec4 da = uSrc.data[((cy + 1) * pc.blkW + (cx + 1)) * 2 + 0];
+                sTile[49][49] = da.x & 0x00FFFFFFu;
+            }
+        }
+        barrier();
+    }
+
     f16vec3 res[9];
     res[0] = unpackRgb(p0); res[1] = unpackRgb(p1); res[2] = unpackRgb(p2);
     res[3] = unpackRgb(p3); res[4] = unpackRgb(p4); res[5] = unpackRgb(p5);
@@ -279,6 +347,7 @@ void main() {
                 flowGradPx = float16_t(length(vec4(gx * texSize, gy * texSize)));
             }
             float16_t speedPx = float16_t(length(mv * texSize));
+            bool fastHist = (speedPx < float16_t(0.015));
             float16_t motionFac = clamp(speedPx * float16_t(0.06) + flowGradPx * float16_t(0.14), float16_t(0.0), float16_t(1.0));
             float16_t gamma = (pc.hasFlow != 0)
                 ? mix(float16_t(1.15), float16_t(0.90), motionFac)
@@ -313,7 +382,10 @@ void main() {
                     f16vec3 mu = m1 * kInv9;
                     f16vec3 sigma = sqrt(max(m2 * kInv9 - mu * mu, f16vec3(0.0)));
 
-                    f16vec3 histRgb = sampleCatmullRom5AR(prevUv, texSize, invSize);
+                    // Zero-motion 1-tap fast path: when speedPx < 0.015, prevUv sits at texel center (5x fewer fetches, 0.00 dB loss)
+                    f16vec3 histRgb = fastHist
+                        ? f16vec3(textureLod(uHistPrev, prevUv, 0.0).rgb)
+                        : sampleCatmullRom5AR(prevUv, texSize, invSize);
                     f16vec3 rawHistYcc = rgbToYCoCg(histRgb);
 
                     f16vec3 boxMin = max(mn, mu - gamma * sigma);

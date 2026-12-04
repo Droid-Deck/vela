@@ -74,11 +74,13 @@ void dilate(int m, ivec2 q) {
         return;
     }
 
-    vec2 invRsz = 1.0 / vec2(pc.rsz);
-    vec2 p0 = (vec2(rp) + vec2(0.01, 0.01)) * invRsz;
-    vec2 p1 = (vec2(rp) + vec2(1.01, 0.01)) * invRsz;
-    vec2 p2 = (vec2(rp) + vec2(0.01, 1.01)) * invRsz;
-    vec2 p3 = (vec2(rp) + vec2(1.01, 1.01)) * invRsz;
+    vec2 texDepSz = vec2((m == 0) ? textureSize(texDepC, 0) : textureSize(texDepP, 0));
+    vec2 invDep = 1.0 / texDepSz;
+    vec2 maxUv = (vec2(pc.rsz) - vec2(0.5)) * invDep;
+    vec2 p0 = min((vec2(rp) + vec2(0.01, 0.01)) * invDep, maxUv);
+    vec2 p1 = min((vec2(rp) + vec2(1.01, 0.01)) * invDep, maxUv);
+    vec2 p2 = min((vec2(rp) + vec2(0.01, 1.01)) * invDep, maxUv);
+    vec2 p3 = min((vec2(rp) + vec2(1.01, 1.01)) * invDep, maxUv);
 
     vec4 g00, g10, g01, g11;
     if (m == 0) {
@@ -211,9 +213,13 @@ void main() {
         if (ab) { fB[i] = of; vB[i] = ov; }
         else    { fA[i] = of; vA[i] = ov; }
     } else if (pc.mode == 11 || pc.mode == 12) {
-        splatPass(q, 1, 1, 0.5, false, pc.mode == 11);
-        splatPass(q, 0, 0, 0.5, true,  pc.mode == 11);
+        uint tBits = uint(pc.pad) >> 16u;
+        float tSplat = (tBits > 0u) ? clamp(float(tBits) * (1.0 / 65535.0), 0.01, 0.99) : 0.5;
+        splatPass(q, 1, 1, tSplat, false, pc.mode == 11);
+        splatPass(q, 0, 0, 1.0 - tSplat, true,  pc.mode == 11);
     } else if (pc.mode == 13) {
+        uint tBits = uint(pc.pad) >> 16u;
+        float tSplat = (tBits > 0u) ? clamp(float(tBits) * (1.0 / 65535.0), 0.01, 0.99) : 0.5;
         uint k0 = key[i],  m0 = mvb[i];
         uint k1 = key2[i], m1 = mvb2[i];
         bool ok0 = (k0 >= 1u && m0 != NOMV);
@@ -244,36 +250,39 @@ void main() {
                 }
             }
             bool f0ok = true;
-            fb0 = got0 ? sanitizeMv(0.5 * best0, f0ok) : vec2(0.0);
+            fb0 = got0 ? sanitizeMv(tSplat * best0, f0ok) : vec2(0.0);
         }
 
         vec2 fb1 = vec2(0.0);
         if (!ok1) {
             float bd1 = (pc.rev != 0) ? 1e30 : -1e30;
-            vec2 best1 = dmv[i];
+            vec2 best1 = vec2(0.0);
             bool got1 = false;
             for (int dy = -1; dy <= 1; dy++) {
                 for (int dx = -1; dx <= 1; dx++) {
                     ivec2 n = clamp(q + ivec2(dx, dy), ivec2(0), pc.sz - 1);
                     int j = idx(n);
+                    bool dOk = true;
+                    vec2 candMv = sanitizeMv(dmv[j], dOk);
+                    if (!dOk) continue;
                     float dd = ddC[j];
                     bool farther = (pc.rev != 0) ? (dd < bd1) : (dd > bd1);
                     if (!got1 || farther) {
                         bd1 = dd;
-                        best1 = dmv[j];
+                        best1 = candMv;
                         got1 = true;
                     }
                 }
             }
             bool f1ok = true;
-            fb1 = sanitizeMv(0.5 * best1, f1ok);
+            fb1 = got1 ? sanitizeMv((1.0 - tSplat) * best1, f1ok) : vec2(0.0);
         }
 
         vec2 s0 = -(ok0 ? mv0 : fb0);
         vec2 s1 = -(ok1 ? mv1 : fb1);
         imageStore(uGameMvTex,  q, vec4(s0, s1));
         imageStore(uGameValTex, q, vec4(ok0 ? 1.0 : 0.0, ok1 ? 1.0 : 0.0, 0.0, 0.0));
-        if (pc.pad != 0) {
+        if ((pc.pad & 1) != 0) {
             splCpu[i] = uvec4(
                 ok0 ? packHalf2x16(-mv0) : NOMV,
                 ok1 ? packHalf2x16(-mv1) : NOMV,

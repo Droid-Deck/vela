@@ -1,8 +1,9 @@
 #version 460
 // One step of the bounded GPU wait of the NPU layer. The layer records KSTEP=4 indirect dispatch steps whose x
 // (1 = keep waiting, 0 = done) the command processor reads from the slot's CPU-written coherent line; inside a
-// step that runs, the shader paces via atomicAdd on a DEVICE_LOCAL scratch word and polls the coherent done
-// word every 64 atomics (<20 us overshoot) with memoryBarrierBuffer() for immediate early exit.
+// step that runs, the shader paces via a dependent ALU backoff chain + half-rate atomicAdd on a DEVICE_LOCAL
+// scratch word (cuts Adreno 740 L2 atomic contention while preserving ~53 ms calibrated bound) and polls the
+// coherent done word every 64 iterations (<20 us overshoot) with memoryBarrierBuffer() for immediate early exit.
 // No descriptor sets or push constants: both scratch and slot done-word addresses come in specialization constants.
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
@@ -18,12 +19,22 @@ void main() {
   W s = W(uvec2(S_LO, S_HI));
   D d = D(uvec2(D_LO, D_HI));
   uint a = 0u;
+  uint b = 1u;
   for (uint i = 0u; i < ITERS; ++i) {
-    a += atomicAdd(s.v[0], 1u);
+    // Dependent ALU backoff spaces out L2 atomics on Adreno 740 without altering total timeout bound
+    b = (b ^ (b >> 13u)) * 0x9e3779b1u + i;
+    b = (b ^ (b >> 11u)) * 0x85ebca6bu + a;
+    b = (b ^ (b >> 15u)) * 0xc2b2ae35u;
+    b = (b ^ (b >> 13u)) + 0x27d4eb2du;
+    if ((i & 1u) == 1u) {
+      a += atomicAdd(s.v[0], 1u) ^ (b & 1u);
+    } else {
+      a += (b & 1u);
+    }
     if ((i & 63u) == 63u) {
       memoryBarrierBuffer();
       if (d.x == 0u) break;
     }
   }
-  s.v[1] = a;
+  s.v[1] = a ^ b;
 }

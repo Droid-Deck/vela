@@ -157,3 +157,58 @@ assert f["state"] == "fallback" and f["reason"] == "size" and f["render"] == "64
 f = npu.parse_fork("Vela NPU: fallback size, GPU path")
 assert f["reason"] == "size" and f["render"] is None and f["output"] is None, f
 print("SZ size line OK")
+
+# ---- Issue #10: missing /dev/fastrpc-cdsp & /dev/fastrpc-cdsp-secure detection
+with tempfile.TemporaryDirectory(prefix="vela_cdsp_") as ctmp:
+    cproc = os.path.join(ctmp, "unix")
+    cgraphs = os.path.join(ctmp, "graphs")
+    os.makedirs(cgraphs)
+    with open(cproc, "w") as fh:
+        fh.write("Num       RefCount Protocol Flags    Type St Inode Path\n")
+    node_main = os.path.join(ctmp, "fastrpc-cdsp")
+    node_sec = os.path.join(ctmp, "fastrpc-cdsp-secure")
+    nodes = (node_main, node_sec)
+
+    # 1. Supported chip (SM8750 pre-install: fsr4=True, npu=False) & absent nodes -> cdsp_missing True, reason "no_cdsp"
+    sm8750_pre = {"npu": False, "fsr4": True}
+    n_pre = npu.Npu(ctmp, ctmp, ctmp, log=lambda *_: None, proc_net_unix=cproc,
+                    systemctl=lambda _: "failed", graph_dir=cgraphs, chip=sm8750_pre, cdsp_nodes=nodes)
+    sv = n_pre.service(fresh=True)
+    assert sv["cdsp_missing"] is True and sv["reason"] == "no_cdsp" and not sv["installed"], sv
+
+    # 2. Installed package on SM8750 (Odin 3 Portal, Issue #10) with absent nodes -> cdsp_missing True, reason "no_cdsp"
+    with open(os.path.join(cgraphs, "nf4_k1h.bin"), "wb") as fh:
+        fh.write(b"g")
+    sm8750_post = {"npu": True, "fsr4": True}
+    n_post = npu.Npu(ctmp, ctmp, ctmp, log=lambda *_: None, proc_net_unix=cproc,
+                     systemctl=lambda _: "failed", graph_dir=cgraphs, chip=sm8750_post, cdsp_nodes=nodes)
+    sv = n_post.service(fresh=True)
+    assert sv["installed"] and not sv["running"] and sv["unit_state"] == "failed", sv
+    assert sv["cdsp_missing"] is True and sv["reason"] == "no_cdsp", sv
+
+    # 3. Unsupported chip (e.g. SM8250: npu=False, fsr4=False) -> cdsp_missing False, reason None
+    sm8250 = {"npu": False, "fsr4": False}
+    n_unsup = npu.Npu(ctmp, ctmp, ctmp, log=lambda *_: None, proc_net_unix=cproc,
+                      systemctl=lambda _: "failed", graph_dir=cgraphs, chip=sm8250, cdsp_nodes=nodes)
+    sv = n_unsup.service(fresh=True)
+    assert sv["cdsp_missing"] is False and sv["reason"] is None, sv
+
+    # 4. Present /dev/fastrpc-cdsp -> cdsp_missing False, reason None
+    open(node_main, "w").close()
+    sv = n_post.service(fresh=True)
+    assert sv["cdsp_missing"] is False and sv["reason"] is None, sv
+
+    # 5. Only /dev/fastrpc-cdsp-secure present -> cdsp_missing False, reason None
+    os.remove(node_main)
+    open(node_sec, "w").close()
+    sv = n_post.service(fresh=True)
+    assert sv["cdsp_missing"] is False and sv["reason"] is None, sv
+
+    # 6. Running daemon overrides absent nodes -> cdsp_missing False, reason None
+    os.remove(node_sec)
+    with open(cproc, "w") as fh:
+        fh.write("Num       RefCount Protocol Flags    Type St Inode Path\n"
+                 "0000000000000000: 00000002 00000000 00010000 0001 01 12345 @fsr4npud_nf4_k1h\n")
+    sv = n_post.service(fresh=True)
+    assert sv["running"] is True and sv["cdsp_missing"] is False and sv["reason"] is None, sv
+print("cDSP missing diagnostics OK")

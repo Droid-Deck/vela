@@ -1,0 +1,431 @@
+#version 450
+// FrameGen 2.1 Exp S (FlowAndOcc): 240x135 AoS GPU Forward Flow Splatting + 480x270 Resolve
+// 100% race-free Vulkan 1.1 implementation using 32-bit integer atomicAdd (two's-complement fixed-point) + atomicMax.
+// Interleaved uvec4 AoS layout (1.61 MB total) keeps all 4 atomics in a single 64-byte L2 cache line on Adreno 740/750/830,
+// with a static-pixel fast path that skips 3 zero-weight neighbors and zero-delta atomics.
+//
+// Passes (same pipeline, pc.mode):
+//   mode 0 (optional, 240x135): zero s0/s1/st accumulators if vkCmdFillBuffer unavailable
+//   mode 1 (240x135)          : compute photoErr & Z-priority, SoftSplat midpoint flow -> s0 & s1
+//   mode 2 (240x135)          : resolve F_{0->1}@I0 -> s0.y & F_{1->0}@I1 -> s1.y (FP16), SoftSplat -> st
+//   mode 3 (480x270)          : Z-buffer + splat-hole disocclusion -> uSplatOccOut (RG8); photometric-gated splat flow -> uFlowOut (RGBA16F)
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uFlowIn;
+layout(set = 0, binding = 1) uniform mediump sampler2D uImg0;
+layout(set = 0, binding = 2) uniform mediump sampler2D uImg1;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D uFlowOut;
+layout(set = 0, binding = 4, rg8) writeonly uniform image2D uSplatOccOut;
+layout(set = 0, binding = 5, std430) buffer SplatWorkBuf {
+    uvec4 s0[32400];   // x=den, y=nx (step2: packHalf2x16(f01)), z=ny, w=zmax  (518,400 B)
+    uvec4 s1[32400];   // x=den, y=nx (step2: packHalf2x16(f10)), z=ny, w=zmax  (518,400 B)
+    uvec4 st[32400];   // x=den0, y=den1, z=nvx, w=nvy                          (518,400 B)
+    uint  meta[32400]; // packHalf2x16(vec2(zPrio, photoErr))                   (129,600 B)
+} uWork;
+
+layout(push_constant) uniform PC {
+    int mode;
+    int isHdrFloat;
+    int outW;
+    int outH;
+    float t;
+} pc;
+
+const int W4 = 480;
+const int H4 = 270;
+const int W2 = 240;
+const int H2 = 135;
+const float S_W = 4096.0;
+const float S_V = 256.0;
+
+vec3 mapSample(vec3 c, bool isHdr) {
+    if (isHdr) {
+        vec3 p = mix(vec3(0.0), min(c, vec3(65000.0)), greaterThan(c, vec3(0.0)));
+        return sqrt(p / (vec3(1.0) + p));
+    }
+    return clamp(c, vec3(0.0), vec3(1.0));
+}
+
+void splatStep1S0(ivec2 gid, vec2 vel, vec2 dst, float ew, uint zU) {
+    if (abs(dst.x - float(gid.x)) < 0.02 && abs(dst.y - float(gid.y)) < 0.02) {
+        uint dIdx = uint(gid.y * W2 + gid.x);
+        uint wU = uint(clamp(ew * S_W + 0.5, 0.0, 4194304.0));
+        if (wU > 0u) atomicAdd(uWork.s0[dIdx].x, wU);
+        int vxI = int(clamp(round(vel.x * ew * S_V), -16777216.0, 16777216.0));
+        int vyI = int(clamp(round(vel.y * ew * S_V), -16777216.0, 16777216.0));
+        if (vxI != 0) atomicAdd(uWork.s0[dIdx].y, uint(vxI));
+        if (vyI != 0) atomicAdd(uWork.s0[dIdx].z, uint(vyI));
+        atomicMax(uWork.s0[dIdx].w, zU);
+        return;
+    }
+
+    int x0 = int(floor(dst.x));
+    int y0 = int(floor(dst.y));
+    float fx = dst.x - float(x0);
+    float fy = dst.y - float(y0);
+    float wx[2] = float[2](1.0 - fx, fx);
+    float wy[2] = float[2](1.0 - fy, fy);
+
+    for (int oy = 0; oy < 2; oy++) {
+        int iy = y0 + oy;
+        if (iy < 0 || iy >= H2) continue;
+        for (int ox = 0; ox < 2; ox++) {
+            int ix = x0 + ox;
+            if (ix < 0 || ix >= W2) continue;
+            float wBil = wx[ox] * wy[oy];
+            if (wBil < 1e-4) continue;
+            uint dIdx = uint(iy * W2 + ix);
+            float wTot = wBil * ew;
+            uint wU = uint(clamp(wTot * S_W + 0.5, 0.0, 4194304.0));
+            if (wU > 0u) atomicAdd(uWork.s0[dIdx].x, wU);
+            int vxI = int(clamp(round(vel.x * wTot * S_V), -16777216.0, 16777216.0));
+            int vyI = int(clamp(round(vel.y * wTot * S_V), -16777216.0, 16777216.0));
+            if (vxI != 0) atomicAdd(uWork.s0[dIdx].y, uint(vxI));
+            if (vyI != 0) atomicAdd(uWork.s0[dIdx].z, uint(vyI));
+            if (wBil > 0.15) atomicMax(uWork.s0[dIdx].w, zU);
+        }
+    }
+}
+
+void splatStep1S1(ivec2 gid, vec2 vel, vec2 dst, float ew, uint zU) {
+    if (abs(dst.x - float(gid.x)) < 0.02 && abs(dst.y - float(gid.y)) < 0.02) {
+        uint dIdx = uint(gid.y * W2 + gid.x);
+        uint wU = uint(clamp(ew * S_W + 0.5, 0.0, 4194304.0));
+        if (wU > 0u) atomicAdd(uWork.s1[dIdx].x, wU);
+        int vxI = int(clamp(round(vel.x * ew * S_V), -16777216.0, 16777216.0));
+        int vyI = int(clamp(round(vel.y * ew * S_V), -16777216.0, 16777216.0));
+        if (vxI != 0) atomicAdd(uWork.s1[dIdx].y, uint(vxI));
+        if (vyI != 0) atomicAdd(uWork.s1[dIdx].z, uint(vyI));
+        atomicMax(uWork.s1[dIdx].w, zU);
+        return;
+    }
+
+    int x0 = int(floor(dst.x));
+    int y0 = int(floor(dst.y));
+    float fx = dst.x - float(x0);
+    float fy = dst.y - float(y0);
+    float wx[2] = float[2](1.0 - fx, fx);
+    float wy[2] = float[2](1.0 - fy, fy);
+
+    for (int oy = 0; oy < 2; oy++) {
+        int iy = y0 + oy;
+        if (iy < 0 || iy >= H2) continue;
+        for (int ox = 0; ox < 2; ox++) {
+            int ix = x0 + ox;
+            if (ix < 0 || ix >= W2) continue;
+            float wBil = wx[ox] * wy[oy];
+            if (wBil < 1e-4) continue;
+            uint dIdx = uint(iy * W2 + ix);
+            float wTot = wBil * ew;
+            uint wU = uint(clamp(wTot * S_W + 0.5, 0.0, 4194304.0));
+            if (wU > 0u) atomicAdd(uWork.s1[dIdx].x, wU);
+            int vxI = int(clamp(round(vel.x * wTot * S_V), -16777216.0, 16777216.0));
+            int vyI = int(clamp(round(vel.y * wTot * S_V), -16777216.0, 16777216.0));
+            if (vxI != 0) atomicAdd(uWork.s1[dIdx].y, uint(vxI));
+            if (vyI != 0) atomicAdd(uWork.s1[dIdx].z, uint(vyI));
+            if (wBil > 0.15) atomicMax(uWork.s1[dIdx].w, zU);
+        }
+    }
+}
+
+void splatStep2Den0(ivec2 gid, vec2 vel, vec2 dst, float ew) {
+    if (abs(dst.x - float(gid.x)) < 0.02 && abs(dst.y - float(gid.y)) < 0.02) {
+        uint dIdx = uint(gid.y * W2 + gid.x);
+        uint wU = uint(clamp(ew * S_W + 0.5, 0.0, 4194304.0));
+        if (wU > 0u) atomicAdd(uWork.st[dIdx].x, wU);
+        int vxI = int(clamp(round(vel.x * ew * S_V), -16777216.0, 16777216.0));
+        int vyI = int(clamp(round(vel.y * ew * S_V), -16777216.0, 16777216.0));
+        if (vxI != 0) atomicAdd(uWork.st[dIdx].z, uint(vxI));
+        if (vyI != 0) atomicAdd(uWork.st[dIdx].w, uint(vyI));
+        return;
+    }
+
+    int x0 = int(floor(dst.x));
+    int y0 = int(floor(dst.y));
+    float fx = dst.x - float(x0);
+    float fy = dst.y - float(y0);
+    float wx[2] = float[2](1.0 - fx, fx);
+    float wy[2] = float[2](1.0 - fy, fy);
+
+    for (int oy = 0; oy < 2; oy++) {
+        int iy = y0 + oy;
+        if (iy < 0 || iy >= H2) continue;
+        for (int ox = 0; ox < 2; ox++) {
+            int ix = x0 + ox;
+            if (ix < 0 || ix >= W2) continue;
+            float wBil = wx[ox] * wy[oy];
+            if (wBil < 1e-4) continue;
+            uint dIdx = uint(iy * W2 + ix);
+            float wTot = wBil * ew;
+            uint wU = uint(clamp(wTot * S_W + 0.5, 0.0, 4194304.0));
+            if (wU > 0u) atomicAdd(uWork.st[dIdx].x, wU);
+            int vxI = int(clamp(round(vel.x * wTot * S_V), -16777216.0, 16777216.0));
+            int vyI = int(clamp(round(vel.y * wTot * S_V), -16777216.0, 16777216.0));
+            if (vxI != 0) atomicAdd(uWork.st[dIdx].z, uint(vxI));
+            if (vyI != 0) atomicAdd(uWork.st[dIdx].w, uint(vyI));
+        }
+    }
+}
+
+void splatStep2Den1(ivec2 gid, vec2 vel, vec2 dst, float ew) {
+    if (abs(dst.x - float(gid.x)) < 0.02 && abs(dst.y - float(gid.y)) < 0.02) {
+        uint dIdx = uint(gid.y * W2 + gid.x);
+        uint wU = uint(clamp(ew * S_W + 0.5, 0.0, 4194304.0));
+        if (wU > 0u) atomicAdd(uWork.st[dIdx].y, wU);
+        int vxI = int(clamp(round(vel.x * ew * S_V), -16777216.0, 16777216.0));
+        int vyI = int(clamp(round(vel.y * ew * S_V), -16777216.0, 16777216.0));
+        if (vxI != 0) atomicAdd(uWork.st[dIdx].z, uint(vxI));
+        if (vyI != 0) atomicAdd(uWork.st[dIdx].w, uint(vyI));
+        return;
+    }
+
+    int x0 = int(floor(dst.x));
+    int y0 = int(floor(dst.y));
+    float fx = dst.x - float(x0);
+    float fy = dst.y - float(y0);
+    float wx[2] = float[2](1.0 - fx, fx);
+    float wy[2] = float[2](1.0 - fy, fy);
+
+    for (int oy = 0; oy < 2; oy++) {
+        int iy = y0 + oy;
+        if (iy < 0 || iy >= H2) continue;
+        for (int ox = 0; ox < 2; ox++) {
+            int ix = x0 + ox;
+            if (ix < 0 || ix >= W2) continue;
+            float wBil = wx[ox] * wy[oy];
+            if (wBil < 1e-4) continue;
+            uint dIdx = uint(iy * W2 + ix);
+            float wTot = wBil * ew;
+            uint wU = uint(clamp(wTot * S_W + 0.5, 0.0, 4194304.0));
+            if (wU > 0u) atomicAdd(uWork.st[dIdx].y, wU);
+            int vxI = int(clamp(round(vel.x * wTot * S_V), -16777216.0, 16777216.0));
+            int vyI = int(clamp(round(vel.y * wTot * S_V), -16777216.0, 16777216.0));
+            if (vxI != 0) atomicAdd(uWork.st[dIdx].z, uint(vxI));
+            if (vyI != 0) atomicAdd(uWork.st[dIdx].w, uint(vyI));
+        }
+    }
+}
+
+float decodeZmax(uint zU) {
+    return (zU > 0u) ? (float(zU) * (1.0 / 1024.0) - 16.0) : -1000.0;
+}
+
+void sampleFlowAndZ0(vec2 uv, out vec2 outFl, out float outZ) {
+    vec2 pos = uv * vec2(float(W2), float(H2)) - 0.5;
+    int x0 = int(floor(pos.x));
+    int y0 = int(floor(pos.y));
+    float fx = pos.x - float(x0);
+    float fy = pos.y - float(y0);
+    int cx0 = clamp(x0, 0, W2 - 1);
+    int cx1 = clamp(x0 + 1, 0, W2 - 1);
+    int cy0 = clamp(y0, 0, H2 - 1);
+    int cy1 = clamp(y0 + 1, 0, H2 - 1);
+
+    uvec4 c00 = uWork.s0[uint(cy0 * W2 + cx0)];
+    uvec4 c10 = uWork.s0[uint(cy0 * W2 + cx1)];
+    uvec4 c01 = uWork.s0[uint(cy1 * W2 + cx0)];
+    uvec4 c11 = uWork.s0[uint(cy1 * W2 + cx1)];
+
+    vec2 f00 = unpackHalf2x16(c00.y);
+    vec2 f10 = unpackHalf2x16(c10.y);
+    vec2 f01 = unpackHalf2x16(c01.y);
+    vec2 f11 = unpackHalf2x16(c11.y);
+    outFl = mix(mix(f00, f10, fx), mix(f01, f11, fx), fy);
+
+    float z00 = decodeZmax(c00.w);
+    float z10 = decodeZmax(c10.w);
+    float z01 = decodeZmax(c01.w);
+    float z11 = decodeZmax(c11.w);
+    outZ = mix(mix(z00, z10, fx), mix(z01, z11, fx), fy);
+}
+
+void sampleFlowAndZ1(vec2 uv, out vec2 outFl, out float outZ) {
+    vec2 pos = uv * vec2(float(W2), float(H2)) - 0.5;
+    int x0 = int(floor(pos.x));
+    int y0 = int(floor(pos.y));
+    float fx = pos.x - float(x0);
+    float fy = pos.y - float(y0);
+    int cx0 = clamp(x0, 0, W2 - 1);
+    int cx1 = clamp(x0 + 1, 0, W2 - 1);
+    int cy0 = clamp(y0, 0, H2 - 1);
+    int cy1 = clamp(y0 + 1, 0, H2 - 1);
+
+    uvec4 c00 = uWork.s1[uint(cy0 * W2 + cx0)];
+    uvec4 c10 = uWork.s1[uint(cy0 * W2 + cx1)];
+    uvec4 c01 = uWork.s1[uint(cy1 * W2 + cx0)];
+    uvec4 c11 = uWork.s1[uint(cy1 * W2 + cx1)];
+
+    vec2 f00 = unpackHalf2x16(c00.y);
+    vec2 f10 = unpackHalf2x16(c10.y);
+    vec2 f01 = unpackHalf2x16(c01.y);
+    vec2 f11 = unpackHalf2x16(c11.y);
+    outFl = mix(mix(f00, f10, fx), mix(f01, f11, fx), fy);
+
+    float z00 = decodeZmax(c00.w);
+    float z10 = decodeZmax(c10.w);
+    float z01 = decodeZmax(c01.w);
+    float z11 = decodeZmax(c11.w);
+    outZ = mix(mix(z00, z10, fx), mix(z01, z11, fx), fy);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    bool isHdr = (pc.isHdrFloat != 0);
+    float tFrac = (pc.t > 0.01 && pc.t < 0.99) ? pc.t : 0.5;
+    const vec2 inv240 = vec2(1.0 / 240.0, 1.0 / 135.0);
+
+    if (pc.mode == 0) {
+        if (gid.x >= W2 || gid.y >= H2) return;
+        uint idx2 = uint(gid.y * W2 + gid.x);
+        uWork.s0[idx2] = uvec4(0u);
+        uWork.s1[idx2] = uvec4(0u);
+        uWork.st[idx2] = uvec4(0u);
+        return;
+    }
+
+    if (pc.mode == 1) {
+        if (gid.x >= W2 || gid.y >= H2) return;
+        uint idx2 = uint(gid.y * W2 + gid.x);
+        vec2 uv = (vec2(gid) + 0.5) * inv240;
+
+        vec4 fl = textureLod(uFlowIn, uv, 0.0);
+        vec2 u0 = clamp(uv + fl.xy, vec2(0.0), vec2(1.0));
+        vec2 u1 = clamp(uv + fl.zw, vec2(0.0), vec2(1.0));
+        vec3 w0 = mapSample(textureLod(uImg0, u0, 0.0).rgb, isHdr);
+        vec3 w1 = mapSample(textureLod(uImg1, u1, 0.0).rgb, isHdr);
+        float photoErr = dot(abs(w0 - w1), vec3(1.0 / 3.0));
+
+        vec2 f0p = fl.xy * vec2(float(W2), float(H2));
+        vec2 f1p = fl.zw * vec2(float(W2), float(H2));
+        vec2 vp = clamp(f1p - f0p, vec2(-80.0), vec2(80.0));
+        float mvMag = sqrt(dot(vp, vp) + 1e-8);
+        float zPrio = 0.35 * (mvMag * 2.0) - 12.0 * photoErr;
+
+        uWork.meta[idx2] = packHalf2x16(vec2(zPrio, photoErr));
+        float ew = exp(clamp(zPrio, -6.0, 6.0));
+        uint zU = uint(clamp((zPrio + 16.0) * 1024.0, 1.0, 65535.0));
+
+        vec2 p0 = vec2(gid) + f0p;
+        vec2 p1 = vec2(gid) + f1p;
+        splatStep1S0(gid,  vp, p0, ew, zU);
+        splatStep1S1(gid, -vp, p1, ew, zU);
+        return;
+    }
+
+    if (pc.mode == 2) {
+        if (gid.x >= W2 || gid.y >= H2) return;
+        uint idx2 = uint(gid.y * W2 + gid.x);
+
+        uvec4 a0 = uWork.s0[idx2];
+        uint d0 = a0.x;
+        float den0 = float(d0) * (1.0 / S_W);
+        vec2 f01 = (d0 > 0u) ? clamp(vec2(float(int(a0.y)), float(int(a0.z))) * ((S_W / S_V) / float(d0)), vec2(-80.0), vec2(80.0)) : vec2(0.0);
+
+        uvec4 a1 = uWork.s1[idx2];
+        uint d1 = a1.x;
+        float den1 = float(d1) * (1.0 / S_W);
+        vec2 f10 = (d1 > 0u) ? clamp(vec2(float(int(a1.y)), float(int(a1.z))) * ((S_W / S_V) / float(d1)), vec2(-80.0), vec2(80.0)) : vec2(0.0);
+
+        // Safe local overwrite (Pass 2 only reads its own idx2 in s0/s1; .w zmax stays intact)
+        uWork.s0[idx2].y = packHalf2x16(f01);
+        uWork.s1[idx2].y = packHalf2x16(f10);
+
+        float zSrc0 = (den0 > 1e-4) ? (0.35 * (2.0 * sqrt(dot(f01, f01) + 1e-8))) : -6.0;
+        float zSrc1 = (den1 > 1e-4) ? (0.35 * (2.0 * sqrt(dot(f10, f10) + 1e-8))) : -6.0;
+        float ew0 = exp(clamp(zSrc0, -6.0, 6.0));
+        float ew1 = exp(clamp(zSrc1, -6.0, 6.0));
+
+        vec2 q0 = vec2(gid) + tFrac * f01;
+        vec2 q1 = vec2(gid) + (1.0 - tFrac) * f10;
+        splatStep2Den0(gid,  f01, q0, ew0);
+        splatStep2Den1(gid, -f10, q1, ew1);
+        return;
+    }
+
+    // pc.mode == 3 (480x270, zero atomics): Resolve Z-buffer + splat-hole disocclusion & photometric-validated splatted flow
+    if (gid.x >= W4 || gid.y >= H4) return;
+    const vec2 inv480 = vec2(1.0 / 480.0, 1.0 / 270.0);
+    vec2 uv = (vec2(gid) + 0.5) * inv480;
+
+    vec4 fl = texelFetch(uFlowIn, gid, 0);
+
+    // Bilinear coords in 240x135 AoS buffers for meta & st
+    vec2 pos2 = uv * vec2(float(W2), float(H2)) - 0.5;
+    int x0 = int(floor(pos2.x));
+    int y0 = int(floor(pos2.y));
+    float fx = pos2.x - float(x0);
+    float fy = pos2.y - float(y0);
+    int cx0 = clamp(x0, 0, W2 - 1);
+    int cx1 = clamp(x0 + 1, 0, W2 - 1);
+    int cy0 = clamp(y0, 0, H2 - 1);
+    int cy1 = clamp(y0 + 1, 0, H2 - 1);
+    uint i00 = uint(cy0 * W2 + cx0);
+    uint i10 = uint(cy0 * W2 + cx1);
+    uint i01 = uint(cy1 * W2 + cx0);
+    uint i11 = uint(cy1 * W2 + cx1);
+
+    vec2 m00 = unpackHalf2x16(uWork.meta[i00]);
+    vec2 m10 = unpackHalf2x16(uWork.meta[i10]);
+    vec2 m01 = unpackHalf2x16(uWork.meta[i01]);
+    vec2 m11 = unpackHalf2x16(uWork.meta[i11]);
+    vec2 meta = mix(mix(m00, m10, fx), mix(m01, m11, fx), fy);
+    float zPrio = meta.x;
+    float photoErr = meta.y;
+
+    vec2 u0 = clamp(uv + fl.xy, vec2(0.0), vec2(1.0));
+    vec2 u1 = clamp(uv + fl.zw, vec2(0.0), vec2(1.0));
+    vec2 vp = clamp((fl.zw - fl.xy) * vec2(float(W2), float(H2)), vec2(-80.0), vec2(80.0));
+
+    vec2 f01AtP0, f10AtP1;
+    float zmax0AtP0, zmax1AtP1;
+    sampleFlowAndZ0(u0, f01AtP0, zmax0AtP0);
+    sampleFlowAndZ1(u1, f10AtP1, zmax1AtP1);
+
+    float fdiff0 = 2.0 * sqrt(dot(f01AtP0 - vp, f01AtP0 - vp) + 1e-8);
+    float fdiff1 = 2.0 * sqrt(dot(-f10AtP1 - vp, -f10AtP1 - vp) + 1e-8);
+    float zGap0 = max(zmax0AtP0 - zPrio, 0.0);
+    float zGap1 = max(zmax1AtP1 - zPrio, 0.0);
+    float occ0Zb = smoothstep(0.6, 2.2, zGap0) * smoothstep(1.2, 4.0, fdiff0);
+    float occ1Zb = smoothstep(0.6, 2.2, zGap1) * smoothstep(1.2, 4.0, fdiff1);
+
+    uvec4 t00 = uWork.st[i00];
+    uvec4 t10 = uWork.st[i10];
+    uvec4 t01 = uWork.st[i01];
+    uvec4 t11 = uWork.st[i11];
+
+    float wCov0 = mix(mix(float(t00.x), float(t10.x), fx), mix(float(t01.x), float(t11.x), fx), fy) * (1.0 / S_W);
+    float wCov1 = mix(mix(float(t00.y), float(t10.y), fx), mix(float(t01.y), float(t11.y), fx), fy) * (1.0 / S_W);
+    float hole0 = 1.0 - smoothstep(0.05, 0.35, wCov0);
+    float hole1 = 1.0 - smoothstep(0.05, 0.35, wCov1);
+
+    float occ0Tot = max(occ0Zb, hole0 * (1.0 - hole1));
+    float occ1Tot = max(occ1Zb, hole1 * (1.0 - hole0));
+    float occSplat = clamp(abs(occ0Tot - occ1Tot), 0.0, 1.0);
+    float pick0Splat = (occ1Tot > occ0Tot) ? 1.0 : 0.0;
+    imageStore(uSplatOccOut, gid, vec4(occSplat, pick0Splat, 0.0, 1.0));
+
+    vec4 flowOut = fl;
+    float wTot = wCov0 + wCov1;
+    if (wTot > 0.25) {
+        vec2 nv00 = vec2(float(int(t00.z)), float(int(t00.w)));
+        vec2 nv10 = vec2(float(int(t10.z)), float(int(t10.w)));
+        vec2 nv01 = vec2(float(int(t01.z)), float(int(t01.w)));
+        vec2 nv11 = vec2(float(int(t11.z)), float(int(t11.w)));
+        vec2 nv = mix(mix(nv00, nv10, fx), mix(nv01, nv11, fx), fy);
+        vec2 vComb = nv * ((1.0 / S_V) / wTot);
+        vec4 splUv = vec4(-tFrac * vComb * inv240, (1.0 - tFrac) * vComb * inv240);
+        vec2 outSz = vec2(float(max(pc.outW, 320)), float(max(pc.outH, 180)));
+        vec2 splVFull = (splUv.zw - splUv.xy) * outSz;
+        float splMv = sqrt(dot(splVFull, splVFull) + 1e-8);
+        if (splMv > 1.5) {
+            vec3 sw0 = mapSample(textureLod(uImg0, clamp(uv + splUv.xy, vec2(0.0), vec2(1.0)), 0.0).rgb, isHdr);
+            vec3 sw1 = mapSample(textureLod(uImg1, clamp(uv + splUv.zw, vec2(0.0), vec2(1.0)), 0.0).rgb, isHdr);
+            float splErr = dot(abs(sw0 - sw1), vec3(1.0 / 3.0));
+            if (splErr < photoErr * 0.80 && (photoErr - splErr) > 0.008) {
+                flowOut = splUv;
+            }
+        }
+    }
+    imageStore(uFlowOut, gid, flowOut);
+}

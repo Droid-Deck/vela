@@ -25,26 +25,42 @@ SR_LAYER = "VK_LAYER_VELA_npusr"
 SR_LIB = "libVkLayer_VELA_npusr.so"
 SR_MANIFEST = "VkLayer_VELA_npusr.json"
 SR_INSTALLED_MANIFEST = "VkLayer_VELA_npu_20_sr.json"
-SR_CUNNY_GRAPHS = ("cunny_m2x_540_d2s2.bin", "cunny_m2x_360_d2s2.bin", "cunny_m15x_720_d2s3.bin",
-                   "cunny_m2x_720_d2s2.bin", "cunny_m2x_800_d2s2.bin", "cunny_m15x_960_d2s3_area.bin")
-SR_CUNNY_SOCKETS = ("fsr4npud_cunny_m2x_540_d2s2", "fsr4npud_cunny_m2x_360_d2s2", "fsr4npud_cunny_m15x_720_d2s3",
-                    "fsr4npud_cunny_m2x_720_d2s2", "fsr4npud_cunny_m2x_800_d2s2", "fsr4npud_cunny_m15x_960_d2s3_area")
+SR_CUNNY_HQ_GRAPHS = ("cunny_8x32_540_d2s2.bin", "cunny8x32_m15x_720_d2s3.bin")
+SR_CUNNY_HQ_SOCKETS = ("fsr4npud_cunny_8x32_540_d2s2", "fsr4npud_cunny8x32_m15x_720_d2s3")
+SR_CUNNY_GRAPHS = (
+    "cunny_m2x_540_d2s2.bin", "cunny_4x32_540_d2s2.bin", "cunny_8x32_540_d2s2.bin",
+    "cunny_m2x_360_d2s2.bin", "cunny_m15x_720_d2s3.bin",
+    "cunny4x32_m15x_720_d2s3.bin", "cunny8x32_m15x_720_d2s3.bin",
+    "cunny4x32_m2x_600_d2s2.bin", "cunny4x32_m15x_800_d2s3.bin",
+    "cunny_m2x_720_d2s2.bin", "cunny_m2x_800_d2s2.bin",
+    "cunny_m15x_960_d2s3_area.bin", "cunny_m15x_960_1712_d2s3.bin",
+)
+SR_CUNNY_SOCKETS = (
+    "fsr4npud_cunny_m2x_540_d2s2", "fsr4npud_cunny_4x32_540_d2s2", "fsr4npud_cunny_8x32_540_d2s2",
+    "fsr4npud_cunny_m2x_360_d2s2", "fsr4npud_cunny_m15x_720_d2s3",
+    "fsr4npud_cunny4x32_m15x_720_d2s3", "fsr4npud_cunny8x32_m15x_720_d2s3",
+    "fsr4npud_cunny4x32_m2x_600_d2s2", "fsr4npud_cunny4x32_m15x_800_d2s3",
+    "fsr4npud_cunny_m2x_720_d2s2", "fsr4npud_cunny_m2x_800_d2s2",
+    "fsr4npud_cunny_m15x_960_d2s3_area", "fsr4npud_cunny_m15x_960_1712_d2s3",
+)
 SR_GRAPHS = SR_CUNNY_GRAPHS + ("qsr_m2x_540_d2s2.bin", "qsr_m2x_360_d2s2.bin", "qsr_m2x_540_qat.bin", "qsr_m2x_360_qat.bin", "qsr_m15x_720_v2.bin", "qsr_m15x_720.bin")
 SR_SOCKETS = SR_CUNNY_SOCKETS + ("fsr4npud_qsr_m2x_540_d2s2", "fsr4npud_qsr_m2x_360_d2s2", "fsr4npud_qsr_m2x_540_qat", "fsr4npud_qsr_m2x_360_qat", "fsr4npud_qsr_m15x_720_v2", "fsr4npud_qsr_m15x_720")
 SR_ULTRA_GRAPHS = ("sesr_m11_540_d2s2_fast.bin", "sesr_xl_540_aimet_c64.bin", "sesr_xl_540.bin", "qsr_l2x_360_qat.bin")
 SR_ULTRA_SOCKETS = ("fsr4npud_sesr_m11_540_d2s2_fast", "fsr4npud_sesr_xl_540_aimet_c64", "fsr4npud_sesr_xl_540", "fsr4npud_qsr_l2x_360_qat")
-SR_MODELS = ("off", "cunny", "qsr")
+SR_MODELS = ("off", "cunny", "cunny_hq", "qsr")
 SR_LEGACY_MODES = ("off", "quality", "ultra", "performance", "sesr")
-SR_MODES = ("off", "cunny", "qsr", "sesr", "quality", "ultra", "performance")
+SR_MODES = ("off", "cunny", "cunny_hq", "qsr", "sesr", "quality", "ultra", "performance")
 SR_SHARP_LEVELS = (0, 1, 2, 3)
 SR_SHARP_DEFAULT = 2
-SR_RESOLUTIONS = ("game", "480p", "540p", "648p", "720p")
+SR_RESOLUTIONS = ("game", "480p", "540p", "600p", "648p", "720p", "800p")
 SR_RES_TO_STEAM = {
     "game": "Default",
     "480p": "854x480",
     "540p": "960x540",
+    "600p": "960x600",
     "648p": "1152x648",
     "720p": "1280x720",
+    "800p": "1280x800",
 }
 V015_STEAM_RESES = frozenset(v for k, v in SR_RES_TO_STEAM.items() if k != "game")
 
@@ -61,9 +77,27 @@ def normalize_sr_sharp(val):
 
 
 def normalize_fg_quality(val):
-    """Normalize FrameGen quality mode ('quality'=MIT RIFE v4.25-lite default, 'fast'=AMD Proto C)."""
+    """Normalize FrameGen quality mode ('quality'=RIFE 288x160 default, 'fast'=RIFE 256x160)."""
     raw = str(val or "").strip().lower()
     return "fast" if raw == "fast" else FG_QUALITY_DEFAULT
+
+
+def normalize_fg_mult(val):
+    """Normalize FrameGen multiplier (2, 3, or 4)."""
+    try:
+        n = int(val or 2)
+    except (TypeError, ValueError):
+        return 2
+    return 4 if n >= 4 else (3 if n >= 3 else 2)
+
+
+def normalize_fg_cap(val):
+    """Normalize FrameGen base FPS cap (0=Uncapped, 30, 36, 40, 45, 60)."""
+    try:
+        c = int(val or 0)
+    except (TypeError, ValueError):
+        return 0
+    return c if c in FG_CAPS else 0
 
 
 def normalize_sr_state(sr, sr_res=None):
@@ -125,15 +159,37 @@ FG_LIB = "libVkLayer_VELA_npufg.so"
 FG_MANIFEST = "VkLayer_VELA_npufg.json"
 FG_INSTALLED_MANIFEST = "VkLayer_VELA_npu_30_fg.json"
 FG_GRAPHS = ("mlfi_s1.bin", "mlfi_s3.bin")
-FG_FUSED_GRAPHS = ("rife425_lite_320_pyr_gs16.bin", "mlfi_fg2_192_s160_3lvl_u8.bin", "mlfi_fg2_192_s128_3lvl_u8.bin", "mlfi_fused_320_w8a8.bin", "mlfi_fused.bin")
+FG_RIFE_GRAPHS = (
+    "rife425_lite_320_pyr_gs16.bin",
+    "rife425_lite_288x160_pyr_gs16.bin",
+    "rife425_lite_256x160_pyr_gs16.bin",
+)
+FG_FUSED_GRAPHS = FG_RIFE_GRAPHS + (
+    "mlfi_fg2_192_s160_3lvl_u8.bin",
+    "mlfi_fg2_192_s128_3lvl_u8.bin",
+    "mlfi_fused_320_w8a8.bin",
+    "mlfi_fused.bin",
+)
 FG_FAST_GRAPHS = ("mlfi_fused.bin", "mlfi_s3_320.bin")
 FG_SOCKETS = ("fsr4npud_mlfi_s1", "fsr4npud_mlfi_s3")
-FG_FUSED_SOCKETS = ("fsr4npud_rife425_lite_320_pyr_gs16", "fsr4npud_mlfi_fg2_192_s160_3lvl_u8", "fsr4npud_mlfi_fg2_192_s128_3lvl_u8", "fsr4npud_mlfi_fused_320_w8a8", "fsr4npud_mlfi_fused")
+FG_RIFE_SOCKETS = (
+    "fsr4npud_rife425_lite_320_pyr_gs16",
+    "fsr4npud_rife425_lite_288x160_pyr_gs16",
+    "fsr4npud_rife425_lite_256x160_pyr_gs16",
+)
+FG_FUSED_SOCKETS = FG_RIFE_SOCKETS + (
+    "fsr4npud_mlfi_fg2_192_s160_3lvl_u8",
+    "fsr4npud_mlfi_fg2_192_s128_3lvl_u8",
+    "fsr4npud_mlfi_fused_320_w8a8",
+    "fsr4npud_mlfi_fused",
+)
 FG_FAST_SOCKETS = ("fsr4npud_mlfi_fused", "fsr4npud_mlfi_s3_320")
 FG_RIFE_SOCKET = "fsr4npud_rife425_lite_320_pyr_gs16"
 FG_QUALITIES = ("quality", "fast")
 FG_QUALITY_DEFAULT = "quality"
-FG_MULTS = (2, 3)
+FG_MULTS = (2, 3, 4)
+FG_CAPS = (0, 30, 36, 40, 45, 60)
+LEGACY_FG_LATENCY_TOKENS = ("VKD3D_SWAPCHAIN_LATENCY_FRAMES=2", "DXVK_MAX_FRAME_LATENCY=2")
 LIVE_DIR = "/tmp/vela-live"
 TELEMETRY_TTL = 5.0
 
@@ -402,6 +458,11 @@ class NpuExtra:
             return True
         return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_CUNNY_GRAPHS)
 
+    def sr_cunny_hq_installed(self):
+        if any(npu.socket_listening(self._proc, s) for s in SR_CUNNY_HQ_SOCKETS):
+            return True
+        return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_CUNNY_HQ_GRAPHS)
+
     def sr_ultra_installed(self):
         if any(npu.socket_listening(self._proc, s) for s in SR_ULTRA_SOCKETS):
             return True
@@ -413,6 +474,9 @@ class NpuExtra:
     def sr_cunny_ready(self):
         return self._chip_ok() and self._svc_ok() and self.sr_layer_found() and self.sr_cunny_installed()
 
+    def sr_cunny_hq_ready(self):
+        return self._chip_ok() and self._svc_ok() and self.sr_layer_found() and self.sr_cunny_hq_installed()
+
     def sr_ultra_ready(self):
         return self._chip_ok() and self._svc_ok() and self.sr_layer_found() and self.sr_ultra_installed()
 
@@ -420,7 +484,9 @@ class NpuExtra:
         """Return list of Universal NPU SR neural models available for selection on this device."""
         models = []
         if self.sr_cunny_installed():
-            models.append({"id": "cunny", "name": "CuNNy", "tag": "Recommended · ~1.6 ms", "ready": self.sr_cunny_ready()})
+            models.append({"id": "cunny", "name": "CuNNy", "tag": "Recommended · ~1.7 ms", "ready": self.sr_cunny_ready()})
+        if self.sr_cunny_hq_installed():
+            models.append({"id": "cunny_hq", "name": "CuNNy Quality", "tag": "Best quality · ~3.3 ms", "ready": self.sr_cunny_hq_ready()})
         models.append({"id": "qsr", "name": "QuickSRNet", "tag": "Extra sharp · ~2.4 ms", "ready": self.sr_ready()})
         return models
 
@@ -428,7 +494,12 @@ class NpuExtra:
         return self._chip_ok() and self._svc_ok() and self.fg_layer_found() and self.fg_installed()
 
     def fg_rife_ready(self):
-        return self._chip_ok() and self._svc_ok() and self.fg_layer_found() and npu.socket_listening(self._proc, FG_RIFE_SOCKET)
+        return (
+            self._chip_ok()
+            and self._svc_ok()
+            and self.fg_layer_found()
+            and any(npu.socket_listening(self._proc, s) for s in FG_RIFE_SOCKETS)
+        )
 
     # -- live ON/OFF control files & 1Hz telemetry (/tmp/vela-live/npufg-<appid>.ini, npusr-<appid>.ini)
 
@@ -459,10 +530,8 @@ class NpuExtra:
 
     def write_live_fg(self, appid, on, mult=2, cap=0, quality=FG_QUALITY_DEFAULT):
         path = self.live_fg_path(appid)
-        m = 3 if int(mult or 2) >= 3 else 2
-        c = int(cap or 0)
-        if c not in (0, 30, 40, 45, 60):
-            c = 0
+        m = normalize_fg_mult(mult)
+        c = normalize_fg_cap(cap)
         q = normalize_fg_quality(quality)
         try:
             os.makedirs(self._live_dir, exist_ok=True)
@@ -637,11 +706,12 @@ class NpuExtra:
                 "VELA_NPUFG=1",
                 "VELA_NPUFG_ASYNC=1",
                 f"VELA_FG_QUALITY={fq}",
-                "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2",
-                "DXVK_MAX_FRAME_LATENCY=2",
+                "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1",
+                "DXVK_MAX_FRAME_LATENCY=1",
             ])
-            if int(fg_mult or 2) >= 3:
-                out.append("VELA_NPUFG_MULT=3")
+            m = normalize_fg_mult(fg_mult)
+            if m >= 3:
+                out.append(f"VELA_NPUFG_MULT={m}")
             if appid is not None:
                 out.append(f"VELA_NPUFG_LIVE_FILE={self.live_fg_path(appid)}")
                 out.append(f"VELA_NPUFG_LOG_FILE={os.path.join(self._live_dir, f'npufg-{appid}.log')}")
@@ -651,12 +721,21 @@ class NpuExtra:
     def record(st):
         st = st or {}
         if isinstance(st.get("added"), dict):
-            return {**launchopts.empty_record(), **st["added"]}
+            rec = {**launchopts.empty_record(), **st["added"]}
+            env = list(rec.get("env") or ())
+            prev_words = launchopts.words(st.get("launch_prev") or "")
+            for tok in LEGACY_FG_LATENCY_TOKENS:
+                if tok in (st.get("tokens") or ()) and tok not in env and tok not in prev_words:
+                    env.append(tok)
+            rec["env"] = env
+            return rec
+        if isinstance(st.get("tokens"), list):
+            return {"env": list(st["tokens"]), "args": [], "cmd": False}
         return launchopts.empty_record()
 
     def apply(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None,
               sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None):
-        """Update per-game Universal NPU Upscaler (sr, sr_res, sr_temporal, sr_sharp=0..3) and/or NPU FrameGen (fg, fg_mult=2|3, fg_cap=0|30|40|45|60, fg_quality=quality|fast)."""
+        """Update per-game Universal NPU Upscaler (sr, sr_res, sr_temporal, sr_sharp=0..3) and/or NPU FrameGen (fg, fg_mult=2|3|4, fg_cap=0|30|36|40|45|60, fg_quality=quality|fast)."""
         appid = str(appid)
         st = self.read(appid) or {}
         cur_sr, cur_res = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
@@ -679,12 +758,10 @@ class NpuExtra:
         new_temporal = bool(st.get("sr_temporal")) if sr_temporal is None else bool(sr_temporal)
         new_sharp = normalize_sr_sharp(st.get("sr_sharp")) if sr_sharp is None else normalize_sr_sharp(sr_sharp)
         new_fg = bool(st.get("fg")) if fg is None else bool(fg)
-        cur_mult = 3 if int(st.get("fg_mult") or 2) >= 3 else 2
-        new_mult = cur_mult if fg_mult is None else (3 if int(fg_mult) >= 3 else 2)
-        cur_cap = int(st.get("fg_cap") or 0)
-        new_cap = cur_cap if fg_cap is None else int(fg_cap or 0)
-        if new_cap not in (0, 30, 40, 45, 60):
-            new_cap = 0
+        cur_mult = normalize_fg_mult(st.get("fg_mult"))
+        new_mult = cur_mult if fg_mult is None else normalize_fg_mult(fg_mult)
+        cur_cap = normalize_fg_cap(st.get("fg_cap"))
+        new_cap = cur_cap if fg_cap is None else normalize_fg_cap(fg_cap)
         new_fg_quality = normalize_fg_quality(st.get("fg_quality")) if fg_quality is None else normalize_fg_quality(fg_quality)
         if new_sr != "off" and not self.sr_layer_found():
             raise RuntimeError(f"plugin files assets/npu ({SR_LIB}, {SR_MANIFEST}) are missing")
@@ -779,10 +856,8 @@ class NpuExtra:
         st = self.read(appid) or {}
         sr, sr_res = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
         fg = bool(st.get("fg"))
-        fg_mult = 3 if int(st.get("fg_mult") or 2) >= 3 else 2
-        fg_cap = int(st.get("fg_cap") or 0)
-        if fg_cap not in (0, 30, 40, 45, 60):
-            fg_cap = 0
+        fg_mult = normalize_fg_mult(st.get("fg_mult"))
+        fg_cap = normalize_fg_cap(st.get("fg_cap"))
         rt = running_layer_state(appid, self._proc_root) if running else {"fg_loaded": False, "fg_live": False, "sr_mode": "off", "sr_live": False}
         fg_live = bool(rt["fg_live"])
         fg_loaded = bool(rt["fg_loaded"])
@@ -809,7 +884,7 @@ class NpuExtra:
         ))
         win_str = str(window).strip() if isinstance(window, str) else ""
         sr_res_stale = bool(sr != "off" and sr_res == "game" and win_str in V015_STEAM_RESES)
-        fg_tokens_stale = bool(fg and "DXVK_MAX_FRAME_LATENCY=1" in (st.get("tokens") or []))
+        fg_tokens_stale = bool(fg and any(tok in (st.get("tokens") or []) for tok in LEGACY_FG_LATENCY_TOKENS))
         lo_check = launch_options if isinstance(launch_options, str) else st.get("launch_set")
         conflicts = detect_conflicts(lo_check, sr=sr, fg=fg, home=self.home)
         gs_fps, gs_refresh = read_gamescope_limits() if (fg and running) else (0, 0)
@@ -832,6 +907,7 @@ class NpuExtra:
             "fg_installed": self.fg_installed(),
             "sr_ready": self.sr_ready(),
             "sr_cunny_ready": self.sr_cunny_ready(),
+            "sr_cunny_hq_ready": self.sr_cunny_hq_ready(),
             "sr_ultra_ready": self.sr_ultra_ready(),
             "fg_ready": self.fg_ready(),
             "active": sr != "off" or fg,

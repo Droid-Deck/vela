@@ -78,8 +78,10 @@ for fam, ids in {
     "fb.why": list(sgsr3.FSR4_WHY),
     "reason": ["anticheat", "not_installed", "non_steam", "opengl", "vulkan_native", "no_inputs", "no_exe", "godot", "start_once", "launcher", "x86"],
     "hint": ["restart_window", "dx12_choice", "npu_missing_layer", "npu_install", "npu_update_up", "npu_update_sizes", "npu_qnn",
-             "npu_service", "npu_failed", "npu_unknown", "game_res", "chip_v79", "chip_other", "chip_unknown"],
+             "npu_service", "npu_failed", "npu_unknown", "npu_no_cdsp", "game_res", "chip_v79", "chip_other", "chip_unknown"],
+    "npu_reason": ["nolayer", "nodaemon", "no_cdsp", "size", "busy", "timeout", "other"],
     "npu_extra.sr.sharp": ["0", "1", "2", "3"],
+    "npu_extra.fg": ["mult2", "mult3", "mult4", "quality", "qualityNote", "fast", "fastNote"],
 }.items():
     for i in ids:
         assert f"{fam}.{i}" in en, f"{fam}.{i}"

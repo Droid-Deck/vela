@@ -58,7 +58,7 @@ layout(push_constant) uniform Pc {
     float scalex;
     float scaley;
     int flip;
-    int pad;      // bit0: write splCpu, bit1: fused S3 bridge (+ zero uCut in mode 9), bit2: isHdrFloat
+    int pad;      // bit0: write splCpu, bit1: fused S3 bridge (+ zero uCut in mode 9), bit2: isHdrFloat, bit3: clear kv1/kv2 in mode 13, bits16..31: u16 tFrac (0 -> 0.5)
 } pc;
 
 shared uint sWgSum[4];
@@ -67,10 +67,10 @@ f16vec3 samplePerceptual(mediump sampler2D img, vec2 uv, vec2 halfTexel, bool is
     vec2 cUv = clamp(uv, halfTexel, vec2(1.0) - halfTexel);
     f16vec3 c = f16vec3(texture(img, cUv).rgb);
     if (isHdr) {
-        f16vec3 p = max(c, f16vec3(0.0));
+        f16vec3 p = mix(f16vec3(0.0), min(c, f16vec3(32768.0)), greaterThan(c, f16vec3(0.0)));
         c = sqrt(p / (f16vec3(1.0) + p));
     } else {
-        c = clamp(c, f16vec3(0.0), f16vec3(1.0));
+        c = mix(f16vec3(0.0), min(c, f16vec3(1.0)), greaterThan(c, f16vec3(0.0)));
     }
     return c;
 }
@@ -110,12 +110,14 @@ void dilate(int m, ivec2 q) {
         return;
     }
 
-    // 4-tap textureGather covering full 3x3 neighborhood [rp-1..rp+1]^2 (2.25x fewer texture ops)
-    vec2 invRsz = 1.0 / vec2(pc.rsz);
-    vec2 p0 = (vec2(rp) + vec2(0.01, 0.01)) * invRsz;
-    vec2 p1 = (vec2(rp) + vec2(1.01, 0.01)) * invRsz;
-    vec2 p2 = (vec2(rp) + vec2(0.01, 1.01)) * invRsz;
-    vec2 p3 = (vec2(rp) + vec2(1.01, 1.01)) * invRsz;
+    // 4-tap textureGather covering full 3x3 neighborhood [rp-1..rp+1]^2 using backing extent (DRS-safe!)
+    vec2 texDepSz = vec2((m == 0) ? textureSize(texDepC, 0) : textureSize(texDepP, 0));
+    vec2 invDep = 1.0 / texDepSz;
+    vec2 maxUv = (vec2(pc.rsz) - vec2(0.5)) * invDep;
+    vec2 p0 = min((vec2(rp) + vec2(0.01, 0.01)) * invDep, maxUv);
+    vec2 p1 = min((vec2(rp) + vec2(1.01, 0.01)) * invDep, maxUv);
+    vec2 p2 = min((vec2(rp) + vec2(0.01, 1.01)) * invDep, maxUv);
+    vec2 p3 = min((vec2(rp) + vec2(1.01, 1.01)) * invDep, maxUv);
 
     vec4 g00, g10, g01, g11;
     if (m == 0) {
@@ -223,7 +225,13 @@ void main() {
 
         if (inBounds) {
             int i = idx(q);
+            uint tBits = uint(pc.pad) >> 16u;
+            float tSplat = (tBits > 0u) ? clamp(float(tBits) * (1.0 / 65535.0), 0.01, 0.99) : 0.5;
             uint64_t p0 = kv1[i], p1 = kv2[i];
+            if ((pc.pad & 8) != 0) {
+                kv1[i] = uint64_t(0);
+                kv2[i] = uint64_t(0);
+            }
             uint k0 = uint(p0 >> 32), m0 = uint(p0 & uint64_t(0xFFFFFFFFu));
             uint k1 = uint(p1 >> 32), m1 = uint(p1 & uint64_t(0xFFFFFFFFu));
             bool ok0 = (k0 >= 1u && m0 != NOMV);
@@ -255,29 +263,32 @@ void main() {
                     }
                 }
                 bool f0ok = true;
-                fb0 = got0 ? sanitizeMv(0.5 * best0, f0ok) : vec2(0.0);
+                fb0 = got0 ? sanitizeMv(tSplat * best0, f0ok) : vec2(0.0);
             }
 
             vec2 fb1 = vec2(0.0);
             if (!ok1) {
                 float bd1 = (pc.rev != 0) ? 1e30 : -1e30;
-                vec2 best1 = dmv[i];
+                vec2 best1 = vec2(0.0);
                 bool got1 = false;
                 for (int dy = -1; dy <= 1; dy++) {
                     for (int dx = -1; dx <= 1; dx++) {
                         ivec2 n = clamp(q + ivec2(dx, dy), ivec2(0), pc.sz - 1);
                         int j = idx(n);
+                        bool dOk = true;
+                        vec2 candMv = sanitizeMv(dmv[j], dOk);
+                        if (!dOk) continue;
                         float dd = ddC[j];
                         bool farther = (pc.rev != 0) ? (dd < bd1) : (dd > bd1);
                         if (!got1 || farther) {
                             bd1 = dd;
-                            best1 = dmv[j];
+                            best1 = candMv;
                             got1 = true;
                         }
                     }
                 }
                 bool f1ok = true;
-                fb1 = sanitizeMv(0.5 * best1, f1ok);
+                fb1 = got1 ? sanitizeMv((1.0 - tSplat) * best1, f1ok) : vec2(0.0);
             }
 
             vec2 s0 = -(ok0 ? mv0 : fb0);
@@ -293,8 +304,8 @@ void main() {
 
                 f16vec3 c0  = samplePerceptual(uImg0, uv,      halfTexel, isHdr);
                 f16vec3 c1  = samplePerceptual(uImg1, uv,      halfTexel, isHdr);
-                f16vec3 ml0 = samplePerceptual(uImg0, uv + s0, halfTexel, isHdr);
-                f16vec3 ml1 = samplePerceptual(uImg1, uv + s1, halfTexel, isHdr);
+                f16vec3 ml0 = (dot(s0, s0) < 1e-10) ? c0 : samplePerceptual(uImg0, uv + s0, halfTexel, isHdr);
+                f16vec3 ml1 = (dot(s1, s1) < 1e-10) ? c1 : samplePerceptual(uImg1, uv + s1, halfTexel, isHdr);
 
                 f16vec3 gw0 = ok0 ? ml0 : c0;
                 f16vec3 gw1 = ok1 ? ml1 : c1;
@@ -419,7 +430,9 @@ void main() {
         if (ab) { fB[i] = of; vB[i] = ov; }
         else    { fA[i] = of; vA[i] = ov; }
     } else if (pc.mode == 11) {
-        splat64(q, 1, 1, 0.5, false);
-        splat64(q, 0, 0, 0.5, true);
+        uint tBits = uint(pc.pad) >> 16u;
+        float tSplat = (tBits > 0u) ? clamp(float(tBits) * (1.0 / 65535.0), 0.01, 0.99) : 0.5;
+        splat64(q, 1, 1, tSplat, false);
+        splat64(q, 0, 0, 1.0 - tSplat, true);
     }
 }

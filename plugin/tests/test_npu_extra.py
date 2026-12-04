@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory() as tmp:
     env_in = {"HOME": home, "SteamAppId": "1091500"}
     env_out = vela_launch.inject_npufg_standby(env_in, home=home, live_dir=live_dir)
     assert env_out["VELA_NPUFG"] == "1" and env_out["VELA_NPUFG_ASYNC"] == "1"
-    assert env_out["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] == "2" and env_out["DXVK_MAX_FRAME_LATENCY"] == "1"
+    assert env_out["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] == "1" and env_out["DXVK_MAX_FRAME_LATENCY"] == "1"
     assert env_out["VELA_NPUFG_LIVE_FILE"] == os.path.join(live_dir, "npufg-1091500.ini")
     # Respects DISABLE_VELA_NPUFG=1
     env_dis = vela_launch.inject_npufg_standby({**env_in, "DISABLE_VELA_NPUFG": "1"}, home=home, live_dir=live_dir)
@@ -118,21 +118,77 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "VELA_NPUSR_MODEL=cunny" in lo_c and nx.status("12345")["sr"] == "cunny"
     assert npu_extra.normalize_sr_state("sesr") == ("cunny", "game")
 
-    # Also enable 2x NPU FrameGen + switch SR to Performance 2x -> live file written with fg=1 + mult=2
+    # Also enable 2x NPU FrameGen + switch SR to Performance 2x -> live file written with fg=1 + mult=2 + low-latency =1 tokens
     lo2 = nx.apply("12345", lo_u, sr="performance", fg=True)
     assert "VELA_NPUSR=1" in lo2 and "VELA_NPUSR_15X=1" not in lo2 and "VELA_NPUSR_ULTRA=1" not in lo2
     assert "VELA_NPUFG=1" in lo2 and "VELA_NPUFG_ASYNC=1" in lo2 and "VELA_NPUFG_LIVE_FILE=" in lo2
+    assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1" in lo2 and "DXVK_MAX_FRAME_LATENCY=1" in lo2
+    assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2" not in lo2 and "DXVK_MAX_FRAME_LATENCY=2" not in lo2
+    assert nx.status("12345")["fg_tokens_stale"] is False
     live_txt = open(nx.live_fg_path("12345")).read().strip()
     assert "fg=1" in live_txt and "mult=2" in live_txt
 
     # Switch to 3x MFG + Base FPS Cap 40 live -> live file has mult=3 & cap=40
+    assert npu_extra.FG_MULTS == (2, 3, 4)
     lo2_3x = nx.apply("12345", lo2, fg=True, fg_mult=3, fg_cap=40)
     assert "VELA_NPUFG_MULT=3" in lo2_3x
     live_txt3 = open(nx.live_fg_path("12345")).read().strip()
     assert "fg=1" in live_txt3 and "mult=3" in live_txt3 and "cap=40" in live_txt3
-    assert nx.status("12345")["fg_cap"] == 40
-    lo2 = nx.apply("12345", lo2_3x, fg=True, fg_mult=2, fg_cap=0)
-    assert "VELA_NPUFG_MULT=3" not in lo2 and nx.status("12345")["fg_cap"] == 0
+    assert nx.status("12345")["fg_mult"] == 3 and nx.status("12345")["fg_cap"] == 40
+
+    # Switch to 4x MFG + Base FPS Cap 36 (36 -> 144 Hz) live -> live file has mult=4 & cap=36
+    lo2_4x = nx.apply("12345", lo2_3x, fg=True, fg_mult=4, fg_cap=36)
+    assert "VELA_NPUFG_MULT=4" in lo2_4x and "VELA_NPUFG_MULT=3" not in lo2_4x
+    live_txt4 = open(nx.live_fg_path("12345")).read().strip()
+    assert "fg=1" in live_txt4 and "mult=4" in live_txt4 and "cap=36" in live_txt4
+    assert nx.status("12345")["fg_mult"] == 4 and nx.status("12345")["fg_cap"] == 36
+    # Values >= 4 clamp to 4, invalid cap falls back to 0
+    assert nx.write_live_fg("12345", True, mult=5, cap=37) is True
+    live_txt_clamp = open(nx.live_fg_path("12345")).read().strip()
+    assert "mult=4" in live_txt_clamp and "cap=0" in live_txt_clamp
+
+    lo2 = nx.apply("12345", lo2_4x, fg=True, fg_mult=2, fg_cap=0)
+    assert "VELA_NPUFG_MULT=3" not in lo2 and "VELA_NPUFG_MULT=4" not in lo2 and nx.status("12345")["fg_cap"] == 0
+
+    # Legacy =2 latency tokens from older Vela builds are flagged fg_tokens_stale and cleanly stripped on upgrade & disable
+    legacy_app = "54321"
+    legacy_orig = "MANGOHUD=1 %command% -dx12"
+    legacy_lo = (
+        "VELA_NPUFG=1 VELA_NPUFG_ASYNC=1 VELA_FG_QUALITY=quality "
+        "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2 DXVK_MAX_FRAME_LATENCY=2 "
+        f"VELA_NPUFG_LIVE_FILE={nx.live_fg_path(legacy_app)} "
+        f"VELA_NPUFG_LOG_FILE={os.path.join(live_dir, f'npufg-{legacy_app}.log')} "
+        + legacy_orig
+    )
+    legacy_toks = [
+        "VELA_NPUFG=1", "VELA_NPUFG_ASYNC=1", "VELA_FG_QUALITY=quality",
+        "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2", "DXVK_MAX_FRAME_LATENCY=2",
+        f"VELA_NPUFG_LIVE_FILE={nx.live_fg_path(legacy_app)}",
+        f"VELA_NPUFG_LOG_FILE={os.path.join(live_dir, f'npufg-{legacy_app}.log')}",
+    ]
+    nx._write(legacy_app, {
+        "launch_prev": legacy_orig,
+        "launch_set": legacy_lo,
+        "sr": "off", "sr_res": "game", "fg": True, "fg_mult": 2, "fg_cap": 0, "fg_quality": "quality",
+        "tokens": legacy_toks,
+        "added": {"env": legacy_toks, "args": [], "cmd": False},
+    })
+    assert nx.status(legacy_app)["fg_tokens_stale"] is True
+    lo_upgraded = nx.apply(legacy_app, legacy_lo, fg=True, fg_mult=4, fg_cap=36)
+    assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1" in lo_upgraded and "DXVK_MAX_FRAME_LATENCY=1" in lo_upgraded
+    assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2" not in lo_upgraded and "DXVK_MAX_FRAME_LATENCY=2" not in lo_upgraded
+    assert "VELA_NPUFG_MULT=4" in lo_upgraded and nx.status(legacy_app)["fg_tokens_stale"] is False
+    # Also verify direct disable from legacy =2 state (even with a user-added extra flag) strips =2 cleanly
+    nx._write(legacy_app, {
+        "launch_prev": legacy_orig,
+        "launch_set": legacy_lo,
+        "sr": "off", "sr_res": "game", "fg": True, "fg_mult": 2, "fg_cap": 0, "fg_quality": "quality",
+        "tokens": legacy_toks,
+        "added": {"env": legacy_toks, "args": [], "cmd": False},
+    })
+    lo_legacy_off = nx.apply(legacy_app, legacy_lo + " -windowed", fg=False)
+    assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2" not in lo_legacy_off and "DXVK_MAX_FRAME_LATENCY=2" not in lo_legacy_off
+    assert lo_legacy_off == legacy_orig + " -windowed", lo_legacy_off
 
     # Simulate running game WITHOUT layer attached -> fg_needs_restart=True, sr_needs_restart=True
     p1 = os.path.join(proc_root, "4201")
@@ -193,12 +249,49 @@ with tempfile.TemporaryDirectory() as tmp:
     st_sr_l = nx.status("12345", running=True)
     assert st_sr_l["sr_live"] is True and st_sr_l["sr_needs_restart"] is False and st_sr_l["sr_running"] == "cunny"
     assert st_sr_l["sr_telemetry"] and st_sr_l["sr_telemetry"]["state"] == "active" and st_sr_l["sr_telemetry"]["npuMs"] == 2.49
-    # Verify sr_models() puts CuNNy first when cunny_m2x_540_d2s2.bin is present, and hides SESR-M11
+    # Verify sr_models() puts CuNNy, CuNNy Quality, QuickSRNet in order when Pkg 32 graphs are present, and hides SESR-M11
     open(os.path.join(gdir, "cunny_m2x_540_d2s2.bin"), "wb").write(b"CUNNY")
     mods = nx.sr_models()
-    assert [m["id"] for m in mods] == ["cunny", "qsr"], mods
+    assert [m["id"] for m in mods] == ["cunny", "cunny_hq", "qsr"], mods
     assert mods[0]["name"] == "CuNNy" and mods[0]["ready"] is True
-    lo_sr_q = nx.apply("12345", lo_sr_l, sr="quality")
+    assert mods[1]["name"] == "CuNNy Quality" and mods[1]["ready"] is True
+    assert nx.status("12345")["sr_cunny_hq_ready"] is True
+
+    # Package 31 fallback: when only cunny_m2x_540_d2s2 / cunny_4x32_540_d2s2 exist (no cunny_8x32_540_d2s2), cunny_hq is not ready
+    gdir_p31 = os.path.join(tmp, "graphs_p31")
+    os.makedirs(gdir_p31)
+    for g in ("cunny_m2x_540_d2s2.bin", "cunny_4x32_540_d2s2.bin", "qsr_m2x_540_d2s2.bin"):
+        open(os.path.join(gdir_p31, g), "wb").write(b"P31")
+    nx_p31 = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None,
+                                proc_net_unix=os.path.join(tmp, "no_proc"), graph_dir=gdir_p31,
+                                live_dir=live_dir, proc_root=proc_root)
+    assert nx_p31.sr_cunny_ready() is True and nx_p31.sr_cunny_hq_ready() is False
+    assert [m["id"] for m in nx_p31.sr_models()] == ["cunny", "qsr"]
+
+    # Socket-only detection for cunny_8x32_540_d2s2 -> sr_cunny_hq_ready=True
+    proc_hq = os.path.join(tmp, "proc_net_unix_hq")
+    open(proc_hq, "w").write(
+        "Num RefCount Protocol Flags Type St Inode Path\n"
+        "00000000: 00000002 00000000 00010000 0001 01 12345 @fsr4npud_cunny_8x32_540_d2s2\n"
+    )
+    nx_hq_sock = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None,
+                                    proc_net_unix=proc_hq, graph_dir=gdir_p31,
+                                    live_dir=live_dir, proc_root=proc_root)
+    assert nx_hq_sock.sr_cunny_hq_ready() is True
+    assert [m["id"] for m in nx_hq_sock.sr_models()] == ["cunny", "cunny_hq", "qsr"]
+
+    # CuNNy Quality ("cunny_hq") live .ini + launch option + running_layer_state detection
+    lo_hq = nx.apply("12345", lo_sr_l, sr="cunny_hq")
+    assert "VELA_NPUSR=1" in lo_hq and "VELA_NPUSR_MODEL=cunny_hq" in lo_hq
+    assert "sr=cunny_hq\n" in open(nx.live_sr_path("12345")).read()
+    assert nx.status("12345")["sr"] == "cunny_hq"
+    open(os.path.join(p1, "environ"), "wb").write(
+        b"SteamAppId=12345\x00VELA_NPUSR=1\x00VELA_NPUSR_MODEL=cunny_hq\x00VELA_NPUSR_LIVE_FILE=/tmp/vela-live/npusr-12345.ini\x00"
+    )
+    assert nx.status("12345", running=True)["sr_running"] == "cunny_hq"
+    assert nx.status("12345", running=True)["sr_needs_restart"] is False
+
+    lo_sr_q = nx.apply("12345", lo_hq, sr="quality")
     assert nx.status("12345", running=True)["sr_needs_restart"] is False
     lo_sr_0 = nx.apply("12345", lo_sr_q, sr="off")
     assert lo_sr_0 == orig and nx.status("12345", running=True)["sr_needs_restart"] is False
@@ -220,8 +313,30 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "fg=1" in live99 and "mult=2" in live99, live99
     live99_sr_r = open(nx.live_sr_path("99999")).read()
     assert "sr=qsr\n" in live99_sr_r and "temporal=1\n" in live99_sr_r, live99_sr_r
-    # 1440p/1600p CuNNy graphs recognized
+    # 1200p/1440p/1600p + Wave 2 720p/1712 CuNNy graphs & sockets recognized
     assert "cunny_m2x_720_d2s2.bin" in npu_extra.SR_CUNNY_GRAPHS and "cunny_m2x_800_d2s2.bin" in npu_extra.SR_CUNNY_GRAPHS
+    assert "cunny4x32_m2x_600_d2s2.bin" in npu_extra.SR_CUNNY_GRAPHS and "cunny4x32_m15x_800_d2s3.bin" in npu_extra.SR_CUNNY_GRAPHS
+    for g_w2, s_w2 in (
+        ("cunny4x32_m15x_720_d2s3.bin", "fsr4npud_cunny4x32_m15x_720_d2s3"),
+        ("cunny8x32_m15x_720_d2s3.bin", "fsr4npud_cunny8x32_m15x_720_d2s3"),
+        ("cunny_m15x_960_1712_d2s3.bin", "fsr4npud_cunny_m15x_960_1712_d2s3"),
+    ):
+        assert g_w2 in npu_extra.SR_CUNNY_GRAPHS and g_w2 in npu_extra.SR_GRAPHS, g_w2
+        assert s_w2 in npu_extra.SR_CUNNY_SOCKETS and s_w2 in npu_extra.SR_SOCKETS, s_w2
+    assert "cunny_8x32_540_d2s2.bin" in npu_extra.SR_CUNNY_HQ_GRAPHS
+    assert "cunny8x32_m15x_720_d2s3.bin" in npu_extra.SR_CUNNY_HQ_GRAPHS
+    assert "fsr4npud_cunny8x32_m15x_720_d2s3" in npu_extra.SR_CUNNY_HQ_SOCKETS
+    proc_hq720 = os.path.join(tmp, "proc_net_unix_hq720")
+    open(proc_hq720, "w").write(
+        "Num RefCount Protocol Flags Type St Inode Path\n"
+        "00000000: 00000002 00000000 00010000 0001 01 12346 @fsr4npud_cunny8x32_m15x_720_d2s3\n"
+    )
+    nx_hq720 = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None,
+                                  proc_net_unix=proc_hq720, graph_dir=gdir_p31,
+                                  live_dir=live_dir, proc_root=proc_root)
+    assert nx_hq720.sr_cunny_hq_ready() is True
+    assert npu_extra.steam_resolution_for("cunny_hq", "600p") == "960x600"
+    assert npu_extra.steam_resolution_for("cunny", "800p") == "1280x800"
 
     # Feature 2: NPU SR live sharpness (0=Off, 1=Low, 2=Medium [default], 3=High)
     assert nx.status("88888")["sr_sharp"] == 2
@@ -261,16 +376,23 @@ with tempfile.TemporaryDirectory() as tmp:
         raise AssertionError("expected ValueError for fg_quality='turbo'")
     except ValueError:
         pass
-    # Simulate @fsr4npud_rife425_lite_320_pyr_gs16 listening in /proc/net/unix -> fg_rife_ready=True
-    proc_rife = os.path.join(tmp, "proc_net_unix_rife")
-    open(proc_rife, "w").write(
-        "Num RefCount Protocol Flags Type St Inode Path\n"
-        "00000000: 00000002 00000000 00010000 0001 01 12345 @fsr4npud_rife425_lite_320_pyr_gs16\n"
-    )
-    nx_rife = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None,
-                                 proc_net_unix=proc_rife, graph_dir=gdir,
-                                 live_dir=live_dir, proc_root=proc_root)
-    assert nx_rife.fg_rife_ready() is True and nx_rife.status("88888")["fg_rife_ready"] is True
+    # Simulate RIFE 320 / 288x160 / 256x160 sockets listening in /proc/net/unix -> fg_rife_ready=True
+    for rife_graph, rife_sock in (
+        ("rife425_lite_320_pyr_gs16.bin", "fsr4npud_rife425_lite_320_pyr_gs16"),
+        ("rife425_lite_288x160_pyr_gs16.bin", "fsr4npud_rife425_lite_288x160_pyr_gs16"),
+        ("rife425_lite_256x160_pyr_gs16.bin", "fsr4npud_rife425_lite_256x160_pyr_gs16"),
+    ):
+        assert rife_graph in npu_extra.FG_FUSED_GRAPHS, rife_graph
+        assert rife_sock in npu_extra.FG_FUSED_SOCKETS, rife_sock
+        proc_rife = os.path.join(tmp, f"proc_net_unix_{rife_sock}")
+        open(proc_rife, "w").write(
+            "Num RefCount Protocol Flags Type St Inode Path\n"
+            f"00000000: 00000002 00000000 00010000 0001 01 12345 @{rife_sock}\n"
+        )
+        nx_rife = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None,
+                                     proc_net_unix=proc_rife, graph_dir=gdir,
+                                     live_dir=live_dir, proc_root=proc_root)
+        assert nx_rife.fg_rife_ready() is True and nx_rife.status("88888")["fg_rife_ready"] is True
     assert nx.apply("88888", lo_fgf, sr="off", fg=False) == orig
 
     # Conflict detection + one-click removal (RP6FG=1, ~/lsfg, DISABLE_GAMESCOPE_WSI=1, MangoHud fps_limit)

@@ -16,7 +16,7 @@ export type S3Log = {
 };
 export type Live = { model?: string; npu?: number; npuexact?: number; fastgrid?: number };
 export type NpuStatus = {
-  service?: { installed?: boolean; running?: boolean; unit_state?: string | null } | null;
+  service?: { installed?: boolean; running?: boolean; unit_state?: string | null; cdsp_missing?: boolean; reason?: string | null } | null;
   layer?: { daemon?: boolean | null; jobs?: number | null; htp_ms?: number | null } | null;
 };
 export type TargetCandidate = { rel: string; name: string; size: number; auto?: boolean };
@@ -35,7 +35,7 @@ export type S3State = {
 };
 export type Check = { kind: string; reason: string | null; pending?: string | null; dx11_only?: boolean };
 export type NpuExtraBrief = {
-  sr: "off" | "cunny" | "qsr" | "sesr" | "quality" | "ultra" | "performance";
+  sr: "off" | "cunny" | "cunny_hq" | "qsr" | "sesr" | "quality" | "ultra" | "performance";
   fg: boolean;
   fg_mult?: number;
   sr_ready?: boolean;
@@ -72,7 +72,7 @@ export function statusOf(gs: StatusIn): Status {
     if (nx && !blocked) {
       const srOn = nx.sr !== "off";
       const fgOn = !!nx.fg;
-      const mult = (nx.fg_mult ?? 2) >= 3 ? "3×" : "2×";
+      const mult = (nx.fg_mult ?? 2) >= 4 ? "4×" : (nx.fg_mult ?? 2) >= 3 ? "3×" : "2×";
       if (srOn || fgOn) {
         const parts: string[] = [];
         if (srOn) parts.push(t("npu_extra.st.sr"));
@@ -128,20 +128,25 @@ export function statusOf(gs: StatusIn): Status {
   if (L.mode && MODEL_NAME[L.mode] && want !== L.mode) return { dot: GREEN, text: t("st.switching", { from: model, to: wantName }), sub: sizes };
   const npuSvc = s3.npu?.service;
   const npuLayer = s3.npu?.layer;
-  const npuDead = (npuSvc?.unit_state === "failed" && !npuSvc?.running) || npuLayer?.daemon === false ||
+  const npuNoCdsp = !!(npuSvc?.cdsp_missing || npuSvc?.reason === "no_cdsp");
+  const npuDead = npuNoCdsp || (npuSvc?.unit_state === "failed" && !npuSvc?.running) || npuLayer?.daemon === false ||
     (npuLayer != null && npuLayer.jobs === 0 && npuSvc?.running === false);
+  const deadWhy = npuNoCdsp ? npuReason("no_cdsp") : npuReason("nodaemon");
   if (L.mode === "anf") {
     // ANF's network runs on the NPU; until the NPU answers (the first frames) SGSR 2 draws, which the log shows as another mode
-    if (npuDead) return { dot: YELLOW, text: `${t("st.works")} · ${model} ${t("st.onGpu")}`, sub: sizes, why: npuReason("nodaemon") };
+    if (npuDead) return { dot: YELLOW, text: `${t("st.works")} · ${model} ${t("st.onGpu")}`, sub: sizes, why: deadWhy };
     return s3.live?.npu ? { dot: GREEN, text: `${t("st.works")} · ${model} ${t("st.onNpu")}`, sub: sizes } : { dot: GREEN, text: `${t("st.works")} · ${model} ${t("st.onGpu")}`, sub: sizes };
   }
   if (L.mode === "fsr4" || L.mode === "fsr4fast") {
     const n = L.npu;
     if (n?.state === "on") {
-      if (npuDead) return { dot: YELLOW, text: `${t("st.works")} · ${model} ${t("st.onGpu")}`, sub: sizes, why: npuReason("nodaemon") };
+      if (npuDead) return { dot: YELLOW, text: `${t("st.works")} · ${model} ${t("st.onGpu")}`, sub: sizes, why: deadWhy };
       return { dot: GREEN, text: `${t("st.works")} · ${model} ${t("st.onNpu")}`, sub: sizes };
     }
-    if (n?.state === "fallback") return { dot: YELLOW, text: `${t("st.works")} · ${model} ${t("st.onGpu")}`, sub: sizes, why: npuReason(n.reason) };
+    if (n?.state === "fallback") {
+      const r = npuNoCdsp && (!n.reason || n.reason === "nodaemon") ? "no_cdsp" : n.reason;
+      return { dot: YELLOW, text: `${t("st.works")} · ${model} ${t("st.onGpu")}`, sub: sizes, why: npuReason(r) };
+    }
     // the provider reports the NPU at the first frame it upscales: before it, FSR 4 is set up and waits
     if (s3.live?.npu && n?.state !== "off" && !npuDead) return { dot: WAIT, text: t("st.waiting", { m: model }), sub: sizes };
   }

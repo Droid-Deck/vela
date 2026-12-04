@@ -1,24 +1,24 @@
 #!/bin/sh
-# Vela NPU system part, package 31: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR (CuNNy 2x & 1.5x SSAA incl. 1440p/1600p, QuickSRNet) & ML FrameGen 2.0 on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
+# Vela NPU system part, package 33: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR (CuNNy-4x24/4x32/8x32 2x & 1.5x SSAA incl. 1080p/1200p/1440p/1600p, QuickSRNet) & ML FrameGen 2.1 on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
 # Snapdragon 8 Gen 3, SM8650; Snapdragon 8 Elite, SM8750, experimental; Snapdragon 8 Elite Gen 5, SM8850, experimental).
 # Needs sudo ONCE (it adds a system extension, a udev rule and system services). Run in Desktop mode -> Konsole, game closed:
 #   curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh | sudo sh
 # What it does:
-#   1. downloads vela-npu-sysext-31.raw (NPU daemon, 18 One-View v3 FSR 4 graphs incl. 1440p, 15 Universal NPU SR graphs incl. CuNNy-4x24-NVL 2x/1.5x/1440p/1600p & 0-spill SESR-M11, 5 ML FrameGen graphs incl. MIT Practical-RIFE v4.25-lite & 0-spill U8 FG 2.0 across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
+#   1. downloads vela-npu-sysext-33.raw (NPU daemon with SR+FG co-scheduling, 18 One-View v3 FSR 4 graphs incl. 1440p, 22 Universal NPU SR graphs incl. 0-spill CuNNy-4x32/8x32-NVL 1080p/1200p/1440p 2x & 1.5x SSAA, CuNNy-4x24-NVL 2x/1.5x/1440p/1600p & SESR-M11, 6 ML FrameGen graphs incl. 0-spill MIT Practical-RIFE v4.25-lite 288x160/256x160 & U8 FG 2.0 across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
 #      Qualcomm AI Engine Direct (QNN) runtime 2.47.0.260601, unmodified) and checks its sha256;
 #   2. reads the DSP shell and C++ runtime (3 files) read-only from your device's own dsp partition;
 #   3. installs both as systemd system extensions in /var/lib/extensions (nothing in armadaOS is overwritten), enables the
 #      NPU daemon, and checks each graph with a fixed input. Prints "Vela NPU: OK" or "Vela NPU: FAILED" + the reason.
-# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-31.raw>, --force.
+# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-33.raw>, --force.
 # The image carries the QNN runtime (no SDK download); library search paths: /usr/lib64/vela-npu only; root:root, umask 022.
 set -u
 umask 022
-VER=31
-# TAG: the release that carries vela-npu-sysext-31.raw (Vela 0.17.0; the image is attached to that release as an asset)
-TAG=v0.17.0
+VER=33
+# TAG: the release that carries vela-npu-sysext-33.raw (Vela 0.18.0; the image is attached to that release as an asset)
+TAG=v0.18.0
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
-IMAGE_SHA256=cdf871a3c149d12cc4a1be29516c376d2ef7f911eac575aea537a3d6d4cce605
+IMAGE_SHA256=409c7ac71e8b5df1da4ca4ecc1f01ae6310b4bf9c81dd3f896f868f54f4e140b
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.
@@ -102,7 +102,7 @@ if [ -n "$DT" ]; then
   compat=$(tr '\0' '\n' < "$DT" 2>/dev/null)
   sid=$(cat /sys/devices/soc0/soc_id 2>/dev/null || true)
   if echo "$compat" | grep -qx "qcom,sm8550" || echo "$compat" | grep -qx "qcom,qcs8550" || [ "$sid" = 519 ] || [ "$sid" = 536 ] || [ "$sid" = 603 ]; then CHIP=SM8550
-  elif echo "$compat" | grep -qx "qcom,sm8650" || [ "$sid" = 557 ] || [ "$sid" = 577 ]; then CHIP=SM8650
+  elif echo "$compat" | grep -qx "qcom,sm8650" || echo "$compat" | grep -qx "qcom,sm8650p" || echo "$compat" | grep -qx "qcom,qcs8650" || [ "$sid" = 557 ] || [ "$sid" = 577 ] || [ "$sid" = 657 ] || [ "$sid" = 658 ]; then CHIP=SM8650
   elif echo "$compat" | grep -qx "qcom,sm8750" || [ "$sid" = 618 ] || [ "$sid" = 639 ] || [ "$sid" = 706 ]; then CHIP=SM8750
   elif echo "$compat" | grep -qx "qcom,kaanapali" || echo "$compat" | grep -qx "qcom,sm8850" || echo "$compat" | grep -qx "qcom,canoe" || echo "$compat" | grep -qx "qcom,canoep" || [ "$sid" = 660 ] || [ "$sid" = 661 ]; then CHIP=SM8850
   else fail "the NPU graphs are built for Snapdragon 8 Gen 2 (SM8550), 8 Gen 3 (SM8650), 8 Elite (SM8750) and 8 Elite Gen 5 (SM8850) only; on this chip Vela runs FSR 4 on the GPU"; fi
@@ -210,7 +210,10 @@ curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 -o "$TMP" "$URL" || { ec
 head -n 1 "$TMP" | grep -qx "#!/bin/sh" || { echo "Vela NPU: FAILED - invalid installer header"; exit 1; }
 grep -q "https://github.com/zrprod9-cmyk/vela/releases/download/" "$TMP" || { echo "Vela NPU: FAILED - unexpected installer origin"; exit 1; }
 chmod 0700 "$TMP"
-exec /bin/sh "$TMP"
+rc=0
+/bin/sh "$TMP" ${1+"$@"} || rc=$?
+rm -f "$TMP"
+exit $rc
 UPD
 chown root:root /var/lib/vela-npu/vela-npu-update.sh.tmp && chmod 0755 /var/lib/vela-npu/vela-npu-update.sh.tmp
 mv -f /var/lib/vela-npu/vela-npu-update.sh.tmp /var/lib/vela-npu/vela-npu-update.sh
@@ -286,7 +289,7 @@ $g FAILED ${h:-none}"; fi
   if mkdir -p "$(dirname "$ANF_FILE")" 2>/dev/null && printf '%s\n' "$ANF_TXT" > "$ANF_FILE" 2>/dev/null; then chown "$USER_NAME" "$(dirname "$ANF_FILE")" "$ANF_FILE" 2>/dev/null || true; fi
 else say "  ANF graphs are not checked on $CHIP (Adreno Neural Fusion runs on the Snapdragon 8 Gen 2 and 8 Gen 3 only for now)"; fi
 say "  Universal NPU Upscaler & AMD FSR 4.0.2 ML FrameGen graphs (on-demand QNN HTP)"
-for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 mlfi_fg2_192_s128_3lvl_u8 rife425_lite_320_pyr_gs16; do s=fsr4npud_$g
+for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny4x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 mlfi_fg2_192_s128_3lvl_u8 rife425_lite_288x160_pyr_gs16 rife425_lite_256x160_pyr_gs16; do s=fsr4npud_$g
   ok=0; tries=0; o=""
   while [ $tries -lt 3 ]; do tries=$((tries + 1))
     o=$(runuser -u "$USER_NAME" -- /usr/lib64/vela-npu/fsr4npu-check --name "$s" --runs 5 2>&1) || true
@@ -300,7 +303,7 @@ for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720
   else
     reason=$(echo "$o" | grep -m1 "^FAIL" || echo "$o" | tail -n 1)
     jlog=$(journalctl -b -u "$UNIT" --no-pager -n 15 2>/dev/null | grep -E "rc 0x|FAIL|failed|timeout|timed out" | tail -n 1 | sed 's/.*fsr4npud\[[0-9]*\]: *//')
-    if { [ "$g" = "mlfi_fused_320_w8a8" ] || [ "$g" = "mlfi_fg2_192_s160_3lvl_u8" ] || [ "$g" = "mlfi_fg2_192_s128_3lvl_u8" ] || [ "$g" = "rife425_lite_320_pyr_gs16" ]; } && { [ "$CHIP" = SM8750 ] || [ "$CHIP" = SM8850 ]; }; then
+    if { [ "$g" = "mlfi_fused_320_w8a8" ] || [ "$g" = "mlfi_fg2_192_s160_3lvl_u8" ] || [ "$g" = "mlfi_fg2_192_s128_3lvl_u8" ] || [ "$g" = "rife425_lite_288x160_pyr_gs16" ] || [ "$g" = "rife425_lite_256x160_pyr_gs16" ]; } && { [ "$CHIP" = SM8750 ] || [ "$CHIP" = SM8850 ]; }; then
       say "  WARN $g (optional optical-flow FG skipped on experimental $CHIP; service $up${reason:+: $reason})"
       [ -n "$jlog" ] && say "       daemon log: $jlog"
     else
