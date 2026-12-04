@@ -2221,21 +2221,22 @@ class Sgsr3:
         vk_old = FSR4VK in st.get("files", {}) and os.path.isfile(src_vk) and self._md5(vk) != self._md5(src_vk)
         if state == "missing" and ours:
             state = "old"  # 0.8.15: a missing interceptor goes back like an older one (a foreign one never is touched)
-        if state == "old":
+        copied_dxgi = bool(state == "old" and ours)
+        if copied_dxgi:
             _atomic_copy(kit["src"]["dxgi.dll"], target)
         if vk_old:
             _atomic_copy(src_vk, vk)
-        if state in ("ours", "old") and st.get("dxgi_md5") != ours:
+        if state in ("ours", "old") and ours and st.get("dxgi_md5") != ours:
             st["dxgi_md5"] = ours  # an install before 0.8.11: record the hash once
             if state == "ours" and not vk_old:
                 self._write_state(d, st)
                 return False
-        if state != "old" and not vk_old:
+        if not copied_dxgi and not vk_old:
             return False
         st["updated_at"] = time.time()
         self._write_state(d, st)
         self.log(f"sgsr3: {appid} interceptor updated (game closed): "
-                 + (f"dxgi.dll {(old_md5 or '')[:8]} -> {(ours or '')[:8]}" if state == "old" else "dxgi.dll current")
+                 + (f"dxgi.dll {(old_md5 or '')[:8]} -> {(ours or '')[:8]}" if copied_dxgi else "dxgi.dll current")
                  + (f", {FSR4VK} -> {(self._md5(src_vk) or '')[:8]}" if vk_old else ""))
         return True
 

@@ -50,7 +50,8 @@ Package 17 has the FSR 4 networks of package 14 (rebuilt in a faster form, same 
 | `/var/lib/extensions/armada-vela-npu-qnn/` (root:root) | directory extension (name kept from the first installer): DSP shell `fastrpc_shell_unsigned_3`, `libc++.so.1`, `libc++abi.so.1` read from the device's own `dsp` partition | the device |
 | `/etc/systemd/system/vela-npu-boot.service` | starts the NPU service `vela-npu.service` after the extension merge at every boot | written by the installer |
 
-How the graph files are built and how to rebuild them byte for byte: [docs/npu-graphs.md](../docs/npu-graphs.md) (scripts in [`graphs/`](graphs/)).
+How the earlier (packages 12–19) 2-view graph files are built: [docs/npu-graphs.md](../docs/npu-graphs.md) (scripts in [`graphs/`](graphs/)).
+Starting from package 20, the optimized One-View FSR 4 graphs, W8A8 MLFI FrameGen graphs (`mlfi_s3_320`, `mlfi_fused*`), and Universal NPU SR graphs (`qsr_*`, `cunny_*`) are shipped as prebuilt context binaries inside the NPU sysext image across `v73` / `low4` / `v79` / `v81`; their internal tuning/generation scripts are not published.
 What is new in the package 17 graphs (the E-BS form of the main set, the low4 set, md5 and sha256 of every file): [`graphs/pkg17/README.md`](graphs/pkg17/README.md).
 
 The numbers in the main README were measured with an earlier NPU package. Package 14 measured the same on the Retroid Pocket 6

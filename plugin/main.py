@@ -104,7 +104,11 @@ class Plugin:
             self.npu.sync_manifest()
         except (OSError, ValueError) as e:
             decky.logger.error(f"npu: layer manifest: {e}")
-        self.npu_extra = npu_extra.NpuExtra(os.path.join(ASSETS, "npu"), home, settings, log=decky.logger.info, chip=self.chip)
+        self.npu_extra = npu_extra.NpuExtra(
+            os.path.join(ASSETS, "npu"), home, settings,
+            log=decky.logger.info, chip=self.chip,
+            service_ok=lambda: bool(self.npu.service().get("running")),
+        )
         try:
             self.npu_extra.sync_manifests()
             self.npu_extra.ensure_live()

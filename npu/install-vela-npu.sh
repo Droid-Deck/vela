@@ -1,24 +1,24 @@
 #!/bin/sh
-# Vela NPU system part, package 29: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR (CuNNy 2x & 1.5x SSAA, QuickSRNet) & ML FrameGen on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
+# Vela NPU system part, package 30: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR (CuNNy 2x & 1.5x SSAA, QuickSRNet) & ML FrameGen on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
 # Snapdragon 8 Gen 3, SM8650; Snapdragon 8 Elite, SM8750, experimental; Snapdragon 8 Elite Gen 5, SM8850, experimental).
 # Needs sudo ONCE (it adds a system extension, a udev rule and system services). Run in Desktop mode -> Konsole, game closed:
 #   curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh | sudo sh
 # What it does:
-#   1. downloads vela-npu-sysext-29.raw (NPU daemon, 17 One-View v3 FSR 4 graphs, 13 Universal NPU SR graphs incl. CuNNy-4x24-NVL 2x & 1.5x SSAA & 0-spill SESR-M11, 5 AMD FSR 4.0.2 ML FrameGen graphs across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
+#   1. downloads vela-npu-sysext-30.raw (NPU daemon, 17 One-View v3 FSR 4 graphs, 13 Universal NPU SR graphs incl. CuNNy-4x24-NVL 2x & 1.5x SSAA & 0-spill SESR-M11, 5 AMD FSR 4.0.2 ML FrameGen graphs across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
 #      Qualcomm AI Engine Direct (QNN) runtime 2.47.0.260601, unmodified) and checks its sha256;
 #   2. reads the DSP shell and C++ runtime (3 files) read-only from your device's own dsp partition;
 #   3. installs both as systemd system extensions in /var/lib/extensions (nothing in armadaOS is overwritten), enables the
 #      NPU daemon, and checks each graph with a fixed input. Prints "Vela NPU: OK" or "Vela NPU: FAILED" + the reason.
-# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-29.raw>, --force.
+# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-30.raw>, --force.
 # The image carries the QNN runtime (no SDK download); library search paths: /usr/lib64/vela-npu only; root:root, umask 022.
 set -u
 umask 022
-VER=29
-# TAG: the release that carries vela-npu-sysext-29.raw (Vela 0.16.2; the image is attached to that release as an asset)
-TAG=v0.16.2
+VER=30
+# TAG: the release that carries vela-npu-sysext-30.raw (Vela 0.16.4; the image is attached to that release as an asset)
+TAG=v0.16.4
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
-IMAGE_SHA256=d321d3a3e60f671e50ebb4b6bd84af9ff6748e10a6f76f80e6eb502585d273e3
+IMAGE_SHA256=df92f9008d118cc59733f83430fe68e79d3e54d6bdebec4b61c34abb241309f8
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.

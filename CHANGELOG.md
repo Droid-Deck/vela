@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.16.4 — 2026-12-04 (with NPU Package 30)
+
+- **Much cleaner FrameGen on fast camera pans & turns (`+4.03 dB` full-frame / `+4.17 dB` screen edges):**
+  - Upgraded optical-flow post-processing (`decode_mlfi_s1`) from `240×135` to **`480×270`** with coarse 5-tap cross-median filtering, edge-gated neighbor search (`2×2` corners + `±2`-cell wide neighbors), 2-scale symmetric sub-pixel refinement (`±3.0 px` / `±1.25 px`), and HDR Reinhard compression so thin silhouettes and fast pans stay crisp instead of tearing or smearing.
+  - Upgraded SDR, 10-bit, and HDR16F warp shaders with proper screen-edge OOB disocclusion, motion-gated ghosting suppression, flow-asymmetry one-sided warping, and fixed a false-positive temporal guard that could erase moving foreground objects over flat backgrounds (such as water or sky).
+- **NPU Package 30 (`fsr4npud` daemon fixes for Snapdragon 8 Elite / Gen 5 & 8 Gen 3):**
+  - Fixed premature `HMX_V2` power-config probing before `DCVS_V3` during QNN backend initialization (`rc 0x32c9` on HTP `v75` / `v79` / `v81`), keeping `HMX_V2` voting cleanly ordered after `DCVS_V3`.
+  - Added `FSR4NPUD_SELFCHECK=strict|warn|off` (`--selfcheck`) so experimental Snapdragon 8 Elite / Gen 5 devices whose runtime produces a different self-check hash can run on the NPU without blocking daemon startup ([#7](https://github.com/zrprod9-cmyk/vela/issues/7)).
+- **Plugin & report fixes:**
+  - `vela-launch` no longer appends `-dx12` / `-d3d12` when the game's launch command already explicitly passes `-dx11`, `-d3d11`, `-vulkan`, or `-opengl` (fixing startup crashes in games such as *Caravan SandWitch*).
+  - Suppressed false-positive `"Steam FPS limit"` banners on high-refresh-rate displays (such as 144 Hz) when Gamescope's environment still holds a stale cap below live FPS.
+  - Universal NPU Upscale and FrameGen readiness now verifies that `vela-npu.service` is actually running (showing a clear `"NPU service is not running"` hint when the daemon is down instead of appearing ready).
+  - Problem reports now fall back to the last 40 boot-journal lines of `vela-npu` / `vela-npu-setup` when the 30-minute run window is empty, and fixed an unhandled `FileNotFoundError` in static-FSR refresh when no bundled `dxgi.dll` is present.
+
 ## 0.16.3 — 2026-12-02 (uses NPU Package 29)
 
 - **Removed unsupported `dinput8.dll` from the manual Proxy DLL selector:** OptiScaler does not support `dinput8.dll` (`Unsupported dll name: DINPUT8.dll`), which caused crashes on startup when selected (for example in *Monster Hunter: World*). Replaced it with `d3d12.dll` so every option in the selector (`dxgi.dll`, `version.dll`, `winmm.dll`, `dbghelp.dll`, `wininet.dll`, `winhttp.dll`, `d3d12.dll`) matches OptiScaler's supported proxy DLLs, and kept automatic cleanup of any leftover `dinput8=n,b` launch overrides.

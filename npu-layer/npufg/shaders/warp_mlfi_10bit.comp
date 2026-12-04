@@ -130,12 +130,6 @@ void main() {
             fl = texture(uFlowTex, flSampleUv);
         }
 
-        vec4 flH = subgroupQuadSwapHorizontal(fl);
-        vec4 flV = subgroupQuadSwapVertical(fl);
-        vec4 dFl = max(abs(fl - flH), abs(fl - flV));
-        vec2 dPx = max(dFl.xy, dFl.zw) * texSize;
-        bool isFlowEdge = (max(dPx.x, dPx.y) > 0.35);
-
         float16_t t  = float16_t(pc.t);
         float16_t s0 = float16_t(2.0) * t;
         float16_t s1 = float16_t(2.0) * (float16_t(1.0) - t);
@@ -176,73 +170,20 @@ void main() {
         f16vec3 rawW1 = i1;
         vec2 uv0 = uv;
         vec2 uv1 = uv;
+        bool oob0 = false;
+        bool oob1 = false;
 
         if (mvMag2 > 1e-8) {
-            if (isFlowEdge) {
-                ivec2 flSz = textureSize(uFlowTex, 0);
-                vec2 fPos = flSampleUv * vec2(flSz) - 0.5;
-                ivec2 fc0 = clamp(ivec2(floor(fPos)), ivec2(0), flSz - 1);
-                ivec2 fc1 = min(fc0 + ivec2(1), flSz - 1);
-                vec4 fa = texelFetch(uFlowTex, fc0, 0);
-                vec4 fb = texelFetch(uFlowTex, ivec2(fc1.x, fc0.y), 0);
-                vec4 fc = texelFetch(uFlowTex, ivec2(fc0.x, fc1.y), 0);
-                vec4 fd = texelFetch(uFlowTex, fc1, 0);
-
-                float ma = dot(fa.xy, fa.xy) + dot(fa.zw, fa.zw);
-                float mb = dot(fb.xy, fb.xy) + dot(fb.zw, fb.zw);
-                float mc = dot(fc.xy, fc.xy) + dot(fc.zw, fc.zw);
-                float md = dot(fd.xy, fd.xy) + dot(fd.zw, fd.zw);
-
-                vec4 fFast = fa; float mFast = ma;
-                if (mb > mFast) { fFast = fb; mFast = mb; }
-                if (mc > mFast) { fFast = fc; mFast = mc; }
-                if (md > mFast) { fFast = fd; mFast = md; }
-
-                vec4 fSlow = fa; float mSlow = ma;
-                if (mb < mSlow) { fSlow = fb; mSlow = mb; }
-                if (mc < mSlow) { fSlow = fc; mSlow = mc; }
-                if (md < mSlow) { fSlow = fd; mSlow = md; }
-
-                vec2 dFS = max(abs(fFast.xy - fSlow.xy), abs(fFast.zw - fSlow.zw)) * texSize;
-                if (max(dFS.x, dFS.y) > 1.8) {
-                    vec2 f0F, f1F, f0S, f1S;
-                    computeFlowOffsets(fFast, is3x, pc.t, f0F, f1F);
-                    computeFlowOffsets(fSlow, is3x, pc.t, f0S, f1S);
-                    vec2 uv0F = clamp(uv + f0F, vec2(0.0), vec2(1.0));
-                    vec2 uv1F = clamp(uv + f1F, vec2(0.0), vec2(1.0));
-                    vec2 uv0S = clamp(uv + f0S, vec2(0.0), vec2(1.0));
-                    vec2 uv1S = clamp(uv + f1S, vec2(0.0), vec2(1.0));
-
-                    f16vec3 c0F = f16vec3(texture(uImg0, uv0F).rgb);
-                    f16vec3 c1F = f16vec3(texture(uImg1, uv1F).rgb);
-                    f16vec3 c0S = f16vec3(texture(uImg0, uv0S).rgb);
-                    f16vec3 c1S = f16vec3(texture(uImg1, uv1S).rgb);
-
-                    float16_t eFast = max3h(abs(c0F - c1F));
-                    float16_t eSlow = max3h(abs(c0S - c1S));
-                    if (eFast <= eSlow) {
-                        fl = fFast; fl0 = f0F; fl1 = f1F;
-                        uv0 = uv0F; uv1 = uv1F;
-                        rawW0 = c0F; rawW1 = c1F;
-                    } else {
-                        fl = fSlow; fl0 = f0S; fl1 = f1S;
-                        uv0 = uv0S; uv1 = uv1S;
-                        rawW0 = c0S; rawW1 = c1S;
-                    }
-                    mvMag2 = max(dot(fl0, fl0), dot(fl1, fl1));
-                    mvBase2 = is3x ? max(dot(fl.xy, fl.xy), dot(fl.zw, fl.zw)) : mvMag2;
-                } else {
-                    uv0 = clamp(uv + fl0, vec2(0.0), vec2(1.0));
-                    uv1 = clamp(uv + fl1, vec2(0.0), vec2(1.0));
-                    rawW0 = f16vec3(texture(uImg0, uv0).rgb);
-                    rawW1 = f16vec3(texture(uImg1, uv1).rgb);
-                }
-            } else {
-                uv0 = clamp(uv + fl0, vec2(0.0), vec2(1.0));
-                uv1 = clamp(uv + fl1, vec2(0.0), vec2(1.0));
-                rawW0 = f16vec3(texture(uImg0, uv0).rgb);
-                rawW1 = f16vec3(texture(uImg1, uv1).rgb);
-            }
+            vec2 rawUv0 = uv + fl0;
+            vec2 rawUv1 = uv + fl1;
+            oob0 = (rawUv0.x < 0.0 || rawUv0.x > 1.0 || rawUv0.y < 0.0 || rawUv0.y > 1.0);
+            oob1 = (rawUv1.x < 0.0 || rawUv1.x > 1.0 || rawUv1.y < 0.0 || rawUv1.y > 1.0);
+            uv0 = clamp(rawUv0, vec2(0.0), vec2(1.0));
+            uv1 = clamp(rawUv1, vec2(0.0), vec2(1.0));
+            rawW0 = f16vec3(texture(uImg0, uv0).rgb);
+            rawW1 = f16vec3(texture(uImg1, uv1).rgb);
+            if (oob0 && !oob1) rawW0 = rawW1;
+            else if (oob1 && !oob0) rawW1 = rawW0;
             ml0 = rawW0;
             ml1 = rawW1;
         }
@@ -266,7 +207,8 @@ void main() {
                                        smoothsteph(semiLo, semiHi, warpDis);
                     float16_t semiEv = isSemi * moving * (float16_t(1.0) + gradBoost * float16_t(0.35));
                     if (opaqueEv > float16_t(0.12)) {
-                        hHere = clamp(max(prevHud, opaqueEv * float16_t(0.72)) + opaqueEv * float16_t(0.30), float16_t(0.0), float16_t(1.0));
+                        float16_t stepGain = mix(float16_t(0.32), float16_t(0.62), gradBoost);
+                        hHere = clamp(prevHud + opaqueEv * stepGain, float16_t(0.0), float16_t(1.0));
                     } else if (semiEv > float16_t(0.15)) {
                         hHere = clamp(prevHud * float16_t(0.88) + semiEv * float16_t(0.24), float16_t(0.0), float16_t(0.92));
                     } else if (staticDiff < float16_t(0.018)) {
@@ -299,8 +241,10 @@ void main() {
             if (mvMag2 > crMvMin && max(hHere, max(h0, h1)) < float16_t(0.12)) {
                 float16_t edgeE = max(max3h(abs(ml0 - i0)), max(max3h(abs(ml1 - i1)), max3h(abs(ml0 - ml1))));
                 if (edgeE > crEdgeMin) {
-                    ml0 = sampleCatmullRom5(uImg0, uv0, texSize, invSize);
-                    ml1 = sampleCatmullRom5(uImg1, uv1, texSize, invSize);
+                    if (!oob0) ml0 = sampleCatmullRom5(uImg0, uv0, texSize, invSize);
+                    if (!oob1) ml1 = sampleCatmullRom5(uImg1, uv1, texSize, invSize);
+                    if (oob0 && !oob1) ml0 = ml1;
+                    else if (oob1 && !oob0) ml1 = ml0;
                 }
             }
 
@@ -318,8 +262,8 @@ void main() {
         f16vec3 iMix = mix(i0, i1, t);
         if ((pc.flags & 4) != 0) {
             f16vec2 val = f16vec2(texture(uGameValTex, uv).rg);
-            bool v0 = (val.x > float16_t(0.5));
-            bool v1 = (val.y > float16_t(0.5));
+            bool v0 = (val.x > float16_t(0.5)) && !(oob0 && !oob1);
+            bool v1 = (val.y > float16_t(0.5)) && !(oob1 && !oob0);
             if (v0 != v1) {
                 outRgb = v0 ? ml0 : ml1;
             } else {
@@ -352,24 +296,70 @@ void main() {
                 }
             }
         } else {
+            if (mvMag2 > 1e-8) {
+                float mvPx = max(length(fl0 * texSize), length(fl1 * texSize));
+                if (mvPx > 10.0) {
+                    float16_t warpDiff = max3h(abs(ml0 - ml1));
+                    float16_t fastMv = float16_t(smoothstep(10.0, 24.0, mvPx));
+                    float16_t warpGood = smoothsteph(float16_t(0.015), float16_t(0.065), staticDiff - warpDiff);
+                    float16_t supp = fastMv * warpGood * float16_t(0.90);
+                    if (supp > float16_t(0.001)) {
+                        float16_t removed = (w.x + w.y + w4) * supp;
+                        float16_t keep = float16_t(1.0) - supp;
+                        w.x *= keep; w.y *= keep; w4 *= keep;
+                        float16_t wsW = w.z + w.w;
+                        float16_t p0 = (wsW > float16_t(0.05)) ? (w.z / wsW) : (float16_t(1.0) - t);
+                        w.z += removed * p0;
+                        w.w += removed * (float16_t(1.0) - p0);
+                    }
+                }
+            }
+
             float16_t warpDisagree = abs(dot(ml0 - ml1, lw));
-            float16_t occHard = smoothsteph(float16_t(0.05), float16_t(0.16), warpDisagree);
-            float16_t wWarp = w.z + w.w;
-            if (occHard > float16_t(0.001) && wWarp > float16_t(0.05)) {
-                float16_t p0 = w.z / wWarp;
-                float16_t pHard = smoothsteph(float16_t(0.38), float16_t(0.62), p0);
-                float16_t pFinal = mix(p0, pHard, occHard * float16_t(0.85));
-                w.z = wWarp * pFinal;
-                w.w = wWarp * (float16_t(1.0) - pFinal);
+            bool oobOne = (oob0 != oob1);
+            float16_t occ = float16_t(0.0);
+            float16_t pick0 = float16_t(0.5);
+            if (oobOne) {
+                occ = float16_t(1.0);
+                pick0 = oob1 ? float16_t(1.0) : float16_t(0.0);
+            } else if (mvMag2 > 4.0e-6 && warpDisagree > float16_t(0.04)) {
+                vec4 flAt0 = texture(uFlowTex, uv0);
+                vec4 flAt1 = texture(uFlowTex, uv1);
+                float err0 = oob0 ? 999.0 : length((flAt0.xy - fl.xy) * texSize);
+                float err1 = oob1 ? 999.0 : length((flAt1.zw - fl.zw) * texSize);
+                float asym = abs(err0 - err1);
+                float minE = min(err0, err1);
+                float isDisocc = smoothstep(6.0, 18.0, asym) * (1.0 - smoothstep(6.0, 16.0, minE));
+                occ = float16_t(isDisocc) * smoothsteph(float16_t(0.04), float16_t(0.16), warpDisagree);
+                pick0 = (err0 < err1) ? float16_t(1.0) : float16_t(0.0);
+            }
+            if (occ > float16_t(0.001)) {
+                float16_t wWarp = w.z + w.w;
+                if (wWarp > float16_t(0.05)) {
+                    float16_t p0 = w.z / wWarp;
+                    float16_t pFinal = mix(p0, pick0, occ * float16_t(0.90));
+                    w.z = wWarp * pFinal;
+                    w.w = wWarp * (float16_t(1.0) - pFinal);
+                }
+                float16_t redir = occ * smoothsteph(float16_t(0.025), float16_t(0.075), staticDiff) * float16_t(0.80);
+                if (redir > float16_t(0.001)) {
+                    float16_t rem = (w.x + w.y + w4) * redir;
+                    float16_t keep = float16_t(1.0) - redir;
+                    w.x *= keep; w.y *= keep; w4 *= keep;
+                    w.z += rem * pick0;
+                    w.w += rem * (float16_t(1.0) - pick0);
+                }
             }
             outRgb = (w.x + w4 * (float16_t(1.0) - t)) * i0 + (w.y + w4 * t) * i1 + w.z * ml0 + w.w * ml1;
         }
 
         if (hudOn && mvMag2 > 2.25e-6) {
             float16_t warpErr = min(max3h(abs(outRgb - i0)), max3h(abs(outRgb - i1)));
-            float16_t instGuard = (float16_t(1.0) - smoothsteph(float16_t(0.008), float16_t(0.025), staticDiff)) *
-                                  smoothsteph(float16_t(0.024), float16_t(0.075), warpErr);
-            float16_t tempGuard = smoothsteph(float16_t(0.28), float16_t(0.68), hHere) *
+            float16_t gradGate = smoothsteph(float16_t(0.030), float16_t(0.085), spGrad);
+            float16_t instGuard = gradGate *
+                                  (float16_t(1.0) - smoothsteph(float16_t(0.008), float16_t(0.024), staticDiff)) *
+                                  smoothsteph(float16_t(0.030), float16_t(0.090), warpErr);
+            float16_t tempGuard = smoothsteph(float16_t(0.42), float16_t(0.75), hHere) *
                                   (float16_t(1.0) - smoothsteph(float16_t(0.015), float16_t(0.065), staticDiff));
             float16_t edgeGuard = smoothsteph(float16_t(0.04), float16_t(0.12), spGrad) *
                                   (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.018), staticDiff)) *

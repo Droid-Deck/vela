@@ -850,7 +850,16 @@ class Reporter:
                          f"--since=@{start}", f"--until=@{end}"])
         if out is None:
             return None
-        return out.splitlines()[-JOURNAL_LINES:]
+        lines = out.splitlines()
+        if lines:
+            return lines[-JOURNAL_LINES:]
+        # If no lines fell in the run window (e.g. vela-npu.service failed at boot before the game ran,
+        # like self-check exit 4 or missing cDSP), include the current boot's tail so the failure is visible.
+        boot = self._cmd(["journalctl", "-b", "-u", "vela-npu", "-u", "vela-npu-setup",
+                          "-q", "--no-pager", "-o", "short-iso", "-n", "40"])
+        if boot and boot.strip():
+            return ["# (no lines in run window; current boot tail of vela-npu / vela-npu-setup)"] + boot.splitlines()[-40:]
+        return []
 
     def plugin_log_lines(self, appid):
         d = self.plugin_log_dir

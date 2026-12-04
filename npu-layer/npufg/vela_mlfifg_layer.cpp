@@ -346,9 +346,9 @@ struct FgSwapState {
   VkDescriptorSet dsPackQrgb[4]{};
   VkDescriptorSet dsBridge[4]{};
   VkDescriptorSet dsBridgeGm[4]{};
-  VkDescriptorSet dsDecS1[2]{};
+  VkDescriptorSet dsDecS1[4][2]{};
   VkDescriptorSet dsDecS3[2]{};
-  VkDescriptorSet dsDecS1Fused[2]{};
+  VkDescriptorSet dsDecS1Fused[4][2]{};
   VkDescriptorSet dsDecS3Fused[2]{};
   VkDescriptorSet dsHudMask[4][2]{};
   VkDescriptorSet dsHudMaskGm[4][2]{};
@@ -1543,12 +1543,14 @@ static void presenterLoop(FgSwapState* s) {
       d->cmdBarrier(cb, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     0, 0, nullptr, invCnt, npuInval, decPreCnt, decPre);
 
-      /* Dispatch decode_s1 (if !skipS1) and decode_s3 back-to-back so Adreno overlaps both concurrently */
+      /* Dispatch decode_s1 (480x270 refined flow, if !skipS1) and decode_s3 back-to-back so Adreno overlaps both concurrently */
       if (!skipS1) {
         d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecS1);
-        VkDescriptorSet d1s = usedFused ? s->dsDecS1Fused[p] : s->dsDecS1[p];
+        VkDescriptorSet d1s = usedFused ? s->dsDecS1Fused[pair][p] : s->dsDecS1[pair][p];
         d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecS1, 0, 1, &d1s, 0, nullptr);
-        d->cmdDispatch(cb, (240 + 15) / 16, (135 + 15) / 16, 1);
+        struct { int outW, outH, isHdrFloat; } pcDec1{(int)s->W, (int)s->H, s->isHdrFloat};
+        d->cmdPushConst(cb, s->plDecS1, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcDec1), &pcDec1);
+        d->cmdDispatch(cb, (480 + 15) / 16, (270 + 15) / 16, 1);
       }
 
       d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecS3);
@@ -2724,7 +2726,7 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
 
   uint32_t hudW = (s->W + 1u) >> 1, hudH = (s->H + 1u) >> 1;
   for (int i = 0; i < 2; i++) {
-    if (!createImg2D(d, 240, 135, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
+    if (!createImg2D(d, 480, 270, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
                      0, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                      &s->flowImg[i], &s->flowMem[i], &s->flowView[i])) return false;
     if (!createImg2D(d, s->s3W, s->s3H, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
@@ -2906,12 +2908,20 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   VkDescriptorSetLayoutCreateInfo dBrGm{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 6, bBridgeGm};
   d->createDsl(d->dev, &dBrGm, nullptr, &s->dslBridgeGm);
 
+  VkDescriptorSetLayoutBinding bDecS1[4] = {
+    {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+  };
+  VkDescriptorSetLayoutCreateInfo d3s1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, bDecS1};
+  d->createDsl(d->dev, &d3s1, nullptr, &s->dslDecS1);
+
   VkDescriptorSetLayoutBinding bDec[2] = {
     {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
   };
   VkDescriptorSetLayoutCreateInfo d3{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, bDec};
-  d->createDsl(d->dev, &d3, nullptr, &s->dslDecS1);
   d->createDsl(d->dev, &d3, nullptr, &s->dslDecS3);
 
   VkDescriptorSetLayoutBinding bHud[5] = {
@@ -2954,6 +2964,7 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
 
   VkPushConstantRange pcrP{VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
   VkPushConstantRange pcrBrGm{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+  VkPushConstantRange pcrDecS1{VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
   VkPushConstantRange pcrDecS3{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
   VkPushConstantRange pcrHud{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
   VkPushConstantRange pcrW{VK_SHADER_STAGE_COMPUTE_BIT, 0, 20};
@@ -2962,7 +2973,7 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   VkPipelineLayoutCreateInfo plPQ{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslPackQrgb, 1, &pcrP};
   VkPipelineLayoutCreateInfo plBr{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslBridge, 1, &pcrBrGm};
   VkPipelineLayoutCreateInfo plBrGm{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslBridgeGm, 1, &pcrBrGm};
-  VkPipelineLayoutCreateInfo plDS1{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslDecS1, 0, nullptr};
+  VkPipelineLayoutCreateInfo plDS1{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslDecS1, 1, &pcrDecS1};
   VkPipelineLayoutCreateInfo plDS3{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslDecS3, 1, &pcrDecS3};
   VkPipelineLayoutCreateInfo plHud{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslHudMask, 1, &pcrHud};
   VkPipelineLayoutCreateInfo plW{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslWarp, 1, &pcrW};
@@ -3017,17 +3028,7 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
   VkDescriptorImageInfo diDummyVal{s->samp, s->dummyValView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 
   for (int p = 0; p < 2; p++) {
-    VkDescriptorImageInfo diFl{VK_NULL_HANDLE, s->flowView[p], VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo diW{VK_NULL_HANDLE, s->weightsView[p], VK_IMAGE_LAYOUT_GENERAL};
-    if (s->s1.buf) {
-      VkDescriptorSetAllocateInfo da1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslDecS1};
-      d->allocDs(d->dev, &da1, &s->dsDecS1[p]);
-      VkWriteDescriptorSet w1[2] = {
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1[p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS1Out, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1[p], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diFl, nullptr, nullptr},
-      };
-      d->updateDs(d->dev, 2, w1, 0, nullptr);
-    }
 
     VkDescriptorSetAllocateInfo da2{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslDecS3};
     d->allocDs(d->dev, &da2, &s->dsDecS3[p]);
@@ -3040,14 +3041,6 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
     }
 
     if (s->hasFusedNpu) {
-      VkDescriptorSetAllocateInfo da1f{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslDecS1};
-      d->allocDs(d->dev, &da1f, &s->dsDecS1Fused[p]);
-      VkWriteDescriptorSet w1f[2] = {
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1Fused[p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbFusedFlow, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1Fused[p], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diFl, nullptr, nullptr},
-      };
-      d->updateDs(d->dev, 2, w1f, 0, nullptr);
-
       VkDescriptorImageInfo diWF{VK_NULL_HANDLE, s->weightsFusedView[p] ? s->weightsFusedView[p] : s->weightsView[p], VK_IMAGE_LAYOUT_GENERAL};
       VkDescriptorSetAllocateInfo da2f{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslDecS3};
       d->allocDs(d->dev, &da2f, &s->dsDecS3Fused[p]);
@@ -3063,6 +3056,32 @@ static bool initFgNpu(DevData* d, FgSwapState* s) {
     int a = i, b = (i + 1) % 4;
     VkDescriptorImageInfo diA{s->samp, s->histView[a], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkDescriptorImageInfo diB{s->samp, s->histView[b], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+    for (int p = 0; p < 2; p++) {
+      VkDescriptorImageInfo diFl{VK_NULL_HANDLE, s->flowView[p], VK_IMAGE_LAYOUT_GENERAL};
+      if (s->s1.buf) {
+        VkDescriptorSetAllocateInfo da1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslDecS1};
+        d->allocDs(d->dev, &da1, &s->dsDecS1[i][p]);
+        VkWriteDescriptorSet w1[4] = {
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbS1Out, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1[i][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diFl, nullptr, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1[i][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1[i][p], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
+        };
+        d->updateDs(d->dev, 4, w1, 0, nullptr);
+      }
+      if (s->hasFusedNpu) {
+        VkDescriptorSetAllocateInfo da1f{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslDecS1};
+        d->allocDs(d->dev, &da1f, &s->dsDecS1Fused[i][p]);
+        VkWriteDescriptorSet w1f[4] = {
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1Fused[i][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbFusedFlow, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1Fused[i][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diFl, nullptr, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1Fused[i][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diA, nullptr, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsDecS1Fused[i][p], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diB, nullptr, nullptr},
+        };
+        d->updateDs(d->dev, 4, w1f, 0, nullptr);
+      }
+    }
 
     VkDescriptorSetAllocateInfo daQ{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslPackQrgb};
     d->allocDs(d->dev, &daQ, &s->dsPackQrgb[i]);
@@ -4619,9 +4638,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
 
     if (!readySkipS1) {
       d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecS1);
-      VkDescriptorSet d1s = readyUsedFused ? s->dsDecS1Fused[p] : s->dsDecS1[p];
+      VkDescriptorSet d1s = readyUsedFused ? s->dsDecS1Fused[readyPair][p] : s->dsDecS1[readyPair][p];
       d->cmdBindDs(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecS1, 0, 1, &d1s, 0, nullptr);
-      d->cmdDispatch(s->cbPack, (240 + 15) / 16, (135 + 15) / 16, 1);
+      struct { int outW, outH, isHdrFloat; } pcDec1{(int)s->W, (int)s->H, s->isHdrFloat};
+      d->cmdPushConst(s->cbPack, s->plDecS1, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcDec1), &pcDec1);
+      d->cmdDispatch(s->cbPack, (480 + 15) / 16, (270 + 15) / 16, 1);
     }
 
     d->cmdBindPipe(s->cbPack, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecS3);

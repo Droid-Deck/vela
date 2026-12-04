@@ -1,6 +1,6 @@
 {
   "name": "upscale",
-  "version": "0.16.3",
+  "version": "0.16.4",
   "description": "Vela, per-game upscaling: FSR 4, FSR 3 and SGSR 2 instead of the game's DLSS/FSR, picked by hand",
   "type": "module",
   "scripts": {

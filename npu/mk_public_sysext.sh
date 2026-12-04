@@ -1,14 +1,12 @@
 #!/bin/sh
-# Builds the Vela NPU system part, package 29: the systemd system extension vela-npu-sysext-29.raw.
-# Changes vs package 28:
-#   - Adds CuNNy-4x24-NVL 1.5x SSAA (720p -> 1440p -> 1080p Lanczos-2 folded d2s3: cunny_m15x_720_d2s3.bin)
-#     across all 4 HTP targets (v73, low4, v79, v81): 0 B VTCM spill on v73/v79/v81, 3.58 ms NPU / 4.13 ms RT on SM8550.
-#   - Rebuilds mlfi_fused_320_w8a8.bin across all 4 HTP targets with clean standard HTP config (hvx_threads=auto
-#     instead of hardcoded 4/6/8, no baked cores/shared_buffer conflicts, low4 fixed to dsp_arch=v73) fixing SM8750/Odin 3 install check.
+# Builds the Vela NPU system part, package 30: the systemd system extension vela-npu-sysext-30.raw.
+# Changes vs package 29:
+#   - fsr4npud: fixes HTP v75/v79/v81 auto-HMX_V2 probe order (sets DCVS_V3 before HMX_V2 so QNN no longer rejects with rc 0x32c9).
+#   - fsr4npud: adds FSR4NPUD_SELFCHECK=warn|off (--selfcheck) so units with minor non-bit-exact HMX variance can log diff stats without exit 4.
 # Reproducible: fixed SOURCE_DATE_EPOCH, all-root, no xattrs, 1 thread (two builds give the same sha256).
 set -e
 umask 022
-VER=29
+VER=30
 EPOCH=1761955200   # 2025-11-01 00:00 UTC
 SYSLIB=/usr/lib64/vela-npu
 dnf -y -q install squashfs-tools patchelf binutils >/dev/null 2>&1 || true

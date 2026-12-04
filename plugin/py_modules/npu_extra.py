@@ -315,7 +315,8 @@ def detect_conflicts(launch_options, sr="off", fg=False, home=None):
 
 class NpuExtra:
     def __init__(self, assets_dir, home, settings_dir, log=print, proc_net_unix="/proc/net/unix",
-                 graph_dir=npu.GRAPH_DIR, chip=None, live_dir=LIVE_DIR, proc_root="/proc"):
+                 graph_dir=npu.GRAPH_DIR, chip=None, live_dir=LIVE_DIR, proc_root="/proc",
+                 service_ok=None):
         self.assets = assets_dir
         self.home = home
         self.dir = os.path.join(settings_dir, "npu_extra")
@@ -326,6 +327,7 @@ class NpuExtra:
         self.chip = chip
         self._live_dir = live_dir
         self._proc_root = proc_root
+        self._service_ok = service_ok
 
     def _graph_dirs(self):
         dirs = [self._graph_dir]
@@ -344,6 +346,14 @@ class NpuExtra:
 
     def _chip_ok(self):
         return self.chip is None or bool(self.chip.get("npu"))
+
+    def _svc_ok(self):
+        if self._service_ok is None:
+            return True
+        try:
+            return bool(self._service_ok())
+        except Exception:
+            return False
 
     def sr_installed(self):
         if any(npu.socket_listening(self._proc, s) for s in SR_SOCKETS):
@@ -374,24 +384,24 @@ class NpuExtra:
         return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_ULTRA_GRAPHS)
 
     def sr_ready(self):
-        return self._chip_ok() and self.sr_layer_found() and self.sr_installed()
+        return self._chip_ok() and self._svc_ok() and self.sr_layer_found() and self.sr_installed()
 
     def sr_cunny_ready(self):
-        return self._chip_ok() and self.sr_layer_found() and self.sr_cunny_installed()
+        return self._chip_ok() and self._svc_ok() and self.sr_layer_found() and self.sr_cunny_installed()
 
     def sr_ultra_ready(self):
-        return self._chip_ok() and self.sr_layer_found() and self.sr_ultra_installed()
+        return self._chip_ok() and self._svc_ok() and self.sr_layer_found() and self.sr_ultra_installed()
 
     def sr_models(self):
         """Return list of Universal NPU SR neural models available for selection on this device."""
         models = []
-        if self.sr_cunny_ready():
-            models.append({"id": "cunny", "name": "CuNNy", "tag": "Recommended · ~1.6 ms", "ready": True})
+        if self.sr_cunny_installed():
+            models.append({"id": "cunny", "name": "CuNNy", "tag": "Recommended · ~1.6 ms", "ready": self.sr_cunny_ready()})
         models.append({"id": "qsr", "name": "QuickSRNet", "tag": "Extra sharp · ~2.4 ms", "ready": self.sr_ready()})
         return models
 
     def fg_ready(self):
-        return self._chip_ok() and self.fg_layer_found() and self.fg_installed()
+        return self._chip_ok() and self._svc_ok() and self.fg_layer_found() and self.fg_installed()
 
     # -- live ON/OFF control files & 1Hz telemetry (/tmp/vela-live/npufg-<appid>.ini, npusr-<appid>.ini)
 

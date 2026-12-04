@@ -436,18 +436,13 @@ static bool qnnOpen() {   // backend, device, power id, rpcmem: the fastrpc sess
   if (const char* sr = getenv("FSR4NPUD_SHARE_RESOURCES")) { if (sr[0] == '0') gShareResSupport.store(0); }
   { QnnDevice_Infrastructure_t inf = nullptr;   // create the power config id only; the vote follows the clients (powerVote)
     if (Q.deviceGetInfrastructure(&inf) == QNN_SUCCESS && inf) { gPerf = &((QnnHtpDevice_Infrastructure_t*)inf)->perfInfra; QK(gPerf->createPowerConfigId(0, 0, &gPcid));
-      // Probe HMX_V2 safely once on HTP v75/v79/v81 (non-fatal if refused; skipped on v73)
+      // Arm auto-HMX_V2 on HTP v75/v79/v81: QNN requires DCVS_V3 params to be set on gPcid BEFORE
+      // HMX_V2 (otherwise rc 0x32c9), so powerSendHmx() sends HMX_V2 right after powerSendOn() succeeds
+      // and cleanly disables gHmxV2Auto if any driver refuses it.
       const bool allowAutoHmx = !(getenv("FSR4NPUD_HMX_V2") && atoi(getenv("FSR4NPUD_HMX_V2")) == 0);
-      if (allowAutoHmx && gHtpArch >= 75) {
-        QnnHtpPerfInfrastructure_PowerConfig_t hp; memset(&hp, 0, sizeof hp);
-        hp.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_HMX_V2;
-        hp.hmxV2Config.hmxPickDefault = 1;
-        hp.hmxV2Config.hmxPerfMode = QNN_HTP_PERF_INFRASTRUCTURE_CLK_PERF_HIGH;
-        hp.hmxV2Config.hmxVoltageCornerMin = hp.hmxV2Config.hmxVoltageCornerTarget = hp.hmxV2Config.hmxVoltageCornerMax = DCVS_EXP_VCORNER_DISABLE;
-        const QnnHtpPerfInfrastructure_PowerConfig_t* c1[] = {&hp, nullptr};
-        Qnn_ErrorHandle_t he = gPerf->setPowerConfig(gPcid, c1);
-        gHmxV2Auto = (he == QNN_SUCCESS);
-        logf("power: HTP v%d HMX_V2 probe rc 0x%lx -> auto-HMX_V2 %s", gHtpArch, (unsigned long)he, gHmxV2Auto ? "ON" : "off");
+      gHmxV2Auto = (allowAutoHmx && gHtpArch >= 75);
+      if (gHtpArch >= 75) {
+        logf("power: HTP v%d auto-HMX_V2 %s (applies after DCVS_V3)", gHtpArch, gHmxV2Auto ? "armed" : "off");
       }
       logf("power: config id %u (HTP v%d), no vote until a client connects", gPcid, gHtpArch); } else logf("power: no HTP perf infrastructure, no votes"); }
   ((RInit)dlsym(hr, "rpcmem_init"))(); rAlloc = (RAlloc)dlsym(hr, "rpcmem_alloc"); rToFd = (RFd)dlsym(hr, "rpcmem_to_fd"); rFree = (RFree)dlsym(hr, "rpcmem_free");
@@ -1317,7 +1312,7 @@ static void loaderMain() {
     r->ms = now_ms() - t0; { std::lock_guard<std::mutex> l(gJobMu); gResults.push_back(r); } uint64_t v = 1; if (write(gWakeFd, &v, 8) != 8) {} } }
 
 static string loadedList() { string s; for (Graph* g : graphs) if (g->st == Graph::LOADED) s += (s.empty() ? "" : " ") + g->sock; return s.empty() ? "none" : s; }
-static string optGraphSet = "auto", gSetTxt = "released (no self-check)";
+static string optGraphSet = "auto", optSelfCheck = "strict", gSetTxt = "released (no self-check)";
 static void statusLine() { string st = "STATUS=serving " + to_string(graphs.size()) + " socket(s), alloc " + (isQnn ? gAllocName : string(gMemfd ? "memfd" : "vk")) + ", graphs: " + gSetTxt + ", loaded: " + loadedList(); sdNotify(st.c_str()); }
 static int loadedCount() { int n = 0; for (Graph* g : graphs) if (g->st == Graph::LOADED || g->st == Graph::LOADING) n++; return n; }
 static int optMaxGraphs = 0;   // 0 = off; the DSP session runs only about 52 graphs in total (measured), an ANF family counts its phase graphs
@@ -1428,8 +1423,9 @@ static int selfCheckRun(const string& path, uint64_t want, uint64_t* got, double
 // Returns 0 to go on, or the exit code. Sets the graphs' paths and gSetTxt.
 static int graphSetChoose() {
   const string low = optGraphDir + "/" + kLowDir; auto useLow = [&]() { for (Graph* g : graphs) g->path = low + "/" + g->name + ".bin"; };
-  if (optGraphSet == "released") { gSetTxt = "released (no self-check)"; logf("graph set: released, no self-check (--graph-set released)"); return 0; }
+  if (optGraphSet == "released" || optSelfCheck == "off") { gSetTxt = "released (no self-check)"; logf("graph set: released, no self-check (%s)", optSelfCheck == "off" ? "FSR4NPUD_SELFCHECK=off" : "--graph-set released"); return 0; }
   if (optGraphSet == "low") { useLow(); gSetTxt = "low4 (forced)"; logf("graph set: LOW, the 4 MB-plan graphs of %s for every graph, no self-check (--graph-set low)", low.c_str()); return 0; }
+  const bool warnOnly = (optSelfCheck == "warn");
   string gname; uint64_t want = 0;
   { FILE* f = fopen((low + "/SELFCHECK").c_str(), "r"); char n[64], h[32];
     if (f) { if (fscanf(f, "%63s %31s", n, h) == 2 && strlen(h) == 16 && strspn(h, "0123456789abcdef") == 16) { gname = n; want = strtoull(h, nullptr, 16); } fclose(f); } }
@@ -1444,6 +1440,12 @@ static int graphSetChoose() {
     if (r == 1) { gSetTxt = "released (repeatability ok)";
       logf("graph set: released. Repeatability self-check ok: %s hash %016llx (%s), execute %.2f ms, %.0f ms in all", probe.c_str(), (unsigned long long)got, why.c_str(), ex, now_ms() - t0); return 0; }
     if (r < 0) { logf("graph set: released. Repeatability self-check could not run (%s %s)", probe.c_str(), why.c_str()); return 0; }
+    if (warnOnly) {
+      gSetTxt = "released (self-check WARN)";
+      logf("WARN graph set: released (FSR4NPUD_SELFCHECK=warn). Repeatability self-check differed for %s (%s, last hash %016llx), continuing anyway",
+           probe.c_str(), why.c_str(), (unsigned long long)got);
+      return 0;
+    }
     logf("FAIL graph set: NONE. REPEATABILITY SELF-CHECK FAILED for %s (%s, last hash %016llx). "
          "The NPU of this unit is unstable: exit 4, no restart; Vela runs FSR 4 on the GPU", probe.c_str(), why.c_str(), (unsigned long long)got);
     sdNotify("STATUS=FAIL NPU repeatability self-check: unstable output, NPU off"); return 4; }
@@ -1458,6 +1460,12 @@ static int graphSetChoose() {
          "Every graph is loaded from %s (planned for a 4 MB window): its %s is right, execute %.2f ms (released %.2f ms), %.0f ms in all",
          gname.c_str(), (unsigned long long)got, (unsigned long long)want, low.c_str(), gname.c_str(), exL, ex, now_ms() - t0); return 0; }
   char lw[160]; if (rl < 0) snprintf(lw, sizeof lw, "the 4 MB-plan graph could not run (%s)", whyL.c_str()); else snprintf(lw, sizeof lw, "the 4 MB-plan graph is wrong too (hash %016llx)", (unsigned long long)gotL);
+  if (warnOnly) {
+    gSetTxt = "released (self-check WARN)";
+    logf("WARN graph set: released (FSR4NPUD_SELFCHECK=warn). Self-check failed for %s (hash %016llx, expected %016llx) and %s; continuing anyway",
+         gname.c_str(), (unsigned long long)got, (unsigned long long)want, lw);
+    return 0;
+  }
   logf("FAIL graph set: NONE. SELF-CHECK FAILED for the released %s (hash %016llx, expected %016llx) and %s. The NPU of this unit cannot give right results: "
        "exit 4, no restart; Vela runs FSR 4 on the GPU", gname.c_str(), (unsigned long long)got, (unsigned long long)want, lw);
   sdNotify("STATUS=FAIL NPU self-check: released and low4 graphs wrong, NPU off"); return 4; }
@@ -1467,6 +1475,7 @@ int main(int argc, char** argv) {
   if (const char* pl = getenv("FSR4NPUD_POWER_LIVE")) optPowerLive = pl;   // NPUPWR: the control file ("" or off: none)
   if (const char* ps = getenv("FSR4NPUD_POWER_STATS_JOBS")) optPowerStatsJobs = atoi(ps);
   if (const char* gs = getenv("FSR4NPUD_GRAPH_SET")) optGraphSet = gs;
+  if (const char* sc = getenv("FSR4NPUD_SELFCHECK")) optSelfCheck = sc;
   { const string ge = govEnv(); if (!ge.empty()) { fprintf(stderr, "%s\n", ge.c_str()); return 2; } }   // R4 governor
   if (const char* pc = getenv("FSR4NPUD_POWER_CORNER")) if (*pc && !powerCornerParse(pc)) { fprintf(stderr, "FSR4NPUD_POWER_CORNER must be max, turbo_plus, turbo, nom_plus, nom, svs_plus, svs, svs2 or dcvs\n"); return 2; }
   string optPowerPreset;
@@ -1478,7 +1487,7 @@ int main(int argc, char** argv) {
     else if (a == "--max-clients") optMaxClients = atoi(nx()); else if (a == "--allow-uid") allowUid.push_back((uid_t)atoi(nx())); else if (a == "--allow-gid") allowGid.push_back((gid_t)atoi(nx())); else if (a == "--exec-timeout-ms") optExecTimeoutMs = atoi(nx());
     else if (a == "--exit-after-clients") optExitAfter = atoi(nx()); else if (a == "--max-seconds") optMaxSec = atoi(nx()); else if (a == "--qnn-log") optQnnLog = atoi(nx()); else if (a == "--alloc") optAlloc = nx();
     else if (a == "--exec-hard-timeout-ms") optExecHardMs = atoi(nx()); else if (a == "--power-grace-ms") optPowerGraceMs = atoi(nx());
-    else if (a == "--graph-set") optGraphSet = nx(); else if (a == "--power-live") optPowerLive = nx(); else if (a == "--power-stats-jobs") optPowerStatsJobs = atoi(nx());
+    else if (a == "--graph-set") optGraphSet = nx(); else if (a == "--selfcheck") optSelfCheck = nx(); else if (a == "--power-live") optPowerLive = nx(); else if (a == "--power-stats-jobs") optPowerStatsJobs = atoi(nx());
     else if (a == "--power-preset") optPowerPreset = nx();
     else if (a == "--power-corner") { if (!powerCornerParse(nx())) { fprintf(stderr, "--power-corner must be max, turbo_plus, turbo, nom_plus, nom, svs_plus, svs, svs2 or dcvs\n"); return 2; } }
     else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; } }
@@ -1486,6 +1495,7 @@ int main(int argc, char** argv) {
   if (!optGraphs.empty() && (optGraphDir.empty() || !optCtx.empty())) { fprintf(stderr, "--graphs needs --graph-dir and excludes --ctx\n"); return 2; }
   if (optMaxLoaded < 1) { fprintf(stderr, "--max-loaded must be at least 1\n"); return 2; }
   if (optGraphSet != "auto" && optGraphSet != "released" && optGraphSet != "low") { fprintf(stderr, "--graph-set / FSR4NPUD_GRAPH_SET must be auto, released or low\n"); return 2; }
+  if (optSelfCheck != "strict" && optSelfCheck != "warn" && optSelfCheck != "off") { fprintf(stderr, "--selfcheck / FSR4NPUD_SELFCHECK must be strict, warn or off\n"); return 2; }
   if (optPowerLive == "off" || optPowerLive == "0") optPowerLive.clear();
   if (!optPowerLive.empty() && optPowerLive[0] != '/') { fprintf(stderr, "--power-live / FSR4NPUD_POWER_LIVE must be an absolute path or off\n"); return 2; }
   if (optPowerStatsJobs < 0) optPowerStatsJobs = optPowerLive.empty() ? 0 : 600;

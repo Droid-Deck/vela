@@ -222,11 +222,12 @@ def probe(argv, run=subprocess.run, timeout=30, env=None):
 
 API_DX12 = ("-dx12", "-d3d12")
 API_DX11 = ("-dx11", "-d3d11")
+API_OTHER = ("-vulkan", "-force-vulkan", "--vulkan", "-opengl", "-gl")
 
 
 def api_flags(args):
     """The standalone API flags in the game's command (Steam puts a launch entry's arguments there), lower case."""
-    return {a.lower() for a in args if a.lower() in API_DX12 + API_DX11}
+    return {a.lower() for a in args if a.lower() in API_DX12 + API_DX11 + API_OTHER}
 
 
 def plan(args, env, kits=None, run=subprocess.run):
@@ -264,7 +265,10 @@ def plan(args, env, kits=None, run=subprocess.run):
         raise RuntimeError(f"overlay probe failed: {why}")
     out = merge_env(env, ours)
     out[DONE] = "1"
-    extra = [a for a in extra if a not in args]
+    # Never append -dx12/-d3d12 from launch.json if the player's command already passes an API flag (-dx11/-vulkan/...),
+    # otherwise Unreal exits fatally with "-d3d12, -d3d11, -vulkan, and -opengl are mutually exclusive" (VELA-TMB6RE).
+    cmd_api = api_flags(args)
+    extra = [a for a in extra if a not in args and not (cmd_api and a.lower() in API_DX12)]
     log(f"kit on: {game} ({(len(argv) - 11) // 3} entries), env {sorted(ours)}, args {extra}", appid)
     return [*argv, *args, *extra], out
 

@@ -915,7 +915,13 @@ function Content() {
   const srSurfCap = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "surf_cap");
   const srNpuErr = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "npu_err");
   const srIdleRes = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && !srSurfCap && !srNpuErr && srTel.state === "idle_res");
-  const fgSteamCap = !!(ready && gs?.running && nx && nx.fg && (nx.gs_fps_limit ?? 0) > 0 && (nx.gs_fps_limit ?? 0) <= 60);
+  const gsLim = nx?.gs_fps_limit ?? 0;
+  const fgMultNow = (nx?.fg_mult ?? 2) >= 3 ? 3 : 2;
+  const fgTelShown = fgTel?.state === "active" ? (fgTel.shownFps ?? 0) : 0;
+  const fgTelBase = fgTel?.state === "active" ? (fgTel.baseFps ?? 0) : 0;
+  // Suppress stale GAMESCOPE_FPS_LIMIT X11 atom when live telemetry proves the game is running above it (VELA-TTCPQX)
+  const fgSteamCap = !!(ready && gs?.running && nx && nx.fg && gsLim > 0 && gsLim <= 60
+    && !(fgTelShown > gsLim + 5) && !(fgTelBase > (gsLim / fgMultNow) + 5));
   let srPillText = "Upscale: Off";
   let srPillTone: PillTone = "muted";
   if (ready && gs) {
@@ -1097,7 +1103,11 @@ function Content() {
           ) : srResRestart === game.appid && gs.running ? (
             <div style={AMBER_PILL}>↻ Steam resolution reset to Default — restart the game to fix display scaling.</div>
           ) : !nx.sr_ready && srModel === "off" ? (
-            <div style={AMBER_PILL}>{t("npu_extra.sr.needPkg")}</div>
+            <div style={AMBER_PILL}>
+              {nx.sr_installed
+                ? "NPU service is not running — check the System tab."
+                : t("npu_extra.sr.needPkg")}
+            </div>
           ) : srSurfCap && srTel ? (
             <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
               <div style={AMBER_PILL}>
@@ -1363,7 +1373,7 @@ function Content() {
       );
     }
     const fgDesc = !(nx.fg_ready || nx.fg)
-      ? t("npu_extra.fg.needPkg")
+      ? (nx.fg_installed ? "NPU service not running — check System tab" : t("npu_extra.fg.needPkg"))
       : fgNeedsRestart
         ? "Pending restart"
         : nx.fg
