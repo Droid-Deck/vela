@@ -120,6 +120,7 @@ USER_NAME=${SUDO_USER:-armada}; USER_HOME=$(getent passwd "$USER_NAME" | cut -d:
 [ "$USER_UID" = 1000 ] || say "WARNING: the NPU daemon accepts only uid 1000 (the default armadaOS user); $USER_NAME has uid $USER_UID"
 for t in sha256sum systemd-sysext systemctl udevadm debugfs runuser pgrep; do command -v $t >/dev/null 2>&1 || fail "missing tool: $t"; done
 W=$(mktemp -d /tmp/vela-npu-install.XXXXXX) || fail "cannot make a temp folder"
+trap 'rm -rf "$W"' EXIT
 
 say "== 1. our image ($IMAGE)"
 if [ -n "$LOCAL_IMAGE" ]; then cp "$LOCAL_IMAGE" "$W/img" || fail "cannot read $LOCAL_IMAGE"
@@ -149,7 +150,7 @@ ARCHITECTURE=arm64
 X_VELA_NPU_PACKAGE=$VER
 X_VELA_NPU_PART=dsp (the device's DSP shell; the QNN runtime is in armada-vela-npu.raw)
 R
-[ $DRY = 1 ] && { say "DRY RUN: staged in $W/stage, nothing installed"; exit 0; }
+[ $DRY = 1 ] && { trap - EXIT; say "DRY RUN: staged in $W/stage, nothing installed"; exit 0; }
 
 say "== 3. stop the Vela NPU daemons, install the two extensions"
 # While the old unit files still exist: stop every old daemon by name and by pattern, then remove their enable links.

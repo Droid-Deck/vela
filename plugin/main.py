@@ -82,6 +82,9 @@ class Plugin:
             back = self.s3.kits_reinstall()  # V08: kits an uninstall (or an update) switched off for the launcher
             if back:
                 decky.logger.info(f"kits on again after a reinstall: {back}")
+            synced = self.s3.kits_sync_paths()
+            if synced:
+                decky.logger.info(f"kits paths synced to current settings dir: {synced}")
             wrap = velakit.wrapper_supported() and velakit.plugin_declares_wrapper(os.path.dirname(os.path.abspath(__file__)))
             self.s3.new_mode = "wrapper" if wrap else "launcher"
         except Exception as e:

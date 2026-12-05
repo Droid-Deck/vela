@@ -1505,6 +1505,7 @@ class Sgsr3:
         self.log_cache = {}  # path -> ((size, mtime, since), summary); the UI polls status every few seconds
         # 0.8.20: kits per game in the settings folder (<kits>/<appid>), shown to the game by vela-launch's overlay
         self.kits_dir = os.path.join(settings_dir, "kits")
+        self.settings_dir = settings_dir
         self.overrides_path = os.path.join(settings_dir, "sgsr3-overrides.json")
         self._overrides = None
         self.new_mode = "copy"  # how a new setup gets its files: "wrapper", "launcher" or "copy" (main sets it)
@@ -1937,6 +1938,59 @@ class Sgsr3:
                 done.append(appid)
             _atomic_write(path, json.dumps(k, indent=2).encode("utf-8"))
         return done
+
+    def kits_sync_paths(self):
+        """Repair stale settings-folder paths inside kits after a plugin folder rename (e.g. upscale -> Vela).
+        Fixes launch.json 'layer' / VELA_NPU_LOG_FILE and kit OptiScaler.ini LogFileName so logs and overlays stay aligned."""
+        fixed = []
+        try:
+            names = sorted(os.listdir(self.kits_dir))
+        except OSError:
+            return fixed
+        settings_dir = getattr(self, "settings_dir", os.path.dirname(self.kits_dir))
+        parent_dir = os.path.dirname(settings_dir)
+        old_npu_prefixes = [os.path.join(parent_dir, old, "npu") for old in ("upscale", "Upscale")
+                            if os.path.normcase(os.path.abspath(os.path.join(parent_dir, old))) != os.path.normcase(os.path.abspath(settings_dir))]
+        new_npu_prefix = os.path.join(settings_dir, "npu")
+        for appid in names:
+            root = os.path.join(self.kits_dir, appid)
+            files_dir = os.path.join(root, "files")
+            if not os.path.isdir(files_dir):
+                continue
+            changed = False
+            lpath = os.path.join(root, "launch.json")
+            k = self._read_json(lpath)
+            if isinstance(k, dict):
+                lchanged = False
+                if isinstance(k.get("layer"), str) and k["layer"] != files_dir:
+                    k["layer"] = files_dir
+                    lchanged = True
+                opts = k.get("options")
+                if isinstance(opts, str):
+                    new_opts = opts
+                    for old_p in old_npu_prefixes:
+                        if old_p in new_opts:
+                            new_opts = new_opts.replace(old_p, new_npu_prefix)
+                    if new_opts != opts:
+                        k["options"] = new_opts
+                        lchanged = True
+                if lchanged:
+                    _atomic_write(lpath, json.dumps(k, indent=2).encode("utf-8"))
+                    changed = True
+            ini_path = os.path.join(files_dir, "OptiScaler.ini")
+            if os.path.isfile(ini_path):
+                try:
+                    raw = open(ini_path, encoding="utf-8", errors="replace").read()
+                    want_log = "LogFileName=" + wine_path(os.path.join(root, "OptiScaler.log"))
+                    new_raw, n = re.subn(r"^LogFileName=Z:\S.*$", lambda _m: want_log, raw, count=1, flags=re.M)
+                    if n and new_raw != raw:
+                        _atomic_write(ini_path, new_raw.encode("utf-8"))
+                        changed = True
+                except OSError:
+                    pass
+            if changed:
+                fixed.append(appid)
+        return fixed
 
     def _kit_off(self, appid, st):
         """Off in an overlay setup: the launcher stops using the kit, the state is kept as state.off.json."""

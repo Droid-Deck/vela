@@ -189,7 +189,12 @@ FG_QUALITIES = ("quality", "fast")
 FG_QUALITY_DEFAULT = "quality"
 FG_MULTS = (2, 3, 4)
 FG_CAPS = (0, 30, 36, 40, 45, 60)
-LEGACY_FG_LATENCY_TOKENS = ("VKD3D_SWAPCHAIN_LATENCY_FRAMES=2", "DXVK_MAX_FRAME_LATENCY=2")
+LEGACY_FG_LATENCY_TOKENS = (
+    "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1",
+    "DXVK_MAX_FRAME_LATENCY=1",
+    "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2",
+    "DXVK_MAX_FRAME_LATENCY=2",
+)
 LIVE_DIR = "/tmp/vela-live"
 TELEMETRY_TTL = 5.0
 
@@ -706,8 +711,6 @@ class NpuExtra:
                 "VELA_NPUFG=1",
                 "VELA_NPUFG_ASYNC=1",
                 f"VELA_FG_QUALITY={fq}",
-                "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1",
-                "DXVK_MAX_FRAME_LATENCY=1",
             ])
             m = normalize_fg_mult(fg_mult)
             if m >= 3:

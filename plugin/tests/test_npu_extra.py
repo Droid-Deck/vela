@@ -73,11 +73,11 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "enable_environment" not in m_sr0["layer"]
     assert m_sr0["layer"]["disable_environment"] == {"DISABLE_VELA_NPUSR": "1"}
 
-    # vela_launch.inject_npufg_standby attaches standby env when FG manifest is present
+    # vela_launch.inject_npufg_standby attaches standby env when FG manifest is present (without forcing latency=1)
     env_in = {"HOME": home, "SteamAppId": "1091500"}
     env_out = vela_launch.inject_npufg_standby(env_in, home=home, live_dir=live_dir)
     assert env_out["VELA_NPUFG"] == "1" and env_out["VELA_NPUFG_ASYNC"] == "1"
-    assert env_out["VKD3D_SWAPCHAIN_LATENCY_FRAMES"] == "1" and env_out["DXVK_MAX_FRAME_LATENCY"] == "1"
+    assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES" not in env_out and "DXVK_MAX_FRAME_LATENCY" not in env_out
     assert env_out["VELA_NPUFG_LIVE_FILE"] == os.path.join(live_dir, "npufg-1091500.ini")
     # Respects DISABLE_VELA_NPUFG=1
     env_dis = vela_launch.inject_npufg_standby({**env_in, "DISABLE_VELA_NPUFG": "1"}, home=home, live_dir=live_dir)
@@ -118,11 +118,11 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "VELA_NPUSR_MODEL=cunny" in lo_c and nx.status("12345")["sr"] == "cunny"
     assert npu_extra.normalize_sr_state("sesr") == ("cunny", "game")
 
-    # Also enable 2x NPU FrameGen + switch SR to Performance 2x -> live file written with fg=1 + mult=2 + low-latency =1 tokens
+    # Also enable 2x NPU FrameGen + switch SR to Performance 2x -> live file written with fg=1 + mult=2, no forced latency=1/2
     lo2 = nx.apply("12345", lo_u, sr="performance", fg=True)
     assert "VELA_NPUSR=1" in lo2 and "VELA_NPUSR_15X=1" not in lo2 and "VELA_NPUSR_ULTRA=1" not in lo2
     assert "VELA_NPUFG=1" in lo2 and "VELA_NPUFG_ASYNC=1" in lo2 and "VELA_NPUFG_LIVE_FILE=" in lo2
-    assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1" in lo2 and "DXVK_MAX_FRAME_LATENCY=1" in lo2
+    assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1" not in lo2 and "DXVK_MAX_FRAME_LATENCY=1" not in lo2
     assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2" not in lo2 and "DXVK_MAX_FRAME_LATENCY=2" not in lo2
     assert nx.status("12345")["fg_tokens_stale"] is False
     live_txt = open(nx.live_fg_path("12345")).read().strip()
@@ -150,45 +150,47 @@ with tempfile.TemporaryDirectory() as tmp:
     lo2 = nx.apply("12345", lo2_4x, fg=True, fg_mult=2, fg_cap=0)
     assert "VELA_NPUFG_MULT=3" not in lo2 and "VELA_NPUFG_MULT=4" not in lo2 and nx.status("12345")["fg_cap"] == 0
 
-    # Legacy =2 latency tokens from older Vela builds are flagged fg_tokens_stale and cleanly stripped on upgrade & disable
-    legacy_app = "54321"
-    legacy_orig = "MANGOHUD=1 %command% -dx12"
-    legacy_lo = (
-        "VELA_NPUFG=1 VELA_NPUFG_ASYNC=1 VELA_FG_QUALITY=quality "
-        "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2 DXVK_MAX_FRAME_LATENCY=2 "
-        f"VELA_NPUFG_LIVE_FILE={nx.live_fg_path(legacy_app)} "
-        f"VELA_NPUFG_LOG_FILE={os.path.join(live_dir, f'npufg-{legacy_app}.log')} "
-        + legacy_orig
-    )
-    legacy_toks = [
-        "VELA_NPUFG=1", "VELA_NPUFG_ASYNC=1", "VELA_FG_QUALITY=quality",
-        "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2", "DXVK_MAX_FRAME_LATENCY=2",
-        f"VELA_NPUFG_LIVE_FILE={nx.live_fg_path(legacy_app)}",
-        f"VELA_NPUFG_LOG_FILE={os.path.join(live_dir, f'npufg-{legacy_app}.log')}",
-    ]
-    nx._write(legacy_app, {
-        "launch_prev": legacy_orig,
-        "launch_set": legacy_lo,
-        "sr": "off", "sr_res": "game", "fg": True, "fg_mult": 2, "fg_cap": 0, "fg_quality": "quality",
-        "tokens": legacy_toks,
-        "added": {"env": legacy_toks, "args": [], "cmd": False},
-    })
-    assert nx.status(legacy_app)["fg_tokens_stale"] is True
-    lo_upgraded = nx.apply(legacy_app, legacy_lo, fg=True, fg_mult=4, fg_cap=36)
-    assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1" in lo_upgraded and "DXVK_MAX_FRAME_LATENCY=1" in lo_upgraded
-    assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2" not in lo_upgraded and "DXVK_MAX_FRAME_LATENCY=2" not in lo_upgraded
-    assert "VELA_NPUFG_MULT=4" in lo_upgraded and nx.status(legacy_app)["fg_tokens_stale"] is False
-    # Also verify direct disable from legacy =2 state (even with a user-added extra flag) strips =2 cleanly
-    nx._write(legacy_app, {
-        "launch_prev": legacy_orig,
-        "launch_set": legacy_lo,
-        "sr": "off", "sr_res": "game", "fg": True, "fg_mult": 2, "fg_cap": 0, "fg_quality": "quality",
-        "tokens": legacy_toks,
-        "added": {"env": legacy_toks, "args": [], "cmd": False},
-    })
-    lo_legacy_off = nx.apply(legacy_app, legacy_lo + " -windowed", fg=False)
-    assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2" not in lo_legacy_off and "DXVK_MAX_FRAME_LATENCY=2" not in lo_legacy_off
-    assert lo_legacy_off == legacy_orig + " -windowed", lo_legacy_off
+    # Legacy =1 and =2 latency tokens from older Vela builds are flagged fg_tokens_stale and cleanly stripped on upgrade & disable
+    for legacy_val in ("1", "2"):
+        legacy_app = f"5432{legacy_val}"
+        legacy_orig = "MANGOHUD=1 %command% -dx12"
+        legacy_lo = (
+            f"VELA_NPUFG=1 VELA_NPUFG_ASYNC=1 VELA_FG_QUALITY=quality "
+            f"VKD3D_SWAPCHAIN_LATENCY_FRAMES={legacy_val} DXVK_MAX_FRAME_LATENCY={legacy_val} "
+            f"VELA_NPUFG_LIVE_FILE={nx.live_fg_path(legacy_app)} "
+            f"VELA_NPUFG_LOG_FILE={os.path.join(live_dir, f'npufg-{legacy_app}.log')} "
+            + legacy_orig
+        )
+        legacy_toks = [
+            "VELA_NPUFG=1", "VELA_NPUFG_ASYNC=1", "VELA_FG_QUALITY=quality",
+            f"VKD3D_SWAPCHAIN_LATENCY_FRAMES={legacy_val}", f"DXVK_MAX_FRAME_LATENCY={legacy_val}",
+            f"VELA_NPUFG_LIVE_FILE={nx.live_fg_path(legacy_app)}",
+            f"VELA_NPUFG_LOG_FILE={os.path.join(live_dir, f'npufg-{legacy_app}.log')}",
+        ]
+        nx._write(legacy_app, {
+            "launch_prev": legacy_orig,
+            "launch_set": legacy_lo,
+            "sr": "off", "sr_res": "game", "fg": True, "fg_mult": 2, "fg_cap": 0, "fg_quality": "quality",
+            "tokens": legacy_toks,
+            "added": {"env": legacy_toks, "args": [], "cmd": False},
+        })
+        assert nx.status(legacy_app)["fg_tokens_stale"] is True
+        lo_upgraded = nx.apply(legacy_app, legacy_lo, fg=True, fg_mult=4, fg_cap=36)
+        assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1" not in lo_upgraded and "DXVK_MAX_FRAME_LATENCY=1" not in lo_upgraded
+        assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES=2" not in lo_upgraded and "DXVK_MAX_FRAME_LATENCY=2" not in lo_upgraded
+        assert "VELA_NPUFG_MULT=4" in lo_upgraded and nx.status(legacy_app)["fg_tokens_stale"] is False
+        # Also verify direct disable from legacy state (even with a user-added extra flag) strips legacy latency tokens cleanly
+        nx._write(legacy_app, {
+            "launch_prev": legacy_orig,
+            "launch_set": legacy_lo,
+            "sr": "off", "sr_res": "game", "fg": True, "fg_mult": 2, "fg_cap": 0, "fg_quality": "quality",
+            "tokens": legacy_toks,
+            "added": {"env": legacy_toks, "args": [], "cmd": False},
+        })
+        lo_legacy_off = nx.apply(legacy_app, legacy_lo + " -windowed", fg=False)
+        assert f"VKD3D_SWAPCHAIN_LATENCY_FRAMES={legacy_val}" not in lo_legacy_off
+        assert f"DXVK_MAX_FRAME_LATENCY={legacy_val}" not in lo_legacy_off
+        assert lo_legacy_off == legacy_orig + " -windowed", lo_legacy_off
 
     # Simulate running game WITHOUT layer attached -> fg_needs_restart=True, sr_needs_restart=True
     p1 = os.path.join(proc_root, "4201")
