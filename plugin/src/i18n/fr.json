@@ -339,5 +339,21 @@
   "ui.noBuiltinTitle": "Aucun DLSS / FSR / XeSS intégré",
   "ui.noBuiltinDesc": "Ce jeu ne dispose pas de mise à l'échelle intégrée. Activez la mise à l'échelle NPU universelle :",
   "ui.enableUniversalCta": "Activer la mise à l'échelle NPU ({model})",
-  "ui.openNpuSetup": "Ouvrir l'onglet Système pour configurer le NPU"
+  "ui.openNpuSetup": "Ouvrir l'onglet Système pour configurer le NPU",
+  "fastgrid.540": "540p Équilibré",
+  "fastgrid.540Note": "0,75× · 720p/800p",
+  "npu_extra.sr.inRes": "Résolution source",
+  "ui.pill.fgPaused": "FG · En pause ({fps} FPS)",
+  "ui.status.paused": "En pause",
+  "npu_extra.fg.pausedHintResume": "En pause à {fps} FPS de base (reprend au-dessus de {resume} FPS). Baissez les graphismes ou laissez FrameGen actif.",
+  "npu_extra.fg.keepRunning": "Garder FrameGen actif",
+  "npu_extra.fg.reenableGuard": "Réactiver la pause auto bas FPS",
+  "npu_extra.fg.fastTip": "FrameGen Qualité avec la mise à l'échelle NPU ajoute une charge supplémentaire. Le mode Rapide assure un rythme plus fluide.",
+  "npu_extra.fg.switchFast": "Passer en Rapide",
+  "npu_extra.fg.latencyFlexTip": "Reflex / Faible latence est actif dans le jeu et peut réduire les FPS de base avec FrameGen. Essayez de le désactiver dans les réglages du jeu.",
+  "npu_upd.uninstallUser": "Désinstaller le paquet NPU",
+  "npu_upd.uninstallConfirm": "Confirmer la désinstallation",
+  "npu_upd.uninstalled": "Paquet NPU supprimé",
+  "npu_upd.canMigrate": "Votre système prend désormais en charge l'installation NPU utilisateur sans mot de passe.",
+  "up.managedByStore": "Géré par Armada Store"
 }

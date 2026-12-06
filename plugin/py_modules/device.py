@@ -37,9 +37,19 @@ GPUS = {"43050a01": "Adreno 740", "43051401": "Adreno 750", "44050000": "Adreno 
         "44050a01": "Adreno 840", "650.2": "Adreno 650"}  # SM8250 (sm8250.dtsi "qcom,adreno-650.2"), SM8850 (kaanapali.dtsi "qcom,adreno-44050a01")
 NPU_ARCH = {SM8550: "v73", SM8650: "v75", SM8750: "v79", SM8850: "v81"}
 GPU_OF = {SM8550: "Adreno 740", SM8650: "Adreno 750", SM8750: "Adreno 830", SM8850: "Adreno 840"}
-# where a Hexagon v79 / v81 graph set may live: the system component's graph dir, or the plugin's assets
+# where a Hexagon v79 / v81 graph set may live: the user-space install, the system component's graph dir, or the plugin's assets
 V79_DIRS = ("/usr/lib64/vela-npu/v79",)
 V81_DIRS = ("/usr/lib64/vela-npu/v81",)
+
+
+def user_v79_dirs(home):
+    """User-space rootless NPU v79 graph directory (~/.local/share/vela/npu/graphs/v79)."""
+    return (os.path.join(home, ".local", "share", "vela", "npu", "graphs", "v79"),) if home else ()
+
+
+def user_v81_dirs(home):
+    """User-space rootless NPU v81 graph directory (~/.local/share/vela/npu/graphs/v81)."""
+    return (os.path.join(home, ".local", "share", "vela", "npu", "graphs", "v81"),) if home else ()
 
 
 def _read(path, binary=False):

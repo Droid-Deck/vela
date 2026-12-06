@@ -67,7 +67,7 @@ assert dxgi("870780", "Control_DX12.exe") == "true"  # Control: profile keeps tr
 assert dxgi("1091500", "Cyberpunk2077.exe") == "false"  # profile and list agree (upstream's own Dxgi=false)
 assert dxgi("1178830", "BrightMemoryInfinite-Win64-Shipping.exe") == "true"
 assert dxgi("553420", None) == "true" and dxgi("", "") == "true"  # no exe: as before
-assert sgsr3.ini_values({"appid": "", "exe": "eldenring.exe"})[("Spoofing", "StreamlineSpoofing")] == "true"
+assert sgsr3.ini_values({"appid": "", "exe": "eldenring.exe"})[("Spoofing", "StreamlineSpoofing")] == "auto"
 with open(os.path.join(ROOT, "assets", "sgsr3", "OptiScaler.ini"), encoding="utf-8", newline="") as f:
     TPL = f.read()
 ini = sgsr3.make_ini(TPL, {"appid": "2050650", "exe": "re4.exe"})

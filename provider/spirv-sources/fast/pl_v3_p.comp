@@ -19,6 +19,7 @@
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_vote : require
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -56,6 +57,24 @@ const float kExpScale = 12.28870391845703125;
 const float kInv150   = 0.006666666828095912933349609375;
 const float kGaussK   = -3.2654933929443359375;
 
+// Cooperative render-log tile: 29x17x8B = 3,944 B (<= 4 KB = max 8 WGs/SP on A740 @ 128 threads/WG, odd stride 17 = 0 bank conflicts).
+shared uvec2 sRenderLog[29][17];
+
+uvec2 packLogH(f16vec3 v)
+{
+    return uvec2(
+        pack32(u16vec2(float16BitsToUint16(v.x), float16BitsToUint16(v.y))),
+        uint(float16BitsToUint16(v.z))
+    );
+}
+
+f16vec3 unpackLogH(uvec2 p)
+{
+    f16vec2 xy = uint16BitsToFloat16(unpack16(p.x));
+    float16_t z = uint16BitsToFloat16(uint16_t(p.y));
+    return f16vec3(xy.x, xy.y, z);
+}
+
 f16vec3 loadRenderLog(int x, int y)
 {
     vec3 raw = texelFetch(gTex32[pc.srvBase + 3u], ivec2(x, y), 0).xyz;
@@ -73,19 +92,19 @@ f16vec3 fetchHistBil(float rx, float ry)
 uvec3 pack2x3(f16vec3 a, f16vec3 b)
 {
     return uvec3(
-        packHalf2x16(vec2(float(a.x), float(a.y))),
-        packHalf2x16(vec2(float(a.z), float(b.x))),
-        packHalf2x16(vec2(float(b.y), float(b.z)))
+        pack32(u16vec2(float16BitsToUint16(a.x), float16BitsToUint16(a.y))),
+        pack32(u16vec2(float16BitsToUint16(a.z), float16BitsToUint16(b.x))),
+        pack32(u16vec2(float16BitsToUint16(b.y), float16BitsToUint16(b.z)))
     );
 }
 
 void unpack2x3(uvec3 p, out f16vec3 a, out f16vec3 b)
 {
-    vec2 u0 = unpackHalf2x16(p.x);
-    vec2 u1 = unpackHalf2x16(p.y);
-    vec2 u2 = unpackHalf2x16(p.z);
-    a = f16vec3(float16_t(u0.x), float16_t(u0.y), float16_t(u1.x));
-    b = f16vec3(float16_t(u1.y), float16_t(u2.x), float16_t(u2.y));
+    f16vec2 u0 = uint16BitsToFloat16(unpack16(p.x));
+    f16vec2 u1 = uint16BitsToFloat16(unpack16(p.y));
+    f16vec2 u2 = uint16BitsToFloat16(unpack16(p.z));
+    a = f16vec3(u0.x, u0.y, u1.x);
+    b = f16vec3(u1.y, u2.x, u2.y);
 }
 
 bool mvClose(vec2 a, vec2 b)
@@ -166,39 +185,38 @@ void finishPix(uint px, uint py, f16vec3 curLog, float16_t maxW,
                bool mvValid, bool isReset, bool histOk, f16vec3 hLogScaled, f16vec4 recVal,
                out f16vec4 fA, out f16vec3 fB)
 {
-    vec3 curF = vec3(curLog);
-    vec3 fbLog = isReset ? curF : vec3(0.0);
-    vec3 repLog = fbLog;
+    f16vec3 fbLog = isReset ? curLog : f16vec3(0.0);
+    f16vec3 repLog = fbLog;
     if (mvValid && !isReset)
     {
-        vec3 hLog = histOk ? (vec3(hLogScaled) * float(gHistLoadScale)) : fbLog;
-        vec3 adjLog;
+        f16vec3 hLog = histOk ? (hLogScaled * gHistLoadScale) : fbLog;
+        f16vec3 adjLog;
         if (gSameExp)
         {
-            adjLog = clamp(hLog, vec3(0.0), vec3(2.0));
+            adjLog = clamp(hLog, f16vec3(0.0), f16vec3(2.0));
         }
         else
         {
-            vec3 hSafe = clamp(hLog, vec3(0.0), vec3(2.0));
+            vec3 hSafe = clamp(vec3(hLog), vec3(0.0), vec3(2.0));
             vec3 lin = clamp((exp2(hSafe * kExpScale) - 1.0) * kInv150, vec3(0.0), vec3(65024.0));
             float invPrev = 1.0 / max(gPrevExp, 1e-6);
             vec3 adj = log2(min(lin * invPrev, vec3(65024.0)) * gScale150 + 1.0) * kLogScale;
-            adjLog = clamp(mix(adj, vec3(0.0), isnan(adj)), vec3(0.0), vec3(2.0));
+            adjLog = f16vec3(clamp(mix(adj, vec3(0.0), isnan(adj)), vec3(0.0), vec3(2.0)));
         }
-        float mw = float(maxW);
-        repLog = adjLog * (1.0 - mw) + curF * mw;
+        repLog = mix(adjLog, curLog, maxW);
     }
 
-    vec3 repStore = clamp(repLog * float(gHistStoreScale), vec3(0.0), vec3(2.0));
-    imageStore(gImg16[pc.uavBase + 3u], ivec2(px, py), vec4(f16vec4(float16_t(repStore.x), float16_t(repStore.y), float16_t(repStore.z), float16_t(repStore.x))));
+    f16vec3 repStore = clamp(repLog * gHistStoreScale, f16vec3(0.0), f16vec3(2.0));
+    imageStore(gImg16[pc.uavBase + 3u], ivec2(px, py), vec4(f16vec4(repStore.x, repStore.y, repStore.z, repStore.x)));
 
-    float lumC = curF.x * 0.2125999927520751953125 + curF.y * 0.715200006961822509765625 + curF.z * 0.072200000286102294921875;
-    float lumR = repLog.x * 0.2125999927520751953125 + repLog.y * 0.715200006961822509765625 + repLog.z * 0.072200000286102294921875;
-    float cb = ((curF.z - lumC) - (repLog.z - lumR)) * 0.538909256458282470703125;
-    float cr = ((curF.x - lumC) - (repLog.x - lumR)) * 0.635001242160797119140625;
+    const f16vec3 kLuma = f16vec3(float16_t(0.2126), float16_t(0.7152), float16_t(0.0722));
+    float16_t lumC = dot(curLog, kLuma);
+    float16_t lumR = dot(repLog, kLuma);
+    float cb = float((curLog.z - lumC) - (repLog.z - lumR)) * 0.538909256458282470703125;
+    float cr = float((curLog.x - lumC) - (repLog.x - lumR)) * 0.635001242160797119140625;
 
-    float16_t o0 = float16_t(lumC) * float16_t(2.0) - float16_t(1.0);
-    float16_t o1 = float16_t(lumR) * float16_t(2.0) - float16_t(1.0);
+    float16_t o0 = lumC * float16_t(2.0) - float16_t(1.0);
+    float16_t o1 = lumR * float16_t(2.0) - float16_t(1.0);
     float16_t o2 = float16_t(sqrt(cr * cr + cb * cb + 9.9999999747524270787835121154785e-07));
     f16vec4 r2 = recVal * float16_t(2.0) - float16_t(1.0);
     fA = f16vec4(o0, o1, o2, r2.x);
@@ -216,20 +234,30 @@ void main()
     cb7f = CBVf(pc.cbAddr).value[7u];
 
     uint wy = gl_WorkGroupID.y << 1u;
-    uint qx = gl_LocalInvocationID.x & 7u;
-    uint qy = gl_LocalInvocationID.x >> 3u;
-    uint x0 = (gl_WorkGroupID.x << 4u) + (qx << 1u);
-    uint y0 = (wy << 4u) + (qy << 1u);
+    uint wgX0 = gl_WorkGroupID.x << 4u;
+    uint wgY0 = wy << 4u;
     uint ex = cb4u.x & 4294967294u;
     uint ey = cb4u.y & 4294967294u;
-    bool inBounds = (x0 < ex && y0 < ey);
-    if (subgroupAll(!inBounds)) return;
+    if (wgX0 >= ex || wgY0 >= ey) return;
 
-    float fpE0 = texelFetch(gTex32[pc.srvBase + 17u], ivec2(0, 0), 0).x;
-    float fpE1 = texelFetch(gTex32[pc.srvBase + 17u], ivec2(1, 0), 0).x;
-    gCurExp = fpE0 / cb5f.y;
-    gPrevExp = fpE1 / cb5f.z;
-    gScale150 = gCurExp * 150.0;
+    uint lid = gl_LocalInvocationID.x;
+    uint qx = lid & 7u;
+    uint qy = lid >> 3u;
+    uint x0 = wgX0 + (qx << 1u);
+    uint y0 = wgY0 + (qy << 1u);
+    bool inBounds = (x0 < ex && y0 < ey);
+
+    float fpE0 = 0.0, fpE1 = 0.0;
+    if (subgroupElect())
+    {
+        fpE0 = texelFetch(gTex32[pc.srvBase + 17u], ivec2(0, 0), 0).x;
+        fpE1 = texelFetch(gTex32[pc.srvBase + 17u], ivec2(1, 0), 0).x;
+    }
+    fpE0 = subgroupBroadcastFirst(fpE0);
+    fpE1 = subgroupBroadcastFirst(fpE1);
+    gCurExp = subgroupBroadcastFirst(fpE0 / cb5f.y);
+    gPrevExp = subgroupBroadcastFirst(fpE1 / cb5f.z);
+    gScale150 = subgroupBroadcastFirst(gCurExp * 150.0);
     gSameExp = abs(gCurExp - gPrevExp) <= (1e-6 * max(abs(gCurExp), 1e-6));
     gInvRender = vec2(1.0 / float(cb4u.w), 1.0 / float(cb5u.x));
     gInvOut = vec2(1.0 / cb2.z, 1.0 / cb2.w);
@@ -241,6 +269,34 @@ void main()
     bool isReset = (cb4u.z != 0u);
     float s116 = cb1.x * 0.5 - 0.5;
     float s118 = cb1.y * 0.5 - 0.5;
+
+    // Cooperative LM tiling of loadRenderLog across 16x32 output WG (uniform barrier before any subgroup/lane return!)
+    float wgSxMin = s116 + cb1.x * float(wgX0) + cb1.z;
+    float wgSxMax = (s116 + cb1.x * float(min(wgX0 + 14u, ex - 2u)) + cb1.z) + cb1.x;
+    float wgSyMin = s118 + cb1.y * float(wgY0) + cb1.w;
+    float wgSyMax = (s118 + cb1.y * float(min(wgY0 + 30u, ey - 2u)) + cb1.w) + cb1.y;
+    int rlMinX = clamp(int(floor(wgSxMin)),     0, gRwMax);
+    int rlMaxX = clamp(int(floor(wgSxMax)) + 1, 0, gRwMax);
+    int rlMinY = clamp(int(floor(wgSyMin)),     0, gRhMax);
+    int rlMaxY = clamp(int(floor(wgSyMax)) + 1, 0, gRhMax);
+    int rlW = rlMaxX - rlMinX + 1;
+    int rlH = rlMaxY - rlMinY + 1;
+    bool useLm = (cb1.x > 0.0 && cb1.y > 0.0 && rlW >= 1 && rlW <= 17 && rlH >= 1 && rlH <= 29);
+
+    if (useLm)
+    {
+        uint total = uint(rlW * rlH);
+        for (uint idx = lid; idx < total; idx += 128u)
+        {
+            uint ly = idx / uint(rlW);
+            uint lx = idx - ly * uint(rlW);
+            sRenderLog[ly][lx] = packLogH(loadRenderLog(rlMinX + int(lx), rlMinY + int(ly)));
+        }
+        barrier();
+    }
+
+    if (subgroupAll(!inBounds)) return;
+
     float fx0 = float(min(x0, ex - 2u));
     float fy0 = float(min(y0, ey - 2u));
 
@@ -290,11 +346,6 @@ void main()
     f16vec3 B1 = ok1 ? fetchHistBil(r1.x, r1.y) : f16vec3(0.0);
     f16vec3 B2 = ok2 ? fetchHistBil(r2.x, r2.y) : f16vec3(0.0);
     f16vec3 B3 = ok3 ? fetchHistBil(r3.x, r3.y) : f16vec3(0.0);
-
-    f16vec4 rec0 = ok0 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), (r0 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
-    f16vec4 rec1 = ok1 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), (r1 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
-    f16vec4 rec2 = ok2 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), (r2 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
-    f16vec4 rec3 = ok3 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), (r3 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
 
     // Wave64 Algebraic Bilinear-Laplacian Exact Catmull-Rom via subgroupShuffle!
     uint sid  = gl_SubgroupInvocationID;
@@ -396,7 +447,13 @@ void main()
         C3 = H3 - ay3 * (bt - float16_t(2.0) * H3 + bb);
     }
 
-    // 2x2-block render-color log patch dedup (4..9 texelFetch) + 8-exp2 1D Gaussian!
+    // Deferred recurrent fetches (after Catmull-Rom completes -> cuts 8 full regs off peak CR pressure; r0..r3 die here!)
+    f16vec4 rec0 = ok0 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), (r0 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
+    f16vec4 rec1 = ok1 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), (r1 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
+    f16vec4 rec2 = ok2 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), (r2 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
+    f16vec4 rec3 = ok3 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), (r3 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
+
+    // Cooperative LM-tiled 2x2-block render-color log patch + 8-exp2 1D Gaussian!
     float sx0 = s116 + cb1.x * fx0 + cb1.z;
     float sx1 = sx0 + cb1.x;
     float sy0 = s118 + cb1.y * fy0 + cb1.w;
@@ -414,22 +471,40 @@ void main()
     int ryp1 = clamp(iy0 + 1, 0, gRhMax);
     int ryp2 = clamp(iy1 + 1, 0, gRhMax);
 
-    f16vec3 c00 = loadRenderLog(rxp0, ryp0);
-    f16vec3 c10 = loadRenderLog(rxp1, ryp0);
-    f16vec3 c01 = loadRenderLog(rxp0, ryp1);
-    f16vec3 c11 = loadRenderLog(rxp1, ryp1);
-    f16vec3 c20 = c10, c21 = c11;
-    if (shiftX)
+    f16vec3 c00, c10, c01, c11, c20, c21, c02, c12, c22;
+    if (useLm)
     {
-        c20 = loadRenderLog(rxp2, ryp0);
-        c21 = loadRenderLog(rxp2, ryp1);
+        int lx0 = rxp0 - rlMinX, lx1 = rxp1 - rlMinX, lx2 = rxp2 - rlMinX;
+        int ly0 = ryp0 - rlMinY, ly1 = ryp1 - rlMinY, ly2 = ryp2 - rlMinY;
+        c00 = unpackLogH(sRenderLog[ly0][lx0]);
+        c10 = unpackLogH(sRenderLog[ly0][lx1]);
+        c01 = unpackLogH(sRenderLog[ly1][lx0]);
+        c11 = unpackLogH(sRenderLog[ly1][lx1]);
+        c20 = shiftX ? unpackLogH(sRenderLog[ly0][lx2]) : c10;
+        c21 = shiftX ? unpackLogH(sRenderLog[ly1][lx2]) : c11;
+        c02 = shiftY ? unpackLogH(sRenderLog[ly2][lx0]) : c01;
+        c12 = shiftY ? unpackLogH(sRenderLog[ly2][lx1]) : c11;
+        c22 = (shiftY && shiftX) ? unpackLogH(sRenderLog[ly2][lx2]) : c21;
     }
-    f16vec3 c02 = c01, c12 = c11, c22 = c21;
-    if (shiftY)
+    else
     {
-        c02 = loadRenderLog(rxp0, ryp2);
-        c12 = loadRenderLog(rxp1, ryp2);
-        if (shiftX) c22 = loadRenderLog(rxp2, ryp2);
+        c00 = loadRenderLog(rxp0, ryp0);
+        c10 = loadRenderLog(rxp1, ryp0);
+        c01 = loadRenderLog(rxp0, ryp1);
+        c11 = loadRenderLog(rxp1, ryp1);
+        c20 = c10; c21 = c11;
+        if (shiftX)
+        {
+            c20 = loadRenderLog(rxp2, ryp0);
+            c21 = loadRenderLog(rxp2, ryp1);
+        }
+        c02 = c01; c12 = c11; c22 = c21;
+        if (shiftY)
+        {
+            c02 = loadRenderLog(rxp0, ryp2);
+            c12 = loadRenderLog(rxp1, ryp2);
+            if (shiftX) c22 = loadRenderLog(rxp2, ryp2);
+        }
     }
 
     float dx0_0 = (float(ix0) - sx0) * cb0.z, dx1_0 = (float(ix0 + 1) - sx0) * cb0.z;
@@ -479,272 +554,280 @@ void main()
 
     uint jw = pc.srvBase + 18u;
     uint jo = pc.uavBase + 11u;
-    vec4 b0 = uintBitsToFloat(gBias[jw].value[64u]);
-    vec4 b1 = uintBitsToFloat(gBias[jw].value[65u]);
-    vec4 b2 = uintBitsToFloat(gBias[jw].value[66u]);
-    vec4 b3 = uintBitsToFloat(gBias[jw].value[67u]);
 
-    float t00; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(-0.254638671875), float16_t(0.29931640625)), x00, acc);
-        acc = fma(f16vec2(float16_t(0.172119140625), float16_t(-0.07879638671875)), x01, acc);
-        acc = fma(f16vec2(float16_t(0.06292724609375), float16_t(0.00786590576171875)), x02, acc);
-        acc = fma(f16vec2(float16_t(-0.035797119140625), float16_t(0.262939453125)), x03, acc);
-        acc = fma(f16vec2(float16_t(0.007171630859375), float16_t(-0.07757568359375)), x04, acc);
-        acc = fma(f16vec2(float16_t(-0.025238037109375), float16_t(0.0283203125)), x05, acc);
-        acc = fma(f16vec2(float16_t(0.0218963623046875), float16_t(-0.0176544189453125)), x06, acc);
-        acc = fma(f16vec2(float16_t(0.308349609375), float16_t(-0.0303192138671875)), x07, acc);
-        acc = fma(f16vec2(float16_t(-0.034881591796875), float16_t(-0.10552978515625)), x08, acc);
-        acc = fma(f16vec2(float16_t(0.11029052734375), float16_t(0.03558349609375)), x09, acc);
-        acc = fma(f16vec2(float16_t(0.027191162109375), float16_t(-0.79443359375)), x10, acc);
-        acc = fma(f16vec2(float16_t(-0.1683349609375), float16_t(0.33740234375)), x11, acc);
-        acc = fma(f16vec2(float16_t(-0.0625), float16_t(-0.01319122314453125)), x12, acc);
-        acc = fma(f16vec2(float16_t(-0.02740478515625), float16_t(-0.0228729248046875)), x13, acc);
-        t00 = float(acc.x) + float(acc.y); }
-    float t01; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(-0.92578125), float16_t(0.3974609375)), x00, acc);
-        acc = fma(f16vec2(float16_t(0.13671875), float16_t(0.03167724609375)), x01, acc);
-        acc = fma(f16vec2(float16_t(0.0833740234375), float16_t(0.08392333984375)), x02, acc);
-        acc = fma(f16vec2(float16_t(-0.1834716796875), float16_t(-0.099853515625)), x03, acc);
-        acc = fma(f16vec2(float16_t(0.1221923828125), float16_t(0.049346923828125)), x04, acc);
-        acc = fma(f16vec2(float16_t(0.1025390625), float16_t(-0.123046875)), x05, acc);
-        acc = fma(f16vec2(float16_t(-0.1314697265625), float16_t(0.1763916015625)), x06, acc);
-        acc = fma(f16vec2(float16_t(-0.59716796875), float16_t(0.204345703125)), x07, acc);
-        acc = fma(f16vec2(float16_t(0.0784912109375), float16_t(0.1258544921875)), x08, acc);
-        acc = fma(f16vec2(float16_t(0.040985107421875), float16_t(-0.042938232421875)), x09, acc);
-        acc = fma(f16vec2(float16_t(0.10406494140625), float16_t(0.2393798828125)), x10, acc);
-        acc = fma(f16vec2(float16_t(0.3603515625), float16_t(0.045684814453125)), x11, acc);
-        acc = fma(f16vec2(float16_t(-0.0184173583984375), float16_t(-0.03033447265625)), x12, acc);
-        acc = fma(f16vec2(float16_t(0.0032634735107421875), float16_t(0.0546875)), x13, acc);
-        t01 = float(acc.x) + float(acc.y); }
-    float t02; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(-0.09356689453125), float16_t(-0.4404296875)), x00, acc);
-        acc = fma(f16vec2(float16_t(0.093017578125), float16_t(-0.047821044921875)), x01, acc);
-        acc = fma(f16vec2(float16_t(0.0567626953125), float16_t(-0.03289794921875)), x02, acc);
-        acc = fma(f16vec2(float16_t(-0.07574462890625), float16_t(0.36669921875)), x03, acc);
-        acc = fma(f16vec2(float16_t(-0.14404296875), float16_t(0.0308685302734375)), x04, acc);
-        acc = fma(f16vec2(float16_t(-0.161865234375), float16_t(0.1446533203125)), x05, acc);
-        acc = fma(f16vec2(float16_t(-0.035369873046875), float16_t(0.102783203125)), x06, acc);
-        acc = fma(f16vec2(float16_t(0.1357421875), float16_t(-0.11309814453125)), x07, acc);
-        acc = fma(f16vec2(float16_t(0.1783447265625), float16_t(-0.054168701171875)), x08, acc);
-        acc = fma(f16vec2(float16_t(0.022247314453125), float16_t(0.032623291015625)), x09, acc);
-        acc = fma(f16vec2(float16_t(-0.056884765625), float16_t(0.11798095703125)), x10, acc);
-        acc = fma(f16vec2(float16_t(0.047943115234375), float16_t(0.1343994140625)), x11, acc);
-        acc = fma(f16vec2(float16_t(-0.19921875), float16_t(0.042205810546875)), x12, acc);
-        acc = fma(f16vec2(float16_t(0.0262603759765625), float16_t(0.004192352294921875)), x13, acc);
-        t02 = float(acc.x) + float(acc.y); }
-    float t03; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(0.25244140625), float16_t(-0.06793212890625)), x00, acc);
-        acc = fma(f16vec2(float16_t(0.1329345703125), float16_t(-0.167236328125)), x01, acc);
-        acc = fma(f16vec2(float16_t(0.0159149169921875), float16_t(-0.006954193115234375)), x02, acc);
-        acc = fma(f16vec2(float16_t(0.06793212890625), float16_t(1.0361328125)), x03, acc);
-        acc = fma(f16vec2(float16_t(-0.019744873046875), float16_t(-0.1307373046875)), x04, acc);
-        acc = fma(f16vec2(float16_t(-0.00406646728515625), float16_t(-0.06536865234375)), x05, acc);
-        acc = fma(f16vec2(float16_t(-0.06756591796875), float16_t(0.0265655517578125)), x06, acc);
-        acc = fma(f16vec2(float16_t(-0.57861328125), float16_t(0.038726806640625)), x07, acc);
-        acc = fma(f16vec2(float16_t(0.1826171875), float16_t(-0.07379150390625)), x08, acc);
-        acc = fma(f16vec2(float16_t(0.06512451171875), float16_t(-0.08465576171875)), x09, acc);
-        acc = fma(f16vec2(float16_t(0.10003662109375), float16_t(-0.444091796875)), x10, acc);
-        acc = fma(f16vec2(float16_t(0.25390625), float16_t(0.162109375)), x11, acc);
-        acc = fma(f16vec2(float16_t(0.039794921875), float16_t(0.00838470458984375)), x12, acc);
-        acc = fma(f16vec2(float16_t(-0.0215606689453125), float16_t(-0.07257080078125)), x13, acc);
-        t03 = float(acc.x) + float(acc.y); }
-    float t10; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(0.5478515625), float16_t(-0.327392578125)), x00, acc);
-        acc = fma(f16vec2(float16_t(-0.1744384765625), float16_t(-0.11663818359375)), x01, acc);
-        acc = fma(f16vec2(float16_t(-0.0782470703125), float16_t(0.0003457069396972656)), x02, acc);
-        acc = fma(f16vec2(float16_t(0.0499267578125), float16_t(-0.48193359375)), x03, acc);
-        acc = fma(f16vec2(float16_t(-0.06298828125), float16_t(-0.07470703125)), x04, acc);
-        acc = fma(f16vec2(float16_t(-0.0501708984375), float16_t(-0.1527099609375)), x05, acc);
-        acc = fma(f16vec2(float16_t(-0.2392578125), float16_t(0.325927734375)), x06, acc);
-        acc = fma(f16vec2(float16_t(0.297607421875), float16_t(-0.061309814453125)), x07, acc);
-        acc = fma(f16vec2(float16_t(-0.2049560546875), float16_t(-0.005970001220703125)), x08, acc);
-        acc = fma(f16vec2(float16_t(-0.10723876953125), float16_t(-0.207763671875)), x09, acc);
-        acc = fma(f16vec2(float16_t(0.2861328125), float16_t(-0.1783447265625)), x10, acc);
-        acc = fma(f16vec2(float16_t(0.03009033203125), float16_t(-0.1734619140625)), x11, acc);
-        acc = fma(f16vec2(float16_t(-0.053070068359375), float16_t(0.058837890625)), x12, acc);
-        acc = fma(f16vec2(float16_t(0.0222320556640625), float16_t(-0.035003662109375)), x13, acc);
-        t10 = float(acc.x) + float(acc.y); }
-    float t11; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(0.391845703125), float16_t(-0.1005859375)), x00, acc);
-        acc = fma(f16vec2(float16_t(-0.000461578369140625), float16_t(0.281494140625)), x01, acc);
-        acc = fma(f16vec2(float16_t(-0.0833740234375), float16_t(0.007762908935546875)), x02, acc);
-        acc = fma(f16vec2(float16_t(-0.219482421875), float16_t(-0.2093505859375)), x03, acc);
-        acc = fma(f16vec2(float16_t(-0.00876617431640625), float16_t(0.35791015625)), x04, acc);
-        acc = fma(f16vec2(float16_t(0.040557861328125), float16_t(-0.10858154296875)), x05, acc);
-        acc = fma(f16vec2(float16_t(-0.14501953125), float16_t(0.07073974609375)), x06, acc);
-        acc = fma(f16vec2(float16_t(0.26171875), float16_t(0.016876220703125)), x07, acc);
-        acc = fma(f16vec2(float16_t(0.414306640625), float16_t(0.11993408203125)), x08, acc);
-        acc = fma(f16vec2(float16_t(-0.1097412109375), float16_t(-0.1185302734375)), x09, acc);
-        acc = fma(f16vec2(float16_t(-0.0849609375), float16_t(-0.7109375)), x10, acc);
-        acc = fma(f16vec2(float16_t(0.321044921875), float16_t(0.3193359375)), x11, acc);
-        acc = fma(f16vec2(float16_t(-0.0648193359375), float16_t(-0.0616455078125)), x12, acc);
-        acc = fma(f16vec2(float16_t(0.04302978515625), float16_t(-0.0506591796875)), x13, acc);
-        t11 = float(acc.x) + float(acc.y); }
-    float t12; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(0.0006361007690429688), float16_t(0.27197265625)), x00, acc);
-        acc = fma(f16vec2(float16_t(0.049835205078125), float16_t(-0.051788330078125)), x01, acc);
-        acc = fma(f16vec2(float16_t(-0.021728515625), float16_t(-0.05743408203125)), x02, acc);
-        acc = fma(f16vec2(float16_t(0.0059967041015625), float16_t(-0.15380859375)), x03, acc);
-        acc = fma(f16vec2(float16_t(0.052642822265625), float16_t(0.280517578125)), x04, acc);
-        acc = fma(f16vec2(float16_t(-0.12249755859375), float16_t(0.0428466796875)), x05, acc);
-        acc = fma(f16vec2(float16_t(-0.062408447265625), float16_t(-0.004451751708984375)), x06, acc);
-        acc = fma(f16vec2(float16_t(-0.1630859375), float16_t(0.148681640625)), x07, acc);
-        acc = fma(f16vec2(float16_t(0.53759765625), float16_t(-0.118408203125)), x08, acc);
-        acc = fma(f16vec2(float16_t(-0.01507568359375), float16_t(-0.06365966796875)), x09, acc);
-        acc = fma(f16vec2(float16_t(-0.02691650390625), float16_t(-0.056671142578125)), x10, acc);
-        acc = fma(f16vec2(float16_t(-0.0806884765625), float16_t(0.238525390625)), x11, acc);
-        acc = fma(f16vec2(float16_t(-0.11285400390625), float16_t(0.016815185546875)), x12, acc);
-        acc = fma(f16vec2(float16_t(-0.03289794921875), float16_t(0.01247406005859375)), x13, acc);
-        t12 = float(acc.x) + float(acc.y); }
-    float t13; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(-0.16845703125), float16_t(-0.1273193359375)), x00, acc);
-        acc = fma(f16vec2(float16_t(-0.3154296875), float16_t(0.05462646484375)), x01, acc);
-        acc = fma(f16vec2(float16_t(-0.100341796875), float16_t(-0.0697021484375)), x02, acc);
-        acc = fma(f16vec2(float16_t(0.0684814453125), float16_t(0.1951904296875)), x03, acc);
-        acc = fma(f16vec2(float16_t(-0.04132080078125), float16_t(-0.3974609375)), x04, acc);
-        acc = fma(f16vec2(float16_t(0.0234832763671875), float16_t(-0.07098388671875)), x05, acc);
-        acc = fma(f16vec2(float16_t(-0.0013380050659179688), float16_t(-0.131591796875)), x06, acc);
-        acc = fma(f16vec2(float16_t(-0.20458984375), float16_t(-0.006160736083984375)), x07, acc);
-        acc = fma(f16vec2(float16_t(-0.398681640625), float16_t(-0.01349639892578125)), x08, acc);
-        acc = fma(f16vec2(float16_t(-0.08892822265625), float16_t(0.0029754638671875)), x09, acc);
-        acc = fma(f16vec2(float16_t(-0.12420654296875), float16_t(0.15234375)), x10, acc);
-        acc = fma(f16vec2(float16_t(-0.10137939453125), float16_t(-0.58642578125)), x11, acc);
-        acc = fma(f16vec2(float16_t(0.0274810791015625), float16_t(-0.10186767578125)), x12, acc);
-        acc = fma(f16vec2(float16_t(-0.0782470703125), float16_t(0.1092529296875)), x13, acc);
-        t13 = float(acc.x) + float(acc.y); }
-    float t20; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(0.1630859375), float16_t(-0.279052734375)), x00, acc);
-        acc = fma(f16vec2(float16_t(0.1181640625), float16_t(-0.06109619140625)), x01, acc);
-        acc = fma(f16vec2(float16_t(-0.00787353515625), float16_t(0.047027587890625)), x02, acc);
-        acc = fma(f16vec2(float16_t(-0.01442718505859375), float16_t(-0.287353515625)), x03, acc);
-        acc = fma(f16vec2(float16_t(-0.07537841796875), float16_t(0.29052734375)), x04, acc);
-        acc = fma(f16vec2(float16_t(0.09490966796875), float16_t(-0.07415771484375)), x05, acc);
-        acc = fma(f16vec2(float16_t(0.03521728515625), float16_t(-0.142822265625)), x06, acc);
-        acc = fma(f16vec2(float16_t(-0.08221435546875), float16_t(0.038177490234375)), x07, acc);
-        acc = fma(f16vec2(float16_t(0.40380859375), float16_t(-0.09100341796875)), x08, acc);
-        acc = fma(f16vec2(float16_t(0.0186004638671875), float16_t(-0.043670654296875)), x09, acc);
-        acc = fma(f16vec2(float16_t(0.153564453125), float16_t(0.08172607421875)), x10, acc);
-        acc = fma(f16vec2(float16_t(0.2486572265625), float16_t(0.27587890625)), x11, acc);
-        acc = fma(f16vec2(float16_t(0.0305328369140625), float16_t(-0.0129852294921875)), x12, acc);
-        acc = fma(f16vec2(float16_t(0.041229248046875), float16_t(-0.1251220703125)), x13, acc);
-        t20 = float(acc.x) + float(acc.y); }
-    float t21; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(0.083740234375), float16_t(-0.196533203125)), x00, acc);
-        acc = fma(f16vec2(float16_t(0.5244140625), float16_t(-0.028076171875)), x01, acc);
-        acc = fma(f16vec2(float16_t(-0.147705078125), float16_t(0.05450439453125)), x02, acc);
-        acc = fma(f16vec2(float16_t(0.092041015625), float16_t(0.276123046875)), x03, acc);
-        acc = fma(f16vec2(float16_t(-0.1309814453125), float16_t(0.6904296875)), x04, acc);
-        acc = fma(f16vec2(float16_t(-0.0228118896484375), float16_t(-0.131591796875)), x05, acc);
-        acc = fma(f16vec2(float16_t(0.1353759765625), float16_t(0.0161590576171875)), x06, acc);
-        acc = fma(f16vec2(float16_t(-0.2080078125), float16_t(-0.15478515625)), x07, acc);
-        acc = fma(f16vec2(float16_t(0.884765625), float16_t(0.06549072265625)), x08, acc);
-        acc = fma(f16vec2(float16_t(-0.1575927734375), float16_t(0.12249755859375)), x09, acc);
-        acc = fma(f16vec2(float16_t(-0.0225982666015625), float16_t(0.19677734375)), x10, acc);
-        acc = fma(f16vec2(float16_t(-0.33837890625), float16_t(0.79638671875)), x11, acc);
-        acc = fma(f16vec2(float16_t(0.023773193359375), float16_t(-0.14599609375)), x12, acc);
-        acc = fma(f16vec2(float16_t(0.0277099609375), float16_t(0.045623779296875)), x13, acc);
-        t21 = float(acc.x) + float(acc.y); }
-    float t22; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(0.0682373046875), float16_t(0.08453369140625)), x00, acc);
-        acc = fma(f16vec2(float16_t(-0.12939453125), float16_t(0.072998046875)), x01, acc);
-        acc = fma(f16vec2(float16_t(-0.01473236083984375), float16_t(-0.07806396484375)), x02, acc);
-        acc = fma(f16vec2(float16_t(-0.0264129638671875), float16_t(-0.1611328125)), x03, acc);
-        acc = fma(f16vec2(float16_t(0.08734130859375), float16_t(0.259521484375)), x04, acc);
-        acc = fma(f16vec2(float16_t(-0.0216827392578125), float16_t(0.1409912109375)), x05, acc);
-        acc = fma(f16vec2(float16_t(-0.034027099609375), float16_t(-0.0999755859375)), x06, acc);
-        acc = fma(f16vec2(float16_t(-0.3603515625), float16_t(-0.08087158203125)), x07, acc);
-        acc = fma(f16vec2(float16_t(0.2724609375), float16_t(-0.016632080078125)), x08, acc);
-        acc = fma(f16vec2(float16_t(-0.064697265625), float16_t(-0.09979248046875)), x09, acc);
-        acc = fma(f16vec2(float16_t(0.06597900390625), float16_t(0.3701171875)), x10, acc);
-        acc = fma(f16vec2(float16_t(-0.041168212890625), float16_t(-0.14404296875)), x11, acc);
-        acc = fma(f16vec2(float16_t(-0.09918212890625), float16_t(0.08984375)), x12, acc);
-        acc = fma(f16vec2(float16_t(-0.0192718505859375), float16_t(-0.0216522216796875)), x13, acc);
-        t22 = float(acc.x) + float(acc.y); }
-    float t23; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(0.16162109375), float16_t(0.048004150390625)), x00, acc);
-        acc = fma(f16vec2(float16_t(-0.107177734375), float16_t(-0.06549072265625)), x01, acc);
-        acc = fma(f16vec2(float16_t(0.0587158203125), float16_t(0.08349609375)), x02, acc);
-        acc = fma(f16vec2(float16_t(-0.1629638671875), float16_t(-0.21044921875)), x03, acc);
-        acc = fma(f16vec2(float16_t(-0.1234130859375), float16_t(0.335693359375)), x04, acc);
-        acc = fma(f16vec2(float16_t(-0.0025882720947265625), float16_t(-0.2186279296875)), x05, acc);
-        acc = fma(f16vec2(float16_t(-0.08544921875), float16_t(0.03485107421875)), x06, acc);
-        acc = fma(f16vec2(float16_t(0.0792236328125), float16_t(-0.056182861328125)), x07, acc);
-        acc = fma(f16vec2(float16_t(0.365966796875), float16_t(0.08544921875)), x08, acc);
-        acc = fma(f16vec2(float16_t(0.10870361328125), float16_t(-0.0443115234375)), x09, acc);
-        acc = fma(f16vec2(float16_t(-0.1749267578125), float16_t(0.79296875)), x10, acc);
-        acc = fma(f16vec2(float16_t(-0.54052734375), float16_t(-0.077880859375)), x11, acc);
-        acc = fma(f16vec2(float16_t(0.06671142578125), float16_t(-0.1988525390625)), x12, acc);
-        acc = fma(f16vec2(float16_t(-0.058868408203125), float16_t(-0.0531005859375)), x13, acc);
-        t23 = float(acc.x) + float(acc.y); }
-    float t30; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(0.0416259765625), float16_t(-0.055877685546875)), x00, acc);
-        acc = fma(f16vec2(float16_t(-0.1402587890625), float16_t(-0.13134765625)), x01, acc);
-        acc = fma(f16vec2(float16_t(-0.0882568359375), float16_t(0.0699462890625)), x02, acc);
-        acc = fma(f16vec2(float16_t(0.07525634765625), float16_t(-0.149169921875)), x03, acc);
-        acc = fma(f16vec2(float16_t(0.08502197265625), float16_t(-0.220458984375)), x04, acc);
-        acc = fma(f16vec2(float16_t(-0.11187744140625), float16_t(-0.086669921875)), x05, acc);
-        acc = fma(f16vec2(float16_t(0.1241455078125), float16_t(0.070556640625)), x06, acc);
-        acc = fma(f16vec2(float16_t(0.04071044921875), float16_t(-0.00015175342559814453)), x07, acc);
-        acc = fma(f16vec2(float16_t(-0.3662109375), float16_t(0.01983642578125)), x08, acc);
-        acc = fma(f16vec2(float16_t(-0.09942626953125), float16_t(0.1407470703125)), x09, acc);
-        acc = fma(f16vec2(float16_t(-0.0185394287109375), float16_t(-0.406005859375)), x10, acc);
-        acc = fma(f16vec2(float16_t(0.402099609375), float16_t(-0.376953125)), x11, acc);
-        acc = fma(f16vec2(float16_t(-0.057952880859375), float16_t(-0.14794921875)), x12, acc);
-        acc = fma(f16vec2(float16_t(0.0450439453125), float16_t(0.02642822265625)), x13, acc);
-        t30 = float(acc.x) + float(acc.y); }
-    float t31; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(0.10528564453125), float16_t(0.01525115966796875)), x00, acc);
-        acc = fma(f16vec2(float16_t(-0.1346435546875), float16_t(-0.0765380859375)), x01, acc);
-        acc = fma(f16vec2(float16_t(0.09637451171875), float16_t(-0.007171630859375)), x02, acc);
-        acc = fma(f16vec2(float16_t(0.05621337890625), float16_t(-0.13623046875)), x03, acc);
-        acc = fma(f16vec2(float16_t(0.035430908203125), float16_t(-0.1732177734375)), x04, acc);
-        acc = fma(f16vec2(float16_t(-0.053070068359375), float16_t(0.07672119140625)), x05, acc);
-        acc = fma(f16vec2(float16_t(0.0499267578125), float16_t(-0.0266571044921875)), x06, acc);
-        acc = fma(f16vec2(float16_t(-0.330322265625), float16_t(0.05133056640625)), x07, acc);
-        acc = fma(f16vec2(float16_t(-0.205322265625), float16_t(0.01446533203125)), x08, acc);
-        acc = fma(f16vec2(float16_t(0.143798828125), float16_t(0.051361083984375)), x09, acc);
-        acc = fma(f16vec2(float16_t(-0.175537109375), float16_t(-0.228759765625)), x10, acc);
-        acc = fma(f16vec2(float16_t(0.0280609130859375), float16_t(-0.2587890625)), x11, acc);
-        acc = fma(f16vec2(float16_t(0.117919921875), float16_t(0.031463623046875)), x12, acc);
-        acc = fma(f16vec2(float16_t(-0.022369384765625), float16_t(-0.048309326171875)), x13, acc);
-        t31 = float(acc.x) + float(acc.y); }
-    float t32; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(0.29443359375), float16_t(0.153076171875)), x00, acc);
-        acc = fma(f16vec2(float16_t(-0.251220703125), float16_t(0.1278076171875)), x01, acc);
-        acc = fma(f16vec2(float16_t(0.07452392578125), float16_t(0.153076171875)), x02, acc);
-        acc = fma(f16vec2(float16_t(-0.2454833984375), float16_t(0.0888671875)), x03, acc);
-        acc = fma(f16vec2(float16_t(-0.104736328125), float16_t(-0.364013671875)), x04, acc);
-        acc = fma(f16vec2(float16_t(0.10015869140625), float16_t(-0.1065673828125)), x05, acc);
-        acc = fma(f16vec2(float16_t(-0.03814697265625), float16_t(0.155517578125)), x06, acc);
-        acc = fma(f16vec2(float16_t(-0.370849609375), float16_t(0.0634765625)), x07, acc);
-        acc = fma(f16vec2(float16_t(-0.423095703125), float16_t(0.10260009765625)), x08, acc);
-        acc = fma(f16vec2(float16_t(0.0302734375), float16_t(-0.0182952880859375)), x09, acc);
-        acc = fma(f16vec2(float16_t(0.173828125), float16_t(0.06256103515625)), x10, acc);
-        acc = fma(f16vec2(float16_t(-0.2783203125), float16_t(-0.4140625)), x11, acc);
-        acc = fma(f16vec2(float16_t(-0.033447265625), float16_t(0.004917144775390625)), x12, acc);
-        acc = fma(f16vec2(float16_t(0.09173583984375), float16_t(-0.053924560546875)), x13, acc);
-        t32 = float(acc.x) + float(acc.y); }
-    float t33; { f16vec2 acc = f16vec2(0.0);
-        acc = fma(f16vec2(float16_t(-0.66455078125), float16_t(0.23779296875)), x00, acc);
-        acc = fma(f16vec2(float16_t(0.002971649169921875), float16_t(-0.01407623291015625)), x01, acc);
-        acc = fma(f16vec2(float16_t(-0.208984375), float16_t(0.0333251953125)), x02, acc);
-        acc = fma(f16vec2(float16_t(0.065185546875), float16_t(0.1702880859375)), x03, acc);
-        acc = fma(f16vec2(float16_t(-0.0523681640625), float16_t(-0.1827392578125)), x04, acc);
-        acc = fma(f16vec2(float16_t(-0.0927734375), float16_t(-0.1357421875)), x05, acc);
-        acc = fma(f16vec2(float16_t(-0.039886474609375), float16_t(0.1961669921875)), x06, acc);
-        acc = fma(f16vec2(float16_t(0.244873046875), float16_t(-0.144775390625)), x07, acc);
-        acc = fma(f16vec2(float16_t(-0.29931640625), float16_t(0.0650634765625)), x08, acc);
-        acc = fma(f16vec2(float16_t(-0.2352294921875), float16_t(-0.091064453125)), x09, acc);
-        acc = fma(f16vec2(float16_t(0.1319580078125), float16_t(0.1959228515625)), x10, acc);
-        acc = fma(f16vec2(float16_t(-0.1395263671875), float16_t(-0.2164306640625)), x11, acc);
-        acc = fma(f16vec2(float16_t(-0.021209716796875), float16_t(-0.025390625)), x12, acc);
-        acc = fma(f16vec2(float16_t(0.1815185546875), float16_t(-0.26220703125)), x13, acc);
-        t33 = float(acc.x) + float(acc.y); }
+    uint pk0; {
+        vec4 bg = uintBitsToFloat(gBias[jw].value[64u]);
+        float t0; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(-0.254638671875), float16_t(0.29931640625)), x00, acc);
+            acc = fma(f16vec2(float16_t(0.172119140625), float16_t(-0.07879638671875)), x01, acc);
+            acc = fma(f16vec2(float16_t(0.06292724609375), float16_t(0.00786590576171875)), x02, acc);
+            acc = fma(f16vec2(float16_t(-0.035797119140625), float16_t(0.262939453125)), x03, acc);
+            acc = fma(f16vec2(float16_t(0.007171630859375), float16_t(-0.07757568359375)), x04, acc);
+            acc = fma(f16vec2(float16_t(-0.025238037109375), float16_t(0.0283203125)), x05, acc);
+            acc = fma(f16vec2(float16_t(0.0218963623046875), float16_t(-0.0176544189453125)), x06, acc);
+            acc = fma(f16vec2(float16_t(0.308349609375), float16_t(-0.0303192138671875)), x07, acc);
+            acc = fma(f16vec2(float16_t(-0.034881591796875), float16_t(-0.10552978515625)), x08, acc);
+            acc = fma(f16vec2(float16_t(0.11029052734375), float16_t(0.03558349609375)), x09, acc);
+            acc = fma(f16vec2(float16_t(0.027191162109375), float16_t(-0.79443359375)), x10, acc);
+            acc = fma(f16vec2(float16_t(-0.1683349609375), float16_t(0.33740234375)), x11, acc);
+            acc = fma(f16vec2(float16_t(-0.0625), float16_t(-0.01319122314453125)), x12, acc);
+            acc = fma(f16vec2(float16_t(-0.02740478515625), float16_t(-0.0228729248046875)), x13, acc);
+            t0 = float(acc.x) + float(acc.y); }
+        float t1; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(-0.92578125), float16_t(0.3974609375)), x00, acc);
+            acc = fma(f16vec2(float16_t(0.13671875), float16_t(0.03167724609375)), x01, acc);
+            acc = fma(f16vec2(float16_t(0.0833740234375), float16_t(0.08392333984375)), x02, acc);
+            acc = fma(f16vec2(float16_t(-0.1834716796875), float16_t(-0.099853515625)), x03, acc);
+            acc = fma(f16vec2(float16_t(0.1221923828125), float16_t(0.049346923828125)), x04, acc);
+            acc = fma(f16vec2(float16_t(0.1025390625), float16_t(-0.123046875)), x05, acc);
+            acc = fma(f16vec2(float16_t(-0.1314697265625), float16_t(0.1763916015625)), x06, acc);
+            acc = fma(f16vec2(float16_t(-0.59716796875), float16_t(0.204345703125)), x07, acc);
+            acc = fma(f16vec2(float16_t(0.0784912109375), float16_t(0.1258544921875)), x08, acc);
+            acc = fma(f16vec2(float16_t(0.040985107421875), float16_t(-0.042938232421875)), x09, acc);
+            acc = fma(f16vec2(float16_t(0.10406494140625), float16_t(0.2393798828125)), x10, acc);
+            acc = fma(f16vec2(float16_t(0.3603515625), float16_t(0.045684814453125)), x11, acc);
+            acc = fma(f16vec2(float16_t(-0.0184173583984375), float16_t(-0.03033447265625)), x12, acc);
+            acc = fma(f16vec2(float16_t(0.0032634735107421875), float16_t(0.0546875)), x13, acc);
+            t1 = float(acc.x) + float(acc.y); }
+        float t2; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(-0.09356689453125), float16_t(-0.4404296875)), x00, acc);
+            acc = fma(f16vec2(float16_t(0.093017578125), float16_t(-0.047821044921875)), x01, acc);
+            acc = fma(f16vec2(float16_t(0.0567626953125), float16_t(-0.03289794921875)), x02, acc);
+            acc = fma(f16vec2(float16_t(-0.07574462890625), float16_t(0.36669921875)), x03, acc);
+            acc = fma(f16vec2(float16_t(-0.14404296875), float16_t(0.0308685302734375)), x04, acc);
+            acc = fma(f16vec2(float16_t(-0.161865234375), float16_t(0.1446533203125)), x05, acc);
+            acc = fma(f16vec2(float16_t(-0.035369873046875), float16_t(0.102783203125)), x06, acc);
+            acc = fma(f16vec2(float16_t(0.1357421875), float16_t(-0.11309814453125)), x07, acc);
+            acc = fma(f16vec2(float16_t(0.1783447265625), float16_t(-0.054168701171875)), x08, acc);
+            acc = fma(f16vec2(float16_t(0.022247314453125), float16_t(0.032623291015625)), x09, acc);
+            acc = fma(f16vec2(float16_t(-0.056884765625), float16_t(0.11798095703125)), x10, acc);
+            acc = fma(f16vec2(float16_t(0.047943115234375), float16_t(0.1343994140625)), x11, acc);
+            acc = fma(f16vec2(float16_t(-0.19921875), float16_t(0.042205810546875)), x12, acc);
+            acc = fma(f16vec2(float16_t(0.0262603759765625), float16_t(0.004192352294921875)), x13, acc);
+            t2 = float(acc.x) + float(acc.y); }
+        float t3; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(0.25244140625), float16_t(-0.06793212890625)), x00, acc);
+            acc = fma(f16vec2(float16_t(0.1329345703125), float16_t(-0.167236328125)), x01, acc);
+            acc = fma(f16vec2(float16_t(0.0159149169921875), float16_t(-0.006954193115234375)), x02, acc);
+            acc = fma(f16vec2(float16_t(0.06793212890625), float16_t(1.0361328125)), x03, acc);
+            acc = fma(f16vec2(float16_t(-0.019744873046875), float16_t(-0.1307373046875)), x04, acc);
+            acc = fma(f16vec2(float16_t(-0.00406646728515625), float16_t(-0.06536865234375)), x05, acc);
+            acc = fma(f16vec2(float16_t(-0.06756591796875), float16_t(0.0265655517578125)), x06, acc);
+            acc = fma(f16vec2(float16_t(-0.57861328125), float16_t(0.038726806640625)), x07, acc);
+            acc = fma(f16vec2(float16_t(0.1826171875), float16_t(-0.07379150390625)), x08, acc);
+            acc = fma(f16vec2(float16_t(0.06512451171875), float16_t(-0.08465576171875)), x09, acc);
+            acc = fma(f16vec2(float16_t(0.10003662109375), float16_t(-0.444091796875)), x10, acc);
+            acc = fma(f16vec2(float16_t(0.25390625), float16_t(0.162109375)), x11, acc);
+            acc = fma(f16vec2(float16_t(0.039794921875), float16_t(0.00838470458984375)), x12, acc);
+            acc = fma(f16vec2(float16_t(-0.0215606689453125), float16_t(-0.07257080078125)), x13, acc);
+            t3 = float(acc.x) + float(acc.y); }
+        pk0 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t0, t1, t2, t3) + bg) * 64.0)), ivec4(-128), ivec4(127)))));
+    }
+    uint pk1; {
+        vec4 bg = uintBitsToFloat(gBias[jw].value[65u]);
+        float t0; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(0.5478515625), float16_t(-0.327392578125)), x00, acc);
+            acc = fma(f16vec2(float16_t(-0.1744384765625), float16_t(-0.11663818359375)), x01, acc);
+            acc = fma(f16vec2(float16_t(-0.0782470703125), float16_t(0.0003457069396972656)), x02, acc);
+            acc = fma(f16vec2(float16_t(0.0499267578125), float16_t(-0.48193359375)), x03, acc);
+            acc = fma(f16vec2(float16_t(-0.06298828125), float16_t(-0.07470703125)), x04, acc);
+            acc = fma(f16vec2(float16_t(-0.0501708984375), float16_t(-0.1527099609375)), x05, acc);
+            acc = fma(f16vec2(float16_t(-0.2392578125), float16_t(0.325927734375)), x06, acc);
+            acc = fma(f16vec2(float16_t(0.297607421875), float16_t(-0.061309814453125)), x07, acc);
+            acc = fma(f16vec2(float16_t(-0.2049560546875), float16_t(-0.005970001220703125)), x08, acc);
+            acc = fma(f16vec2(float16_t(-0.10723876953125), float16_t(-0.207763671875)), x09, acc);
+            acc = fma(f16vec2(float16_t(0.2861328125), float16_t(-0.1783447265625)), x10, acc);
+            acc = fma(f16vec2(float16_t(0.03009033203125), float16_t(-0.1734619140625)), x11, acc);
+            acc = fma(f16vec2(float16_t(-0.053070068359375), float16_t(0.058837890625)), x12, acc);
+            acc = fma(f16vec2(float16_t(0.0222320556640625), float16_t(-0.035003662109375)), x13, acc);
+            t0 = float(acc.x) + float(acc.y); }
+        float t1; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(0.391845703125), float16_t(-0.1005859375)), x00, acc);
+            acc = fma(f16vec2(float16_t(-0.000461578369140625), float16_t(0.281494140625)), x01, acc);
+            acc = fma(f16vec2(float16_t(-0.0833740234375), float16_t(0.007762908935546875)), x02, acc);
+            acc = fma(f16vec2(float16_t(-0.219482421875), float16_t(-0.2093505859375)), x03, acc);
+            acc = fma(f16vec2(float16_t(-0.00876617431640625), float16_t(0.35791015625)), x04, acc);
+            acc = fma(f16vec2(float16_t(0.040557861328125), float16_t(-0.10858154296875)), x05, acc);
+            acc = fma(f16vec2(float16_t(-0.14501953125), float16_t(0.07073974609375)), x06, acc);
+            acc = fma(f16vec2(float16_t(0.26171875), float16_t(0.016876220703125)), x07, acc);
+            acc = fma(f16vec2(float16_t(0.414306640625), float16_t(0.11993408203125)), x08, acc);
+            acc = fma(f16vec2(float16_t(-0.1097412109375), float16_t(-0.1185302734375)), x09, acc);
+            acc = fma(f16vec2(float16_t(-0.0849609375), float16_t(-0.7109375)), x10, acc);
+            acc = fma(f16vec2(float16_t(0.321044921875), float16_t(0.3193359375)), x11, acc);
+            acc = fma(f16vec2(float16_t(-0.0648193359375), float16_t(-0.0616455078125)), x12, acc);
+            acc = fma(f16vec2(float16_t(0.04302978515625), float16_t(-0.0506591796875)), x13, acc);
+            t1 = float(acc.x) + float(acc.y); }
+        float t2; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(0.0006361007690429688), float16_t(0.27197265625)), x00, acc);
+            acc = fma(f16vec2(float16_t(0.049835205078125), float16_t(-0.051788330078125)), x01, acc);
+            acc = fma(f16vec2(float16_t(-0.021728515625), float16_t(-0.05743408203125)), x02, acc);
+            acc = fma(f16vec2(float16_t(0.0059967041015625), float16_t(-0.15380859375)), x03, acc);
+            acc = fma(f16vec2(float16_t(0.052642822265625), float16_t(0.280517578125)), x04, acc);
+            acc = fma(f16vec2(float16_t(-0.12249755859375), float16_t(0.0428466796875)), x05, acc);
+            acc = fma(f16vec2(float16_t(-0.062408447265625), float16_t(-0.004451751708984375)), x06, acc);
+            acc = fma(f16vec2(float16_t(-0.1630859375), float16_t(0.148681640625)), x07, acc);
+            acc = fma(f16vec2(float16_t(0.53759765625), float16_t(-0.118408203125)), x08, acc);
+            acc = fma(f16vec2(float16_t(-0.01507568359375), float16_t(-0.06365966796875)), x09, acc);
+            acc = fma(f16vec2(float16_t(-0.02691650390625), float16_t(-0.056671142578125)), x10, acc);
+            acc = fma(f16vec2(float16_t(-0.0806884765625), float16_t(0.238525390625)), x11, acc);
+            acc = fma(f16vec2(float16_t(-0.11285400390625), float16_t(0.016815185546875)), x12, acc);
+            acc = fma(f16vec2(float16_t(-0.03289794921875), float16_t(0.01247406005859375)), x13, acc);
+            t2 = float(acc.x) + float(acc.y); }
+        float t3; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(-0.16845703125), float16_t(-0.1273193359375)), x00, acc);
+            acc = fma(f16vec2(float16_t(-0.3154296875), float16_t(0.05462646484375)), x01, acc);
+            acc = fma(f16vec2(float16_t(-0.100341796875), float16_t(-0.0697021484375)), x02, acc);
+            acc = fma(f16vec2(float16_t(0.0684814453125), float16_t(0.1951904296875)), x03, acc);
+            acc = fma(f16vec2(float16_t(-0.04132080078125), float16_t(-0.3974609375)), x04, acc);
+            acc = fma(f16vec2(float16_t(0.0234832763671875), float16_t(-0.07098388671875)), x05, acc);
+            acc = fma(f16vec2(float16_t(-0.0013380050659179688), float16_t(-0.131591796875)), x06, acc);
+            acc = fma(f16vec2(float16_t(-0.20458984375), float16_t(-0.006160736083984375)), x07, acc);
+            acc = fma(f16vec2(float16_t(-0.398681640625), float16_t(-0.01349639892578125)), x08, acc);
+            acc = fma(f16vec2(float16_t(-0.08892822265625), float16_t(0.0029754638671875)), x09, acc);
+            acc = fma(f16vec2(float16_t(-0.12420654296875), float16_t(0.15234375)), x10, acc);
+            acc = fma(f16vec2(float16_t(-0.10137939453125), float16_t(-0.58642578125)), x11, acc);
+            acc = fma(f16vec2(float16_t(0.0274810791015625), float16_t(-0.10186767578125)), x12, acc);
+            acc = fma(f16vec2(float16_t(-0.0782470703125), float16_t(0.1092529296875)), x13, acc);
+            t3 = float(acc.x) + float(acc.y); }
+        pk1 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t0, t1, t2, t3) + bg) * 64.0)), ivec4(-128), ivec4(127)))));
+    }
+    uint pk2; {
+        vec4 bg = uintBitsToFloat(gBias[jw].value[66u]);
+        float t0; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(0.1630859375), float16_t(-0.279052734375)), x00, acc);
+            acc = fma(f16vec2(float16_t(0.1181640625), float16_t(-0.06109619140625)), x01, acc);
+            acc = fma(f16vec2(float16_t(-0.00787353515625), float16_t(0.047027587890625)), x02, acc);
+            acc = fma(f16vec2(float16_t(-0.01442718505859375), float16_t(-0.287353515625)), x03, acc);
+            acc = fma(f16vec2(float16_t(-0.07537841796875), float16_t(0.29052734375)), x04, acc);
+            acc = fma(f16vec2(float16_t(0.09490966796875), float16_t(-0.07415771484375)), x05, acc);
+            acc = fma(f16vec2(float16_t(0.03521728515625), float16_t(-0.142822265625)), x06, acc);
+            acc = fma(f16vec2(float16_t(-0.08221435546875), float16_t(0.038177490234375)), x07, acc);
+            acc = fma(f16vec2(float16_t(0.40380859375), float16_t(-0.09100341796875)), x08, acc);
+            acc = fma(f16vec2(float16_t(0.0186004638671875), float16_t(-0.043670654296875)), x09, acc);
+            acc = fma(f16vec2(float16_t(0.153564453125), float16_t(0.08172607421875)), x10, acc);
+            acc = fma(f16vec2(float16_t(0.2486572265625), float16_t(0.27587890625)), x11, acc);
+            acc = fma(f16vec2(float16_t(0.0305328369140625), float16_t(-0.0129852294921875)), x12, acc);
+            acc = fma(f16vec2(float16_t(0.041229248046875), float16_t(-0.1251220703125)), x13, acc);
+            t0 = float(acc.x) + float(acc.y); }
+        float t1; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(0.083740234375), float16_t(-0.196533203125)), x00, acc);
+            acc = fma(f16vec2(float16_t(0.5244140625), float16_t(-0.028076171875)), x01, acc);
+            acc = fma(f16vec2(float16_t(-0.147705078125), float16_t(0.05450439453125)), x02, acc);
+            acc = fma(f16vec2(float16_t(0.092041015625), float16_t(0.276123046875)), x03, acc);
+            acc = fma(f16vec2(float16_t(-0.1309814453125), float16_t(0.6904296875)), x04, acc);
+            acc = fma(f16vec2(float16_t(-0.0228118896484375), float16_t(-0.131591796875)), x05, acc);
+            acc = fma(f16vec2(float16_t(0.1353759765625), float16_t(0.0161590576171875)), x06, acc);
+            acc = fma(f16vec2(float16_t(-0.2080078125), float16_t(-0.15478515625)), x07, acc);
+            acc = fma(f16vec2(float16_t(0.884765625), float16_t(0.06549072265625)), x08, acc);
+            acc = fma(f16vec2(float16_t(-0.1575927734375), float16_t(0.12249755859375)), x09, acc);
+            acc = fma(f16vec2(float16_t(-0.0225982666015625), float16_t(0.19677734375)), x10, acc);
+            acc = fma(f16vec2(float16_t(-0.33837890625), float16_t(0.79638671875)), x11, acc);
+            acc = fma(f16vec2(float16_t(0.023773193359375), float16_t(-0.14599609375)), x12, acc);
+            acc = fma(f16vec2(float16_t(0.0277099609375), float16_t(0.045623779296875)), x13, acc);
+            t1 = float(acc.x) + float(acc.y); }
+        float t2; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(0.0682373046875), float16_t(0.08453369140625)), x00, acc);
+            acc = fma(f16vec2(float16_t(-0.12939453125), float16_t(0.072998046875)), x01, acc);
+            acc = fma(f16vec2(float16_t(-0.01473236083984375), float16_t(-0.07806396484375)), x02, acc);
+            acc = fma(f16vec2(float16_t(-0.0264129638671875), float16_t(-0.1611328125)), x03, acc);
+            acc = fma(f16vec2(float16_t(0.08734130859375), float16_t(0.259521484375)), x04, acc);
+            acc = fma(f16vec2(float16_t(-0.0216827392578125), float16_t(0.1409912109375)), x05, acc);
+            acc = fma(f16vec2(float16_t(-0.034027099609375), float16_t(-0.0999755859375)), x06, acc);
+            acc = fma(f16vec2(float16_t(-0.3603515625), float16_t(-0.08087158203125)), x07, acc);
+            acc = fma(f16vec2(float16_t(0.2724609375), float16_t(-0.016632080078125)), x08, acc);
+            acc = fma(f16vec2(float16_t(-0.064697265625), float16_t(-0.09979248046875)), x09, acc);
+            acc = fma(f16vec2(float16_t(0.06597900390625), float16_t(0.3701171875)), x10, acc);
+            acc = fma(f16vec2(float16_t(-0.041168212890625), float16_t(-0.14404296875)), x11, acc);
+            acc = fma(f16vec2(float16_t(-0.09918212890625), float16_t(0.08984375)), x12, acc);
+            acc = fma(f16vec2(float16_t(-0.0192718505859375), float16_t(-0.0216522216796875)), x13, acc);
+            t2 = float(acc.x) + float(acc.y); }
+        float t3; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(0.16162109375), float16_t(0.048004150390625)), x00, acc);
+            acc = fma(f16vec2(float16_t(-0.107177734375), float16_t(-0.06549072265625)), x01, acc);
+            acc = fma(f16vec2(float16_t(0.0587158203125), float16_t(0.08349609375)), x02, acc);
+            acc = fma(f16vec2(float16_t(-0.1629638671875), float16_t(-0.21044921875)), x03, acc);
+            acc = fma(f16vec2(float16_t(-0.1234130859375), float16_t(0.335693359375)), x04, acc);
+            acc = fma(f16vec2(float16_t(-0.0025882720947265625), float16_t(-0.2186279296875)), x05, acc);
+            acc = fma(f16vec2(float16_t(-0.08544921875), float16_t(0.03485107421875)), x06, acc);
+            acc = fma(f16vec2(float16_t(0.0792236328125), float16_t(-0.056182861328125)), x07, acc);
+            acc = fma(f16vec2(float16_t(0.365966796875), float16_t(0.08544921875)), x08, acc);
+            acc = fma(f16vec2(float16_t(0.10870361328125), float16_t(-0.0443115234375)), x09, acc);
+            acc = fma(f16vec2(float16_t(-0.1749267578125), float16_t(0.79296875)), x10, acc);
+            acc = fma(f16vec2(float16_t(-0.54052734375), float16_t(-0.077880859375)), x11, acc);
+            acc = fma(f16vec2(float16_t(0.06671142578125), float16_t(-0.1988525390625)), x12, acc);
+            acc = fma(f16vec2(float16_t(-0.058868408203125), float16_t(-0.0531005859375)), x13, acc);
+            t3 = float(acc.x) + float(acc.y); }
+        pk2 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t0, t1, t2, t3) + bg) * 64.0)), ivec4(-128), ivec4(127)))));
+    }
+    uint pk3; {
+        vec4 bg = uintBitsToFloat(gBias[jw].value[67u]);
+        float t0; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(0.0416259765625), float16_t(-0.055877685546875)), x00, acc);
+            acc = fma(f16vec2(float16_t(-0.1402587890625), float16_t(-0.13134765625)), x01, acc);
+            acc = fma(f16vec2(float16_t(-0.0882568359375), float16_t(0.0699462890625)), x02, acc);
+            acc = fma(f16vec2(float16_t(0.07525634765625), float16_t(-0.149169921875)), x03, acc);
+            acc = fma(f16vec2(float16_t(0.08502197265625), float16_t(-0.220458984375)), x04, acc);
+            acc = fma(f16vec2(float16_t(-0.11187744140625), float16_t(-0.086669921875)), x05, acc);
+            acc = fma(f16vec2(float16_t(0.1241455078125), float16_t(0.070556640625)), x06, acc);
+            acc = fma(f16vec2(float16_t(0.04071044921875), float16_t(-0.00015175342559814453)), x07, acc);
+            acc = fma(f16vec2(float16_t(-0.3662109375), float16_t(0.01983642578125)), x08, acc);
+            acc = fma(f16vec2(float16_t(-0.09942626953125), float16_t(0.1407470703125)), x09, acc);
+            acc = fma(f16vec2(float16_t(-0.0185394287109375), float16_t(-0.406005859375)), x10, acc);
+            acc = fma(f16vec2(float16_t(0.402099609375), float16_t(-0.376953125)), x11, acc);
+            acc = fma(f16vec2(float16_t(-0.057952880859375), float16_t(-0.14794921875)), x12, acc);
+            acc = fma(f16vec2(float16_t(0.0450439453125), float16_t(0.02642822265625)), x13, acc);
+            t0 = float(acc.x) + float(acc.y); }
+        float t1; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(0.10528564453125), float16_t(0.01525115966796875)), x00, acc);
+            acc = fma(f16vec2(float16_t(-0.1346435546875), float16_t(-0.0765380859375)), x01, acc);
+            acc = fma(f16vec2(float16_t(0.09637451171875), float16_t(-0.007171630859375)), x02, acc);
+            acc = fma(f16vec2(float16_t(0.05621337890625), float16_t(-0.13623046875)), x03, acc);
+            acc = fma(f16vec2(float16_t(0.035430908203125), float16_t(-0.1732177734375)), x04, acc);
+            acc = fma(f16vec2(float16_t(-0.053070068359375), float16_t(0.07672119140625)), x05, acc);
+            acc = fma(f16vec2(float16_t(0.0499267578125), float16_t(-0.0266571044921875)), x06, acc);
+            acc = fma(f16vec2(float16_t(-0.330322265625), float16_t(0.05133056640625)), x07, acc);
+            acc = fma(f16vec2(float16_t(-0.205322265625), float16_t(0.01446533203125)), x08, acc);
+            acc = fma(f16vec2(float16_t(0.143798828125), float16_t(0.051361083984375)), x09, acc);
+            acc = fma(f16vec2(float16_t(-0.175537109375), float16_t(-0.228759765625)), x10, acc);
+            acc = fma(f16vec2(float16_t(0.0280609130859375), float16_t(-0.2587890625)), x11, acc);
+            acc = fma(f16vec2(float16_t(0.117919921875), float16_t(0.031463623046875)), x12, acc);
+            acc = fma(f16vec2(float16_t(-0.022369384765625), float16_t(-0.048309326171875)), x13, acc);
+            t1 = float(acc.x) + float(acc.y); }
+        float t2; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(0.29443359375), float16_t(0.153076171875)), x00, acc);
+            acc = fma(f16vec2(float16_t(-0.251220703125), float16_t(0.1278076171875)), x01, acc);
+            acc = fma(f16vec2(float16_t(0.07452392578125), float16_t(0.153076171875)), x02, acc);
+            acc = fma(f16vec2(float16_t(-0.2454833984375), float16_t(0.0888671875)), x03, acc);
+            acc = fma(f16vec2(float16_t(-0.104736328125), float16_t(-0.364013671875)), x04, acc);
+            acc = fma(f16vec2(float16_t(0.10015869140625), float16_t(-0.1065673828125)), x05, acc);
+            acc = fma(f16vec2(float16_t(-0.03814697265625), float16_t(0.155517578125)), x06, acc);
+            acc = fma(f16vec2(float16_t(-0.370849609375), float16_t(0.0634765625)), x07, acc);
+            acc = fma(f16vec2(float16_t(-0.423095703125), float16_t(0.10260009765625)), x08, acc);
+            acc = fma(f16vec2(float16_t(0.0302734375), float16_t(-0.0182952880859375)), x09, acc);
+            acc = fma(f16vec2(float16_t(0.173828125), float16_t(0.06256103515625)), x10, acc);
+            acc = fma(f16vec2(float16_t(-0.2783203125), float16_t(-0.4140625)), x11, acc);
+            acc = fma(f16vec2(float16_t(-0.033447265625), float16_t(0.004917144775390625)), x12, acc);
+            acc = fma(f16vec2(float16_t(0.09173583984375), float16_t(-0.053924560546875)), x13, acc);
+            t2 = float(acc.x) + float(acc.y); }
+        float t3; { f16vec2 acc = f16vec2(0.0);
+            acc = fma(f16vec2(float16_t(-0.66455078125), float16_t(0.23779296875)), x00, acc);
+            acc = fma(f16vec2(float16_t(0.002971649169921875), float16_t(-0.01407623291015625)), x01, acc);
+            acc = fma(f16vec2(float16_t(-0.208984375), float16_t(0.0333251953125)), x02, acc);
+            acc = fma(f16vec2(float16_t(0.065185546875), float16_t(0.1702880859375)), x03, acc);
+            acc = fma(f16vec2(float16_t(-0.0523681640625), float16_t(-0.1827392578125)), x04, acc);
+            acc = fma(f16vec2(float16_t(-0.0927734375), float16_t(-0.1357421875)), x05, acc);
+            acc = fma(f16vec2(float16_t(-0.039886474609375), float16_t(0.1961669921875)), x06, acc);
+            acc = fma(f16vec2(float16_t(0.244873046875), float16_t(-0.144775390625)), x07, acc);
+            acc = fma(f16vec2(float16_t(-0.29931640625), float16_t(0.0650634765625)), x08, acc);
+            acc = fma(f16vec2(float16_t(-0.2352294921875), float16_t(-0.091064453125)), x09, acc);
+            acc = fma(f16vec2(float16_t(0.1319580078125), float16_t(0.1959228515625)), x10, acc);
+            acc = fma(f16vec2(float16_t(-0.1395263671875), float16_t(-0.2164306640625)), x11, acc);
+            acc = fma(f16vec2(float16_t(-0.021209716796875), float16_t(-0.025390625)), x12, acc);
+            acc = fma(f16vec2(float16_t(0.1815185546875), float16_t(-0.26220703125)), x13, acc);
+            t3 = float(acc.x) + float(acc.y); }
+        pk3 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t0, t1, t2, t3) + bg) * 64.0)), ivec4(-128), ivec4(127)))));
+    }
 
-    uint pk0 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t00, t01, t02, t03) + b0) * 64.0)), ivec4(-128), ivec4(127)))));
-    uint pk1 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t10, t11, t12, t13) + b1) * 64.0)), ivec4(-128), ivec4(127)))));
-    uint pk2 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t20, t21, t22, t23) + b2) * 64.0)), ivec4(-128), ivec4(127)))));
-    uint pk3 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t30, t31, t32, t33) + b3) * 64.0)), ivec4(-128), ivec4(127)))));
     uvec4 pk = uvec4(pk0, pk1, pk2, pk3);
 
     uint nr = ((wy << 3u) | 1u) + qy;

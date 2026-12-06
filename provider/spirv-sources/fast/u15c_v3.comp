@@ -1,14 +1,16 @@
 #version 450
 // Derived from AMD FidelityFX SDK shaders (MIT); see ../amd/NOTICE.md. Modifications: GPL-3.0.
-// u15c_v3: Zero-u15_mid Direct Log-Domain Fractional Upscaler (810p/720p/648p -> 1080p) + Zero-Fetch Log-RCAS:
-//   - Reads 4 B/px log-domain history directly (eliminates u15_mid allocation/writes & 5x Karis tmFwd!).
-//   - 5-tap HW-bilinear Catmull-Rom in perceptual log-domain + strict [min5, max5] anti-ringing.
-//   - Zero-fetch 5-tap FidelityFX-style Log-RCAS sharpening reusing the 5 Catmull-Rom taps (cb7f.w strength).
-//   - Applies 0.75x->1.3333x HDR10 ceiling scale (cb7f.y) + single exp2 + exposure invert at output!
+// u15c_v3: Zero-u15_mid Direct Log-Domain Fractional Upscaler (810p/720p/648p -> 1080p, 540p -> 720p..900p) + Log-RCAS:
+//   - Cooperative texelFetch into shared uvec2 sIn[10][17] (1.33 KB LM, odd stride 17 = 0 bank conflicts, 5x TP cut;
+//     safe span guard falls back cleanly to 5-tap HW-bilinear CR if input span exceeds 16x10).
+//   - Exact 16-tap separable FP16 Catmull-Rom in perceptual log-domain + strict 2x2 center anti-ringing.
+//   - Zero-fetch 5-tap FidelityFX-style Log-RCAS sharpening reusing LM cardinal neighbors (cb7f.w strength).
+//   - subgroupBroadcastFirst for uniform expVal/invExpVal/invOut/invIn + single exp2 + exposure invert at output.
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #if defined(GL_AMD_gpu_shader_half_float)
 #extension GL_AMD_gpu_shader_half_float : require
 #elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
@@ -16,6 +18,8 @@
 #else
 #error No extension available for FP16.
 #endif
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 
 layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
@@ -38,11 +42,30 @@ layout(set = 1, binding = 1) uniform writeonly image2D img[];
 const float kExpScale = 12.28870391845703125;
 const float kInv150   = 0.006666666828095912933349609375;
 
+// 10x17x8B = 1,360 B (1.33 KB LM, odd stride 17 = 0 bank conflicts). Covers up to 16x10 input span (0.75x scale).
+shared uvec2 sIn[10][17];
+
+uvec2 packLogH(f16vec3 v)
+{
+    return uvec2(
+        pack32(u16vec2(float16BitsToUint16(v.x), float16BitsToUint16(v.y))),
+        uint(float16BitsToUint16(v.z))
+    );
+}
+
+f16vec3 unpackLogH(uvec2 p)
+{
+    f16vec2 xy = uint16BitsToFloat16(unpack16(p.x));
+    float16_t z = uint16BitsToFloat16(uint16_t(p.y));
+    return f16vec3(xy.x, xy.y, z);
+}
+
 void main()
 {
     uvec2 outSize = uvec2(pc.outPack & 0xFFFFu, pc.outPack >> 16u);
-    uvec2 op = gl_GlobalInvocationID.xy;
-    if (op.x >= outSize.x || op.y >= outSize.y) return;
+    uint wgOx0 = gl_WorkGroupID.x * 16u;
+    uint wgOy0 = gl_WorkGroupID.y * 8u;
+    if (wgOx0 >= outSize.x || wgOy0 >= outSize.y) return;
 
     uvec2 inSize = CBVu(pc.cbAddr).value[4u].xy;
     vec4  cb7f   = CBVf(pc.cbAddr).value[7u];
@@ -53,51 +76,143 @@ void main()
     float16_t rcasStr   = float16_t(cb7f.w);
     float preExp        = (cb8f.x > 0.0) ? cb8f.x : 1.0;
     int   expTx         = int(cb8u.y);
-    float expVal        = texelFetch(tex32[pc.expSrv], ivec2(expTx, 0), 0).x / preExp;
-    float invExpVal     = (expVal > 1e-8) ? (1.0 / expVal) : 1.0;
 
-    vec2 invOut = vec2(1.0) / vec2(outSize);
-    vec2 invIn  = vec2(1.0) / vec2(inSize);
-    vec2 srcPos = (vec2(op) + 0.5) * (vec2(inSize) * invOut);
+    float expRaw = 0.0;
+    if (subgroupElect()) expRaw = texelFetch(tex32[pc.expSrv], ivec2(expTx, 0), 0).x;
+    float expVal    = subgroupBroadcastFirst(expRaw) / preExp;
+    float invExpVal = subgroupBroadcastFirst((expVal > 1e-8) ? (1.0 / expVal) : 1.0);
+    vec2  invOut    = subgroupBroadcastFirst(vec2(1.0) / vec2(outSize));
+    vec2  invIn     = subgroupBroadcastFirst(vec2(1.0) / vec2(inSize));
+    vec2  scale     = vec2(inSize) * invOut;
 
-    vec2 tc = floor(srcPos - 0.5) + 0.5;
+    uint wgOx1 = min(wgOx0 + 15u, outSize.x - 1u);
+    uint wgOy1 = min(wgOy0 + 7u,  outSize.y - 1u);
+    vec2 srcMin = (vec2(wgOx0, wgOy0) + 0.5) * scale;
+    vec2 srcMax = (vec2(wgOx1, wgOy1) + 0.5) * scale;
+    int inMaxX = int(inSize.x) - 1;
+    int inMaxY = int(inSize.y) - 1;
+    ivec2 inMin = clamp(ivec2(floor(srcMin - 0.5)) - 1, ivec2(0), ivec2(inMaxX, inMaxY));
+    ivec2 inMax = clamp(ivec2(floor(srcMax - 0.5)) + 2, ivec2(0), ivec2(inMaxX, inMaxY));
+    int tileW = inMax.x - inMin.x + 1;
+    int tileH = inMax.y - inMin.y + 1;
+    bool useLm = (tileW >= 1 && tileW <= 16 && tileH >= 1 && tileH <= 10);
+
+    if (useLm)
+    {
+        uint lid = gl_LocalInvocationIndex;
+        uint total = uint(tileW * tileH);
+        for (uint idx = lid; idx < total; idx += 128u)
+        {
+            uint ly = idx / uint(tileW);
+            uint lx = idx - ly * uint(tileW);
+            f16vec3 v = f16vec3(texelFetch(tex16[pc.srv], ivec2(inMin.x + int(lx), inMin.y + int(ly)), 0).rgb);
+            sIn[ly][lx] = packLogH(v);
+        }
+        barrier();
+    }
+
+    uvec2 op = gl_GlobalInvocationID.xy;
+    if (op.x >= outSize.x || op.y >= outSize.y) return;
+
+    vec2 srcPos = (vec2(op) + 0.5) * scale;
+    vec2 fl = floor(srcPos - 0.5);
+    vec2 tc = fl + 0.5;
     vec2 f  = srcPos - tc;
-    vec2 f2 = f * f;
-    vec2 f3 = f2 * f;
 
-    vec2 w0f  = -0.5 * f3 + f2 - 0.5 * f;
-    vec2 w12f =  1.0 - 0.5 * f2 + 0.5 * f;
-    vec2 w2f  = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
-    vec2 w3f  =  0.5 * f3 - 0.5 * f2;
+    f16vec3 cr, t0, t1, t3, t4, min4, max4;
+    if (useLm)
+    {
+        ivec2 ip = ivec2(fl);
+        int lx0 = clamp(ip.x - 1, 0, inMaxX) - inMin.x;
+        int lx1 = clamp(ip.x,     0, inMaxX) - inMin.x;
+        int lx2 = clamp(ip.x + 1, 0, inMaxX) - inMin.x;
+        int lx3 = clamp(ip.x + 2, 0, inMaxX) - inMin.x;
+        int ly0 = clamp(ip.y - 1, 0, inMaxY) - inMin.y;
+        int ly1 = clamp(ip.y,     0, inMaxY) - inMin.y;
+        int ly2 = clamp(ip.y + 1, 0, inMaxY) - inMin.y;
+        int ly3 = clamp(ip.y + 2, 0, inMaxY) - inMin.y;
 
-    vec2 tc0  = (tc - 1.0) * invIn;
-    vec2 tc12 = (tc + w2f / w12f) * invIn;
-    vec2 tc3  = (tc + 2.0) * invIn;
+        f16vec2 fh = f16vec2(f);
+        f16vec2 f2 = fh * fh;
+        f16vec2 f3 = f2 * fh;
+        f16vec2 w0 = f16vec2(float16_t(-0.5)) * f3 + f2 - f16vec2(float16_t(0.5)) * fh;
+        f16vec2 w1 = f16vec2(float16_t( 1.5)) * f3 - f16vec2(float16_t(2.5)) * f2 + f16vec2(float16_t(1.0));
+        f16vec2 w2 = f16vec2(float16_t(-1.5)) * f3 + f16vec2(float16_t(2.0)) * f2 + f16vec2(float16_t(0.5)) * fh;
+        f16vec2 w3 = f16vec2(float16_t( 0.5)) * f3 - f16vec2(float16_t(0.5)) * f2;
 
-    // 5-tap HW-bilinear Catmull-Rom directly in log-domain (0 tmFwd ops!)
-    f16vec3 t0 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc12.x, tc0.y),  0.0).rgb);
-    f16vec3 t1 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc0.x,  tc12.y), 0.0).rgb);
-    f16vec3 t2 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc12.x, tc12.y), 0.0).rgb);
-    f16vec3 t3 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc3.x,  tc12.y), 0.0).rgb);
-    f16vec3 t4 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc12.x, tc3.y),  0.0).rgb);
+        // Separable FP16 16-tap Catmull-Rom from LM (0 TP texture fetches!)
+        f16vec3 p00 = unpackLogH(sIn[ly0][lx0]);
+        f16vec3 p10 = unpackLogH(sIn[ly0][lx1]);
+        f16vec3 p20 = unpackLogH(sIn[ly0][lx2]);
+        f16vec3 p30 = unpackLogH(sIn[ly0][lx3]);
+        f16vec3 r0  = fma(p30, f16vec3(w3.x), fma(p20, f16vec3(w2.x), fma(p10, f16vec3(w1.x), p00 * w0.x)));
+        t0 = mix(p10, p20, fh.x);
 
-    f16vec2 w0  = f16vec2(w0f);
-    f16vec2 w12 = f16vec2(w12f);
-    f16vec2 w3  = f16vec2(w3f);
+        f16vec3 p01 = unpackLogH(sIn[ly1][lx0]);
+        f16vec3 p11 = unpackLogH(sIn[ly1][lx1]);
+        f16vec3 p21 = unpackLogH(sIn[ly1][lx2]);
+        f16vec3 p31 = unpackLogH(sIn[ly1][lx3]);
+        f16vec3 r1  = fma(p31, f16vec3(w3.x), fma(p21, f16vec3(w2.x), fma(p11, f16vec3(w1.x), p01 * w0.x)));
 
-    float16_t wt0 = w12.x * w0.y;
-    float16_t wt1 = w0.x  * w12.y;
-    float16_t wt2 = w12.x * w12.y;
-    float16_t wt3 = w3.x  * w12.y;
-    float16_t wt4 = w12.x * w3.y;
-    float16_t invSum = float16_t(1.0) / (w12.x + w12.y - wt2);
+        f16vec3 p02 = unpackLogH(sIn[ly2][lx0]);
+        f16vec3 p12 = unpackLogH(sIn[ly2][lx1]);
+        f16vec3 p22 = unpackLogH(sIn[ly2][lx2]);
+        f16vec3 p32 = unpackLogH(sIn[ly2][lx3]);
+        f16vec3 r2  = fma(p32, f16vec3(w3.x), fma(p22, f16vec3(w2.x), fma(p12, f16vec3(w1.x), p02 * w0.x)));
+        t1 = mix(p01, p02, fh.y);
+        t3 = mix(p31, p32, fh.y);
+        f16vec3 minC = min(min(p11, p21), min(p12, p22));
+        f16vec3 maxC = max(max(p11, p21), max(p12, p22));
 
-    f16vec3 cr = (t0 * wt0 + t1 * wt1 + t2 * wt2 + t3 * wt3 + t4 * wt4) * invSum;
-    f16vec3 min4 = min(min(t0, t1), min(t3, t4));
-    f16vec3 max4 = max(max(t0, t1), max(t3, t4));
-    f16vec3 min5 = min(min4, t2);
-    f16vec3 max5 = max(max4, t2);
-    cr = clamp(cr, min5, max5);
+        f16vec3 p03 = unpackLogH(sIn[ly3][lx0]);
+        f16vec3 p13 = unpackLogH(sIn[ly3][lx1]);
+        f16vec3 p23 = unpackLogH(sIn[ly3][lx2]);
+        f16vec3 p33 = unpackLogH(sIn[ly3][lx3]);
+        f16vec3 r3  = fma(p33, f16vec3(w3.x), fma(p23, f16vec3(w2.x), fma(p13, f16vec3(w1.x), p03 * w0.x)));
+        t4 = mix(p13, p23, fh.x);
+
+        cr = fma(r3, f16vec3(w3.y), fma(r2, f16vec3(w2.y), fma(r1, f16vec3(w1.y), r0 * w0.y)));
+        min4 = min(min(t0, t1), min(t3, t4));
+        max4 = max(max(t0, t1), max(t3, t4));
+        cr = clamp(cr, minC, maxC);
+    }
+    else
+    {
+        // Safe fallback for arbitrary scale ratios whose tile span exceeds 16x10
+        vec2 f2 = f * f;
+        vec2 f3 = f2 * f;
+
+        vec2 w0f  = -0.5 * f3 + f2 - 0.5 * f;
+        vec2 w12f =  1.0 - 0.5 * f2 + 0.5 * f;
+        vec2 w2f  = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+        vec2 w3f  =  0.5 * f3 - 0.5 * f2;
+
+        vec2 tc0  = (tc - 1.0) * invIn;
+        vec2 tc12 = (tc + w2f / w12f) * invIn;
+        vec2 tc3  = (tc + 2.0) * invIn;
+
+        t0 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc12.x, tc0.y),  0.0).rgb);
+        t1 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc0.x,  tc12.y), 0.0).rgb);
+        f16vec3 t2 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc12.x, tc12.y), 0.0).rgb);
+        t3 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc3.x,  tc12.y), 0.0).rgb);
+        t4 = f16vec3(textureLod(sampler2D(tex16[pc.srv], gSamp), vec2(tc12.x, tc3.y),  0.0).rgb);
+
+        f16vec2 w0  = f16vec2(w0f);
+        f16vec2 w12 = f16vec2(w12f);
+        f16vec2 w3  = f16vec2(w3f);
+
+        float16_t wt0 = w12.x * w0.y;
+        float16_t wt1 = w0.x  * w12.y;
+        float16_t wt2 = w12.x * w12.y;
+        float16_t wt3 = w3.x  * w12.y;
+        float16_t wt4 = w12.x * w3.y;
+        float16_t invSum = float16_t(1.0) / (w12.x + w12.y - wt2);
+
+        cr = (t0 * wt0 + t1 * wt1 + t2 * wt2 + t3 * wt3 + t4 * wt4) * invSum;
+        min4 = min(min(t0, t1), min(t3, t4));
+        max4 = max(max(t0, t1), max(t3, t4));
+        cr = clamp(cr, min(min4, t2), max(max4, t2));
+    }
 
     // Zero-fetch 5-tap Log-RCAS sharpening (reuses t0, t1, t3, t4 in perceptual log space!)
     if (rcasStr > float16_t(0.0))
@@ -112,7 +227,7 @@ void main()
         cr = (w * (t0 + t1 + t3 + t4) + cr) / (float16_t(4.0) * w + float16_t(1.0));
     }
 
-    // Single exp2 + exposure invert at 1080p output (NaN/Inf-proof for UE5 R11G11B10_FLOAT bloom/auto-exposure)!
+    // Single exp2 + exposure invert at output (NaN/Inf-proof for UE5 R11G11B10_FLOAT bloom/auto-exposure)!
     vec3 crF  = vec3(cr);
     vec3 logC = clamp(mix(crF * histLoadScale, vec3(0.0), isnan(crF)), vec3(0.0), vec3(2.0));
     vec3 hdr  = max((exp2(logC * kExpScale) - 1.0) * kInv150, vec3(0.0)) * invExpVal;

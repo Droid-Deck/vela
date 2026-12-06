@@ -1,0 +1,2087 @@
+diff --git a/OptiScaler/gpu_time/GpuTime_Dx11.cpp b/OptiScaler/gpu_time/GpuTime_Dx11.cpp
+index 8983b304..eafb15d2 100644
+--- a/OptiScaler/gpu_time/GpuTime_Dx11.cpp
++++ b/OptiScaler/gpu_time/GpuTime_Dx11.cpp
+@@ -1,6 +1,21 @@
+ #include "pch.h"
+ #include "GpuTime_Dx11.h"
++#include <Config.h>
+ #include <State.h>
++#include <cstdlib>
++
++namespace
++{
++bool IsGpuTimingEnabledDx11()
++{
++    static const bool envTiming = []
++    {
++        const char* e = std::getenv("OPTI_SGSR3_TIMING");
++        return e != nullptr && e[0] == '1';
++    }();
++    return envTiming || Config::Instance()->ShowFps.value_or(false);
++}
++} // namespace
+ 
+ GpuTime_Dx11::GpuTime_Dx11(ID3D11Device* device)
+ {
+@@ -42,22 +57,25 @@ GpuTime_Dx11::~GpuTime_Dx11()
+ 
+ void GpuTime_Dx11::Start(ID3D11DeviceContext* context)
+ {
+-    if (_init && context)
++    _started = false;
++    if (_init && context && IsGpuTimingEnabledDx11())
+     {
+         // Record the queries in the current frame
+         context->Begin(_disjointQueries[_currentFrameIndex]);
+         context->End(_startQueries[_currentFrameIndex]);
++        _started = true;
+     }
+ }
+ 
+ void GpuTime_Dx11::End(ID3D11DeviceContext* context)
+ {
+-    if (_init && context)
++    if (_init && context && _started)
+     {
+         context->End(_endQueries[_currentFrameIndex]);
+         context->End(_disjointQueries[_currentFrameIndex]);
+ 
+         _trigger[_currentFrameIndex] = true;
++        _started = false;
+     }
+ }
+ 
+@@ -65,7 +83,7 @@ std::optional<double> GpuTime_Dx11::ReadGpuTime(ID3D11DeviceContext* context)
+ {
+     std::optional<double> elapsedTimeMs = std::nullopt;
+ 
+-    if (!_init || !context)
++    if (!_init || !context || !IsGpuTimingEnabledDx11())
+         return elapsedTimeMs;
+ 
+     // Read the oldest query in the ring buffer to ensure the GPU is finished with it
+diff --git a/OptiScaler/gpu_time/GpuTime_Dx11.h b/OptiScaler/gpu_time/GpuTime_Dx11.h
+index 37da46e6..31050229 100644
+--- a/OptiScaler/gpu_time/GpuTime_Dx11.h
++++ b/OptiScaler/gpu_time/GpuTime_Dx11.h
+@@ -16,6 +16,7 @@ class GpuTime_Dx11
+ 
+     int _currentFrameIndex = 0;
+     bool _init = false;
++    bool _started = false;
+ 
+   public:
+     GpuTime_Dx11(ID3D11Device* device);
+diff --git a/OptiScaler/gpu_time/GpuTime_Dx12.cpp b/OptiScaler/gpu_time/GpuTime_Dx12.cpp
+index e5bb2b3d..548819c7 100644
+--- a/OptiScaler/gpu_time/GpuTime_Dx12.cpp
++++ b/OptiScaler/gpu_time/GpuTime_Dx12.cpp
+@@ -1,10 +1,25 @@
+ #include "pch.h"
+ #include "GpuTime_Dx12.h"
+ 
++#include <Config.h>
+ #include <State.h>
+ #include <misc/DeferredRelease.h>
+ 
+ #include <include/d3dx/d3dx12.h>
++#include <cstdlib>
++
++namespace
++{
++bool IsGpuTimingEnabledDx12()
++{
++    static const bool envTiming = []
++    {
++        const char* e = std::getenv("OPTI_SGSR3_TIMING");
++        return e != nullptr && e[0] == '1';
++    }();
++    return envTiming || Config::Instance()->ShowFps.value_or(false);
++}
++} // namespace
+ 
+ GpuTime_Dx12::GpuTime_Dx12(ID3D12Device* device)
+ {
+@@ -53,17 +68,19 @@ GpuTime_Dx12::~GpuTime_Dx12()
+ 
+ void GpuTime_Dx12::Start(ID3D12GraphicsCommandList* cmdList)
+ {
+-    if (_init && _queryHeap != nullptr)
++    _started = false;
++    if (_init && _queryHeap != nullptr && IsGpuTimingEnabledDx12())
+     {
+         _currentFrameIndex = (_currentFrameIndex + 1) % QUERY_BUFFER_COUNT;
+ 
+         cmdList->EndQuery(_queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, _currentFrameIndex * 2);
++        _started = true;
+     }
+ }
+ 
+ void GpuTime_Dx12::End(ID3D12GraphicsCommandList* cmdList)
+ {
+-    if (_init && _queryHeap != nullptr)
++    if (_init && _queryHeap != nullptr && _started)
+     {
+         cmdList->EndQuery(_queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, _currentFrameIndex * 2 + 1);
+ 
+@@ -71,6 +88,7 @@ void GpuTime_Dx12::End(ID3D12GraphicsCommandList* cmdList)
+                                   _currentFrameIndex * 2 * sizeof(UINT64));
+ 
+         _trigger[_currentFrameIndex] = true;
++        _started = false;
+     }
+ }
+ 
+@@ -78,7 +96,7 @@ std::optional<double> GpuTime_Dx12::ReadGpuTime(ID3D12CommandQueue* commandQueue
+ {
+     std::optional<double> elapsedTimeMs = std::nullopt;
+ 
+-    if (!_init || _queryHeap == nullptr || _readbackBuffer == nullptr)
++    if (!_init || _queryHeap == nullptr || _readbackBuffer == nullptr || !IsGpuTimingEnabledDx12())
+         return elapsedTimeMs;
+ 
+     // Try to read the previous frame's timestamps
+diff --git a/OptiScaler/gpu_time/GpuTime_Dx12.h b/OptiScaler/gpu_time/GpuTime_Dx12.h
+index eda4f17e..274db67a 100644
+--- a/OptiScaler/gpu_time/GpuTime_Dx12.h
++++ b/OptiScaler/gpu_time/GpuTime_Dx12.h
+@@ -12,6 +12,7 @@ class GpuTime_Dx12
+ 
+     int _currentFrameIndex = 0;
+     bool _init = false;
++    bool _started = false;
+ 
+   public:
+     GpuTime_Dx12(ID3D12Device* device);
+diff --git a/OptiScaler/gpu_time/GpuTime_Vk.cpp b/OptiScaler/gpu_time/GpuTime_Vk.cpp
+index 6cad2eab..4b870cac 100644
+--- a/OptiScaler/gpu_time/GpuTime_Vk.cpp
++++ b/OptiScaler/gpu_time/GpuTime_Vk.cpp
+@@ -1,8 +1,23 @@
+ #include "pch.h"
+ #include "GpuTime_Vk.h"
+ 
++#include <Config.h>
+ #include <State.h>
+ #include <misc/DeferredRelease.h>
++#include <cstdlib>
++
++namespace
++{
++bool IsGpuTimingEnabledVk()
++{
++    static const bool envTiming = []
++    {
++        const char* e = std::getenv("OPTI_SGSR3_TIMING");
++        return e != nullptr && e[0] == '1';
++    }();
++    return envTiming || Config::Instance()->ShowFps.value_or(false);
++}
++} // namespace
+ 
+ GpuTime_Vk::GpuTime_Vk(VkDevice device, VkPhysicalDevice physicalDevice) : _device(device)
+ {
+@@ -50,22 +65,25 @@ GpuTime_Vk::~GpuTime_Vk()
+ 
+ void GpuTime_Vk::Start(VkCommandBuffer cmdBuffer)
+ {
+-    if (_init && _queryPool != VK_NULL_HANDLE)
++    _started = false;
++    if (_init && _queryPool != VK_NULL_HANDLE && IsGpuTimingEnabledVk())
+     {
+         _currentFrameIndex = (_currentFrameIndex + 1) % QUERY_BUFFER_COUNT;
+ 
+         vkCmdResetQueryPool(cmdBuffer, _queryPool, _currentFrameIndex * 2, 2);
+         vkCmdWriteTimestamp(cmdBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, _queryPool, _currentFrameIndex * 2);
++        _started = true;
+     }
+ }
+ 
+ void GpuTime_Vk::End(VkCommandBuffer cmdBuffer)
+ {
+-    if (_init && _queryPool != VK_NULL_HANDLE)
++    if (_init && _queryPool != VK_NULL_HANDLE && _started)
+     {
+         vkCmdWriteTimestamp(cmdBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, _queryPool, _currentFrameIndex * 2 + 1);
+ 
+         _trigger[_currentFrameIndex] = true;
++        _started = false;
+     }
+ }
+ 
+@@ -73,7 +91,7 @@ std::optional<double> GpuTime_Vk::ReadGpuTime()
+ {
+     std::optional<double> elapsedTimeMs = std::nullopt;
+ 
+-    if (!_init || _queryPool == VK_NULL_HANDLE)
++    if (!_init || _queryPool == VK_NULL_HANDLE || !IsGpuTimingEnabledVk())
+         return elapsedTimeMs;
+ 
+     // Try to read the oldest frame's timestamps
+@@ -191,7 +209,7 @@ void GpuTime_Vk::PollInteropLocked()
+ 
+ bool GpuTime_Vk::StartInterop(VkCommandBuffer cmdBuffer)
+ {
+-    if (!_init || _queryPool == VK_NULL_HANDLE || cmdBuffer == VK_NULL_HANDLE)
++    if (!_init || _queryPool == VK_NULL_HANDLE || cmdBuffer == VK_NULL_HANDLE || !IsGpuTimingEnabledVk())
+         return false;
+ 
+     std::lock_guard lock(_interopMutex);
+@@ -278,6 +296,9 @@ void GpuTime_Vk::AbortInterop()
+ 
+ std::optional<double> GpuTime_Vk::ReadInteropGpuTime()
+ {
++    if (!IsGpuTimingEnabledVk())
++        return std::nullopt;
++
+     std::lock_guard lock(_interopMutex);
+     PollInteropLocked();
+     auto result = _readyInteropTime;
+diff --git a/OptiScaler/gpu_time/GpuTime_Vk.h b/OptiScaler/gpu_time/GpuTime_Vk.h
+index 235f75dc..0c87d8f5 100644
+--- a/OptiScaler/gpu_time/GpuTime_Vk.h
++++ b/OptiScaler/gpu_time/GpuTime_Vk.h
+@@ -18,6 +18,7 @@ class GpuTime_Vk
+ 
+     int _currentFrameIndex = 0;
+     bool _init = false;
++    bool _started = false;
+ 
+     // The Vulkan w/Dx12 path records the start in the game's CB and the end in a copy-back CB.
+     // A slot cannot be reused until that copy-back submit signals its timeline semaphore.
+diff --git a/OptiScaler/low_latency/input/input_common.cpp b/OptiScaler/low_latency/input/input_common.cpp
+index c1c32d70..062bdcf6 100644
+--- a/OptiScaler/low_latency/input/input_common.cpp
++++ b/OptiScaler/low_latency/input/input_common.cpp
+@@ -78,6 +78,12 @@ bool InputCommon::init_tech(IUnknown* pDevice, API api, LowLatencyMode desiredMo
+             return false;
+         };
+ 
++        if (desiredMode == LowLatencyMode::LatencyFlex &&
++            Config::Instance()->FN_ForceReflex.value_or_default() == ForceReflex::ForceDisable)
++        {
++            desiredMode = LowLatencyMode::FpsLimiter;
++        }
++
+         bool isInitialized = false;
+         switch (desiredMode)
+         {
+@@ -106,14 +112,21 @@ bool InputCommon::init_tech(IUnknown* pDevice, API api, LowLatencyMode desiredMo
+             break;
+         }
+ 
+-        if (!isInitialized && desiredMode != LowLatencyMode::LatencyFlex)
++        const bool allowLfx = Config::Instance()->FN_ForceReflex.value_or_default() != ForceReflex::ForceDisable &&
++                              Config::Instance()->FN_ForceLatencyFlex.value_or_default();
++        const LowLatencyMode fallbackMode = allowLfx ? LowLatencyMode::LatencyFlex : LowLatencyMode::FpsLimiter;
++
++        if (!isInitialized && desiredMode != fallbackMode)
+         {
+             failed_output = desiredMode;
+             failed_time = std::chrono::steady_clock::now();
+-            isInitialized = try_init(std::make_shared<LatencyFlex>(), "LatencyFlex (Fallback)");
++            if (allowLfx)
++                isInitialized = try_init(std::make_shared<LatencyFlex>(), "LatencyFlex (Fallback)");
++            else
++                isInitialized = try_init(std::make_shared<FpsLimiter>(), "FPS Limiter (Fallback)");
+             if (isInitialized)
+             {
+-                Config::Instance()->LowLatencyOutput.set_volatile_value(LowLatencyMode::LatencyFlex);
++                Config::Instance()->LowLatencyOutput.set_volatile_value(fallbackMode);
+             }
+         }
+ 
+@@ -139,6 +152,10 @@ LowLatencyMode InputCommon::default_output(API api)
+     // TODO: add avaliableOutput, somehow ?
+     auto vendorId = IdentifyGpu::getPrimaryGpu().vendorId;
+ 
++    const bool allowLfx = Config::Instance()->FN_ForceReflex.value_or_default() != ForceReflex::ForceDisable &&
++                          Config::Instance()->FN_ForceLatencyFlex.value_or_default();
++    const LowLatencyMode swFallback = allowLfx ? LowLatencyMode::LatencyFlex : LowLatencyMode::FpsLimiter;
++
+     // Only the device's extensions, there's no XeLL for Vulkan
+     if (api == API::Vulkan)
+     {
+@@ -148,7 +165,7 @@ LowLatencyMode InputCommon::default_output(API api)
+         if (driver_reflex_available(api))
+             return LowLatencyMode::Reflex;
+ 
+-        return LowLatencyMode::LatencyFlex;
++        return swFallback;
+     }
+ 
+     // XeLL is D3D12 only
+@@ -161,7 +178,7 @@ LowLatencyMode InputCommon::default_output(API api)
+     if (driver_reflex_available(api))
+         return LowLatencyMode::Reflex;
+ 
+-    return LowLatencyMode::LatencyFlex;
++    return swFallback;
+ }
+ 
+ const char* InputCommon::output_unavailable(LowLatencyMode output, API api)
+@@ -481,6 +498,12 @@ bool InputCommon::update_low_latency_tech(IUnknown* pDevice, API api, std::optio
+ 
+     desiredMode = for_api(desiredMode, api);
+ 
++    if (!forced.has_value() && desiredMode == LowLatencyMode::LatencyFlex &&
++        Config::Instance()->FN_ForceReflex.value_or_default() == ForceReflex::ForceDisable)
++    {
++        desiredMode = LowLatencyMode::FpsLimiter;
++    }
++
+     // XeFG paces with the XeLL output's own context, which stays the output until XeFG lets go of it
+     if (xefg_uses_output_xell && activeOutput == LowLatencyMode::XeLL && desiredMode != LowLatencyMode::XeLL)
+     {
+diff --git a/OptiScaler/low_latency/low_latency_tech/ll_latencyflex.cpp b/OptiScaler/low_latency/low_latency_tech/ll_latencyflex.cpp
+index fc5ab2a6..d2e184d7 100644
+--- a/OptiScaler/low_latency/low_latency_tech/ll_latencyflex.cpp
++++ b/OptiScaler/low_latency/low_latency_tech/ll_latencyflex.cpp
+@@ -1,8 +1,23 @@
+ #include "pch.h"
+ #include "ll_latencyflex.h"
+ #include "config.h"
++#include <misc/FrameLimit.h>
+ #include <nvapi/fakenvapi/log.h>
+ 
++bool LatencyFlex::is_enabled()
++{
++    const auto forceReflex = Config::Instance()->FN_ForceReflex.value_or_default();
++    if (low_latency_override == ForceReflex::ForceDisable || forceReflex == ForceReflex::ForceDisable)
++        return false;
++
++    if (!Config::Instance()->FN_ForceLatencyFlex.value_or_default() && minimum_interval_us == 0 &&
++        FrameLimit::targetFps() <= 0.0f)
++        return false;
++
++    return low_latency_override != ForceReflex::InGame ? low_latency_override == ForceReflex::ForceEnable
++                                                       : low_latency_enabled;
++}
++
+ void LatencyFlex::lfx_sleep(uint64_t reflex_frame_id)
+ {
+     if (!is_enabled())
+@@ -21,9 +36,9 @@ void LatencyFlex::lfx_sleep(uint64_t reflex_frame_id)
+     if (needs_reset)
+     {
+         LOG_INFO("LFX Reset");
+-        eepy(200000000ULL);
+         frame_id = 1;
+         needs_reset = false;
++        timeout_events = 0;
+ 
+         if (ctx)
+             ctx->Reset();
+@@ -47,8 +62,7 @@ void LatencyFlex::lfx_sleep(uint64_t reflex_frame_id)
+ 
+     if (target > current_timestamp)
+     {
+-        static uint64_t timeout_events = 0;
+-        uint64_t timeout_timestamp = current_timestamp + 50000000ULL;
++        uint64_t timeout_timestamp = current_timestamp + 250000000ULL;
+         if (target > timeout_timestamp)
+         {
+             // log_event("lfx_target_high", "{}", target - timeout_timestamp);
+@@ -85,6 +99,9 @@ void LatencyFlex::lfx_sleep(uint64_t reflex_frame_id)
+ 
+ void LatencyFlex::lfx_end_frame(uint64_t reflex_frame_id)
+ {
++    if (!is_enabled())
++        return;
++
+     auto current_timestamp = Util::GetTimestamp();
+     mutex.lock();
+     auto frame_id = (LFXMode) Config::Instance()->FN_LatencyFlexMode.value_or_default() == LFXMode::ReflexIDs
+@@ -119,6 +136,8 @@ void LatencyFlex::deinit()
+     {
+         delete ctx;
+         ctx = nullptr;
++        timeout_events = 0;
++        needs_reset = false;
+         LOG_INFO("LatencyFlex deinitialized");
+     }
+ 
+diff --git a/OptiScaler/low_latency/low_latency_tech/ll_latencyflex.h b/OptiScaler/low_latency/low_latency_tech/ll_latencyflex.h
+index 6a301a57..17a61f26 100644
+--- a/OptiScaler/low_latency/low_latency_tech/ll_latencyflex.h
++++ b/OptiScaler/low_latency/low_latency_tech/ll_latencyflex.h
+@@ -21,6 +21,7 @@ class LatencyFlex : public LowLatencyTech
+     uint64_t frame_time = 1;
+     uint64_t target = 0;
+     uint64_t frame_id = 0;
++    uint64_t timeout_events = 0;
+     bool needs_reset = false;
+ 
+     void lfx_sleep(uint64_t frame_id);
+@@ -42,11 +43,7 @@ class LatencyFlex : public LowLatencyTech
+     };
+     void set_effective_fg_state(bool effective_fg_state) override { this->effective_fg_state = effective_fg_state; };
+ 
+-    bool is_enabled() override
+-    {
+-        return low_latency_override != ForceReflex::InGame ? low_latency_override == ForceReflex::ForceEnable
+-                                                           : low_latency_enabled;
+-    };
++    bool is_enabled() override;
+ 
+     void get_sleep_status(SleepParams* sleep_params) override;
+     void set_sleep_mode(SleepMode* sleep_mode) override;
+diff --git a/OptiScaler/upscalers/IFeature_Dx11wDx12.cpp b/OptiScaler/upscalers/IFeature_Dx11wDx12.cpp
+index cb3d668c..5f7f59ae 100644
+--- a/OptiScaler/upscalers/IFeature_Dx11wDx12.cpp
++++ b/OptiScaler/upscalers/IFeature_Dx11wDx12.cpp
+@@ -342,7 +342,7 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
+     auto cmdList = Dx12CommandList[commandFrame];
+ 
+     auto& cache = ResourceCache;
+-    auto& dx11Color = cache.Color;
++    auto& dx11Color = cache.Color[resourceFrame];
+     auto& dx11Mv = cache.Mv[_frameCount % DX11_WITH_DX12_INPUT_FRAMES];
+     auto& dx11Depth = cache.Depth[_frameCount % DX11_WITH_DX12_INPUT_FRAMES];
+     auto& dx11Reactive = cache.Reactive;
+@@ -387,11 +387,38 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
+     InParameters->Get("FSR.reactive", &restoreFsrReactive);
+     InParameters->Get("FSR.transparencyAndComposition", &restoreFsrTransparency);
+ 
+-    ComPtr<ID3D11ShaderResourceView> restoreSRVs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+-    ComPtr<ID3D11SamplerState> restoreSamplerStates[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
+-    ComPtr<ID3D11Buffer> restoreCBVs[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
+-    ComPtr<ID3D11UnorderedAccessView> restoreUAVs[D3D11_1_UAV_SLOT_COUNT] = {};
+-    ComPtr<ID3D11RenderTargetView> restoreRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
++    // The D3D12 feature calls GetRenderResolution, without dimensions it's the creation size like DLSS
++    InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &_renderWidth);
++    InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &_renderHeight);
++    ReadSubrects(InParameters);
++
++    // Only SubrectInput (non-zero subrect offset) and DepthTransfer (DontUseNTShared + typeless D24S8/D32S8)
++    // bind a D3D11 compute shader or SRV on game textures. Skip CS/OM backup & restore completely otherwise.
++    bool needCsBackup = GetSubrect(SubrectSlot::Color).HasOffset() ||
++                        GetSubrect(SubrectSlot::Depth).HasOffset() ||
++                        GetSubrect(SubrectSlot::MV).HasOffset() ||
++                        GetSubrect(SubrectSlot::Mask).HasOffset();
++
++    if (!needCsBackup && Config::Instance()->DontUseNTShared.value_or_default() && restoreParamDepth != nullptr)
++    {
++        ComPtr<ID3D11Texture2D> depthTex;
++        if (SUCCEEDED(restoreParamDepth->QueryInterface(IID_PPV_ARGS(&depthTex))) && depthTex != nullptr)
++        {
++            D3D11_TEXTURE2D_DESC depthDesc = {};
++            depthTex->GetDesc(&depthDesc);
++            if ((depthDesc.MiscFlags & D3D11_RESOURCE_MISC_SHARED) == 0 &&
++                (depthDesc.Format == DXGI_FORMAT_R24G8_TYPELESS ||
++                 depthDesc.Format == DXGI_FORMAT_R32G8X24_TYPELESS))
++            {
++                needCsBackup = true;
++            }
++        }
++    }
++
++    ID3D11ShaderResourceView* rawSRVs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
++    ID3D11SamplerState* rawSamplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
++    ID3D11Buffer* rawCBVs[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
++    ID3D11UnorderedAccessView* rawUAVs[D3D11_1_UAV_SLOT_COUNT] = {};
+     ID3D11RenderTargetView* rawRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+     ComPtr<ID3D11DepthStencilView> restoreDSV = nullptr;
+     ComPtr<ID3D11ComputeShader> restoreCS = nullptr;
+@@ -400,43 +427,24 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
+     const UINT uavSlots =
+         Device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1 ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
+ 
+-    // backup compute shader resources
+-    InDeviceContext->CSGetShader(restoreCS.GetAddressOf(), nullptr, nullptr);
+-
+-    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
+-    {
+-        InDeviceContext->CSGetShaderResources(i, 1, restoreSRVs[i].GetAddressOf());
+-    }
+-
+-    for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; i++)
+-    {
+-        InDeviceContext->CSGetSamplers(i, 1, restoreSamplerStates[i].GetAddressOf());
+-    }
+-
+-    for (UINT i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; i++)
+-    {
+-        InDeviceContext->CSGetConstantBuffers(i, 1, restoreCBVs[i].GetAddressOf());
+-    }
+-
+-    for (UINT i = 0; i < uavSlots; i++)
++    if (needCsBackup)
+     {
+-        InDeviceContext->CSGetUnorderedAccessViews(i, 1, restoreUAVs[i].GetAddressOf());
+-    }
++        // Batched backup of compute shader and OM state (4 batched CSGet* calls instead of 222 per-slot calls)
++        InDeviceContext->CSGetShader(restoreCS.GetAddressOf(), nullptr, nullptr);
++        InDeviceContext->CSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, rawSRVs);
++        InDeviceContext->CSGetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, rawSamplers);
++        InDeviceContext->CSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, rawCBVs);
++        InDeviceContext->CSGetUnorderedAccessViews(0, uavSlots, rawUAVs);
++        InDeviceContext->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rawRTVs, restoreDSV.GetAddressOf());
+ 
+-    InDeviceContext->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rawRTVs, restoreDSV.GetAddressOf());
++        // Unbind RenderTargets
++        ID3D11RenderTargetView* nullRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
++        InDeviceContext->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, nullRTVs, nullptr);
+ 
+-    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i)
+-    {
+-        restoreRTVs[i].Attach(rawRTVs[i]);
++        // D3D11 drops an SRV whose resource is still bound as a UAV, our passes read the game's textures
++        ID3D11UnorderedAccessView* nullUAVs[D3D11_1_UAV_SLOT_COUNT] = {};
++        InDeviceContext->CSSetUnorderedAccessViews(0, uavSlots, nullUAVs, nullptr);
+     }
+-
+-    // Unbind RenderTargets
+-    ID3D11RenderTargetView* nullRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+-    InDeviceContext->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, nullRTVs, nullptr);
+-
+-    // D3D11 drops an SRV whose resource is still bound as a UAV, our passes read the game's textures
+-    ID3D11UnorderedAccessView* nullUAVs[D3D11_1_UAV_SLOT_COUNT] = {};
+-    InDeviceContext->CSSetUnorderedAccessViews(0, uavSlots, nullUAVs, nullptr);
+     if (velaProbe)
+     {
+         float preExposure = -1.0f, exposureScale = -1.0f;
+@@ -489,11 +497,6 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
+ 
+     do
+     {
+-        // The D3D12 feature calls GetRenderResolution, without dimensions it's the creation size like DLSS
+-        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &_renderWidth);
+-        InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &_renderHeight);
+-        ReadSubrects(InParameters);
+-
+         static constexpr std::pair<SubrectSlot, const char*> subrectInputs[] = {
+             { SubrectSlot::Color, NVSDK_NGX_Parameter_Color },
+             { SubrectSlot::Depth, NVSDK_NGX_Parameter_Depth },
+@@ -691,34 +694,36 @@ bool IFeature_Dx11wDx12::Evaluate(ID3D11DeviceContext* InDeviceContext, NVSDK_NG
+     else
+         Dx11WithDx12::ClearLastPreparedUpscalerFrameState(ResourceCache);
+ 
+-    // restore compute shader resources, the input crops and the depth transfer change the shader
+-    InDeviceContext->CSSetShader(restoreCS.Get(), nullptr, 0);
+-
+-    for (UINT i = 0; i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++)
++    if (needCsBackup)
+     {
+-        auto raw = restoreSRVs[i].Get();
+-        InDeviceContext->CSSetShaderResources(i, 1, &raw);
+-    }
++        // Batched restore of compute shader and OM state, then release our COM references from CSGet*/OMGet*
++        InDeviceContext->CSSetShader(restoreCS.Get(), nullptr, 0);
++        InDeviceContext->CSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, rawSRVs);
++        InDeviceContext->CSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, rawSamplers);
++        InDeviceContext->CSSetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, rawCBVs);
++        InDeviceContext->CSSetUnorderedAccessViews(0, uavSlots, rawUAVs, nullptr);
++        InDeviceContext->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rawRTVs, restoreDSV.Get());
+ 
+-    for (UINT i = 0; i < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT; i++)
+-    {
+-        auto raw = restoreSamplerStates[i].Get();
+-        InDeviceContext->CSSetSamplers(i, 1, &raw);
+-    }
++        for (auto* p : rawSRVs)
++            if (p != nullptr)
++                p->Release();
+ 
+-    for (UINT i = 0; i < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT; i++)
+-    {
+-        auto raw = restoreCBVs[i].Get();
+-        InDeviceContext->CSSetConstantBuffers(i, 1, &raw);
+-    }
++        for (auto* p : rawSamplers)
++            if (p != nullptr)
++                p->Release();
+ 
+-    for (UINT i = 0; i < uavSlots; i++)
+-    {
+-        auto raw = restoreUAVs[i].Get();
+-        InDeviceContext->CSSetUnorderedAccessViews(i, 1, &raw, 0);
+-    }
++        for (auto* p : rawCBVs)
++            if (p != nullptr)
++                p->Release();
+ 
+-    InDeviceContext->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rawRTVs, restoreDSV.Get());
++        for (UINT i = 0; i < uavSlots; i++)
++            if (rawUAVs[i] != nullptr)
++                rawUAVs[i]->Release();
++
++        for (auto* p : rawRTVs)
++            if (p != nullptr)
++                p->Release();
++    }
+ 
+     return evalResult;
+ }
+diff --git a/OptiScaler/upscalers/sgsr3/AnfVkBridge.h b/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
+index 368bc2ac..0f7ac9ab 100644
+--- a/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
++++ b/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
+@@ -16,12 +16,15 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <deque>
++#include <map>
+ #include <string>
++#include <tuple>
+ #include <vector>
+ 
+ #include "AnfSpv.h"
+ #include "vela_npu_abi.h"
+ #include "vela_npu_ext.h"
++#include "../VelaFgMetaEmitter.h"
+ 
+ class AnfVkBridge
+ {
+@@ -33,7 +36,7 @@ class AnfVkBridge
+     };
+     struct Frame
+     {
+-        float jitterX = 0, jitterY = 0, mvScaleX = 1, mvScaleY = 1;
++        float jitterX = 0, jitterY = 0, mvScaleX = 1, mvScaleY = 1, preExposure = 1.0f;
+         bool reset = false;
+     };
+ 
+@@ -60,6 +63,7 @@ class AnfVkBridge
+         _dw = dw;
+         _dh = dh;
+         _depthInverted = depthInverted;
++        _lowResMv = lowResMv;
+         // anf2: the network always runs at exactly 2x of the render size; another output size gets one resample pass
+         // (anf_resample, separable Catmull-Rom on the tonemapped value, DESIGN.md 3.1), the game's ratio stays untouched
+         _resample = dw != 2 * rw || dh != 2 * rh;
+@@ -136,6 +140,38 @@ class AnfVkBridge
+         const auto cpu1 = std::chrono::steady_clock::now();
+         ProfBegin(cb);
+         Transition(cb, in, 3, out, true);
++        if (VelaFgMeta::IsEnabled() && _rw && _rh)
++        {
++            const auto mvDesc = mv.res->GetDesc();
++            const auto dpDesc = depth.res->GetDesc();
++            VelaFgMeta::Params fg {};
++            fg.mvImage = in[2].image;
++            fg.depthImage = in[1].image;
++            fg.mvFormat = in[2].fmt;
++            fg.depthFormat = in[1].fmt;
++            fg.mvLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++            fg.depthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++            fg.mvW = static_cast<uint32_t>(mvDesc.Width);
++            fg.mvH = mvDesc.Height;
++            fg.depthW = static_cast<uint32_t>(dpDesc.Width);
++            fg.depthH = dpDesc.Height;
++            fg.renderW = _rw;
++            fg.renderH = _rh;
++            fg.displayW = _dw;
++            fg.displayH = _dh;
++            const float mvw = static_cast<float>(_lowResMv ? _rw : (_dw ? _dw : _rw));
++            const float mvh = static_cast<float>(_lowResMv ? _rh : (_dh ? _dh : _rh));
++            fg.mvScaleX = f.mvScaleX / mvw;
++            fg.mvScaleY = f.mvScaleY / mvh;
++            fg.jitterX = f.jitterX;
++            fg.jitterY = f.jitterY;
++            const bool isDelayed1Frame = (_layer == 2 && _zbase != 0) && !_sync && _pend && !f.reset;
++            fg.flags = (_depthInverted ? VelaFgMeta::F_DEPTH_INVERTED : 0u) |
++                       (!_lowResMv ? VelaFgMeta::F_DISPLAY_RES_MV : 0u) |
++                       (f.reset ? VelaFgMeta::F_RESET : 0u) |
++                       (isDelayed1Frame ? VelaFgMeta::F_DELAYED_1FRAME : 0u);
++            VelaFgMeta::EmitVk(_physical, _vk, cb, fg);
++        }
+         Ts(cb, 1);
+         Record(cb, vc, vd, vm, vo, f);
+         Transition(cb, in, 3, out, false);
+@@ -159,6 +195,9 @@ class AnfVkBridge
+             vkDeviceWaitIdle(_vk);
+         if (_vk)
+         {
++            for (auto& kv : _viewCache)
++                vkDestroyImageView(_vk, kv.second.view, nullptr);
++            _viewCache.clear();
+             for (auto& r : _retire)
+                 vkDestroyImageView(_vk, r.second, nullptr);
+             _retire.clear();
+@@ -187,7 +226,7 @@ class AnfVkBridge
+             if (_qp)
+                 vkDestroyQueryPool(_vk, _qp, nullptr);
+             _qp = VK_NULL_HANDLE;
+-            for (Own* im : { &_hist[0], &_hist[1], &_feat[0], &_feat[1], &_colLR, &_mvLR, &_t2R, &_tmpR })
++            for (Own* im : { &_hist[0], &_hist[1], &_featDummy, &_colLR, &_mvLR, &_t2R, &_tmpR })
+                 if (im->img)
+                 {
+                     vkDestroyImageView(_vk, im->view, nullptr);
+@@ -449,9 +488,11 @@ class AnfVkBridge
+                 return Fail("resample images");
+         }
+         for (int i = 0; i < 2; i++)
+-            if (!MkImage(VK_FORMAT_R16G16B16A16_SFLOAT, 2 * _rw, 2 * _rh, _hist[i]) ||
+-                !MkImage(VK_FORMAT_R32_SFLOAT, 2 * _rw, 2 * _rh, _feat[i]))
++            if (!MkImage(VK_FORMAT_R16G16B16A16_SFLOAT, 2 * _rw, 2 * _rh, _hist[i]))
+                 return Fail("history images");
++        // Binding 4 (uFeat/oFeat) is declared but unused in kPre/kPost16; a 1x1 dummy frees ~16.6 MB VRAM at 1080p!
++        if (!MkImage(VK_FORMAT_R32_SFLOAT, 1, 1, _featDummy))
++            return Fail("feature dummy image");
+         if (!MkImage(VK_FORMAT_R32G32B32A32_SFLOAT, _rw, _rh, _colLR) || !MkImage(VK_FORMAT_R32G32_SFLOAT, _rw, _rh, _mvLR))
+             return Fail("LR images");
+         // stand-in network buffer (zero out): in = canvas x 32 B, out = canvas x 16 B (net grid canvas/2 x 64 B)
+@@ -497,13 +538,14 @@ class AnfVkBridge
+         if (depth)
+         {
+             const bool stencil = img.fmt == VK_FORMAT_D32_SFLOAT_S8_UINT;
++            // Only transition DEPTH aspect; never touch STENCIL aspect on D32S8 (protects Turnip UBWC/LRZ).
+             img.aspect = (VkImageAspectFlags) ((stencil || img.fmt == VK_FORMAT_D32_SFLOAT)
+-                                                   ? (VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0))
++                                                   ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                                    : VK_IMAGE_ASPECT_COLOR_BIT);
+         }
+         return true;
+     }
+-    // a view for this call only, destroyed 8 x Ring calls later (the game may free the image, vkd3d-proton reuse the handle)
++    // Cached VkImageView per (VkImage, VkFormat, depth) with idle eviction + deferred retirement.
+     VkImageView View(const Img& src, bool depth)
+     {
+         _viewCalls++;
+@@ -515,6 +557,35 @@ class AnfVkBridge
+         const bool depthFmt = src.fmt == VK_FORMAT_D32_SFLOAT || src.fmt == VK_FORMAT_D32_SFLOAT_S8_UINT;
+         if (depth && !depthFmt && src.fmt != VK_FORMAT_R32_SFLOAT)
+             return VK_NULL_HANDLE;
++        const ViewKey key { (uint64_t) (uintptr_t) src.image, (int) src.fmt, depth ? 1 : 0 };
++        if (auto it = _viewCache.find(key); it != _viewCache.end())
++        {
++            it->second.lastUsed = _viewCalls;
++            return it->second.view;
++        }
++        // Evict stale entries not used for >128 view calls (or if cache grows past 64) into deferred retire queue.
++        if (_viewCache.size() >= 64)
++        {
++            for (auto it = _viewCache.begin(); it != _viewCache.end();)
++            {
++                if (_viewCalls - it->second.lastUsed > 128)
++                {
++                    _retire.push_back({ _viewCalls, it->second.view });
++                    it = _viewCache.erase(it);
++                }
++                else
++                    ++it;
++            }
++            if (_viewCache.size() >= 64)
++            {
++                auto oldest = _viewCache.begin();
++                for (auto it = _viewCache.begin(); it != _viewCache.end(); ++it)
++                    if (it->second.lastUsed < oldest->second.lastUsed)
++                        oldest = it;
++                _retire.push_back({ _viewCalls, oldest->second.view });
++                _viewCache.erase(oldest);
++            }
++        }
+         VkImageViewCreateInfo vi { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+         vi.image = src.image;
+         vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+@@ -523,36 +594,79 @@ class AnfVkBridge
+         VkImageView v = VK_NULL_HANDLE;
+         if (vkCreateImageView(_vk, &vi, nullptr, &v) != VK_SUCCESS)
+             return VK_NULL_HANDLE;
+-        _retire.push_back({ _viewCalls, v });
++        _viewCache.emplace(key, CachedView { v, _viewCalls });
+         return v;
+     }
+-    // inputs are sampled as SHADER_READ_ONLY_OPTIMAL, the output is written as GENERAL; there and back around the passes
++    // inputs are sampled as SHADER_READ_ONLY_OPTIMAL, the output is written as GENERAL; there and back around the passes.
++    // Targeted per-image barriers with compute-scoped stage masks (matching Fsr4VkCore::Transition) instead of ALL_COMMANDS.
+     void Transition(VkCommandBuffer cb, const Img* in, int n, const Img& out, bool toUs)
+     {
+         VkImageMemoryBarrier b[4] {};
+         uint32_t k = 0;
+-        auto add = [&](const Img& img, VkImageLayout ours)
++        auto addInput = [&](const Img& img)
+         {
+-            if (img.layout == ours)
++            const bool isDepth = (img.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
++            if (!toUs && img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                 return;
+             auto& x = b[k++];
+             x.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+-            x.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+-            x.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+-            x.oldLayout = toUs ? img.layout : ours;
+-            x.newLayout = toUs ? ours : img.layout;
++            if (toUs)
++            {
++                x.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
++                                  (isDepth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
++                                           : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
++                x.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++                x.oldLayout = img.layout;
++                x.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++            }
++            else
++            {
++                x.srcAccessMask = 0;
++                x.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
++                                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
++                                  (isDepth ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
++                                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
++                                           : (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
++                                              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT));
++                x.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++                x.newLayout = img.layout;
++            }
+             x.srcQueueFamilyIndex = x.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+             x.image = img.image;
+             x.subresourceRange = { img.aspect, 0, 1, 0, 1 };
+         };
+         for (int i = 0; i < n; i++)
+-            add(in[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+-        add(out, VK_IMAGE_LAYOUT_GENERAL);
+-        VkMemoryBarrier mb { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+-        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+-        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, k,
+-                             k ? b : nullptr);
++            addInput(in[i]);
++        {
++            auto& x = b[k++];
++            x.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++            if (toUs)
++            {
++                x.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
++                                  VK_ACCESS_TRANSFER_WRITE_BIT;
++                x.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
++                x.oldLayout = out.layout;
++                x.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++            }
++            else
++            {
++                x.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++                x.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
++                                  VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
++                                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++                x.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
++                x.newLayout = out.layout;
++            }
++            x.srcQueueFamilyIndex = x.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++            x.image = out.image;
++            x.subresourceRange = { out.aspect, 0, 1, 0, 1 };
++        }
++        const VkPipelineStageFlags gameStages = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
++                                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
++                                                VK_PIPELINE_STAGE_TRANSFER_BIT;
++        const VkPipelineStageFlags srcStage = toUs ? gameStages : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++        const VkPipelineStageFlags dstStage = toUs ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : gameStages;
++        vkCmdPipelineBarrier(cb, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, k, k ? b : nullptr);
+     }
+     bool MakeFlush(ID3D12Device* device)
+     {
+@@ -806,12 +920,23 @@ class AnfVkBridge
+         w[b].descriptorType = storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+         w[b].pImageInfo = &ii[b];
+     }
++    static void ComputeBar(VkCommandBuffer cb)
++    {
++        VkMemoryBarrier mb { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
++        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
++        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
++                             0, nullptr, 0, nullptr);
++    }
+     static void Bar(VkCommandBuffer cb)
+     {
+         VkMemoryBarrier mb { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+-        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
+-        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
++        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
++        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
++                           VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
++        const VkPipelineStageFlags stages =
++            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
++        vkCmdPipelineBarrier(cb, stages, stages, 0, 1, &mb, 0, nullptr, 0, nullptr);
+     }
+ 
+     void Record(VkCommandBuffer cb, VkImageView vc, VkImageView vd, VkImageView vm, VkImageView vo, const Frame& f)
+@@ -834,7 +959,7 @@ class AnfVkBridge
+         if (!_cleared || f.reset)
+         {
+             std::vector<VkImageMemoryBarrier> b;
+-            std::vector<VkImage> own { _hist[0].img, _hist[1].img, _feat[0].img, _feat[1].img, _colLR.img, _mvLR.img };
++            std::vector<VkImage> own { _hist[0].img, _hist[1].img, _featDummy.img, _colLR.img, _mvLR.img };
+             if (_resample)
+             {
+                 own.push_back(_t2R.img);
+@@ -843,7 +968,7 @@ class AnfVkBridge
+             for (VkImage im : own)
+             {
+                 VkImageMemoryBarrier x { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+-                x.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++                x.srcAccessMask = _cleared ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) : 0;
+                 x.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                 x.oldLayout = _cleared ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+                 x.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+@@ -852,20 +977,27 @@ class AnfVkBridge
+                 x.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                 b.push_back(x);
+             }
+-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
++            const VkPipelineStageFlags clearSrcStage =
++                _cleared ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
++            vkCmdPipelineBarrier(cb, clearSrcStage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
+                                  (uint32_t) b.size(), b.data());
+             const VkClearColorValue z {};
+             const VkImageSubresourceRange rg { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+-            for (VkImage im : { _hist[0].img, _hist[1].img, _feat[0].img, _feat[1].img })
++            for (VkImage im : { _hist[0].img, _hist[1].img })
+                 vkCmdClearColorImage(cb, im, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &rg);
+             Bar(cb);
+             _cleared = true;
+         }
+-        // phase from the jitter (ANF: (-jx, +jy); ix = floor((jxA + 0.5) * 8); 32 sets: graph j = (iy >> 1) * 8 + ix)
++        // phase from the jitter (ANF: (-jx, +jy); 32 sets = 8 horizontal x 4 vertical phases)
+         const float jxa = -f.jitterX, jya = f.jitterY;
+         const int ix = std::min(7, std::max(0, (int) std::floor((jxa + 0.5f) * 8.0f)));
+-        const int iy = std::min(7, std::max(0, (int) std::floor((jya + 0.5f) * 8.0f)));
+-        const int phase = (iy >> 1) * 8 + ix;
++        const int iy4 = std::min(3, std::max(0, (int) std::floor((jya + 0.5f) * 4.0f)));
++        const int phase = iy4 * 8 + ix;
++        // Real pre-exposure normalization: sqrt(preExposure) maps linear c0 into exposure-neutral sqrt(c0/preExp)
++        // in anf_pre and inverts back cleanly to c0 in anf_post / anf_resample.
++        const float curExp = (std::isfinite(f.preExposure) && f.preExposure > 1e-4f && f.preExposure < 1e4f)
++                                 ? std::sqrt(f.preExposure)
++                                 : 1.0f;
+         if (_layer == 0)
+         {
+             Marker(cb, ri, 0, VELA_NPU_OP_PROBE, ++_seq, 0, 0);
+@@ -894,7 +1026,7 @@ class AnfVkBridge
+             Write(ps, 1, vd, false, w, ii);
+             Write(ps, 2, vm, false, w, ii);
+             Write(ps, 3, _hist[prv].view, false, w, ii);
+-            Write(ps, 4, _feat[prv].view, false, w, ii);
++            Write(ps, 4, _featDummy.view, false, w, ii);
+             Write(ps, 5, _colLR.view, true, w, ii);
+             Write(ps, 6, _mvLR.view, true, w, ii);
+             vkUpdateDescriptorSets(_vk, 7, w, 0, nullptr);
+@@ -904,17 +1036,17 @@ class AnfVkBridge
+             pp.lh = (int32_t) _rh;
+             pp.canvasW = (int32_t) _cw;
+             pp.invDepth = _depthInverted ? 0 : 1;  // the pre pass wants larger = nearer
+-            pp.e = 1.0f;
++            pp.e = curExp;
+             pp.mvsx = -f.mvScaleX;  // FFX MV (prev - curr) x MV scale -> ANF curr - prev in render px
+             pp.mvsy = -f.mvScaleY;
+             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _prePipe);
+             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _preLayout, 0, 1, &ps, 0, nullptr);
+             vkCmdPushConstants(cb, _preLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pp, &pp);
+             vkCmdDispatch(cb, (_rw + 7) / 8, (_rh + 7) / 8, 1);
+-            Bar(cb);
++            ComputeBar(cb);
+         };
+-        // the post pass (+ resample) of the frame with history parity pPar, network output at net, jitter quantum (qx, qy)
+-        auto post = [&](uint32_t pPar, VkDeviceAddress net, float qx, float qy, uint32_t tsPost, uint32_t tsRes)
++        // the post pass (+ resample) of the frame with history parity pPar, network output at net, jitter quantum (qx, qy), exposure pExp
++        auto post = [&](uint32_t pPar, VkDeviceAddress net, float qx, float qy, float pExp, uint32_t tsPost, uint32_t tsRes)
+         {
+             const uint32_t pPrv = pPar ^ 1;
+             VkWriteDescriptorSet w2[6] {};
+@@ -923,7 +1055,7 @@ class AnfVkBridge
+             Write(qs, 1, _mvLR.view, false, w2, i2);
+             Write(qs, 2, _hist[pPrv].view, false, w2, i2);
+             Write(qs, 3, _hist[pPar].view, true, w2, i2);
+-            Write(qs, 4, _feat[pPar].view, true, w2, i2);
++            Write(qs, 4, _featDummy.view, true, w2, i2);
+             Write(qs, 5, _resample ? _t2R.view : vo, true, w2, i2);
+             vkUpdateDescriptorSets(_vk, 6, w2, 0, nullptr);
+             PostPush qp {};
+@@ -934,12 +1066,12 @@ class AnfVkBridge
+             qp.writeT = _resample ? 1 : 0;
+             qp.qx = qx;
+             qp.qy = qy;
+-            qp.e = 1.0f;
++            qp.e = pExp;
+             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _postPipe);
+             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _postLayout, 0, 1, &qs, 0, nullptr);
+             vkCmdPushConstants(cb, _postLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof qp, &qp);
+             vkCmdDispatch(cb, (2 * _rw + 7) / 8, (2 * _rh + 7) / 8, 1);
+-            Bar(cb);
++            ComputeBar(cb);
+             Ts(cb, tsPost);
+             if (_resample)
+             {
+@@ -961,12 +1093,12 @@ class AnfVkBridge
+                 rp.dw = (int32_t) _dw;
+                 rp.dh = (int32_t) (2 * _rh);
+                 rp.inv = 0;
+-                rp.e = 1.0f;
++                rp.e = pExp;
+                 vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _rsPipe);
+                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _rsLayout, 0, 1, &r0, 0, nullptr);
+                 vkCmdPushConstants(cb, _rsLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof rp, &rp);
+                 vkCmdDispatch(cb, (_dw + 7) / 8, (2 * _rh + 7) / 8, 1);
+-                Bar(cb);
++                ComputeBar(cb);
+                 rp.axis = 1;
+                 rp.nOut = (int32_t) _dh;
+                 rp.dw = (int32_t) _dw;
+@@ -975,11 +1107,12 @@ class AnfVkBridge
+                 vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _rsLayout, 0, 1, &r1, 0, nullptr);
+                 vkCmdPushConstants(cb, _rsLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof rp, &rp);
+                 vkCmdDispatch(cb, (_dw + 7) / 8, (_dh + 7) / 8, 1);
+-                Bar(cb);
++                ComputeBar(cb);
+             }
+             Ts(cb, tsRes);
+         };
+-        const float qxNow = ((float) ix + 0.5f) / 8.0f - 0.5f, qyNow = ((float) iy + 0.5f) / 8.0f - 0.5f;
++        // Match the 32-phase graph centers (8 X bins x 4 Y bins) so post anchor never wobbles +/-1/8 px vertically.
++        const float qxNow = ((float) ix + 0.5f) / 8.0f - 0.5f, qyNow = ((float) iy4 + 0.5f) / 4.0f - 0.5f;
+         const uint32_t kfl = VELA_NPU_F_TENSORS | VELA_NPU_F_ASYNC | VELA_NPU_F_ZEROCOPY | VELA_NPU_F_PHASE;
+         if (!late)
+         {
+@@ -998,7 +1131,7 @@ class AnfVkBridge
+             else
+                 ++_standIn;
+             Ts(cb, 3);
+-            post(par, outAddr, qxNow, qyNow, 4, 5);
++            post(par, outAddr, qxNow, qyNow, curExp, 4, 5);
+             _pend = false;
+         }
+         else
+@@ -1010,10 +1143,10 @@ class AnfVkBridge
+                 Bar(cb);
+                 Ts(cb, 2);
+                 if (!f.reset)
+-                    post(_pendPar, outAddr, _pendQx, _pendQy, 3, 4);
++                    post(_pendPar, outAddr, _pendQx, _pendQy, _pendExp, 3, 4);
+                 else
+                 {
+-                    post(par, zeroNet, qxNow, qyNow, 3, 4);
++                    post(par, zeroNet, qxNow, qyNow, curExp, 3, 4);
+                     ++_standIn;
+                 }
+             }
+@@ -1022,7 +1155,7 @@ class AnfVkBridge
+                 // nothing pending (first frame after the NPU came up, reset): a plain-upscale stand-in for this frame; its history
+                 // write is replaced by the real post(N) one frame later
+                 Ts(cb, 2);
+-                post(par, zeroNet, qxNow, qyNow, 3, 4);
++                post(par, zeroNet, qxNow, qyNow, curExp, 3, 4);
+                 ++_standIn;
+             }
+             pre();
+@@ -1037,12 +1170,13 @@ class AnfVkBridge
+             _pendPar = par;
+             _pendQx = qxNow;
+             _pendQy = qyNow;
++            _pendExp = curExp;
+         }
+         _profLate[ri] = late;
+         _profNpu[ri] = npu;
+         if (_frames == 0 || (_frames % 600) == 0)
+-            LOG_INFO("Vela ANF: frame {} phase {} (ix {} iy {}) npu {} stand-in frames {} layer state {}", _frames, phase, ix, iy, npu,
+-                     _standIn, _layer);
++            LOG_INFO("Vela ANF: frame {} phase {} (ix {} iy4 {}) exp {:.3f} npu {} stand-in frames {} layer state {}",
++                     _frames, phase, ix, iy4, curExp, npu, _standIn, _layer);
+     }
+ 
+     ID3D12DXVKInteropDevice1* _interop = nullptr;
+@@ -1051,7 +1185,7 @@ class AnfVkBridge
+     ID3D12Resource* _flush[2] = { nullptr, nullptr };
+     ID3D12DescriptorHeap* _dummyHeap[2] = { nullptr, nullptr };
+     uint32_t _rw = 0, _rh = 0, _dw = 0, _dh = 0, _cw = 0, _ch = 0;
+-    bool _depthInverted = true, _hdr = false, _ready = false, _cleared = false;
++    bool _depthInverted = true, _lowResMv = true, _hdr = false, _ready = false, _cleared = false;
+     std::string _family;
+     VkDescriptorSetLayout _preDsl = VK_NULL_HANDLE, _postDsl = VK_NULL_HANDLE, _rsDsl = VK_NULL_HANDLE;
+     VkPipeline _rsPipe = VK_NULL_HANDLE;
+@@ -1062,11 +1196,18 @@ class AnfVkBridge
+     VkPipeline _prePipe = VK_NULL_HANDLE, _postPipe = VK_NULL_HANDLE;
+     VkDescriptorPool _pool = VK_NULL_HANDLE;
+     VkDescriptorSet _preSet[Ring] {}, _postSet[Ring] {};
+-    Own _hist[2], _feat[2], _colLR, _mvLR, _t2R, _tmpR;
++    Own _hist[2], _featDummy, _colLR, _mvLR, _t2R, _tmpR;
+     Buf _dummy, _markers;
+     VkDeviceSize _dummyOut = 0;
+     VkImage _dimg = VK_NULL_HANDLE;
+     VkDeviceMemory _dmem = VK_NULL_HANDLE;
++    using ViewKey = std::tuple<uint64_t, int, int>;
++    struct CachedView
++    {
++        VkImageView view = VK_NULL_HANDLE;
++        uint64_t lastUsed = 0;
++    };
++    std::map<ViewKey, CachedView> _viewCache;
+     std::deque<std::pair<uint64_t, VkImageView>> _retire;
+     uint64_t _viewCalls = 0, _frames = 0, _seq = 0, _kicks = 0, _ok = 0, _fb = 0, _lineOk = 0, _lineFb = 0, _standIn = 0, _probeFrame = 0;
+     uint32_t _fbRun = 0;
+@@ -1085,7 +1226,7 @@ class AnfVkBridge
+     bool _prof = false, _sync = false, _pend = false;
+     uint64_t _pendSeq = 0;
+     uint32_t _pendPar = 0;
+-    float _pendQx = 0, _pendQy = 0;
++    float _pendQx = 0, _pendQy = 0, _pendExp = 1.0f;
+     bool _profLate[NR] {};
+     VkQueryPool _qp = VK_NULL_HANDLE;
+     float _tsPeriod = 1.0f;
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp b/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp
+index b8a85e99..b276eba8 100644
+--- a/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp
++++ b/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp
+@@ -2,6 +2,7 @@
+ #include "Fsr4Feature_Vk.h"
+ #include <Config.h>
+ #include <MathUtils.h>
++#include <upscalers/VelaFgMetaEmitter.h>
+ #include <upscalers/sgsr3/VelaLive.h>
+ 
+ #include <algorithm>
+@@ -77,7 +78,9 @@ bool Fsr4FeatureVk::InitInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Paramete
+     if (!vehSet)
+     {
+         vehSet = true;
+-        AddVectoredExceptionHandler(1, Fsr4Veh);
++        const char* vehEnv = std::getenv("VELA_VK_FSR4_VEH");
++        if (vehEnv != nullptr && std::strcmp(vehEnv, "1") == 0)
++            AddVectoredExceptionHandler(1, Fsr4Veh);
+     }
+     // 1. the switch
+     const char* sw = std::getenv("VELA_VK_FSR4");
+@@ -112,7 +115,7 @@ bool Fsr4FeatureVk::InitInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Paramete
+     // 4. the provider
+     if (!_core.Create(Device, PhysicalDevice, RenderWidth(), RenderHeight(), TargetWidth(), TargetHeight(), DepthInverted(),
+                       IsHdr(), LowResMV(), JitteredMV(), lite, (uint32_t) VelaLive::St().cur.lossy,
+-                      (uint32_t) VelaLive::St().cur.npu))
++                      (uint32_t) VelaLive::St().cur.npu, AutoExposure()))
+         return Refuse("the provider did not start (log above)");
+     _rw = RenderWidth();
+     _rh = RenderHeight();
+@@ -139,12 +142,14 @@ bool Fsr4FeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Para
+                   depth != nullptr, mv != nullptr, output != nullptr);
+         return Refuse("an input is missing");
+     }
+-    // the render size must be the context's (no dynamic resolution in v1)
++    // Support dynamic resolution scaling as long as the active render subrect fits within the created max render size
+     unsigned int sw = 0, sh = 0;
+     InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &sw);
+     InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &sh);
+-    if ((sw != 0 && sw != _rw) || (sh != 0 && sh != _rh))
+-        return Refuse("the render subrect differs from the context's render size (dynamic resolution)");
++    const uint32_t rw = sw != 0 ? sw : _rw;
++    const uint32_t rh = sh != 0 ? sh : _rh;
++    if (rw == 0 || rh == 0 || rw > _rw || rh > _rh)
++        return Refuse("the render subrect is invalid or exceeds the context's max render size");
+     Fsr4VkCore::Img in[3], out;
+     auto fill = [](NVSDK_NGX_Resource_VK* r, Fsr4VkCore::Img& i, VkImageLayout layout, bool isDepth)
+     {
+@@ -161,6 +166,9 @@ bool Fsr4FeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Para
+ 
+     auto& cfg = *Config::Instance();
+     Fsr4VkCore::Frame f;
++    f.renderW = rw;
++    f.renderH = rh;
++    f.sharpness = _sharpness;
+     InParameters->Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &f.jitterX);
+     InParameters->Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &f.jitterY);
+     if (InParameters->Get(NVSDK_NGX_Parameter_MV_Scale_X, &f.mvScaleX) != NVSDK_NGX_Result_Success ||
+@@ -180,9 +188,72 @@ bool Fsr4FeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Para
+         std::swap(f.cameraNear, f.cameraFar);
+     f.fovV = cfg.FsrVerticalFov.has_value() ? OptiMath::GetRadiansFromDeg(cfg.FsrVerticalFov.value()) : 1.0472f;
+ 
++    Fsr4VkCore::Img expImg;
++    const Fsr4VkCore::Img* expPtr = nullptr;
++    if (!_core.UsesAutoExposure())
++    {
++        NVSDK_NGX_Resource_VK* exp = nullptr;
++        InParameters->Get(NVSDK_NGX_Parameter_ExposureTexture, (void**) &exp);
++        const bool validExp = exp != nullptr && exp->Resource.ImageViewInfo.Image != VK_NULL_HANDLE &&
++                              exp->Resource.ImageViewInfo.Width == 1 && exp->Resource.ImageViewInfo.Height == 1 &&
++                              (exp->Resource.ImageViewInfo.Format == VK_FORMAT_R16_SFLOAT ||
++                               exp->Resource.ImageViewInfo.Format == VK_FORMAT_R32_SFLOAT);
++        if (validExp)
++        {
++            fill(exp, expImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
++            expPtr = &expImg;
++        }
++        else
++        {
++            LOG_INFO("Vela FSR 4 (Vulkan): external exposure unavailable (res {}), recreating context with auto-exposure",
++                     exp != nullptr);
++            const bool lite = _core.IsLite();
++            const uint32_t every = _core.NetworkEvery();
++            const uint32_t npu = _core.NpuMode();
++            vkDeviceWaitIdle(Device);
++            _core.ReleaseCore(false);
++            if (!_core.Create(Device, PhysicalDevice, RenderWidth(), RenderHeight(), TargetWidth(), TargetHeight(),
++                              DepthInverted(), IsHdr(), LowResMV(), JitteredMV(), lite, every, npu, true))
++                return Refuse("the provider did not restart with auto-exposure");
++        }
++    }
++
++    if (VelaFgMeta::IsEnabled() && mv != nullptr && depth != nullptr && rw > 0 && rh > 0)
++    {
++        const auto& mvInfo = mv->Resource.ImageViewInfo;
++        const auto& dpInfo = depth->Resource.ImageViewInfo;
++        const uint32_t dw = TargetWidth(), dh = TargetHeight();
++        const float mvDenomW = static_cast<float>(LowResMV() ? rw : (dw ? dw : rw));
++        const float mvDenomH = static_cast<float>(LowResMV() ? rh : (dh ? dh : rh));
++        VelaFgMeta::Params fg {};
++        fg.mvImage = mvInfo.Image;
++        fg.depthImage = dpInfo.Image;
++        fg.mvFormat = mvInfo.Format;
++        fg.depthFormat = dpInfo.Format;
++        fg.mvLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++        fg.depthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++        fg.mvW = mvInfo.Width;
++        fg.mvH = mvInfo.Height;
++        fg.depthW = dpInfo.Width;
++        fg.depthH = dpInfo.Height;
++        fg.renderW = rw;
++        fg.renderH = rh;
++        fg.displayW = dw;
++        fg.displayH = dh;
++        fg.mvScaleX = mvDenomW > 0.0f ? (f.mvScaleX / mvDenomW) : 0.0f;
++        fg.mvScaleY = mvDenomH > 0.0f ? (f.mvScaleY / mvDenomH) : 0.0f;
++        fg.jitterX = f.jitterX;
++        fg.jitterY = f.jitterY;
++        fg.flags = (DepthInverted() ? VelaFgMeta::F_DEPTH_INVERTED : 0u) |
++                   (!LowResMV() ? VelaFgMeta::F_DISPLAY_RES_MV : 0u) |
++                   (JitteredMV() ? VelaFgMeta::F_JITTERED_MV : 0u) |
++                   (f.reset ? VelaFgMeta::F_RESET : 0u);
++        VelaFgMeta::EmitVk(PhysicalDevice, Device, InCmdBuffer, fg);
++    }
++
+     // layouts: the design assumes inputs SHADER_READ_ONLY_OPTIMAL and the output GENERAL, as the SGSR 2 feature does (risk R3);
+     // no transition is recorded (the game's images are already there)
+-    if (!_core.Dispatch(InCmdBuffer, in, out, f, false))
++    if (!_core.Dispatch(InCmdBuffer, in, out, f, false, expPtr))
+         return Refuse("a frame failed");
+     return true;
+ }
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4VkBridge.h b/OptiScaler/upscalers/sgsr3/Fsr4VkBridge.h
+index c3da0be0..a643002e 100644
+--- a/OptiScaler/upscalers/sgsr3/Fsr4VkBridge.h
++++ b/OptiScaler/upscalers/sgsr3/Fsr4VkBridge.h
+@@ -25,7 +25,8 @@ class Fsr4VkBridge : public Fsr4VkCore
+     };
+ 
+     bool Init(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh, bool depthInverted, bool hdr,
+-              bool lowResMv, bool jitteredMv, bool lite = false, uint32_t networkEvery = 1, uint32_t npuMode = 0)
++              bool lowResMv, bool jitteredMv, bool lite = false, uint32_t networkEvery = 1, uint32_t npuMode = 0,
++              bool autoExposure = true)
+     {
+         Release();
+         Config(rw, rh, dw, dh, depthInverted, lowResMv, jitteredMv, lite, networkEvery, npuMode);
+@@ -78,7 +79,7 @@ class Fsr4VkBridge : public Fsr4VkCore
+         }
+         if (!LoadProvider())
+             return false;
+-        if (!CreateContext(rw, rh, dw, dh, hdr))
++        if (!CreateContext(rw, rh, dw, dh, hdr, autoExposure))
+             return false;
+         if (!MakeFlush(device))
+             return false;
+@@ -88,7 +89,7 @@ class Fsr4VkBridge : public Fsr4VkCore
+     bool FlipsDepth() const { return _flipDepth; }
+ 
+     bool Evaluate(ID3D12GraphicsCommandList* cl, const Tex& color, const Tex& depth, const Tex& mv, const Tex& output,
+-                  const Frame& f)
++                  const Frame& f, const Tex* exposure = nullptr)
+     {
+         if (!_ready || !color.res || !depth.res || !mv.res || !output.res)
+             return false;
+@@ -108,21 +109,31 @@ class Fsr4VkBridge : public Fsr4VkCore
+                 return false;
+             dep = { _flip2, _flip2State };
+         }
+-        Img in[3], out;
++        Img in[3], out, expImg;
++        const Img* expPtr = nullptr;
+         if (!Get(color, in[0], false) || !Get(dep, in[1], true) || !Get(mv, in[2], false) || !Get(output, out, false))
+             return false;
++        if (!UsesAutoExposure())
++        {
++            if (exposure == nullptr || exposure->res == nullptr || !Get(*exposure, expImg, false))
++                return false;
++            expPtr = &expImg;
++        }
+         Prepared p;
+-        if (!Prepare(in, out, f, p))
++        if (!Prepare(in, out, f, p, expPtr))
+             return false;
+-        // vkd3d-proton batches D3D12 barriers until the next command: a 4-byte copy makes it emit them first
+-        cl->CopyBufferRegion(_flush[1], 0, _flush[0], 0, 4);
++        // vkd3d-proton batches D3D12 barriers until the next command: a 4-byte copy makes it emit them first.
++        // VELA_NO_DUMMY_COPY=1 allows opt-in A/B testing on vkd3d-proton versions that flush barriers on BeginVkCommandBufferInterop.
++        static const bool skipFlushCopy = EnvOn("VELA_NO_DUMMY_COPY");
++        if (!skipFlushCopy)
++            cl->CopyBufferRegion(_flush[1], 0, _flush[0], 0, 4);
+         VkCommandBuffer cb = VK_NULL_HANDLE;
+         if (FAILED(_interop->BeginVkCommandBufferInterop(cl, &cb)) || cb == VK_NULL_HANDLE)
+         {
+             LOG_ERROR("Vela FSR 4 VK: BeginVkCommandBufferInterop failed");
+             return false;
+         }
+-        const auto r = Record(cb, in, out, f, p, true);
++        const auto r = Record(cb, in, out, f, p, true, expPtr);
+         _interop->EndVkCommandBufferInterop(cl);
+         HandHeapsBack(cl);
+         return Done(r, in, out, p);
+@@ -191,9 +202,11 @@ class Fsr4VkBridge : public Fsr4VkCore
+         rd.MipLevels = 1;
+         rd.SampleDesc.Count = 1;
+         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+-        for (auto*& b : _flush)
+-            if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
+-                                                       nullptr, IID_PPV_ARGS(&b))))
++        for (int i = 0; i < 2; i++)
++            if (FAILED(device->CreateCommittedResource(
++                    &hp, D3D12_HEAP_FLAG_NONE, &rd,
++                    i == 0 ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST,
++                    nullptr, IID_PPV_ARGS(&_flush[i]))))
+             {
+                 LOG_ERROR("Vela FSR 4 VK: flush buffers failed");
+                 return false;
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h b/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
+index c9c6a2bf..58b00df5 100644
+--- a/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
++++ b/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
+@@ -7,6 +7,7 @@
+ // which are the old Init and Evaluate cut at the places where D3D12 begins.
+ // Included after pch.h.
+ #include <Config.h>
++#include <proxies/FfxApi_Proxy.h>
+ #include <proxies/Ntdll_Proxy.h>
+ #include <Util.h>
+ #include <vulkan/vulkan.h>
+@@ -16,6 +17,7 @@
+ #include <cstring>
+ #include <deque>
+ #include <filesystem>
++#include <map>
+ #include <memory>
+ #include <string>
+ #include <vector>
+@@ -274,6 +276,7 @@ enum Fmt : uint32_t
+     RGBA16F = 4,
+     R11G11B10F = 16,
+     RG16F = 18,
++    R16F = 21,
+     R32F = 28,
+     R9G9B9E5 = 29,
+ };
+@@ -285,7 +288,8 @@ class Fsr4VkCore
+     struct Frame
+     {
+         float jitterX = 0, jitterY = 0, mvScaleX = 1, mvScaleY = 1, preExposure = 1, frameTimeMs = 16.6f;
+-        float cameraNear = 0.1f, cameraFar = 1000.0f, fovV = 1.0f;
++        float cameraNear = 0.1f, cameraFar = 1000.0f, fovV = 1.0f, sharpness = 0.0f;
++        uint32_t renderW = 0, renderH = 0;
+         bool reset = false;
+     };
+ 
+@@ -312,6 +316,10 @@ class Fsr4VkCore
+     }
+ 
+     bool Ready() const { return _ready; }
++    bool UsesAutoExposure() const { return _autoExposure; }
++    bool IsLite() const { return _lite; }
++    uint32_t NetworkEvery() const { return _every; }
++    uint32_t NpuMode() const { return _npu; }
+     bool SizesMatch(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh) const
+     {
+         return rw == _rw && rh == _rh && dw == _dw && dh == _dh;
+@@ -375,12 +383,37 @@ class Fsr4VkCore
+         return true;
+     }
+ 
++    Fsr4Vk::PfnCreate CreateFn() const
++    {
++        if (_dll && FfxApiProxy::UpscalingVkHookedDll() == _dll)
++            if (auto p = (Fsr4Vk::PfnCreate) FfxApiProxy::UpscalingVkRawCreateContext())
++                return p;
++        return _create;
++    }
++
++    Fsr4Vk::PfnDestroy DestroyFn() const
++    {
++        if (_dll && FfxApiProxy::UpscalingVkHookedDll() == _dll)
++            if (auto p = (Fsr4Vk::PfnDestroy) FfxApiProxy::UpscalingVkRawDestroyContext())
++                return p;
++        return _destroy;
++    }
++
++    Fsr4Vk::PfnDispatch DispatchFn() const
++    {
++        if (_dll && FfxApiProxy::UpscalingVkHookedDll() == _dll)
++            if (auto p = (Fsr4Vk::PfnDispatch) FfxApiProxy::UpscalingVkRawDispatch())
++                return p;
++        return _dispatch;
++    }
++
+     // former Init, lines 394-439: ffxCreateContext (needs _vk, _physical, Config and LoadProvider)
+-    bool CreateContext(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh, bool hdr)
++    bool CreateContext(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh, bool hdr, bool autoExposure = true)
+     {
++        _autoExposure = autoExposure;
+         Fsr4Vk::CreateUpscale c {};
+         c.header.type = Fsr4Vk::kCreateUpscale;
+-        c.flags = Fsr4Vk::kDepthInverted | Fsr4Vk::kAutoExposure | (hdr ? Fsr4Vk::kHdr : 0u);
++        c.flags = Fsr4Vk::kDepthInverted | (_autoExposure ? Fsr4Vk::kAutoExposure : 0u) | (hdr ? Fsr4Vk::kHdr : 0u);
+         c.maxRenderSize = { rw, rh };
+         c.maxUpscaleSize = { dw, dh };
+         c.fpMessage = &Message;
+@@ -416,7 +449,7 @@ class Fsr4VkCore
+         }
+         if (_npu)
+             tail->pNext = &npu.header;
+-        const auto r = _create(&_ctx, &c.header, nullptr);
++        const auto r = CreateFn()(&_ctx, &c.header, nullptr);
+         if (r != 0 || !_ctx)
+         {
+             LOG_ERROR("Vela FSR 4 VK: ffxCreateContext failed ({}) for {}x{} -> {}x{}{}", r, rw, rh, dw, dh,
+@@ -432,8 +465,8 @@ class Fsr4VkCore
+     {
+         if ((_mvDisplay || _mvJittered || _mvForce) && !MvInit())
+             return false;
+-        LOG_INFO("Vela FSR 4 VK: FSR {} VK INT8 context {}x{} -> {}x{} (hdr {}, network every {} frames)",
+-                 _lite ? "4.1.2 Lite" : _v402 ? "4.0.2" : "4.1.1", _rw, _rh, _dw, _dh, hdr, _every);
++        LOG_INFO("Vela FSR 4 VK: FSR {} VK INT8 context {}x{} -> {}x{} (hdr {}, autoExp {}, network every {} frames)",
++                 _lite ? "4.1.2 Lite" : _v402 ? "4.0.2" : "4.1.1", _rw, _rh, _dw, _dh, hdr, _autoExposure, _every);
+         // apps_npu/docs/11-npu-log-lines.md F3: the provider prints F1/F2/F4 itself (Message below, verbatim)
+         if (_npu == 0 && NpuShown())
+         {
+@@ -446,16 +479,17 @@ class Fsr4VkCore
+ 
+     // the three steps in one call, for a caller with no D3D12 in between
+     bool Create(VkDevice vk, VkPhysicalDevice physical, uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh, bool depthInverted,
+-                bool hdr, bool lowResMv, bool jitteredMv, bool lite, uint32_t networkEvery, uint32_t npuMode)
++                bool hdr, bool lowResMv, bool jitteredMv, bool lite, uint32_t networkEvery, uint32_t npuMode,
++                bool autoExposure = true)
+     {
+         _vk = vk;
+         _physical = physical;
+         Config(rw, rh, dw, dh, depthInverted, lowResMv, jitteredMv, lite, networkEvery, npuMode);
+-        return LoadProvider() && CreateContext(rw, rh, dw, dh, hdr) && FinishInit(hdr);
++        return LoadProvider() && CreateContext(rw, rh, dw, dh, hdr, autoExposure) && FinishInit(hdr);
+     }
+ 
+     // former Evaluate, lines 487-522: formats, the MV pass view, the DispatchUpscale. Nothing is recorded; false before any command
+-    bool Prepare(const Img in[3], const Img& out, const Frame& f, Prepared& p)
++    bool Prepare(const Img in[3], const Img& out, const Frame& f, Prepared& p, const Img* exposure = nullptr)
+     {
+         p = Prepared {};
+         // Vela 0.8.16 MV: the pass when the vectors are not what the provider takes (see Config)
+@@ -472,6 +506,13 @@ class Fsr4VkCore
+         d.color = Res(in[0], _rw, _rh, Fsr4Vk::kStateComputeRead, 0);
+         d.depth = Res(in[1], _rw, _rh, Fsr4Vk::kStateComputeRead, in[1].depthUsage);
+         d.motionVectors = Res(p.mvPass ? _mvOut : in[2], _rw, _rh, Fsr4Vk::kStateComputeRead, 0);
++        if (!_autoExposure)
++        {
++            if (exposure == nullptr || exposure->image == VK_NULL_HANDLE ||
++                (exposure->fmt != VK_FORMAT_R16_SFLOAT && exposure->fmt != VK_FORMAT_R32_SFLOAT))
++                return Unsupported("exposure", exposure ? exposure->fmt : VK_FORMAT_UNDEFINED);
++            d.exposure = Res(*exposure, 1, 1, Fsr4Vk::kStateComputeRead, 0);
++        }
+         d.output = Res(out, _dw, _dh, Fsr4Vk::kStateUav, Fsr4Vk::kUsageUav);
+         if (!d.color.description.format)
+             return Unsupported("colour", in[0].fmt);
+@@ -485,8 +526,12 @@ class Fsr4VkCore
+         // the pass writes render pixels: the provider's scale / renderSize then gives the FFX uv vector
+         d.motionVectorScale = p.mvPass ? Fsr4Vk::FfxApiFloatCoords2D { 1.0f, 1.0f }
+                                        : Fsr4Vk::FfxApiFloatCoords2D { f.mvScaleX, f.mvScaleY };
+-        d.renderSize = { _rw, _rh };
++        const uint32_t rw = (f.renderW > 0 && f.renderW <= _rw) ? f.renderW : _rw;
++        const uint32_t rh = (f.renderH > 0 && f.renderH <= _rh) ? f.renderH : _rh;
++        d.renderSize = { rw, rh };
+         d.upscaleSize = { _dw, _dh };
++        d.enableSharpening = f.sharpness > 0.0f;
++        d.sharpness = std::clamp(f.sharpness, 0.0f, 1.0f);
+         d.frameTimeDelta = f.frameTimeMs;
+         d.preExposure = f.preExposure > 0.0f ? f.preExposure : 1.0f;
+         d.reset = f.reset;
+@@ -500,16 +545,16 @@ class Fsr4VkCore
+     // transition = false: the caller's images are already in the provider's layouts (inputs SHADER_READ_ONLY_OPTIMAL, output GENERAL)
+     // and stay there
+     Fsr4Vk::ffxReturnCode_t Record(VkCommandBuffer cb, const Img in[3], const Img& out, const Frame& f, Prepared& p,
+-                                   bool transition)
++                                   bool transition, const Img* exposure = nullptr)
+     {
+         if (transition)
+-            Transition(cb, in, 3, out, true);
++            Transition(cb, in, 3, out, true, exposure);
+         if (p.mvPass)
+             MvRecord(cb, p.mvSrc, f);
+         p.d.commandList = cb;
+-        const auto r = _dispatch(&_ctx, &p.d.header);
++        const auto r = DispatchFn()(&_ctx, &p.d.header);
+         if (transition)
+-            Transition(cb, in, 3, out, false);
++            Transition(cb, in, 3, out, false, exposure);
+         return r;
+     }
+ 
+@@ -529,7 +574,8 @@ class Fsr4VkCore
+         return true;
+     }
+ 
+-    bool Dispatch(VkCommandBuffer cb, const Img in[3], const Img& out, const Frame& f, bool transition)
++    bool Dispatch(VkCommandBuffer cb, const Img in[3], const Img& out, const Frame& f, bool transition,
++                  const Img* exposure = nullptr)
+     {
+         // 0051 debug: the first frames log every step (flushed at once), so a crash or hang shows where it stops
+         const bool dbg = _dbgFrames < 4;
+@@ -538,7 +584,7 @@ class Fsr4VkCore
+                      (void*) cb, (int) in[0].fmt, (int) in[0].layout, (int) in[1].fmt, (int) in[1].layout, (int) in[2].fmt,
+                      (int) in[2].layout, (int) out.fmt, (int) out.layout);
+         Prepared p;
+-        if (!Prepare(in, out, f, p))
++        if (!Prepare(in, out, f, p, exposure))
+         {
+             LOG_WARN("Vela FSR 4 VK dbg: frame {} Prepare failed", _dbgFrames);
+             return false;
+@@ -546,7 +592,7 @@ class Fsr4VkCore
+         if (dbg)
+             LOG_INFO("Vela FSR 4 VK dbg: frame {} Prepare ok (mvPass {}), calling ffxDispatch (ctx {}, fn {})", _dbgFrames,
+                      p.mvPass, (void*) _ctx, (void*) _dispatch);
+-        const auto r = Record(cb, in, out, f, p, transition);
++        const auto r = Record(cb, in, out, f, p, transition, exposure);
+         if (dbg)
+             LOG_INFO("Vela FSR 4 VK dbg: frame {} ffxDispatch returned {}", _dbgFrames, (unsigned) r);
+         _dbgFrames++;
+@@ -557,11 +603,11 @@ class Fsr4VkCore
+     // the provider and MV part of the former Release. waitIdle: the provider keeps up to eight frames in flight
+     void ReleaseCore(bool waitIdle)
+     {
+-        if (_ctx && _destroy)
++        if (_ctx && DestroyFn())
+         {
+             if (waitIdle && _vk)
+                 vkDeviceWaitIdle(_vk);
+-            _destroy(&_ctx, nullptr);
++            DestroyFn()(&_ctx, nullptr);
+         }
+         _ctx = nullptr;
+         MvRelease();
+@@ -571,11 +617,12 @@ class Fsr4VkCore
+     }
+ 
+     // the depth view the provider is told about, by the format (former Get, lines 649-656)
++    // Only transition VK_IMAGE_ASPECT_DEPTH_BIT (never touch stencil aspect on D32S8, which corrupts UBWC/LRZ)
+     static void DepthInfo(Img& img)
+     {
+             const bool stencil = img.fmt == VK_FORMAT_D32_SFLOAT_S8_UINT;
+             const bool d = stencil || img.fmt == VK_FORMAT_D32_SFLOAT;
+-            img.aspect = d ? (VkImageAspectFlags) (VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0))
++            img.aspect = d ? (VkImageAspectFlags) VK_IMAGE_ASPECT_DEPTH_BIT
+                            : (VkImageAspectFlags) VK_IMAGE_ASPECT_COLOR_BIT;
+             img.depthUsage = d ? (Fsr4Vk::kUsageDepth | (stencil ? Fsr4Vk::kUsageStencil : 0u)) : 0u;
+     }
+@@ -615,6 +662,8 @@ class Fsr4VkCore
+             return Fsr4Vk::R9G9B9E5;
+         case VK_FORMAT_R16G16_SFLOAT:
+             return Fsr4Vk::RG16F;
++        case VK_FORMAT_R16_SFLOAT:
++            return Fsr4Vk::R16F;
+         case VK_FORMAT_R32_SFLOAT:
+         case VK_FORMAT_D32_SFLOAT:
+         case VK_FORMAT_D32_SFLOAT_S8_UINT:
+@@ -640,33 +689,79 @@ class Fsr4VkCore
+     }
+ 
+     // the provider samples its inputs as SHADER_READ_ONLY_OPTIMAL and writes the output as GENERAL; vkd3d-proton's
+-    // layouts for the game's states go there and back around the dispatch
+-    void Transition(VkCommandBuffer cb, const Img* in, int n, const Img& out, bool toProvider)
++    // layouts for the game's states go there and back around the dispatch. Uses targeted per-image barriers and
++    // compute-scoped stage masks instead of ALL_COMMANDS + global VkMemoryBarrier.
++    void Transition(VkCommandBuffer cb, const Img* in, int n, const Img& out, bool toProvider,
++                    const Img* exposure = nullptr)
+     {
+-        VkImageMemoryBarrier b[4] {};
++        VkImageMemoryBarrier b[5] {};
+         uint32_t k = 0;
+-        auto add = [&](const Img& img, VkImageLayout providerLayout)
++        auto addInput = [&](const Img& img)
+         {
+-            if (img.layout == providerLayout)
++            const bool isDepth = (img.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
++            if (!toProvider && img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                 return;
+             auto& x = b[k++];
+             x.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+-            x.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+-            x.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+-            x.oldLayout = toProvider ? img.layout : providerLayout;
+-            x.newLayout = toProvider ? providerLayout : img.layout;
++            if (toProvider)
++            {
++                x.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
++                                  (isDepth ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
++                                           : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
++                x.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++                x.oldLayout = img.layout;
++                x.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++            }
++            else
++            {
++                x.srcAccessMask = 0;
++                x.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
++                                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
++                                  (isDepth ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
++                                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
++                                           : (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
++                                              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT));
++                x.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++                x.newLayout = img.layout;
++            }
+             x.srcQueueFamilyIndex = x.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+             x.image = img.image;
+             x.subresourceRange = { img.aspect, 0, 1, 0, 1 };
+         };
+         for (int i = 0; i < n; i++)
+-            add(in[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+-        add(out, VK_IMAGE_LAYOUT_GENERAL);
+-        VkMemoryBarrier mb { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+-        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+-        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+-                             nullptr, k, k ? b : nullptr);
++            addInput(in[i]);
++        if (exposure != nullptr && exposure->image != VK_NULL_HANDLE)
++            addInput(*exposure);
++        {
++            auto& x = b[k++];
++            x.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++            if (toProvider)
++            {
++                x.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
++                                  VK_ACCESS_TRANSFER_WRITE_BIT;
++                x.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
++                x.oldLayout = out.layout;
++                x.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++            }
++            else
++            {
++                x.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
++                x.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
++                                  VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
++                                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++                x.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
++                x.newLayout = out.layout;
++            }
++            x.srcQueueFamilyIndex = x.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++            x.image = out.image;
++            x.subresourceRange = { out.aspect, 0, 1, 0, 1 };
++        }
++        const VkPipelineStageFlags gameStages = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
++                                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
++                                                VK_PIPELINE_STAGE_TRANSFER_BIT;
++        const VkPipelineStageFlags srcStage = toProvider ? gameStages : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++        const VkPipelineStageFlags dstStage = toProvider ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : gameStages;
++        vkCmdPipelineBarrier(cb, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, k, k ? b : nullptr);
+     }
+     static bool EnvOn(const char* name)
+     {
+@@ -792,8 +887,20 @@ class Fsr4VkCore
+         return true;
+     }
+ 
+-    // a view of the game's MV image for this call only (destroyed 2 x MvRing calls later: the game may free the image and
+-    // vkd3d-proton reuse its handle, SGSR3FastVk::NewViewFrame); float formats only (texelFetch on a float sampler)
++    // cached VkImageView of the game's MV image keyed by (VkImage, VkFormat), with bounded LRU/age eviction into
++    // deferred retirement (2 x MvRing calls) to avoid per-frame vkCreateImageView/vkDestroyImageView churn.
++    struct MvViewKey
++    {
++        uint64_t image;
++        int fmt;
++        bool operator<(const MvViewKey& o) const { return image != o.image ? image < o.image : fmt < o.fmt; }
++    };
++    struct CachedMvView
++    {
++        VkImageView view = VK_NULL_HANDLE;
++        uint64_t lastUsed = 0;
++    };
++
+     VkImageView MvSourceView(const Img& src)
+     {
+         _mvCalls++;
+@@ -815,6 +922,34 @@ class Fsr4VkCore
+         default:
+             return VK_NULL_HANDLE;
+         }
++        const MvViewKey key { (uint64_t) (uintptr_t) src.image, (int) src.fmt };
++        if (auto it = _mvViewCache.find(key); it != _mvViewCache.end())
++        {
++            it->second.lastUsed = _mvCalls;
++            return it->second.view;
++        }
++        if (_mvViewCache.size() >= 64)
++        {
++            for (auto it = _mvViewCache.begin(); it != _mvViewCache.end();)
++            {
++                if (_mvCalls - it->second.lastUsed > 128)
++                {
++                    _mvRetire.push_back({ _mvCalls, it->second.view });
++                    it = _mvViewCache.erase(it);
++                }
++                else
++                    ++it;
++            }
++            if (_mvViewCache.size() >= 64)
++            {
++                auto oldest = _mvViewCache.begin();
++                for (auto it = _mvViewCache.begin(); it != _mvViewCache.end(); ++it)
++                    if (it->second.lastUsed < oldest->second.lastUsed)
++                        oldest = it;
++                _mvRetire.push_back({ _mvCalls, oldest->second.view });
++                _mvViewCache.erase(oldest);
++            }
++        }
+         VkImageViewCreateInfo vi { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+         vi.image = src.image;
+         vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+@@ -823,14 +958,16 @@ class Fsr4VkCore
+         VkImageView v = VK_NULL_HANDLE;
+         if (vkCreateImageView(_vk, &vi, nullptr, &v) != VK_SUCCESS)
+             return VK_NULL_HANDLE;
+-        _mvRetire.push_back({ _mvCalls, v });
++        _mvViewCache.emplace(key, CachedMvView { v, _mvCalls });
+         return v;
+     }
+ 
+     // inside the interop, after Transition (the game's MV is SHADER_READ_ONLY_OPTIMAL)
+     void MvRecord(VkCommandBuffer cb, VkImageView src, const Frame& f)
+     {
+-        const float rw = (float) _rw, rh = (float) _rh, dw = (float) _dw, dh = (float) _dh;
++        const uint32_t curRw = (f.renderW > 0 && f.renderW <= _rw) ? f.renderW : _rw;
++        const uint32_t curRh = (f.renderH > 0 && f.renderH <= _rh) ? f.renderH : _rh;
++        const float rw = (float) curRw, rh = (float) curRh, dw = (float) _dw, dh = (float) _dh;
+         MvPush pc {};
+         pc.jitter[0] = f.jitterX;
+         pc.jitter[1] = f.jitterY;
+@@ -851,10 +988,10 @@ class Fsr4VkCore
+         }
+         _mvPrevJitter[0] = f.jitterX;
+         _mvPrevJitter[1] = f.jitterY;
+-        pc.srcMax[0] = (int32_t) (_mvDisplay ? _dw : _rw) - 1;
+-        pc.srcMax[1] = (int32_t) (_mvDisplay ? _dh : _rh) - 1;
+-        pc.rsize[0] = (int32_t) _rw;
+-        pc.rsize[1] = (int32_t) _rh;
++        pc.srcMax[0] = (int32_t) (_mvDisplay ? _dw : curRw) - 1;
++        pc.srcMax[1] = (int32_t) (_mvDisplay ? _dh : curRh) - 1;
++        pc.rsize[0] = (int32_t) curRw;
++        pc.rsize[1] = (int32_t) curRh;
+         pc.display = _mvDisplay ? 1u : 0u;
+ 
+         const VkDescriptorSet set = _mvSet[_mvCalls % MvRing];
+@@ -879,18 +1016,18 @@ class Fsr4VkCore
+         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+         b.image = _mvOut.image;
+         b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
+-                             nullptr, 1, &b);
++        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
++                             nullptr, 0, nullptr, 1, &b);
+         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _mvPipe);
+         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, _mvPl, 0, 1, &set, 0, nullptr);
+         vkCmdPushConstants(cb, _mvPl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+-        vkCmdDispatch(cb, (_rw + MvTileX - 1) / MvTileX, (_rh + MvTileY - 1) / MvTileY, 1);
++        vkCmdDispatch(cb, (curRw + MvTileX - 1) / MvTileX, (curRh + MvTileY - 1) / MvTileY, 1);
+         b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+-        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
++        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+         b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+         b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
+-                             nullptr, 1, &b);
++        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
++                             nullptr, 0, nullptr, 1, &b);
+         if (!_mvLogged)
+             LOG_INFO("Vela FSR 4 VK: MV pass on: {} -> {}x{} (mvMul {} {}, srcMax {} {}, cancel {} {})",
+                      _mvDisplay ? "display-size" : "render-size", _rw, _rh, pc.mvMul[0], pc.mvMul[1], pc.srcMax[0],
+@@ -902,6 +1039,8 @@ class Fsr4VkCore
+     {
+         if (_vk != VK_NULL_HANDLE)
+         {
++            for (auto& kv : _mvViewCache)
++                vkDestroyImageView(_vk, kv.second.view, nullptr);
+             for (auto& r : _mvRetire)
+                 vkDestroyImageView(_vk, r.second, nullptr);
+             if (_mvPipe)
+@@ -921,6 +1060,7 @@ class Fsr4VkCore
+             if (_mvMem)
+                 vkFreeMemory(_vk, _mvMem, nullptr);
+         }
++        _mvViewCache.clear();
+         _mvRetire.clear();
+         _mvPipe = VK_NULL_HANDLE;
+         _mvPl = VK_NULL_HANDLE;
+@@ -949,6 +1089,7 @@ class Fsr4VkCore
+     uint64_t _frames = 0;
+     int _failLogged = 0;
+     bool _ready = false;
++    bool _autoExposure = true;
+     bool _v402 = false;
+     bool _lite = false;
+     uint32_t _every = 1;
+@@ -965,6 +1106,7 @@ class Fsr4VkCore
+     VkImageView _mvOutView = VK_NULL_HANDLE;
+     VkDeviceMemory _mvMem = VK_NULL_HANDLE;
+     uint64_t _mvCalls = 0;
++    std::map<MvViewKey, CachedMvView> _mvViewCache;
+     std::deque<std::pair<uint64_t, VkImageView>> _mvRetire;
+     float _mvPrevJitter[2] = { 0.0f, 0.0f };
+ };
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp b/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp
+index d81690a0..d5913db9 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp
+@@ -1,6 +1,8 @@
+ #include "pch.h"
+ #include "SGSR3Fast_Vk.h"
++#include "SGSR3Feature.h"
+ #include "SGSR3_V1f_spv.h"
++#include "../VelaFgMetaEmitter.h"
+ 
+ #include <Util.h>
+ 
+@@ -271,6 +273,19 @@ bool SGSR3FastVk::Init(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32_t
+     _flush[1] = FastCreateBuf(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+     if (_ubo == nullptr || _flush[0] == nullptr || _flush[1] == nullptr)
+         return false;
++    {
++        const D3D12_DESCRIPTOR_HEAP_TYPE types[2] = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++                                                      D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER };
++        for (int i = 0; i < 2; i++)
++        {
++            D3D12_DESCRIPTOR_HEAP_DESC hd {};
++            hd.Type = types[i];
++            hd.NumDescriptors = 1;
++            hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
++            if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&_dummyHeap[i]))))
++                _dummyHeap[i] = nullptr;
++        }
++    }
+     D3D12_RANGE noRead { 0, 0 };
+     if (FAILED(_ubo->Map(0, &noRead, (void**) &_uboMapped)))
+         return false;
+@@ -388,7 +403,7 @@ VkImageView SGSR3FastVk::GameView(ID3D12Resource* res, VkFormat& fmt, bool depth
+ 
+ bool SGSR3FastVk::Evaluate(ID3D12GraphicsCommandList* cl, const Input& color, const Input& depth, const Input& mv,
+                            const Input& reactive, const Input& tc, const Input& output, const void* constants,
+-                           size_t bytes, bool reset, bool captureHistory)
++                           size_t bytes, bool reset, bool captureHistory, uint32_t fgFlags)
+ {
+     if (!_ready || bytes > 256)
+         return false;
+@@ -504,11 +519,52 @@ bool SGSR3FastVk::Evaluate(ID3D12GraphicsCommandList* cl, const Input& color, co
+         LOG_ERROR("SGSR3 v1f: BeginVkCommandBufferInterop failed");
+         return false;
+     }
+-    VkMemoryBarrier mb { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+-    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+-    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+-                         nullptr, 0, nullptr);
++    const VkPipelineStageFlags gameStages = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
++                                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
++                                            VK_PIPELINE_STAGE_TRANSFER_BIT;
++    const VkPipelineStageFlags passStages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
++                                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
++                                            (_compute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u);
++    VkMemoryBarrier mbIn { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
++    mbIn.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
++                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++    mbIn.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
++    vkCmdPipelineBarrier(cb, gameStages, passStages, 0, 1, &mbIn, 0, nullptr, 0, nullptr);
++    if (VelaFgMeta::IsEnabled() && depth.res && mv.res && constants && bytes >= sizeof(SGSR3Constants))
++    {
++        UINT64 mvHandle = 0, mvOff = 0, dpHandle = 0, dpOff = 0;
++        VkFormat mvFmt = VK_FORMAT_UNDEFINED, dpFmt = VK_FORMAT_UNDEFINED;
++        if (SUCCEEDED(_interop->GetVulkanResourceInfo1(mv.res, &mvHandle, &mvOff, &mvFmt)) && mvHandle != 0 &&
++            SUCCEEDED(_interop->GetVulkanResourceInfo1(depth.res, &dpHandle, &dpOff, &dpFmt)) && dpHandle != 0)
++        {
++            const auto* sc = reinterpret_cast<const SGSR3Constants*>(constants);
++            const auto mvDesc = mv.res->GetDesc();
++            const auto dpDesc = depth.res->GetDesc();
++            VelaFgMeta::Params fg {};
++            fg.mvImage     = reinterpret_cast<VkImage>(mvHandle);
++            fg.depthImage  = reinterpret_cast<VkImage>(dpHandle);
++            fg.mvFormat    = mvFmt;
++            fg.depthFormat = dpFmt;
++            fg.mvLayout    = lMv;
++            fg.depthLayout = lDepth;
++            fg.mvW         = static_cast<uint32_t>(mvDesc.Width);
++            fg.mvH         = mvDesc.Height;
++            fg.depthW      = static_cast<uint32_t>(dpDesc.Width);
++            fg.depthH      = dpDesc.Height;
++            fg.renderW     = _rw;
++            fg.renderH     = _rh;
++            fg.displayW    = _dw;
++            fg.displayH    = _dh;
++            fg.mvScaleX    = sc->mvToUv[0];
++            fg.mvScaleY    = sc->mvToUv[1];
++            fg.jitterX     = sc->jitter[0];
++            fg.jitterY     = sc->jitter[1];
++            fg.flags       = fgFlags |
++                             ((sc->flags & SGSR3Flags::DepthInverted) ? VelaFgMeta::F_DEPTH_INVERTED : 0u) |
++                             ((!_imagesInitialised || reset || sc->reset != 0.0f) ? VelaFgMeta::F_RESET : 0u);
++            VelaFgMeta::EmitVk(_physical, _vk, cb, fg);
++        }
++    }
+     if (!_imagesInitialised)
+     {
+         std::vector<VkImageMemoryBarrier> ib;
+@@ -526,7 +582,7 @@ bool SGSR3FastVk::Evaluate(ID3D12GraphicsCommandList* cl, const Input& color, co
+             b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+             ib.push_back(b);
+         }
+-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
++        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, passStages, 0, 0, nullptr,
+                              0, nullptr, (uint32_t) ib.size(), ib.data());
+         _imagesInitialised = true;
+     }
+@@ -588,8 +644,15 @@ bool SGSR3FastVk::Evaluate(ID3D12GraphicsCommandList* cl, const Input& color, co
+     }
+     if (_queries != VK_NULL_HANDLE)
+         vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, _queries, q0 + 2);
+-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+-                         nullptr, 0, nullptr);
++    const VkPipelineStageFlags upSrcStage = _compute
++        ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
++        : (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
++    VkMemoryBarrier mbOut { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
++    mbOut.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | (_compute ? 0u : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
++    mbOut.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
++                          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
++                          VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++    vkCmdPipelineBarrier(cb, upSrcStage, gameStages, 0, 1, &mbOut, 0, nullptr, 0, nullptr);
+ 
+     if (captureHistory)
+     {
+@@ -631,15 +694,29 @@ bool SGSR3FastVk::Evaluate(ID3D12GraphicsCommandList* cl, const Input& color, co
+         if (_compact)
+             mirror(_mirrorN, _mirrorNImage, _mirrorNLayout, _lock ? DXGI_FORMAT_R16G16_FLOAT : DXGI_FORMAT_R16_FLOAT,
+                    _histN[1 - k].image);
+-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+-                             nullptr, 0, nullptr);
++        VkMemoryBarrier mbCopy { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
++        mbCopy.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++        mbCopy.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
++        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
++                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
++                             0, 1, &mbCopy, 0, nullptr, 0, nullptr);
+     }
+     _interop->EndVkCommandBufferInterop(cl);
++    HandHeapsBack(cl);
+     _parity ^= 1;
+     _frame++;
+     return true;
+ }
+ 
++void SGSR3FastVk::HandHeapsBack(ID3D12GraphicsCommandList* cl)
++{
++    if (cl == nullptr || _dummyHeap[0] == nullptr || _dummyHeap[1] == nullptr)
++        return;
++    ID3D12DescriptorHeap* h[2] = { _dummyHeap[0], _dummyHeap[1] };
++    cl->SetDescriptorHeaps(2, h);
++}
++
+ bool SGSR3FastVk::LastTiming(double out[2])
+ {
+     if (_queries == VK_NULL_HANDLE || _frame < Ring)
+@@ -715,6 +792,12 @@ void SGSR3FastVk::Release()
+             f->Release();
+             f = nullptr;
+         }
++    for (auto*& h : _dummyHeap)
++        if (h)
++        {
++            h->Release();
++            h = nullptr;
++        }
+     if (_interop)
+         _interop->Release();
+     _interop = nullptr;
+diff --git a/OptiScaler/with_dx12/dx11_with_dx12.cpp b/OptiScaler/with_dx12/dx11_with_dx12.cpp
+index 12591f8f..edb83a1a 100644
+--- a/OptiScaler/with_dx12/dx11_with_dx12.cpp
++++ b/OptiScaler/with_dx12/dx11_with_dx12.cpp
+@@ -221,7 +221,7 @@ static bool VelaDx11Flush()
+     {
+         const char* e = std::getenv("VELA_DX11_NOFLUSH");
+         const bool flush = !(e != nullptr && e[0] == '1');
+-        LOG_INFO("Vela DX11: {0}", flush ? "D3D11 flush before the D3D12 upscale and after the copy back" : "no D3D11 flush (VELA_DX11_NOFLUSH=1)");
++        LOG_INFO("Vela DX11: {0}", flush ? "D3D11 flush before the D3D12 upscale" : "no D3D11 flush (VELA_DX11_NOFLUSH=1)");
+         return flush;
+     }();
+     return on;
+@@ -398,7 +398,6 @@ bool Dx11WithDx12::SyncDx12ToDx11()
+ 
+ void Dx11WithDx12::ResetUpscalerResourceCache(D3D11_UPSCALER_RESOURCE_CACHE_C& cache, bool releaseSyncResources)
+ {
+-    ReleaseSharedResource(&cache.Color);
+     ReleaseSharedResource(&cache.Reactive);
+     ReleaseSharedResource(&cache.Exposure);
+ 
+@@ -410,6 +409,7 @@ void Dx11WithDx12::ResetUpscalerResourceCache(D3D11_UPSCALER_RESOURCE_CACHE_C& c
+ 
+     for (UINT i = 0; i < DX11_WITH_DX12_CACHED_FRAMES; ++i)
+     {
++        ReleaseSharedResource(&cache.Color[i]);
+         ReleaseSharedResource(&cache.Output[i]);
+         cache.ParamOutput[i] = nullptr;
+     }
+@@ -879,7 +879,8 @@ bool Dx11WithDx12::HasPreparedUpscalerResources(const D3D11_UPSCALER_RESOURCE_CA
+     const auto& depth = cache.CurrentDepth();
+ 
+     if (CheckMask(mask, ResourceMask::Color) &&
+-        (cache.Color.Dx12Resource == nullptr || cache.Color.LastPreparedFrame != currentFrameId))
++        (cache.Color[outputIndex].Dx12Resource == nullptr ||
++         cache.Color[outputIndex].LastPreparedFrame != currentFrameId))
+     {
+         return false;
+     }
+@@ -1003,8 +1004,8 @@ Dx11WithDx12::PrepareUpscalerResources(D3D11_UPSCALER_RESOURCE_CACHE_C& cache, c
+     if (CheckMask(mask, ResourceMask::Color))
+     {
+         missing = false;
+-        ok &= PrepareCachedResource("Color", parameters, NVSDK_NGX_Parameter_Color, &cache.Color, true, false, true,
+-                                    dontUseNTShared, frameId, Dx12Device, &missing);
++        ok &= PrepareCachedResource("Color", parameters, NVSDK_NGX_Parameter_Color, &cache.Color[outputIndex], true,
++                                    false, true, dontUseNTShared, frameId, Dx12Device, &missing);
+         result.MissingColor = missing;
+     }
+ 
+@@ -1105,7 +1106,7 @@ bool Dx11WithDx12::CopyUpscalerOutputToDx11(D3D11_UPSCALER_RESOURCE_CACHE_C& cac
+         Dx11DeviceContext->CopyResource(output, shared);
+ 
+     // After a CPU wait the D3D11 queue is idle, submit right away instead of waiting for the next flush
+-    if (UseCpuWaitForDx12() || VelaDx11Flush())
++    if (UseCpuWaitForDx12())
+         Dx11DeviceContext->Flush();
+ 
+     // Games flush should be enough, so disabled for now
+diff --git a/OptiScaler/with_dx12/dx11_with_dx12.h b/OptiScaler/with_dx12/dx11_with_dx12.h
+index ca667a3b..8997c3b6 100644
+--- a/OptiScaler/with_dx12/dx11_with_dx12.h
++++ b/OptiScaler/with_dx12/dx11_with_dx12.h
+@@ -113,7 +113,7 @@ class Dx11WithDx12
+ 
+     using D3D11_UPSCALER_RESOURCE_CACHE_C = struct D3D11_UPSCALER_RESOURCE_CACHE_C
+     {
+-        D3D11_TEXTURE2D_RESOURCE_C Color = {};
++        D3D11_TEXTURE2D_RESOURCE_C Color[DX11_WITH_DX12_CACHED_FRAMES] = {};
+         D3D11_TEXTURE2D_RESOURCE_C Mv[DX11_WITH_DX12_INPUT_FRAMES] = {};
+         D3D11_TEXTURE2D_RESOURCE_C Depth[DX11_WITH_DX12_INPUT_FRAMES] = {};
+         D3D11_TEXTURE2D_RESOURCE_C Reactive = {};
+@@ -123,8 +123,13 @@ class Dx11WithDx12
+         UINT64 frameId = 0;
+         UINT FrameIndex = 0; // Not wrapped, use the helpers below
+ 
++        D3D11_TEXTURE2D_RESOURCE_C& CurrentColor() { return Color[FrameIndex % DX11_WITH_DX12_CACHED_FRAMES]; }
+         D3D11_TEXTURE2D_RESOURCE_C& CurrentMv() { return Mv[FrameIndex % DX11_WITH_DX12_INPUT_FRAMES]; }
+         D3D11_TEXTURE2D_RESOURCE_C& CurrentDepth() { return Depth[FrameIndex % DX11_WITH_DX12_INPUT_FRAMES]; }
++        const D3D11_TEXTURE2D_RESOURCE_C& CurrentColor() const
++        {
++            return Color[FrameIndex % DX11_WITH_DX12_CACHED_FRAMES];
++        }
+         const D3D11_TEXTURE2D_RESOURCE_C& CurrentMv() const { return Mv[FrameIndex % DX11_WITH_DX12_INPUT_FRAMES]; }
+         const D3D11_TEXTURE2D_RESOURCE_C& CurrentDepth() const
+         {

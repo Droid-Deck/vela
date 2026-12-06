@@ -339,5 +339,21 @@
   "ui.noBuiltinTitle": "No built-in DLSS / FSR / XeSS",
   "ui.noBuiltinDesc": "This game has no built-in upscaler. Enable Universal NPU Upscaling instead:",
   "ui.enableUniversalCta": "Enable Universal NPU Upscaling ({model})",
-  "ui.openNpuSetup": "Open System tab to set up NPU"
+  "ui.openNpuSetup": "Open System tab to set up NPU",
+  "fastgrid.540": "540p Balanced",
+  "fastgrid.540Note": "0.75× · 720p/800p",
+  "npu_extra.sr.inRes": "Source Resolution",
+  "ui.pill.fgPaused": "FG · Paused ({fps} FPS)",
+  "ui.status.paused": "Paused",
+  "npu_extra.fg.pausedHintResume": "Paused at {fps} base FPS (resumes above {resume} FPS). Lower graphics or keep FrameGen running.",
+  "npu_extra.fg.keepRunning": "Keep FrameGen running",
+  "npu_extra.fg.reenableGuard": "Re-enable low-FPS auto-pause",
+  "npu_extra.fg.fastTip": "Running FrameGen Quality with NPU upscaling adds extra load. Fast mode keeps frame pacing smoother.",
+  "npu_extra.fg.switchFast": "Switch to Fast",
+  "npu_extra.fg.latencyFlexTip": "In-game Reflex / Low Latency is active and may lower base FPS with FrameGen. Try turning it off in the game's settings.",
+  "npu_upd.uninstallUser": "Uninstall NPU Package",
+  "npu_upd.uninstallConfirm": "Confirm Uninstall",
+  "npu_upd.uninstalled": "NPU package removed",
+  "npu_upd.canMigrate": "Your OS now supports password-free user NPU installs.",
+  "up.managedByStore": "Managed by Armada Store"
 }

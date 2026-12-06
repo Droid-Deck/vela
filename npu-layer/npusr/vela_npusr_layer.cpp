@@ -39,8 +39,61 @@
 #include <unistd.h>
 #include <time.h>
 #include <dirent.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+
+static void pinWorkerOffPrimeCore() {
+  static std::once_flag sOnce;
+  static cpu_set_t sMask;
+  static bool sValid = false;
+  std::call_once(sOnce, []() {
+    CPU_ZERO(&sMask);
+    long nCpu = sysconf(_SC_NPROCESSORS_CONF);
+    if (nCpu <= 1) return;
+    if (nCpu > CPU_SETSIZE) nCpu = CPU_SETSIZE;
+    unsigned long freqs[128] = {};
+    long lim = (nCpu < 128) ? nCpu : 128;
+    unsigned long maxFreq = 0, minFreq = ~0UL;
+    int validFreqs = 0;
+    for (long c = 0; c < lim; c++) {
+      char path[96];
+      snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c);
+      if (FILE* f = fopen(path, "r")) {
+        unsigned long khz = 0;
+        if (fscanf(f, "%lu", &khz) == 1 && khz > 0) {
+          freqs[c] = khz;
+          if (khz > maxFreq) maxFreq = khz;
+          if (khz < minFreq) minFreq = khz;
+          validFreqs++;
+        }
+        fclose(f);
+      }
+    }
+    int setCnt = 0;
+    if (validFreqs >= 2 && maxFreq > minFreq) {
+      for (long c = 0; c < lim; c++) {
+        if (freqs[c] > minFreq && freqs[c] < maxFreq) {
+          CPU_SET((int)c, &sMask);
+          setCnt++;
+        }
+      }
+      if (setCnt == 0) {
+        for (long c = 0; c < lim; c++) {
+          if (freqs[c] > 0 && freqs[c] < maxFreq) {
+            CPU_SET((int)c, &sMask);
+            setCnt++;
+          }
+        }
+      }
+    }
+    if (setCnt > 0) sValid = true;
+  });
+  if (sValid) {
+    pthread_setaffinity_np(pthread_self(), sizeof(sMask), &sMask);
+  }
+}
 
 static double now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static std::mutex gLogMu;
@@ -201,6 +254,7 @@ static void logSr(const char* fmt, ...) {
 struct LiveCfg {
   std::string sr;
   std::string res;
+  std::string inRes;
   std::string outRes;
   int preAA = -1; // -1 = unspecified, 0 = off, 1 = on
   int temporal = -1; // -1 = unspecified, 0 = off, 1 = on
@@ -255,6 +309,36 @@ static std::string normalizeSrModel(const std::string& m) {
   if (m == "sesr" || m == "ultra") return "sesr";
   if (m == "qsr" || m == "performance" || m == "quality") return "qsr";
   return "";
+}
+
+static uint32_t parseInResHeight(const std::string& raw, bool* specified = nullptr) {
+  if (specified) *specified = false;
+  if (raw.empty()) return 0;
+  std::string v = raw;
+  for (char& c : v) {
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+  }
+  if (v == "auto" || v == "0" || v == "off" || v == "game" || v == "native" || v == "none") {
+    if (specified) *specified = true;
+    return 0;
+  }
+  unsigned pw = 0, ph = 0;
+  if (sscanf(v.c_str(), "%ux%u", &pw, &ph) == 2 && ph >= 360u && ph <= 1200u) {
+    if (specified) *specified = true;
+    return (uint32_t)ph;
+  }
+  if (!v.empty() && v.back() == 'p') v.pop_back();
+  if (v == "360" || v == "480" || v == "540" || v == "600" || v == "720" || v == "800" || v == "900" || v == "960") {
+    if (specified) *specified = true;
+    return (uint32_t)atoi(v.c_str());
+  }
+  return 0;
+}
+
+static bool sameExtentOverrideAllowed(uint32_t inW, uint32_t inH, uint32_t ovH) {
+  if (ovH == 0 || ovH >= inH) return false;
+  if (inW < 640u || inW > 3840u || inH < 540u || inH > 2160u) return false;
+  return (inH <= 800u) ? (ovH <= 480u) : (ovH * 4u <= inH * 3u);
 }
 
 static bool resolveRenderRes(const std::string& resSpec, uint32_t dispW, uint32_t dispH,
@@ -335,6 +419,10 @@ static LiveCfg readLiveCfg(const std::string& path) {
         if (cfg.sr == "0") cfg.sr = "off";
       } else if (len > 4 && strncmp(tok, "res=", 4) == 0) {
         cfg.res.assign(tok + 4, len - 4);
+      } else if (len > 7 && strncmp(tok, "in_res=", 7) == 0) {
+        cfg.inRes.assign(tok + 7, len - 7);
+      } else if (len > 11 && strncmp(tok, "override_h=", 11) == 0) {
+        cfg.inRes.assign(tok + 11, len - 11);
       } else if (len > 4 && strncmp(tok, "out=", 4) == 0) {
         cfg.outRes.assign(tok + 4, len - 4);
       } else if (len > 6 && strncmp(tok, "preaa=", 6) == 0) {
@@ -396,6 +484,11 @@ struct SwapState {
   bool isHdr10Pq = false;
   uint32_t outW = 0, outH = 0, inW = 0, inH = 0;
   uint32_t netInW = 0, netInH = 0, netOutW = 0, netOutH = 0;
+  uint32_t overrideInH = 0;
+  bool sameExtentOverride = false;
+  bool pendingGraphReload = false;
+  bool wantRecreateToPass = false;
+  bool sentRecreateOod = false;
   BlitRect dstRect{};
   bool isS2d4 = false;
   bool isD2s2 = false;
@@ -438,7 +531,7 @@ struct SwapState {
   VkDescriptorPool dpool = VK_NULL_HANDLE;
   VkDescriptorSetLayout dslPack = VK_NULL_HANDLE, dslPackFast = VK_NULL_HANDLE, dslUnpack = VK_NULL_HANDLE;
   VkPipelineLayout plPack = VK_NULL_HANDLE, plPackFast = VK_NULL_HANDLE, plUnpack = VK_NULL_HANDLE;
-  VkPipeline pPack = VK_NULL_HANDLE, pPackFast = VK_NULL_HANDLE, pUnpack = VK_NULL_HANDLE;
+  VkPipeline pPack = VK_NULL_HANDLE, pPackFast = VK_NULL_HANDLE, pUnpack[2] = {};
   std::vector<VkDescriptorSet> dsPack[2];
   std::vector<VkDescriptorSet> dsPackFast[2];
   VkDescriptorSet dsUnpack[2][2] = {};
@@ -563,8 +656,8 @@ struct SwapState {
   VkPipeline pFlowCand = VK_NULL_HANDLE;
   VkPipeline pFlowLkIter = VK_NULL_HANDLE;
   VkPipeline pFlowMed = VK_NULL_HANDLE;
-  VkPipeline pUnpackTempD2s2 = VK_NULL_HANDLE;
-  VkPipeline pUnpackTempD2s3 = VK_NULL_HANDLE;
+  VkPipeline pUnpackTempD2s2[2] = {};
+  VkPipeline pUnpackTempD2s3[2] = {};
 
   int packLumaMode = 0;                              // 0=use pyr_luma0, 1=fused 1x1 block avg, 2=fused 2x2 quadrant avg
   std::vector<VkDescriptorSet> dsPackFastLuma[2][2]; // [sl][sp][virtIdx]
@@ -674,6 +767,8 @@ struct PassSwap {
   VkColorSpaceKHR colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
   bool isHdrFloat = false;
   bool canUpscaleRes = false;
+  bool canOverrideRes = false;
+  uint32_t lastTriedOvH = 0;
   bool sentOod = false;
   bool implicitStandby = false;
   std::string state = "idle_res";
@@ -750,17 +845,28 @@ static std::string statusPathFromLive(const std::string& lp) {
 
 static void writeSrStatus(const std::string& path, const char* state, const char* mode,
                           uint32_t inW, uint32_t inH, uint32_t outW, uint32_t outH,
-                          double npuMs, const std::string& sock) {
+                          double npuMs, const std::string& sock, bool isOverride = false) {
   if (path.empty()) return;
   std::string tmp = path + ".tmp";
   FILE* f = fopen(tmp.c_str(), "w");
   if (!f) return;
   std::string g = sock;
   if (g.rfind("fsr4npud_", 0) == 0) g = g.substr(9);
-  fprintf(f, "{\"state\":\"%s\",\"mode\":\"%s\",\"inW\":%u,\"inH\":%u,\"outW\":%u,\"outH\":%u,\"npuMs\":%.2f,\"graph\":\"%s\",\"ts\":%lld}\n",
-          state, mode, inW, inH, outW, outH, npuMs, g.c_str(), (long long)time(nullptr));
+  fprintf(f, "{\"state\":\"%s\",\"mode\":\"%s\",\"inW\":%u,\"inH\":%u,\"outW\":%u,\"outH\":%u,\"npuMs\":%.2f,\"graph\":\"%s\",\"override\":%d,\"ts\":%lld}\n",
+          state, mode, inW, inH, outW, outH, npuMs, g.c_str(), isOverride ? 1 : 0, (long long)time(nullptr));
   fclose(f);
   rename(tmp.c_str(), path.c_str());
+}
+
+static void effectiveStatusIn(const SwapState* s, uint32_t& outInW, uint32_t& outInH, bool& outIsOverride) {
+  outIsOverride = (s->srEnabled && s->overrideInH > 0 && s->overrideInH < s->inH && s->netInW > 0 && s->netInH > 0);
+  if (outIsOverride) {
+    outInW = s->netInW;
+    outInH = s->netInH;
+  } else {
+    outInW = s->inW;
+    outInH = s->inH;
+  }
 }
 
 static void waitSrAsync(SwapState* s) {
@@ -808,6 +914,7 @@ static bool isFgLiveActive(SwapState* s) {
 
 static void srWorkerLoop(DevData* d, SwapState* s) {
   prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0);
+  pinWorkerOffPrimeCore();
   while (true) {
     int slot = 0;
     VkFence waitUnp = VK_NULL_HANDLE;
@@ -890,8 +997,10 @@ static void destroyTemporalResources(DevData* d, SwapState* s) {
   if (s->pFlowCand)       { d->destroyPipe(d->dev, s->pFlowCand, nullptr);       s->pFlowCand = VK_NULL_HANDLE; }
   if (s->pFlowLkIter)     { d->destroyPipe(d->dev, s->pFlowLkIter, nullptr);     s->pFlowLkIter = VK_NULL_HANDLE; }
   if (s->pFlowMed)        { d->destroyPipe(d->dev, s->pFlowMed, nullptr);        s->pFlowMed = VK_NULL_HANDLE; }
-  if (s->pUnpackTempD2s2) { d->destroyPipe(d->dev, s->pUnpackTempD2s2, nullptr); s->pUnpackTempD2s2 = VK_NULL_HANDLE; }
-  if (s->pUnpackTempD2s3) { d->destroyPipe(d->dev, s->pUnpackTempD2s3, nullptr); s->pUnpackTempD2s3 = VK_NULL_HANDLE; }
+  for (int r = 0; r < 2; r++) {
+    if (s->pUnpackTempD2s2[r]) { d->destroyPipe(d->dev, s->pUnpackTempD2s2[r], nullptr); s->pUnpackTempD2s2[r] = VK_NULL_HANDLE; }
+    if (s->pUnpackTempD2s3[r]) { d->destroyPipe(d->dev, s->pUnpackTempD2s3[r], nullptr); s->pUnpackTempD2s3[r] = VK_NULL_HANDLE; }
+  }
   if (s->pTempRes)        { d->destroyPipe(d->dev, s->pTempRes, nullptr);        s->pTempRes = VK_NULL_HANDLE; }
 
   if (s->plPyr)        { d->destroyPl(d->dev, s->plPyr, nullptr);        s->plPyr = VK_NULL_HANDLE; }
@@ -1105,16 +1214,19 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
     destroyTemporalResources(d, s); return false;
   }
 
-  auto mkCompPipe = [&](const uint32_t* spv, size_t sz, VkPipelineLayout pl, VkPipeline* outP) -> bool {
+  auto mkCompPipeSpec = [&](const uint32_t* spv, size_t sz, VkPipelineLayout pl, const VkSpecializationInfo* spec, VkPipeline* outP) -> bool {
     VkShaderModule sm = VK_NULL_HANDLE;
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sz, spv};
     if (d->createShaderModule(d->dev, &smci, nullptr, &sm) != VK_SUCCESS) return false;
     VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-                                   {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr},
+                                   {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", spec},
                                    pl, VK_NULL_HANDLE, -1};
     VkResult rc = d->createCompPipes(d->dev, VK_NULL_HANDLE, 1, &cp, nullptr, outP);
     d->destroyShaderModule(d->dev, sm, nullptr);
     return rc == VK_SUCCESS;
+  };
+  auto mkCompPipe = [&](const uint32_t* spv, size_t sz, VkPipelineLayout pl, VkPipeline* outP) -> bool {
+    return mkCompPipeSpec(spv, sz, pl, nullptr, outP);
   };
 
   /* 1) Luma0 fallback & median layout: [0]=sampler2D, [1]=storageImage2D, PC=16B */
@@ -1159,9 +1271,12 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
   VkPushConstantRange pcrLk{VK_SHADER_STAGE_COMPUTE_BIT, 0, 24};
   VkPipelineLayoutCreateInfo plLkCI{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslFlowLk, 1, &pcrLk};
   d->createPl(d->dev, &plLkCI, nullptr, &s->plFlowLk);
+  int lkRadSpecVal = 2;
+  VkSpecializationMapEntry lkMap{0, 0, sizeof(int)};
+  VkSpecializationInfo lkSpec{1, &lkMap, sizeof(lkRadSpecVal), &lkRadSpecVal};
   if (!mkCompPipe(kFlowCoarseSpv, sizeof(kFlowCoarseSpv), s->plFlowLk, &s->pFlowCoarse) ||
       !mkCompPipe(kFlowCandSpv,   sizeof(kFlowCandSpv),   s->plFlowLk, &s->pFlowCand)   ||
-      !mkCompPipe(kFlowLkIterSpv, sizeof(kFlowLkIterSpv), s->plFlowLk, &s->pFlowLkIter)) {
+      !mkCompPipeSpec(kFlowLkIterSpv, sizeof(kFlowLkIterSpv), s->plFlowLk, &lkSpec, &s->pFlowLkIter)) {
     destroyTemporalResources(d, s); return false;
   }
 
@@ -1178,9 +1293,17 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
   VkPushConstantRange pcrUt{VK_SHADER_STAGE_COMPUTE_BIT, 0, 40};
   VkPipelineLayoutCreateInfo plUtCI{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslUnpackTemp, 1, &pcrUt};
   d->createPl(d->dev, &plUtCI, nullptr, &s->plUnpackTemp);
-  if (!mkCompPipe(kUnpackTemporalD2s2Spv, sizeof(kUnpackTemporalD2s2Spv), s->plUnpackTemp, &s->pUnpackTempD2s2) ||
-      !mkCompPipe(kUnpackTemporalD2s3Spv, sizeof(kUnpackTemporalD2s3Spv), s->plUnpackTemp, &s->pUnpackTempD2s3)) {
-    destroyTemporalResources(d, s); return false;
+  VkSpecializationMapEntry utMaps[2] = {
+    {0, 0,           sizeof(int)},
+    {1, sizeof(int), sizeof(int)},
+  };
+  for (int r = 0; r < 2; r++) {
+    int utVals[2] = {s->isHdr10Pq ? 1 : 0, r};
+    VkSpecializationInfo utSpec{2, utMaps, sizeof(utVals), utVals};
+    if (!mkCompPipeSpec(kUnpackTemporalD2s2Spv, sizeof(kUnpackTemporalD2s2Spv), s->plUnpackTemp, &utSpec, &s->pUnpackTempD2s2[r]) ||
+        !mkCompPipeSpec(kUnpackTemporalD2s3Spv, sizeof(kUnpackTemporalD2s3Spv), s->plUnpackTemp, &utSpec, &s->pUnpackTempD2s3[r])) {
+      destroyTemporalResources(d, s); return false;
+    }
   }
 
   auto mkPyrDs = [&](VkImageView srcV, VkImageView dstV, VkDescriptorSet* outDs) {
@@ -1434,7 +1557,9 @@ static void destroySwapState(DevData* d, SwapState* s) {
   if (s->cmdPool) d->destroyCmdPool(d->dev, s->cmdPool, nullptr);
   if (s->pPack) d->destroyPipe(d->dev, s->pPack, nullptr);
   if (s->pPackFast) d->destroyPipe(d->dev, s->pPackFast, nullptr);
-  if (s->pUnpack) d->destroyPipe(d->dev, s->pUnpack, nullptr);
+  for (int r = 0; r < 2; r++) {
+    if (s->pUnpack[r]) d->destroyPipe(d->dev, s->pUnpack[r], nullptr);
+  }
   if (s->plPack) d->destroyPl(d->dev, s->plPack, nullptr);
   if (s->plPackFast) d->destroyPl(d->dev, s->plPackFast, nullptr);
   if (s->plUnpack) d->destroyPl(d->dev, s->plUnpack, nullptr);
@@ -1496,18 +1621,36 @@ static bool rebuildPackPipeline(DevData* d, SwapState* s) {
 }
 
 static bool rebuildUnpackPipeline(DevData* d, SwapState* s) {
-  if (s->pUnpack) {
-    d->destroyPipe(d->dev, s->pUnpack, nullptr);
-    s->pUnpack = VK_NULL_HANDLE;
+  for (int r = 0; r < 2; r++) {
+    if (s->pUnpack[r]) {
+      d->destroyPipe(d->dev, s->pUnpack[r], nullptr);
+      s->pUnpack[r] = VK_NULL_HANDLE;
+    }
   }
   const uint32_t* spv = s->isD2s3 ? unpack_d2s3_spv : (s->isD2s2 ? unpack_d2s2_spv : (s->isRgba4 ? unpack_rgba8_spv : unpack_rgb8_spv));
   size_t spvSz = s->isD2s3 ? sizeof(unpack_d2s3_spv) : (s->isD2s2 ? sizeof(unpack_d2s2_spv) : (s->isRgba4 ? sizeof(unpack_rgba8_spv) : sizeof(unpack_rgb8_spv)));
   VkShaderModule sm2 = VK_NULL_HANDLE;
   VkShaderModuleCreateInfo smci2{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spvSz, spv};
   if (d->createShaderModule(d->dev, &smci2, nullptr, &sm2) != VK_SUCCESS) return false;
-  VkComputePipelineCreateInfo cp2{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-                                  {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm2, "main", nullptr}, s->plUnpack, VK_NULL_HANDLE, -1};
-  VkResult r = d->createCompPipes(d->dev, VK_NULL_HANDLE, 1, &cp2, nullptr, &s->pUnpack);
+  VkResult r = VK_SUCCESS;
+  if (s->isD2s2 || s->isD2s3) {
+    VkSpecializationMapEntry maps[2] = {
+      {0, 0,           sizeof(int)},
+      {1, sizeof(int), sizeof(int)},
+    };
+    for (int rcasOn = 0; rcasOn < 2; rcasOn++) {
+      int vals[2] = {s->isHdr10Pq ? 1 : 0, rcasOn};
+      VkSpecializationInfo spec{2, maps, sizeof(vals), vals};
+      VkComputePipelineCreateInfo cp2{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+                                      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm2, "main", &spec}, s->plUnpack, VK_NULL_HANDLE, -1};
+      r = d->createCompPipes(d->dev, VK_NULL_HANDLE, 1, &cp2, nullptr, &s->pUnpack[rcasOn]);
+      if (r != VK_SUCCESS) break;
+    }
+  } else {
+    VkComputePipelineCreateInfo cp2{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+                                    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm2, "main", nullptr}, s->plUnpack, VK_NULL_HANDLE, -1};
+    r = d->createCompPipes(d->dev, VK_NULL_HANDLE, 1, &cp2, nullptr, &s->pUnpack[0]);
+  }
   d->destroyShaderModule(d->dev, sm2, nullptr);
   return r == VK_SUCCESS;
 }
@@ -1764,6 +1907,12 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
 
   double inAR = (s->inH > 0) ? ((double)s->inW / (double)s->inH) : 1.7778;
   bool is16x9In = (inAR >= 1.70);
+  uint32_t effInW = s->inW;
+  uint32_t effInH = s->inH;
+  if (s->overrideInH > 0 && s->overrideInH < s->inH) {
+    effInH = s->overrideInH;
+    effInW = (uint32_t)lround((double)effInH * inAR);
+  }
 
   if (sockEnv && sockEnv[0]) {
     candidates.push_back({sockEnv, 0, 0, 0, 0});
@@ -1773,7 +1922,7 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
   } else if (s->outW >= 2400 && s->outH >= 1520) {
     /* 1600p (2560x1600): if input is 16:9, prefer 16:9 graphs to avoid vertical stretch; else native 16:10 800p->1600p */
     if (is16x9In) {
-      bool prefer960 = (s->inW >= 1500 && s->inH >= 840);
+      bool prefer960 = (effInW >= 1500 && effInH >= 840);
       if (prefer960) { add960_1440(); add720_1440(); }
       else           { add720_1440(); add960_1440(); }
       add800_1600();
@@ -1787,7 +1936,7 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
     }
   } else if (s->outW >= 2400 && s->outH >= 1350) {
     /* 1440p (2560x1440 monitors/tablets): prefer 960p->1440p 1.5x or 720p->1440p 2x, fall back cleanly on Pkg 30 */
-    bool prefer960 = (s->inW >= 1500 && s->inH >= 840);
+    bool prefer960 = (effInW >= 1500 && effInH >= 840);
     if (prefer960) {
       add960_1440();
       add720_1440();
@@ -1799,8 +1948,8 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
     add540();
   } else if (s->outW >= 1800 && s->outH >= 1150) {
     /* 16:10 1200p (1920x1200): if input is 16:9, prefer 16:9 graphs (+ clean letterbox); else native 16:10 600p/800p->1200p */
-    bool prefer15x1200 = (s->inW >= 1120 && s->inH >= 700);
-    bool prefer15x1080 = (s->inW >= 1120 && s->inH >= 630);
+    bool prefer15x1200 = (effInW >= 1120 && effInH >= 700);
+    bool prefer15x1080 = (effInW >= 1120 && effInH >= 630);
     if (is16x9In) {
       if (prefer15x1080) { add720(); add540(); }
       else               { add540(); add720(); }
@@ -1819,7 +1968,7 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
     }
   } else {
     /* 1080p / ultrawide display: pick 1.5x (1280x720 -> 1920x1080) when input >= 648p, else 2x (960x540 -> 1920x1080) */
-    bool prefer15x = (s->inW >= 1120 && s->inH >= 630);
+    bool prefer15x = (effInW >= 1120 && effInH >= 630);
     if (prefer15x) {
       add720();
       add540();
@@ -2406,12 +2555,15 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
   if (s->asyncSr) s->srWorker = std::thread(srWorkerLoop, d, s);
   s->active = true;
   if (!s->statusPath.empty()) {
+    uint32_t stW, stH; bool stOv;
+    effectiveStatusIn(s, stW, stH, stOv);
     const char* md = !s->srEnabled ? "off" : s->srModel.c_str();
-    writeSrStatus(s->statusPath, s->srEnabled ? "active" : "bypass", md, s->inW, s->inH, s->outW, s->outH, 0.0, sockName);
+    writeSrStatus(s->statusPath, s->srEnabled ? "active" : "bypass", md, stW, stH, s->outW, s->outH, 0.0, sockName, stOv);
     s->lastStatusWrite = now_ms();
   }
-  LOGF("ACTIVE! Virtual %ux%u -> NPU(%ux%u->%ux%u) @%s (model=%s s2d4=%d d2s2=%d d2s3=%d preAA=%d rcas=%d hdrPq=%d temporal=%d flow=%s async=%d pp2=%d dir=%d copy=%d swapRB=%d rect=%d,%d..%d,%d) -> Real Swapchain %ux%u (%u images, zero-copy dma-buf)",
+  LOGF("ACTIVE! Virtual %ux%u -> NPU(%ux%u->%ux%u) @%s (model=%s ovInH=%u sameExt=%d s2d4=%d d2s2=%d d2s3=%d preAA=%d rcas=%d hdrPq=%d temporal=%d flow=%s async=%d pp2=%d dir=%d copy=%d swapRB=%d rect=%d,%d..%d,%d) -> Real Swapchain %ux%u (%u images, zero-copy dma-buf)",
        s->inW, s->inH, s->netInW, s->netInH, s->netOutW, s->netOutH, sockName.c_str(), s->srModel.c_str(),
+       s->overrideInH, (int)s->sameExtentOverride,
        (int)s->isS2d4, (int)s->isD2s2, (int)s->isD2s3, s->temporalEnabled ? 0 : s->preAA, s->rcas,
        (int)s->isHdr10Pq, (int)s->temporalEnabled, flowModeName(s->flowMode), (int)s->asyncSr, (int)s->hasPp2,
        (int)s->canDirectUnpack, (int)s->canCopyOut, s->swapRB,
@@ -2474,11 +2626,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
   if (!resolveSrLiveContext(livePath, implicitStandby)) {
     return d->createSwapchain(dev, pCI, pA, pSC);
   }
+  LiveCfg initLc{};
+  if (!livePath.empty()) {
+    initLc = readLiveCfg(livePath);
+  }
   bool standbyOff = false;
   if (implicitStandby) {
-    LiveCfg lc = readLiveCfg(livePath);
-    std::string nm = normalizeSrModel(lc.sr);
+    std::string nm = normalizeSrModel(initLc.sr);
     if (nm.empty() || nm == "off") standbyOff = true;
+  }
+  uint32_t overrideInH = 0;
+  if (const char* ire = getenv("VELA_NPUSR_IN_RES"); ire && ire[0]) {
+    overrideInH = parseInResHeight(ire);
+  }
+  {
+    bool ovSpec = false;
+    uint32_t liveOvH = parseInResHeight(initLc.inRes, &ovSpec);
+    if (ovSpec) overrideInH = liveOvH;
   }
 
   VkSwapchainCreateInfoKHR modCI = *pCI;
@@ -2539,14 +2703,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
   }
   bool isValidInput = false;
   bool canUpscaleRes = false;
+  bool useInResOverride = false;
   bool npuInitFailed = false;
   uint32_t targetOutW = inW, targetOutH = inH;
   uint32_t forceOutW = 0, forceOutH = 0;
   std::string outSpec;
   if (const char* oe = getenv("VELA_NPUSR_OUT"); oe && oe[0]) outSpec = oe;
-  if (outSpec.empty() && !livePath.empty()) {
-    LiveCfg lcOut = readLiveCfg(livePath);
-    if (!lcOut.outRes.empty()) outSpec = lcOut.outRes;
+  if (outSpec.empty() && !initLc.outRes.empty()) {
+    outSpec = initLc.outRes;
   }
   if (!outSpec.empty()) {
     unsigned pw = 0, ph = 0;
@@ -2554,7 +2718,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
       forceOutW = pw; forceOutH = ph;
     }
   }
-  if (!isHdrFloat && fmtBlitOk && inW >= 640 && inH >= 360 && inW <= 2560 && inH <= 1200) {
+  bool dimsOk = ((inW <= 2560 && inH <= 1200) || (overrideInH > 0 && inW <= 3840 && inH <= 2160));
+  if (!isHdrFloat && fmtBlitOk && inW >= 640 && inH >= 360 && dimsOk) {
     bool is1440Disp = ((surfW != 0xFFFFFFFFu && surfW >= 2560 && surfH >= 1440) ||
                        (maxW == 2560 && maxH >= 1440 && maxH <= 1600) ||
                        (dispW >= 2560 && dispH >= 1440));
@@ -2630,6 +2795,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
         LOGF("Surface cap prevents %ux%u -> %ux%u (surf=%ux%u max=%ux%u gs=%d)",
              inW, inH, targetOutW, targetOutH, surfW, surfH, maxW, maxH, (int)isGamescope);
       }
+    } else if (sameExtentOverrideAllowed(inW, inH, overrideInH)) {
+      isValidInput = true;
+      canUpscaleRes = true;
+      targetOutW = inW;
+      targetOutH = inH;
+      if (!standbyOff) {
+        if (!isNpuDaemonListening()) {
+          logNpuDaemonDown();
+          npuInitFailed = true;
+        } else {
+          outW = inW; outH = inH;
+          modCI.imageExtent = {outW, outH};
+          modCI.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+          wantUpscale = true;
+          useInResOverride = true;
+        }
+      }
     }
   }
 
@@ -2696,6 +2878,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     s->sc = *pSC; s->surface = pCI->surface; s->isGamescopeUpscaled = isGamescope;
     s->fmt = pCI->imageFormat; s->colorSpace = pCI->imageColorSpace; s->isHdr10Pq = isHdr10Pq;
     s->inW = inW; s->inH = inH; s->outW = outW; s->outH = outH;
+    s->overrideInH = (overrideInH > 0 && overrideInH < inH) ? overrideInH : 0;
+    s->sameExtentOverride = useInResOverride;
     s->swapHasStorage = addedStorage || ((pCI->imageUsage & VK_IMAGE_USAGE_STORAGE_BIT) != 0);
     s->swapHasMutable = addedMutable || ((pCI->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) != 0);
     s->swapFmtListHasUnorm = fmtListHasUnorm;
@@ -2724,8 +2908,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
       ps->colorSpace = pCI->imageColorSpace;
       ps->isHdrFloat = isHdrFloat;
       ps->canUpscaleRes = canUpscaleRes && !npuInitFailed && !isHdrFloat;
+      ps->canOverrideRes = !isHdrFloat && fmtBlitOk && inW >= 640u && inW <= 3840u && inH >= 540u && inH <= 2160u;
+      ps->lastTriedOvH = (overrideInH > 0 && npuInitFailed) ? overrideInH : 0u;
       ps->implicitStandby = implicitStandby;
       ps->livePath = livePath;
+      {
+        struct stat stInit{};
+        if (stat(livePath.c_str(), &stInit) == 0) {
+          ps->liveStamp = ((uint64_t)stInit.st_mtim.tv_sec * 1000000000ULL + (uint64_t)stInit.st_mtim.tv_nsec) ^ ((uint64_t)stInit.st_size << 1);
+        }
+      }
       if (standbyOff) {
         ps->state = "standby_off";
         ps->outW = inW; ps->outH = inH;
@@ -2896,6 +3088,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
             LiveCfg lc = readLiveCfg(ps->livePath);
             std::string nm = normalizeSrModel(lc.sr);
             bool srOn = (!nm.empty() && nm != "off");
+            uint32_t wantOvH = 0;
+            if (const char* ire = getenv("VELA_NPUSR_IN_RES"); ire && ire[0]) wantOvH = parseInResHeight(ire);
+            bool ovSpec = false;
+            uint32_t liveOvH = parseInResHeight(lc.inRes, &ovSpec);
+            if (ovSpec) wantOvH = liveOvH;
+            bool ovAllowed = ps->canOverrideRes && sameExtentOverrideAllowed(ps->inW, ps->inH, wantOvH);
             if (srOn && ps->state == "standby_off") {
               if (ps->isHdrFloat) {
                 logHdrFloatBypass(ps->fmt, ps->colorSpace, ps->inW, ps->inH);
@@ -2904,11 +3102,26 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
                 if (!ps->statusPath.empty()) {
                   writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
                 }
-              } else if (ps->canUpscaleRes && !ps->sentOod) {
-                ps->sentOod = true;
-                triggerOod = true;
-                LOGF("ZERO-RESTART LIVE ON (%s): requesting swapchain recreate %ux%u -> %ux%u",
-                     nm.c_str(), ps->inW, ps->inH, ps->targetOutW, ps->targetOutH);
+              } else if ((ps->canUpscaleRes || ovAllowed) && !ps->sentOod) {
+                if (isNpuDaemonListening()) {
+                  ps->sentOod = true;
+                  if (ovAllowed && !ps->canUpscaleRes) ps->lastTriedOvH = wantOvH;
+                  triggerOod = true;
+                  if (ovAllowed && !ps->canUpscaleRes) {
+                    LOGF("ZERO-RESTART LIVE ON + IN_RES (%s, %up on %ux%u): requesting swapchain recreate",
+                         nm.c_str(), wantOvH, ps->inW, ps->inH);
+                  } else {
+                    LOGF("ZERO-RESTART LIVE ON (%s): requesting swapchain recreate %ux%u -> %ux%u",
+                         nm.c_str(), ps->inW, ps->inH, ps->targetOutW, ps->targetOutH);
+                  }
+                } else {
+                  logNpuDaemonDown();
+                  ps->state = "npu_err";
+                  ps->lastStatusWrite = now;
+                  if (!ps->statusPath.empty()) {
+                    writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
+                  }
+                }
               } else {
                 ps->state = "idle_res";
                 ps->lastStatusWrite = now;
@@ -2916,16 +3129,41 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
                   writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
                 }
               }
+            } else if (srOn && ps->state != "standby_off") {
+              if (ovAllowed && !ps->sentOod && wantOvH != ps->lastTriedOvH) {
+                if (isNpuDaemonListening()) {
+                  ps->sentOod = true;
+                  ps->lastTriedOvH = wantOvH;
+                  triggerOod = true;
+                  LOGF("ZERO-RESTART IN_RES OVERRIDE (%up on %ux%u): requesting swapchain recreate",
+                       wantOvH, ps->inW, ps->inH);
+                } else {
+                  logNpuDaemonDown();
+                  ps->state = "npu_err";
+                  ps->lastStatusWrite = now;
+                  if (!ps->statusPath.empty()) {
+                    writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
+                  }
+                }
+              } else if (!ovAllowed && wantOvH == 0 && ps->lastTriedOvH != 0) {
+                ps->lastTriedOvH = 0;
+                ps->sentOod = false;
+              }
             } else if (!srOn && ps->implicitStandby && ps->state != "standby_off") {
               ps->state = "standby_off";
               ps->sentOod = false;
+              ps->lastTriedOvH = 0;
               if (!ps->statusPath.empty()) unlink(ps->statusPath.c_str());
+            } else if (!srOn && wantOvH == 0) {
+              ps->sentOod = false;
+              ps->lastTriedOvH = 0;
             }
           }
         } else if (ps->implicitStandby && ps->state != "standby_off") {
           ps->liveStamp = 0;
           ps->state = "standby_off";
           ps->sentOod = false;
+          ps->lastTriedOvH = 0;
           if (!ps->statusPath.empty()) unlink(ps->statusPath.c_str());
         }
       }
@@ -3001,7 +3239,39 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
               LOGF("LIVE TEMPORAL OFF (spatial preAA=%d)", s->preAA);
             }
           }
-          if (!lc.sr.empty()) {
+          if (!lc.inRes.empty() || s->overrideInH > 0) {
+            bool ovSpec = false;
+            uint32_t newOvH = parseInResHeight(lc.inRes, &ovSpec);
+            if (!ovSpec) {
+              if (const char* ire = getenv("VELA_NPUSR_IN_RES"); ire && ire[0]) newOvH = parseInResHeight(ire);
+              else newOvH = 0;
+            }
+            if (newOvH >= s->inH) newOvH = 0;
+            if (s->sameExtentOverride && !sameExtentOverrideAllowed(s->inW, s->inH, newOvH)) {
+              if (!s->wantRecreateToPass) {
+                s->overrideInH = 0;
+                s->wantRecreateToPass = true;
+                s->pendingGraphReload = false;
+                waitSrAsync(s);
+                s->srHasOutput = false;
+                s->npuSlot = 0;
+                resetTemporalHistory(s);
+                s->srEnabled = false;
+                LOGF("LIVE IN_RES AUTO on same-extent override %ux%u -> requesting recreate back to passthrough", s->inW, s->inH);
+              }
+            } else {
+              if (s->wantRecreateToPass && !s->sentRecreateOod) {
+                s->wantRecreateToPass = false;
+                s->srEnabled = true;
+              }
+              if (newOvH != s->overrideInH) {
+                s->overrideInH = newOvH;
+                s->pendingGraphReload = true;
+                LOGF("LIVE IN_RES OVERRIDE -> %up (on %ux%u -> %ux%u)", newOvH, s->inW, s->inH, s->outW, s->outH);
+              }
+            }
+          }
+          if (!s->wantRecreateToPass && !lc.sr.empty()) {
             std::string nm = normalizeSrModel(lc.sr);
             bool newEn = (nm != "off" && !nm.empty());
             if (newEn != s->srEnabled) {
@@ -3018,30 +3288,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
             } else {
               s->pendingSrModel.clear();
             }
-            if (s->pendingSrModel.empty() && !s->statusPath.empty()) {
+            if (s->pendingSrModel.empty() && !s->pendingGraphReload && !s->statusPath.empty()) {
+              uint32_t stW, stH; bool stOv;
+              effectiveStatusIn(s, stW, stH, stOv);
               const char* md = !s->srEnabled ? "off" : s->srModel.c_str();
-              writeSrStatus(s->statusPath, s->srEnabled ? "active" : "bypass", md, s->inW, s->inH, s->outW, s->outH, s->srLastNpuMs, s->activeSock);
+              writeSrStatus(s->statusPath, s->srEnabled ? "active" : "bypass", md, stW, stH, s->outW, s->outH, s->srLastNpuMs, s->activeSock, stOv);
               s->lastStatusWrite = now;
             }
           }
         }
       }
-      if (s->srEnabled && !s->pendingSrModel.empty() && s->pendingSrModel != s->srModel && now >= s->nextRetryMs) {
+      bool wantReload = s->pendingGraphReload || (!s->pendingSrModel.empty() && s->pendingSrModel != s->srModel);
+      if (s->srEnabled && wantReload && now >= s->nextRetryMs) {
+        std::string targetModel = !s->pendingSrModel.empty() ? s->pendingSrModel : s->srModel;
         std::string candSock;
-        LiveProbeResult pr = probeLiveSrCandidate(s, s->pendingSrModel, candSock);
+        LiveProbeResult pr = probeLiveSrCandidate(s, targetModel, candSock);
         if (pr == LiveProbeResult::DaemonDown) {
           logNpuDaemonDown();
           advanceRetryBackoff(s, now);
         } else if (pr == LiveProbeResult::SameActive) {
-          LOGF("LIVE SWITCH '%s' resolves to active graph @%s -> keeping current graph",
-               s->pendingSrModel.c_str(), s->activeSock.c_str());
+          LOGF("LIVE SWITCH '%s' (ovInH=%u) resolves to active graph @%s -> keeping current graph",
+               targetModel.c_str(), s->overrideInH, s->activeSock.c_str());
           s->pendingSrModel.clear();
+          s->pendingGraphReload = false;
           s->retryBackoffMs = 2000.0;
           s->nextRetryMs = 0.0;
         } else if (pr == LiveProbeResult::NoCompatibleGraph) {
-          LOGF("LIVE SWITCH '%s' unavailable for %ux%u (no compatible graph listening) -> keeping @%s",
-               s->pendingSrModel.c_str(), s->netOutW, s->netOutH, s->activeSock.c_str());
+          LOGF("LIVE SWITCH '%s' (ovInH=%u) unavailable for %ux%u (no compatible graph listening) -> keeping @%s",
+               targetModel.c_str(), s->overrideInH, s->netOutW, s->netOutH, s->activeSock.c_str());
           s->pendingSrModel.clear();
+          s->pendingGraphReload = false;
           s->retryBackoffMs = 2000.0;
           s->nextRetryMs = 0.0;
         } else {
@@ -3053,9 +3329,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
           s->packInFlight[0] = s->packInFlight[1] = false;
           s->unpackInFlight[0] = s->unpackInFlight[1] = false;
           s->flowInFlight[0] = s->flowInFlight[1] = false;
+          uint32_t oldNetInW = s->netInW;
+          uint32_t oldNetInH = s->netInH;
           std::string ns;
-          if (connectSrNpuBuf(d, s, s->pendingSrModel, ns, true)) {
+          if (connectSrNpuBuf(d, s, targetModel, ns, true)) {
             s->pendingSrModel.clear();
+            s->pendingGraphReload = false;
             s->retryBackoffMs = 2000.0;
             s->nextRetryMs = 0.0;
             if (!s->preAAExplicit) {
@@ -3063,22 +3342,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
               bool isCunny = (s->srModel == "cunny" || s->srModel == "cunny_hq");
               s->preAA = (exact2x && !isCunny) ? 1 : 0;
             }
-            if (s->temporalInited && !s->isD2s2 && !s->isD2s3 && !s->hasLegacySrCur) {
+            bool netInChanged = (oldNetInW != s->netInW || oldNetInH != s->netInH);
+            if (s->temporalInited && (netInChanged || (!s->isD2s2 && !s->isD2s3 && !s->hasLegacySrCur))) {
               destroyTemporalResources(d, s);
               if (!initTemporalResources(d, s)) s->temporalEnabled = false;
-            } else {
-              rebindSrDescriptors(d, s);
             }
-            LOGF("LIVE SWITCH %ux%u -> NPU(%ux%u->%ux%u) @%s (model=%s s2d4=%d preAA=%d pp2=%d)",
+            rebindSrDescriptors(d, s);
+            LOGF("LIVE SWITCH %ux%u -> NPU(%ux%u->%ux%u) @%s (model=%s ovInH=%u s2d4=%d preAA=%d pp2=%d)",
                  s->inW, s->inH, s->netInW, s->netInH, s->netOutW, s->netOutH, ns.c_str(),
-                 s->srModel.c_str(), (int)s->isS2d4, s->temporalEnabled ? 0 : s->preAA, (int)s->hasPp2);
+                 s->srModel.c_str(), s->overrideInH, (int)s->isS2d4, s->temporalEnabled ? 0 : s->preAA, (int)s->hasPp2);
           } else {
             advanceRetryBackoff(s, now_ms());
           }
         }
         if (!s->statusPath.empty()) {
+          uint32_t stW, stH; bool stOv;
+          effectiveStatusIn(s, stW, stH, stOv);
           const char* md = !s->srEnabled ? "off" : s->srModel.c_str();
-          writeSrStatus(s->statusPath, s->srEnabled ? "active" : "bypass", md, s->inW, s->inH, s->outW, s->outH, s->srLastNpuMs, s->activeSock);
+          writeSrStatus(s->statusPath, s->srEnabled ? "active" : "bypass", md, stW, stH, s->outW, s->outH, s->srLastNpuMs, s->activeSock, stOv);
           s->lastStatusWrite = now_ms();
         }
       }
@@ -3093,7 +3374,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     /* Gamescope WSI commits the upscaled 1080p buffer cleanly, then returns VK_ERROR_OUT_OF_DATE_KHR
      * solely because swapchain extent (1920x1080) != XWayland window size (960x540). Mask it ONLY when
      * the underlying surface is still at our virtual input size (inW x inH); pass through real resizes! */
-    if (pr == VK_ERROR_OUT_OF_DATE_KHR && s->isGamescopeUpscaled && s->surface && d->id && d->id->getSurfCaps) {
+    if (pr == VK_ERROR_OUT_OF_DATE_KHR && s->isGamescopeUpscaled && (s->inW != s->outW || s->inH != s->outH) && s->surface && d->id && d->id->getSurfCaps) {
       VkSurfaceCapabilitiesKHR caps{};
       if (d->id->getSurfCaps(d->pdev, s->surface, &caps) == VK_SUCCESS &&
           caps.currentExtent.width == s->inW && caps.currentExtent.height == s->inH) {
@@ -3219,10 +3500,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       double nowB = now_ms();
       if (nowB - s->lastStatusWrite >= 1000.0) {
         s->lastStatusWrite = nowB;
-        writeSrStatus(s->statusPath, "bypass", "off", s->inW, s->inH, s->outW, s->outH, 0.0, s->activeSock);
+        writeSrStatus(s->statusPath, "bypass", "off", s->inW, s->inH, s->outW, s->outH, 0.0, s->activeSock, false);
       }
     }
-    return maskPresentRes(d->queuePresent(q, &pi), &pi);
+    VkResult pr = maskPresentRes(d->queuePresent(q, &pi), &pi);
+    if (s->wantRecreateToPass && !s->sentRecreateOod && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
+      s->sentRecreateOod = true;
+      if (pPI->pResults && pPI->swapchainCount >= 1) pPI->pResults[0] = VK_ERROR_OUT_OF_DATE_KHR;
+      return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    return pr;
   }
 
   /* Helper to record GPU pack (vImg -> npuBuf[in[slot]], with fused R16F L0 luma output when T-NPUSR v2 active!) */
@@ -3497,16 +3784,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     VkImage dstImg = doDir ? rImg : s->outTmpImg[p];
 
     auto dispatchSpatialUnpack = [&](VkDescriptorSet uDs, int uSwapFlags, int uRcas) {
-      d->cmdBindPipe(s->cbUnpack[p], VK_PIPELINE_BIND_POINT_COMPUTE, s->pUnpack);
+      VkPipeline uPipe = ((s->isD2s2 || s->isD2s3) && uRcas > 0 && s->pUnpack[1] != VK_NULL_HANDLE) ? s->pUnpack[1] : s->pUnpack[0];
+      d->cmdBindPipe(s->cbUnpack[p], VK_PIPELINE_BIND_POINT_COMPUTE, uPipe);
       d->cmdBindDs(s->cbUnpack[p], VK_PIPELINE_BIND_POINT_COMPUTE, s->plUnpack, 0, 1, &uDs, 0, nullptr);
       if (s->isD2s3) {
         int pc2[4] = {(int)(s->netInW / 2), (int)(s->netInH / 2), uSwapFlags, uRcas};
         d->cmdPushConst(s->cbUnpack[p], s->plUnpack, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc2);
-        d->cmdDispatch(s->cbUnpack[p], (s->netInW / 2 + 15) / 16, (s->netInH / 2 + 15) / 16, 1);
+        d->cmdDispatch(s->cbUnpack[p], (s->netInW / 2 + 15) / 16, (s->netInH / 2 + 7) / 8, 1);
       } else if (s->isD2s2) {
         int pc2[4] = {(int)s->netInW, (int)s->netInH, uSwapFlags, uRcas};
         d->cmdPushConst(s->cbUnpack[p], s->plUnpack, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc2);
-        d->cmdDispatch(s->cbUnpack[p], (s->netInW + 15) / 16, (s->netInH + 15) / 16, 1);
+        d->cmdDispatch(s->cbUnpack[p], (s->netInW + 15) / 16, (s->netInH + 7) / 8, 1);
       } else if (s->isRgba4) {
         int pc2[4] = {(int)s->netOutW, (int)s->netOutH, uSwapFlags, uRcas};
         d->cmdPushConst(s->cbUnpack[p], s->plUnpack, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, pc2);
@@ -3540,7 +3828,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         VkDescriptorSet tDs = (doDir && idx < s->dsUnpackTempDir[sl][fTier][fIdx][hCur].size())
             ? s->dsUnpackTempDir[sl][fTier][fIdx][hCur][idx]
             : s->dsUnpackTempTmp[sl][fTier][fIdx][hCur][p];
-        VkPipeline pipe = s->isD2s3 ? s->pUnpackTempD2s3 : s->pUnpackTempD2s2;
+        int rIdx = (s->rcas > 0) ? 1 : 0;
+        VkPipeline pipe = s->isD2s3 ? s->pUnpackTempD2s3[rIdx] : s->pUnpackTempD2s2[rIdx];
         uint32_t blkW = s->isD2s3 ? (s->netInW / 2) : s->netInW;
         uint32_t blkH = s->isD2s3 ? (s->netInH / 2) : s->netInH;
         d->cmdBindPipe(s->cbUnpack[p], VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
@@ -3554,7 +3843,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
           s->temporalAlpha, s->temporalFlowScale
         };
         d->cmdPushConst(s->cbUnpack[p], s->plUnpackTemp, VK_SHADER_STAGE_COMPUTE_BIT, 0, 40, &pcUt);
-        d->cmdDispatch(s->cbUnpack[p], (blkW + 15) / 16, (blkH + 15) / 16, 1);
+        d->cmdDispatch(s->cbUnpack[p], (blkW + 15) / 16, (blkH + 7) / 8, 1);
       } else {
         barToWrite(d, s->cbUnpack[p], s->srCurImg, s->srCurInited);
         dispatchSpatialUnpack(s->dsUnpackLegacy[sl], 0, 0);
@@ -3781,8 +4070,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     double nowA = now_ms();
     if (nowA - s->lastStatusWrite >= 1000.0) {
       s->lastStatusWrite = nowA;
+      uint32_t stW, stH; bool stOv;
+      effectiveStatusIn(s, stW, stH, stOv);
       const char* md = s->srModel.c_str();
-      writeSrStatus(s->statusPath, frameUsedNpu ? "active" : "npu_err", md, s->inW, s->inH, s->outW, s->outH, npuMs, s->activeSock);
+      writeSrStatus(s->statusPath, frameUsedNpu ? "active" : "npu_err", md, stW, stH, s->outW, s->outH, npuMs, s->activeSock, stOv);
     }
   }
   if (frameUsedNpu && s->frames % 300 == 0) {

@@ -339,5 +339,21 @@
   "ui.noBuiltinTitle": "内蔵の DLSS / FSR / XeSS がありません",
   "ui.noBuiltinDesc": "このゲームには内蔵アップスケーラーがありません。代わりに汎用 NPU アップスケーリングを使えます：",
   "ui.enableUniversalCta": "汎用 NPU アップスケーリングを有効化 ({model})",
-  "ui.openNpuSetup": "システムタブで NPU を設定"
+  "ui.openNpuSetup": "システムタブで NPU を設定",
+  "fastgrid.540": "540p バランス",
+  "fastgrid.540Note": "0.75× · 720p/800p",
+  "npu_extra.sr.inRes": "入力解像度",
+  "ui.pill.fgPaused": "FG · 一時停止 ({fps} FPS)",
+  "ui.status.paused": "一時停止",
+  "npu_extra.fg.pausedHintResume": "ベース {fps} FPS で一時停止中（{resume} FPS 超で再開）。画質を下げるか FrameGen を継続してください。",
+  "npu_extra.fg.keepRunning": "FrameGen を継続する",
+  "npu_extra.fg.reenableGuard": "低 FPS 自動一時停止を再度有効化",
+  "npu_extra.fg.fastTip": "NPU アップスケーリングと FrameGen 高品質の併用は負荷が高くなります。高速モードにするとフレーム間隔が安定します。",
+  "npu_extra.fg.switchFast": "高速モードに切り替え",
+  "npu_extra.fg.latencyFlexTip": "ゲーム内の Reflex / 低遅延が有効になっており、FrameGen 時のベース FPS が低下する場合があります。ゲーム設定でオフにしてみてください。",
+  "npu_upd.uninstallUser": "NPU パッケージをアンインストール",
+  "npu_upd.uninstallConfirm": "アンインストールを確定",
+  "npu_upd.uninstalled": "NPU パッケージを削除しました",
+  "npu_upd.canMigrate": "お使いの OS はパスワード不要のユーザー NPU インストールに対応しています。",
+  "up.managedByStore": "Armada Store で管理"
 }

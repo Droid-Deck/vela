@@ -1030,11 +1030,11 @@ def pick_exe(exes, unity_dirs):
 # (a model change re-creates the upscaler, as in DX12); the ini only decides the first one. No model known: sgsr3_12
 # DITTO: DittoSR is the FFX backend with DittoSR's DLL (ffx_12, as FSR 3)
 DX11_UPSCALER = {"fsr4": "sgsr3_12", "fsr4fast": "sgsr3_12", "anf": "sgsr3_12", "fsr3": "ffx_12", "dittosr": "ffx_12", "sgsr2": "sgsr2_12"}
-# VK1 (fork patch 0040): OptiScaler's VulkanUpscaler for the live model in a native Vulkan game. ffx = FSR 3.1 from
-# amd_fidelityfx_vk.dll (FFXVK_DLL), DittoSR on the same backend through its own module; sgsr2 = SGSR 2 (Vulkan). FSR 4 has
-# no Vulkan route yet: SGSR 2 (the fork says "cannot run in this Vulkan game yet"). The fork follows the live file at run
-# time; the ini decides the first upscaler. No model known: sgsr2
-VULKAN_UPSCALER = {"fsr4": "sgsr2", "fsr4fast": "sgsr2", "anf": "sgsr2", "fsr3": "ffx", "dittosr": "ffx", "sgsr2": "sgsr2"}
+# VK1 (fork patch 0040): OptiScaler's VulkanUpscaler for the live model in a native Vulkan game. sgsr3 = FSR 4 VK
+# provider via SGSR 3 bridge; ffx = FSR 3.1 from amd_fidelityfx_vk.dll (FFXVK_DLL), DittoSR on the same backend
+# through its own module; sgsr2 = SGSR 2 (Vulkan). The fork follows the live file at run time; the ini decides the
+# first upscaler. No model known: sgsr2
+VULKAN_UPSCALER = {"fsr4": "sgsr3", "fsr4fast": "sgsr2", "anf": "sgsr2", "fsr3": "ffx", "dittosr": "ffx", "sgsr2": "sgsr2"}
 
 
 def dx11_upscaler(model):
@@ -1076,9 +1076,9 @@ def ini_values(opts):
         # DXGI spoofing and OptiPatcher are what open the DLSS input. VK1: opts "vulkan_spoof" (a native Vulkan game whose
         # only input is DLSS: no vkd3d in the process, and the game shows DLSS only on an NVIDIA GPU) turns it on
         ("Spoofing", "Dxgi"): "false" if has_native_non_dlss else "true",
-        ("Spoofing", "StreamlineSpoofing"): "true",
-        ("Spoofing", "Vulkan"): "true" if opts.get("vulkan_spoof") else "false",
-        ("Spoofing", "VulkanExtensionSpoofing"): "true" if opts.get("vulkan_spoof") else "false",
+        ("Spoofing", "StreamlineSpoofing"): "auto",
+        ("Spoofing", "Vulkan"): "true" if opts.get("vulkan_spoof") else "auto",
+        ("Spoofing", "VulkanExtensionSpoofing"): "true" if opts.get("vulkan_spoof") else "auto",
         ("Plugins", "LoadAsiPlugins"): "true",
         ("Hotfix", "CheckForUpdate"): "false",
         ("Log", "LogToFile"): "true",
@@ -1102,17 +1102,19 @@ def ini_values(opts):
         ("FSR", "Fsr4ForceModel"): "2" if opts.get("fsr4_driver") else "auto",
         ("Inputs", "EnableDlssInputs"): "true",
         ("Inputs", "EnableXeSSInputs"): "true",
-        ("Inputs", "EnableFsr2Inputs"): "true",
+        ("Inputs", "EnableFsr2Inputs"): "auto",
         ("Inputs", "UseFsr2Inputs"): "true",
-        ("Inputs", "EnableFsr3Inputs"): "true",
+        ("Inputs", "EnableFsr3Inputs"): "auto",
         ("Inputs", "UseFsr3Inputs"): "true",
         ("Inputs", "EnableFfxInputs"): "true",
         ("Inputs", "UseFfxInputs"): "true",
         ("Inputs", "Fsr2Pattern"): "true" if opts.get("fsr_pattern") else "auto",
         ("Inputs", "Fsr3Pattern"): "true" if opts.get("fsr_pattern") else "auto",
         # low latency: the game's Reflex -> fakenvapi -> LatencyFleX
-        ("fakenvapi", "ForceReflex"): "2" if lowlat else "auto",
-        ("fakenvapi", "ForceLatencyFlex"): "true" if lowlat else "auto",
+        # When Vela Low Latency is OFF, force-disable Reflex (1) and LatencyFleX (false) so OptiScaler
+        # never silently engages LatencyFleX in the background.
+        ("fakenvapi", "ForceReflex"): "2" if lowlat else "1",
+        ("fakenvapi", "ForceLatencyFlex"): "true" if lowlat else "false",
         # frame-rate limit through Reflex / LatencyFleX: sleeps before the input is read (not a FIFO queue)
         ("Framerate", "FramerateLimit"): fps if fps in FPS_LIMITS and fps != "off" else "auto",
     }

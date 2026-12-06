@@ -1,13 +1,13 @@
 #!/bin/sh
-# Builds the Vela NPU system part, package 34: the systemd system extension vela-npu-sysext-34.raw.
-# Changes vs package 33:
-#   - Extension metadata: ID=_any in extension-release.armada-vela-npu (fixes systemd-sysext merge on Odin 2 Portal / non-armadaOS distros).
-#   - Daemon: updated fsr4npud (64-client cap, recv_all/SO_RCVTIMEO hardening, smooth exponential governor step-down, clean shutdown) & fsr4npu-check.
-#   - Units: updated vela-npu.service / drop-ins.
+# Builds the Vela NPU system part, package 35: the systemd system extension vela-npu-sysext-35.raw (Vela v0.20.0).
+# Changes vs package 34:
+#   - Graphs: P=6 zero-spill recompilation of all 11 spilling 800p-1080p FSR 4 graphs + 1440p P-sweep winner across v73/low4/v79/v81 (bit-exact);
+#     verified O=2 mlfi_fused_320_w8a8 (-54.1% DDR writes); P-optimized legacy SR graphs.
+#   - Daemon: updated fsr4npud (adaptive power-corner scaling, --auto-chip-dir for rootless Armada Store, cdsprpcd.service hint).
 # Reproducible: fixed SOURCE_DATE_EPOCH, all-root, no xattrs, 1 thread (two builds give the same sha256).
 set -e
 umask 022
-VER=34
+VER=35
 EPOCH=1761955200   # 2025-11-01 00:00 UTC
 SYSLIB=/usr/lib64/vela-npu
 dnf -y -q install squashfs-tools patchelf binutils >/dev/null 2>&1 || true

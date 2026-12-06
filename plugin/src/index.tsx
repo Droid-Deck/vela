@@ -26,6 +26,7 @@ type SrTelemetry = {
   outH: number;
   npuMs: number;
   graph?: string;
+  override?: number;
   ts: number;
 };
 type FgTelemetry = {
@@ -35,6 +36,7 @@ type FgTelemetry = {
   mult: number;
   baseFps: number;
   shownFps: number;
+  resumeFps?: number;
   npuMs: number;
   fused?: number;
   ts: number;
@@ -48,11 +50,13 @@ type NpuConflict = {
 };
 type SrModelId = "off" | "cunny" | "cunny_hq" | "qsr";
 type SrResId = "game" | "480p" | "540p" | "600p" | "648p" | "720p" | "800p";
+type SrInResId = "auto" | "540p" | "600p" | "720p" | "800p" | "960p";
 type FgQualityId = "quality" | "fast";
 type SrModelInfo = { id: "cunny" | "cunny_hq" | "qsr"; name: string; tag: string; ready: boolean };
 type NpuExtraState = {
   sr: SrModelId | "sesr" | "quality" | "ultra" | "performance";
   sr_res?: SrResId;
+  sr_in_res?: SrInResId;
   sr_temporal?: boolean;
   sr_sharp?: number;
   sr_models?: SrModelInfo[];
@@ -60,6 +64,8 @@ type NpuExtraState = {
   fg_mult?: number;
   fg_cap?: number;
   fg_quality?: FgQualityId;
+  fg_quality_pinned?: boolean;
+  fg_lowfps_guard?: boolean;
   fg_rife_ready?: boolean;
   gs_fps_limit?: number;
   gs_refresh?: number;
@@ -110,6 +116,7 @@ type Preview = {
 type Switched = { launch_options: string | null; resolution?: string | null };
 type UpdateState = {
   enabled: boolean; current: string; latest: string | null; available: boolean; checked_at: number | null; error: string | null;
+  managed_by_store?: boolean;
 };
 type Install = { url: string; name: string; version: string; hash: string; install_type: number };
 type NpuUpdateJob = {
@@ -121,6 +128,9 @@ type NpuUpdateJob = {
 };
 type NpuUpdateStatus = {
   installed_pkg: number | null;
+  install_mode?: "user" | "sysext" | null;
+  rootless_ready?: boolean;
+  can_migrate?: boolean;
   latest_pkg: number | null;
   latest_tag: string | null;
   raw_size: number | null;
@@ -128,7 +138,8 @@ type NpuUpdateStatus = {
   passwordless: boolean;
   job: NpuUpdateJob;
 };
-type NpuUpdateStartRes = { ok: boolean; need_password?: boolean; error?: string; passwordless?: boolean; already_running?: boolean };
+type NpuUpdateStartRes = { ok: boolean; need_password?: boolean; error?: string; passwordless?: boolean; already_running?: boolean; mode?: "user" | "sysext" };
+type NpuUninstallRes = { ok: boolean; uninstalled?: boolean; error?: string };
 
 function wrap<A extends any[], T>(name: string) {
   const fn = callable<A, Res<T>>(name);
@@ -143,8 +154,8 @@ const api = {
   applyModel: wrap<[appid: string, model: string, launch: string | null, resolution: string | null], Switched>("apply_model"),
   setFastGrid: wrap<[appid: string, grid: number], { fastgrid: number }>("set_fast_grid"),
   setTargetOverride: wrap<[appid: string, exe: string | null, proxyDll: string | null, launch: string | null, resolution: string | null], { launch_options: string | null; resolution?: string | null; changed: boolean; reapplied: boolean }>("set_target_override"),
-  applyNpuSr: wrap<[appid: string, mode: string | null, launch: string | null, res?: string | null, temporal?: boolean | null, sharp?: number | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_npu_sr"),
-  applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: number | null, cap?: number | null, quality?: FgQualityId | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
+  applyNpuSr: wrap<[appid: string, mode: string | null, launch: string | null, res?: string | null, temporal?: boolean | null, sharp?: number | null, inRes?: SrInResId | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_npu_sr"),
+  applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: number | null, cap?: number | null, quality?: FgQualityId | null, lowfpsGuard?: boolean | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
   getSettings: wrap<[], { lang: LangPref }>("get_settings"),
   setLang: wrap<[code: LangPref], { lang: LangPref }>("set_lang"),
   fixConflict: wrap<[appid: string, tokens: string[], launch: string | null], { launch_options: string | null }>("fix_conflict"),
@@ -160,6 +171,7 @@ const api = {
   updatePrepare: wrap<[], Install>("update_prepare"),
   npuUpdateStatus: wrap<[refresh: boolean], NpuUpdateStatus>("npu_update_status"),
   npuUpdateStart: wrap<[password: string], NpuUpdateStartRes>("npu_update_start"),
+  uninstallNpuUser: wrap<[], NpuUninstallRes>("uninstall_npu_user"),
 };
 
 // one-time fixes of a game set up by an older Vela, once per game while the plugin is loaded
@@ -685,7 +697,7 @@ function useUpdates(visible: boolean) {
 }
 
 function UpdateBanner({ up }: { up: Updates }) {
-  if (!up.st?.available) return null;
+  if (!up.st?.available || up.st?.managed_by_store) return null;
   return (
     <div style={{ borderRadius: 7, padding: "7px 9px", background: "rgba(26,159,255,0.16)", border: "1px solid rgba(56,189,248,0.34)" }}>
       <Focusable style={{ display: "flex", alignItems: "center", gap: 8 }} flow-children="row">
@@ -706,6 +718,9 @@ function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => vo
   const [askPw, setAskPw] = useState(false);
   const [pw, setPw] = useState("");
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [confirmUninstall, setConfirmUninstall] = useState(false);
+  const [uninstalling, setUninstalling] = useState(false);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
   const pollStatus = (refreshRemote = false) => {
     api.npuUpdateStatus(refreshRemote).then((s) => {
@@ -720,6 +735,7 @@ function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => vo
 
   useEffect(() => {
     if (!visible) return;
+    setConfirmUninstall(false);
     pollStatus(false);
   }, [visible]);
 
@@ -732,6 +748,7 @@ function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => vo
 
   const trigger = async (pass: string) => {
     setErrMsg(null);
+    setInfoMsg(null);
     try {
       const r = await api.npuUpdateStart(pass);
       if (r.need_password) {
@@ -748,6 +765,28 @@ function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => vo
       pollStatus(false);
     } catch (e: any) {
       setErrMsg(t("npu_upd.errFail", { e: String(e?.message ?? e) }));
+    }
+  };
+
+  const doUninstallUser = async () => {
+    setErrMsg(null);
+    setInfoMsg(null);
+    setUninstalling(true);
+    try {
+      const r = await api.uninstallNpuUser();
+      if (!r.ok) {
+        if (r.error === "game_running") setErrMsg(t("npu_upd.errGame"));
+        else setErrMsg(t("npu_upd.errFail", { e: r.error ?? "?" }));
+      } else {
+        setConfirmUninstall(false);
+        setInfoMsg(t("npu_upd.uninstalled"));
+        pollStatus(false);
+        onDone();
+      }
+    } catch (e: any) {
+      setErrMsg(t("npu_upd.errFail", { e: String(e?.message ?? e) }));
+    } finally {
+      setUninstalling(false);
     }
   };
 
@@ -777,7 +816,7 @@ function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => vo
       {!askPw ? (
         <VelaBtn
           variant={st?.has_update || inst == null ? "primary" : "action"}
-          busy={running}
+          busy={running || uninstalling}
           onClick={() => trigger("")}
         >
           {btnLabel}
@@ -802,12 +841,32 @@ function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => vo
           </Focusable>
         </Focusable>
       )}
+      {st?.install_mode === "user" && !running && !askPw && (
+        !confirmUninstall ? (
+          <VelaBtn busy={uninstalling} onClick={() => setConfirmUninstall(true)} style={{ fontSize: 11.5, padding: "6px 10px" }}>
+            {t("npu_upd.uninstallUser")}
+          </VelaBtn>
+        ) : (
+          <Focusable style={{ display: "flex", gap: 6 }} flow-children="row">
+            <VelaBtn variant="primary" busy={uninstalling} onClick={doUninstallUser} style={{ flex: 1, fontSize: 11.5 }}>
+              {t("npu_upd.uninstallConfirm")}
+            </VelaBtn>
+            <VelaBtn busy={uninstalling} onClick={() => setConfirmUninstall(false)} style={{ flex: 1, fontSize: 11.5 }}>
+              {t("npu_upd.cancel")}
+            </VelaBtn>
+          </Focusable>
+        )
+      )}
+      {st?.can_migrate && st?.install_mode === "sysext" && !running && (
+        <div style={{ ...SMALL, color: "#94a3b8" }}>{t("npu_upd.canMigrate")}</div>
+      )}
       {running && st?.job.lines.length ? (
         <div style={{ ...SMALL, color: "#7dd3fc", fontFamily: "monospace", ...ELLIPSIS }}>
           {st.job.lines[st.job.lines.length - 1]}
         </div>
       ) : null}
       {st?.job.state === "ok" && <div style={{ ...SMALL, color: "#4ade80", fontWeight: 600 }}>✓ {t("npu_upd.done")}</div>}
+      {infoMsg && <div style={{ ...SMALL, color: "#6ee7b7" }}>{infoMsg}</div>}
       {(errMsg || jobErr) && <div style={{ ...SMALL, color: "#fcd34d" }}>{errMsg ?? jobErr}</div>}
     </Focusable>
   );
@@ -815,6 +874,14 @@ function NpuUpdateCard({ visible, onDone }: { visible: boolean; onDone: () => vo
 
 function UpdateSection({ up }: { up: Updates }) {
   const st = up.st;
+  if (st?.managed_by_store) {
+    return (
+      <div style={{ ...CARD, display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12 }}>
+        <span style={{ color: "#94a3b8" }}>{t("up.title")}</span>
+        <span style={{ color: "#7dd3fc", fontWeight: 600 }}>{t("up.managedByStore")}</span>
+      </div>
+    );
+  }
   const err = up.manual === "done" && st?.error ? updateError(st.error) : null;
   const upToDate = up.manual === "done" && !st?.available && !err && !up.msg;
   return (
@@ -963,17 +1030,17 @@ function Content() {
     if (!game) return;
     await api.setFastGrid(game.appid, grid);
   });
-  const pickNpuSr = (mode: SrModelId | null, srRes?: SrResId, srTemporal?: boolean, srSharp?: number) => run(async () => {
+  const pickNpuSr = (mode: SrModelId | null, srRes?: SrResId, srTemporal?: boolean, srSharp?: number, srInRes?: SrInResId | null) => run(async () => {
     if (!game) return;
     const launch = await launchOptions(game.appid);
-    const r = await api.applyNpuSr(game.appid, mode, launch, srRes ?? null, srTemporal ?? null, srSharp ?? null);
+    const r = await api.applyNpuSr(game.appid, mode, launch, srRes ?? null, srTemporal ?? null, srSharp ?? null, srInRes ?? null);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
     if (r.resolution) await setOverride(r.resolution);
   });
-  const toggleNpuFg = (fgOn: boolean, mult?: number, cap?: number, quality?: FgQualityId) => run(async () => {
+  const toggleNpuFg = (fgOn: boolean, mult?: number, cap?: number, quality?: FgQualityId | null, lowfpsGuard?: boolean | null) => run(async () => {
     if (!game) return;
     const launch = await launchOptions(game.appid);
-    const r = await api.applyNpuFg(game.appid, fgOn, launch, mult ?? null, cap ?? null, quality ?? null);
+    const r = await api.applyNpuFg(game.appid, fgOn, launch, mult ?? null, cap ?? null, quality ?? null, lowfpsGuard ?? null);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
   });
   const fixConflictTokens = (tokens: string[]) => run(async () => {
@@ -1142,6 +1209,7 @@ function Content() {
       }
     }
 
+    const fgLowFps = !!(ready && gs?.running && nx && nx.fg && !fgNeedsRestart && fgTel?.state === "low_fps");
     let fgPillText = t("ui.pill.fgOff");
     let fgPillTone: PillTone = "muted";
     if (ready && gs && nx) {
@@ -1153,8 +1221,8 @@ function Content() {
         } else if (fgConflicts.length > 0) {
           fgPillText = `FG · ${t("ui.pill.conflict")}`;
           fgPillTone = "amber";
-        } else if (gs.running && fgTel?.state === "low_fps") {
-          fgPillText = `FG · ${t("ui.pill.lowFps")}`;
+        } else if (fgLowFps && fgTel) {
+          fgPillText = t("ui.pill.fgPaused", { fps: Math.round(fgTel.baseFps) });
           fgPillTone = "amber";
         } else if (gs.running && fgTel?.state === "active" && fgTel.shownFps > 0) {
           fgPillText = `FG ${mult}× · ${Math.round(fgTel.shownFps)} FPS`;
@@ -1185,6 +1253,9 @@ function Content() {
       } else if (hasConflict) {
         headerDot = DOT_AMBER;
         headerStatus = t("ui.status.conflict");
+      } else if (fgLowFps) {
+        headerDot = DOT_AMBER;
+        headerStatus = t("ui.status.paused");
       } else if ((supported && on && status?.dot === YELLOW) || srSurfCap || srNpuErr) {
         headerDot = DOT_AMBER;
         headerStatus = t("ui.status.attention");
@@ -1201,7 +1272,7 @@ function Content() {
       s3, cdspMissing, on, supported, model, status, nx, blocked, fsr1, offered, why,
       kitNeedsRestart, srNeedsRestart, fgNeedsRestart, needRestart,
       srTel, fgTel, launchWarnings, srConflicts, fgConflicts, srModel, srRes,
-      srSurfCap, srNpuErr, srIdleRes, fgSteamCap,
+      srSurfCap, srNpuErr, srIdleRes, fgSteamCap, fgLowFps,
       srPillText, srPillTone, fgPillText, fgPillTone, srTabOn, fgTabOn, headerDot, headerStatus,
     };
   }, [ready, gs, lang]);
@@ -1210,10 +1281,10 @@ function Content() {
     s3, cdspMissing, on, supported, model, status, nx, blocked, fsr1, offered, why,
     kitNeedsRestart, srNeedsRestart, fgNeedsRestart, needRestart,
     srTel, fgTel, launchWarnings, srConflicts, fgConflicts, srModel, srRes,
-    srSurfCap, srNpuErr, srIdleRes, fgSteamCap,
+    srSurfCap, srNpuErr, srIdleRes, fgSteamCap, fgLowFps,
     srPillText, srPillTone, fgPillText, fgPillTone, srTabOn, fgTabOn, headerDot, headerStatus,
   } = derived;
-  const sysBadge = !!(up.st?.available || (ready && gs?.report?.pending));
+  const sysBadge = !!(up.st?.available && !up.st?.managed_by_store) || !!(ready && gs?.report?.pending);
 
   const renderConflicts = (list: NpuConflict[]): ReactNode => {
     if (!list.length) return null;
@@ -1322,6 +1393,33 @@ function Content() {
               </Focusable>
             </Focusable>
           )}
+          {srModel !== "off" && (() => {
+            const curInRes: SrInResId = nx.sr_in_res ?? "auto";
+            const show960 = (srTel?.outH ?? 0) >= 1350 || curInRes === "960p";
+            const inResOpts: readonly SrInResId[] = show960
+              ? ["auto", "540p", "720p", "800p", "960p"]
+              : ["auto", "540p", "720p", "800p"];
+            return (
+              <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+                  <span style={SECTION_LABEL}>{t("npu_extra.sr.inRes")}</span>
+                  <span style={{ fontSize: 10.5, color: "#94a3b8" }}>{t("npu_extra.sr.sharpLive")}</span>
+                </div>
+                <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
+                  {inResOpts.map((opt) => {
+                    const lit = curInRes === opt;
+                    return (
+                      <VelaBtn key={opt} variant="tile" active={lit} busy={busy}
+                        onClick={() => !lit && pickNpuSr(srModel, srRes, !!nx.sr_temporal, curSharp, opt)}
+                        style={{ padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
+                        {opt === "auto" ? t("pic.auto") : opt}
+                      </VelaBtn>
+                    );
+                  })}
+                </Focusable>
+              </Focusable>
+            );
+          })()}
           {busy ? (
             <div style={HINT_LINE}>{t("t.busy")}</div>
           ) : srNeedsRestart ? (
@@ -1543,14 +1641,25 @@ function Content() {
               })}
             </Focusable>
           ))}
-          {model === "fsr4fast" && (!s3?.log?.output || s3.log.output === "1920x1080") && (() => {
+          {model === "fsr4fast" && (() => {
+            const outMatch = s3?.log?.output?.match(/x(\d+)$/);
+            const outH = outMatch ? Number(outMatch[1]) : 1080;
+            if (outH > 1080) return null;
             const curGrid = s3?.live?.fastgrid ?? 0;
-            const gridOpts: readonly { id: number; label: string; note: string }[] = [
-              { id: 0, label: t("fastgrid.auto"), note: t("fastgrid.autoNote") },
-              { id: 810, label: t("fastgrid.810"), note: t("fastgrid.810Note") },
-              { id: 720, label: t("fastgrid.720"), note: t("fastgrid.720Note") },
-              { id: 648, label: t("fastgrid.648"), note: t("fastgrid.648Note") },
-            ];
+            const gridOpts: { id: number; label: string; note: string }[] = outH <= 800
+              ? [
+                  { id: 0, label: t("fastgrid.auto"), note: t("fastgrid.autoNote") },
+                  { id: 540, label: t("fastgrid.540"), note: t("fastgrid.540Note") },
+                ]
+              : [
+                  { id: 0, label: t("fastgrid.auto"), note: t("fastgrid.autoNote") },
+                  { id: 810, label: t("fastgrid.810"), note: t("fastgrid.810Note") },
+                  { id: 720, label: t("fastgrid.720"), note: t("fastgrid.720Note") },
+                  { id: 648, label: t("fastgrid.648"), note: t("fastgrid.648Note") },
+                ];
+            if (curGrid === 540 && !gridOpts.some((g) => g.id === 540)) {
+              gridOpts.push({ id: 540, label: t("fastgrid.540"), note: t("fastgrid.540Note") });
+            }
             return (
               <Focusable style={{ display: "flex", flexDirection: "column", gap: 5, paddingTop: 4 }} flow-children="column">
                 <div style={SECTION_LABEL}>{t("fastgrid.label")}</div>
@@ -1788,10 +1897,48 @@ function Content() {
           </div>
         )}
         {gs.running && nx.fg && fgTel?.state === "low_fps" && (
-          <div style={AMBER_PILL}>
-            {t("npu_extra.fg.pausedHint", { fps: Math.round(fgTel.baseFps) })}
-          </div>
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
+            <div style={AMBER_PILL}>
+              {t("npu_extra.fg.pausedHintResume", {
+                fps: Math.round(fgTel.baseFps),
+                resume: Math.round(fgTel.resumeFps ?? 20),
+              })}
+            </div>
+            <VelaBtn variant="primary" busy={busy} onClick={() => toggleNpuFg(true, curMult, curCap, curQual, false)}>
+              {t("npu_extra.fg.keepRunning")}
+            </VelaBtn>
+          </Focusable>
         )}
+        {nx.fg && nx.fg_lowfps_guard === false && (
+          <VelaBtn busy={busy} onClick={() => toggleNpuFg(true, curMult, curCap, curQual, true)}
+            style={{ fontSize: 11, padding: "5px 9px" }}>
+            {t("npu_extra.fg.reenableGuard")}
+          </VelaBtn>
+        )}
+        {(() => {
+          const npuUpscalerActive = (supported && (model === "fsr4" || model === "fsr4fast" || model === "anf")) || srModel !== "off";
+          const showFastTip = !!(nx.fg && curQual === "quality" && npuUpscalerActive && (
+            fgTel?.state === "low_fps"
+            || (gs.running && fgTel && fgTel.npuMs >= 3.5 && fgTel.baseFps > 0 && fgTel.baseFps < 35)
+            || curMult >= 3
+          ));
+          if (!showFastTip) return null;
+          return (
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
+              <div style={AMBER_PILL}>{t("npu_extra.fg.fastTip")}</div>
+              <VelaBtn busy={busy} onClick={() => toggleNpuFg(true, curMult, curCap, "fast")}>
+                {t("npu_extra.fg.switchFast")}
+              </VelaBtn>
+            </Focusable>
+          );
+        })()}
+        {(() => {
+          const lowLatStr = (s3?.log?.low_latency ?? "").toLowerCase();
+          const showLfxTip = !!(gs.running && nx.fg && lowLatStr.includes("latencyflex") && (
+            fgTel?.state === "low_fps" || (fgTel && fgTel.baseFps > 0 && fgTel.baseFps < 30)
+          ));
+          return showLfxTip ? <div style={AMBER_PILL}>{t("npu_extra.fg.latencyFlexTip")}</div> : null;
+        })()}
         {renderConflicts(fgConflicts)}
         {busy && <div style={HINT_LINE}>{t("t.busy")}</div>}
         {fgNeedsRestart && (
@@ -1924,7 +2071,7 @@ function Content() {
               const act = tab === tb.id;
               let dotColor: string | null = null;
               if (tb.id === "upscale" && srTabOn) dotColor = srNeedsRestart || kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? DOT_AMBER : DOT_GREEN;
-              if (tb.id === "fg" && fgTabOn) dotColor = fgNeedsRestart ? DOT_AMBER : DOT_BLUE;
+              if (tb.id === "fg" && fgTabOn) dotColor = fgNeedsRestart || fgLowFps ? DOT_AMBER : DOT_BLUE;
               if (tb.id === "system" && sysBadge) dotColor = DOT_AMBER;
               return (
                 <VelaBtn

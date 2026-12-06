@@ -30,7 +30,7 @@ assert profiles.ini_overrides(1649240) == {("Spoofing", "Dxgi"): "false"}
 assert profiles.env_tokens("1649240") == []  # no env for Returnal
 v = sgsr3.ini_values({"appid": "1649240"})
 assert v[("Spoofing", "Dxgi")] == "false"
-assert v[("Spoofing", "StreamlineSpoofing")] == "true"  # Streamline spoofing stays: it opens DLSS inputs without GPU spoofing
+assert v[("Spoofing", "StreamlineSpoofing")] == "auto"  # "auto" lets OptiScaler GameConfigs.cpp per-game quirks run
 assert section_value(sgsr3.make_ini(TPL, {"appid": "1649240"}), "Spoofing", "Dxgi") == "false"
 # others unchanged
 for other in ("870780", "1178830", "553420", ""):

@@ -55,6 +55,17 @@ K1H450_UNIT = UNIT
 OLD_UNITS = {"full_unit": "vela-npu@nf4_exact.service", "k1h_unit": "vela-npu@nf4_k1h.service",
              "k1h360_unit": "vela-npu@nf4_k1h_360.service", "k1h450_unit": "vela-npu@nf4_k1h_450.service"}
 GRAPH_DIR = "/usr/lib64/vela-npu"
+USER_NPU_REL = os.path.join(".local", "share", "vela", "npu")
+
+
+def user_graph_dir(home):
+    """Rootless user-space NPU graph directory (~/.local/share/vela/npu/graphs)."""
+    return os.path.join(home, USER_NPU_REL, "graphs") if home else ""
+
+
+def user_lib_dir(home):
+    """Rootless user-space NPU library directory (~/.local/share/vela/npu/lib)."""
+    return os.path.join(home, USER_NPU_REL, "lib") if home else ""
 # ANF (package 18 candidate): the one daemon also serves the ANF families, sockets fsr4npud_anf<canvas>s32 (canvas = 2 x the render height:
 # 360, 480, 540, 648, 720), graph files <family>.bin next to the FSR 4 graphs, 32 phase graphs each; a family loads when the game asks for it
 # (--max-loaded-graphs 48). The graph files tell package 18 from 17.
@@ -226,14 +237,29 @@ def socket_listening(proc_net_unix="/proc/net/unix", name=K1H_SOCKET):
 unit_read_error = None
 
 
-def unit_active(unit=UNIT):
+def _user_systemd_env():
+    """Clean environment with XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS for `systemctl --user`."""
+    env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH")}
+    if not env.get("XDG_RUNTIME_DIR") and hasattr(os, "getuid"):
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+    if not env.get("DBUS_SESSION_BUS_ADDRESS") and env.get("XDG_RUNTIME_DIR"):
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={env['XDG_RUNTIME_DIR']}/bus"
+    return env
+
+
+def unit_active(unit=UNIT, user=False):
     # 0.8.21: with the unit really failed the panel read no state at all (R821). The same clean environment as report.py. On a
     # real systemd this environment does not empty the answer; a missing systemctl or no reachable manager does (PC bench,
     # bench/in_systemd.py). Which of them happens under FEX is not proven: the reason now goes to the log.
     global unit_read_error
-    env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH")}
+    if user:
+        cmd = ["systemctl", "--user", "is-active", unit]
+        env = _user_systemd_env()
+    else:
+        cmd = ["systemctl", "is-active", unit]
+        env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH")}
     try:
-        r = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, timeout=3.0, env=env)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, env=env)
     except (OSError, subprocess.SubprocessError) as e:
         unit_read_error = f"{type(e).__name__}: {e}"
         return None
@@ -245,7 +271,8 @@ def unit_active(unit=UNIT):
 
 class Npu:
     def __init__(self, assets_dir, home, settings_dir, log=print, proc_net_unix="/proc/net/unix",
-                 systemctl=unit_active, graph_dir=GRAPH_DIR, chip=None, cdsp_nodes=CDSP_NODES):
+                 systemctl=unit_active, graph_dir=GRAPH_DIR, chip=None, cdsp_nodes=CDSP_NODES,
+                 user_graph_dir=None, user_lib_dir=None, user_systemctl=None):
         self.assets = assets_dir                  # <plugin>/assets/npu
         # 0.8.16: device.policy() of this console's chip; None = no chip gate (behaves as on SM8550)
         self.chip = chip
@@ -256,6 +283,14 @@ class Npu:
         self._proc = proc_net_unix
         self._systemctl = systemctl
         self._graph_dir = graph_dir
+        if graph_dir == GRAPH_DIR:
+            self._user_graph_dir = user_graph_dir if user_graph_dir is not None else globals()["user_graph_dir"](home)
+            self._user_lib_dir = user_lib_dir if user_lib_dir is not None else globals()["user_lib_dir"](home)
+            self._user_systemctl = user_systemctl if user_systemctl is not None else (lambda u: unit_active(u, user=True))
+        else:
+            self._user_graph_dir = user_graph_dir
+            self._user_lib_dir = user_lib_dir
+            self._user_systemctl = user_systemctl
         self._cdsp_nodes = tuple(cdsp_nodes)
         self._svc = None
         self._svc_at = 0.0
@@ -267,44 +302,57 @@ class Npu:
         now = time.monotonic()
         if self._svc is None or fresh or now - self._svc_at > CACHE_S:
             # 0.8.15: the full FSR 4 graphs only. running = a socket of them listens; installed = one does, or a graph file of
-            # the full network is on the system. A unit file says nothing: vela-npu.service alone is the old Lite daemon.
+            # the full network is on the system (sysext or rootless user-space install).
             socks = listening_sockets(self._proc, ttl=0.0 if fresh else UNIX_CACHE_TTL)
             running = any(s in socks for s in FULL_SOCKETS)
-            graphs = any(os.path.isfile(os.path.join(self._graph_dir, g)) for g in FULL_GRAPHS)
+            sysext_graphs = any(os.path.isfile(os.path.join(self._graph_dir, g)) for g in FULL_GRAPHS)
+            user_graphs = bool(self._user_graph_dir and any(os.path.isfile(os.path.join(self._user_graph_dir, g)) for g in FULL_GRAPHS))
+            install_mode = "sysext" if sysext_graphs else ("user" if user_graphs else None)
+            gdir = self._user_graph_dir if install_mode == "user" else self._graph_dir
+            graphs = sysext_graphs or user_graphs
             installed = running or graphs
-            # 0.8.21: a graph file of package 14 tells whose unit names apply
-            pkg14 = os.path.isfile(os.path.join(self._graph_dir, SIZES_GRAPH))
+            # 0.8.21: a graph file of package 14 tells whose unit names apply (user-space install always uses single vela-npu.service)
+            sizes_graph = os.path.isfile(os.path.join(gdir, SIZES_GRAPH))
+            pkg14 = True if install_mode == "user" else sizes_graph
             units = dict.fromkeys(OLD_UNITS, UNIT) if pkg14 else OLD_UNITS
             # systemctl only when the component is there and no daemon listens: the reason for the panel
-            state = "active" if running else self._unit_state(pkg14) if installed else None
+            state = "active" if running else self._unit_state(pkg14, user=(install_mode == "user")) if installed else None
             chip_supported = self.chip is None or bool(self.chip.get("npu") or self.chip.get("fsr4"))
             cdsp_missing = (not running) and chip_supported and not cdsp_present(self._cdsp_nodes)
             reason = "no_cdsp" if cdsp_missing else None
+            qnn_ok = (
+                running
+                or (install_mode == "user" and bool(self._user_lib_dir and os.path.isfile(os.path.join(self._user_lib_dir, QNN_LIB))))
+                or os.path.isfile(os.path.join(gdir, QNN_LIB))
+            )
             self._svc = {"installed": installed, "running": running, "unit_state": state,
+                         "install_mode": install_mode,
                          "cdsp_missing": cdsp_missing, "reason": reason,
-                         "qnn": running or os.path.isfile(os.path.join(self._graph_dir, QNN_LIB)),
+                         "qnn": qnn_ok,
                          "full_running": (FULL_SOCKET in socks) or (K1H_SOCKET in socks),
                          "k1h_running": K1H_SOCKET in socks,
                          "k1h360_running": K1H360_SOCKET in socks,
                          "k1h450_running": K1H450_SOCKET in socks,
-                         "k1h450_graph": os.path.isfile(os.path.join(self._graph_dir, K1H450_GRAPH)),
-                         "up_graph": os.path.isfile(os.path.join(self._graph_dir, UP_GRAPH)),
+                         "k1h450_graph": os.path.isfile(os.path.join(gdir, K1H450_GRAPH)),
+                         "up_graph": os.path.isfile(os.path.join(gdir, UP_GRAPH)),
                          "up_running": {o: (s in socks) for o, s in UP_SOCKETS.items()},
-                         "anf_graphs": [f for f in ANF_FAMILIES if os.path.isfile(os.path.join(self._graph_dir, f + ".bin"))],
+                         "anf_graphs": [f for f in ANF_FAMILIES if os.path.isfile(os.path.join(gdir, f + ".bin"))],
                          "anf_running": [f for f in ANF_FAMILIES if ("fsr4npud_" + f) in socks],
                          "anf_check": read_anf_check(self.home),
-                         **units, "sizes_graph": pkg14,
+                         **units, "sizes_graph": sizes_graph,
                          "size_running": {o: (s in socks) for o, s in SIZE_SOCKETS.items()},
-                         "hires_graph": any(os.path.isfile(os.path.join(self._graph_dir, g)) for g in HIRES_GRAPHS),
+                         "hires_graph": any(os.path.isfile(os.path.join(gdir, g)) for g in HIRES_GRAPHS),
                          "hires_running": {o: (s in socks) for o, s in HIRES_SOCKETS.items()}}
             self._svc_at = now
         return dict(self._svc)
 
-    def _unit_state(self, pkg14=True):
+    def _unit_state(self, pkg14=True, user=False):
         """What systemctl says about the first of the installed package's STATE_UNITS it answers for; UNIT_UNKNOWN: no answer,
         which says nothing about the unit (it may have failed), and the panel must not claim it is just not running."""
-        for u in STATE_UNITS if pkg14 else STATE_UNITS[1:]:
-            state = self._systemctl(u)
+        fn = self._user_systemctl if (user and self._user_systemctl is not None) else self._systemctl
+        targets = (UNIT,) if user else (STATE_UNITS if pkg14 else STATE_UNITS[1:])
+        for u in targets:
+            state = fn(u)
             if state:
                 return state
         if unit_read_error != self._unit_err_logged:

@@ -173,6 +173,11 @@ class Updater:
             return since >= RETRY_AFTER or since < 0
         return age >= CHECK_EVERY or age < 0
 
+    def managed_by_store(self):
+        """True when installed under a store-managed folder (e.g. Armada Store 'Vela') rather than the GitHub zip folder ('upscale')."""
+        base = os.path.basename(os.path.normpath(self.plugin_dir))
+        return bool(base and base != ZIP_DIR)
+
     def state(self):
         d = self._load()
         cur = self.current()
@@ -185,6 +190,7 @@ class Updater:
             "available": bool(rel and rel.get("zip_url") and is_newer(latest, cur)),
             "checked_at": d.get("checked_at"),
             "error": d.get("error"),
+            "managed_by_store": self.managed_by_store(),
         }
 
     # ---- network ----

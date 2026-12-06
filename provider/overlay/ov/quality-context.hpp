@@ -30,6 +30,7 @@
 #include <mutex>
 #include <exception>
 #include <numeric>
+#include <unordered_map>
 #include "vela-baked-pre.hpp"
 
 namespace fsr4core {
@@ -348,6 +349,62 @@ class QualityContext {
     };
     std::array<Frame,8> frames{};
     size_t next_frame = 0;
+    struct ViewKey {
+        VkImage image = VK_NULL_HANDLE;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        VkImageAspectFlags aspect = 0;
+        bool operator==(const ViewKey& o) const noexcept {
+            return image == o.image && format == o.format && aspect == o.aspect;
+        }
+    };
+    struct ViewKeyHash {
+        size_t operator()(const ViewKey& k) const noexcept {
+            uint64_t h = reinterpret_cast<uintptr_t>(k.image);
+            h ^= (uint64_t(k.format) * 0x9e3779b97f4a7c15ull) ^ (uint64_t(k.aspect) << 32);
+            h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
+            return static_cast<size_t>(h);
+        }
+    };
+    struct CachedView {
+        VkImageView view = VK_NULL_HANDLE;
+        uint64_t last_serial = 0;
+    };
+    std::unordered_map<ViewKey, CachedView, ViewKeyHash> view_cache;
+    static constexpr size_t kMaxCachedViews = 128;
+    VkImageView get_or_create_view(Frame& frame, VkImage img, VkFormat fmt, VkImageAspectFlags aspect, const char* label) {
+        const ViewKey key{img, fmt, aspect};
+        auto it = view_cache.find(key);
+        if (it != view_cache.end()) {
+            it->second.last_serial = profile_serial;
+            return it->second.view;
+        }
+        if (view_cache.size() >= kMaxCachedViews) {
+            // Defer destruction of stale views (> frames.size() frames old) via frame.views so in-flight CBs stay valid.
+            for (auto vit = view_cache.begin(); vit != view_cache.end(); ) {
+                if (profile_serial > vit->second.last_serial + frames.size()) {
+                    frame.views.push_back(vit->second.view);
+                    vit = view_cache.erase(vit);
+                    if (view_cache.size() < kMaxCachedViews) break;
+                } else {
+                    ++vit;
+                }
+            }
+        }
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = img;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = fmt;
+        vi.subresourceRange = {aspect, 0, 1, 0, 1};
+        VkImageView view = VK_NULL_HANDLE;
+        check(vkCreateImageView(device, &vi, nullptr, &view), label);
+        try {
+            view_cache.emplace(key, CachedView{view, profile_serial});
+        } catch (...) {
+            vkDestroyImageView(device, view, nullptr);
+            throw;
+        }
+        return view;
+    }
     void collect_vela_profile(Frame& frame) noexcept {
         if (!vela_prof_pool || !frame.vprof_pending) return;
         frame.vprof_pending = false;
@@ -437,6 +494,10 @@ class QualityContext {
             vela_prof_pool = VK_NULL_HANDLE;
         }
         if (vp_file) { std::fclose(vp_file); vp_file = nullptr; }
+        for (auto& kv : view_cache) {
+            if (kv.second.view) vkDestroyImageView(device, kv.second.view, nullptr);
+        }
+        view_cache.clear();
         for (auto& f : frames) {
             for (auto view : f.views) vkDestroyImageView(device,view,nullptr);
             if (f.done) vkDestroyEvent(device,f.done,nullptr);
@@ -1046,7 +1107,6 @@ public:
         }
         for (auto view : frame.views) vkDestroyImageView(device,view,nullptr);
         frame.views.clear();
-        frame.views.reserve(6);
         const uint32_t profile_base=uint32_t(next_frame)*profile_query_count;
         const uint32_t vprof_base = uint32_t(next_frame) * 16u;
         const bool vp_det = (vela_prof_pool != VK_NULL_HANDLE && vela_prof_mode == 1);
@@ -1063,19 +1123,14 @@ public:
         for (auto* image : {&color,&depth,&motion,&exposure_image,&output,
                            external_exposure ? &supplied_exposure : &exposure_image}) {
             if (!image->view) {
-                VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-                vi.image=image->image; vi.viewType=VK_IMAGE_VIEW_TYPE_2D; vi.format=image->format;
                 const bool depth_format=image->format==VK_FORMAT_D32_SFLOAT_S8_UINT || image->format==VK_FORMAT_D32_SFLOAT;
-                vi.subresourceRange={depth_format ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-                check(vkCreateImageView(device,&vi,nullptr,&image->view),"external image view");
-                adopt_resource(frame.views,image->view,[&](auto view){vkDestroyImageView(device,view,nullptr);});
+                image->view = get_or_create_view(frame, image->image, image->format,
+                    depth_format ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, "external image view");
             }
         }
-        if(u15_game.image && !u15_game.view) {   // View of the game's image (this frame only; already created when use_direct_log)
-            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-            vi.image=u15_game.image; vi.viewType=VK_IMAGE_VIEW_TYPE_2D; vi.format=u15_game.format; vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-            check(vkCreateImageView(device,&vi,nullptr,&u15_game.view),"Fast 1.5x game output view");
-            adopt_resource(frame.views,u15_game.view,[&](auto view){vkDestroyImageView(device,view,nullptr);});
+        if(u15_game.image && !u15_game.view) {   // Cached view of the game's image (already set when use_direct_log)
+            u15_game.view = get_or_create_view(frame, u15_game.image, u15_game.format,
+                VK_IMAGE_ASPECT_COLOR_BIT, "Fast 1.5x game output view");
         } else if (u15_game.image && use_direct_log) {
             u15_game.view = output.view;
         }
@@ -1260,11 +1315,13 @@ public:
                 VK_PIPELINE_STAGE_2_NONE,0,VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
             vkCmdClearColorImage(command_buffer,u15_mid.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&zero,1,&range);
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,u15_mid.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,
-                VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT);
+                VK_PIPELINE_STAGE_2_CLEAR_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT|VK_ACCESS_2_TRANSFER_READ_BIT|VK_ACCESS_2_TRANSFER_WRITE_BIT);
             u15_fresh=false;
         } else if(u15_game.image && !use_direct_log && !vela_opt_barriers)
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,u15_mid.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,0,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,0);
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,0,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_TRANSFER_BIT,0);
         bool dl_reset=false;
         vp_ts(1);
         if(dl_case==1 || dl_case==2 || dl_case==-1) {   // TAIL of frame N-1 (constants slot N-1, post tables of this slot), or its transitions
@@ -1285,12 +1342,20 @@ public:
         }
         vp_ts(4);
         if(dl_case==3 && !use_direct_log) {   // The first HEAD frame shows the entry frame's output again (direct-log reads history directly!)
+            const VkPipelineStageFlags2 out_stg = u15_game.image
+                ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT)
+                : (VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+            const VkAccessFlags2 out_acc = u15_game.image
+                ? (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT)
+                : (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,output.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                out_stg,out_acc,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
             VkImageCopy c{}; c.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; c.dstSubresource=c.srcSubresource; c.extent={output.width,output.height,1};
             vkCmdCopyImage(command_buffer,dl_dup.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,output.image,VK_IMAGE_LAYOUT_GENERAL,1,&c);
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,output.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,
-                VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT);
+                VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                u15_game.image ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : out_stg,
+                u15_game.image ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : out_acc);
         }
         if (vela_opt_barriers && (dl_case==1 || dl_case==3)) {
             VkImageMemoryBarrier2 preB[4]{}; uint32_t pn = 0;
@@ -1575,8 +1640,13 @@ public:
             dispatch.cmd_write_timestamp2(command_buffer, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, vela_prof_pool, vprof_base + 1u);
         }
         VkMemoryBarrier2 end{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-        end.srcStageMask=VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        end.srcAccessMask=VK_ACCESS_2_MEMORY_WRITE_BIT|VK_ACCESS_2_MEMORY_READ_BIT;
+        if (vela_opt_barriers && !profile_queries && !vela_prof_pool) {
+            end.srcStageMask=VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            end.srcAccessMask=VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT|VK_ACCESS_2_TRANSFER_READ_BIT|VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        } else {
+            end.srcStageMask=VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            end.srcAccessMask=VK_ACCESS_2_MEMORY_WRITE_BIT|VK_ACCESS_2_MEMORY_READ_BIT;
+        }
         VkDependencyInfo done{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         done.memoryBarrierCount=1; done.pMemoryBarriers=&end;
         dispatch.cmd_set_event2(command_buffer,frame.done,&done);

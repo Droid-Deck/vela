@@ -364,13 +364,21 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "88888" in nx.ensure_live()
     assert "sharp=3\n" in open(nx.live_sr_path("88888")).read()
 
-    # Feature 3: FrameGen Quality (MIT RIFE) vs Fast (AMD Proto C) + fg_rife_ready socket detection
+    # Feature 3: FrameGen Quality (MIT RIFE) vs Fast (smart default when NPU upscaler is active!) + fg_rife_ready socket detection
     assert nx.status("88888")["fg_quality"] == "quality"
     assert nx.status("88888")["fg_rife_ready"] is False
+    # 88888 has sr="cunny" active -> enabling FG without explicit fg_quality smart-defaults to "fast" (not pinned)
     lo_fgq = nx.apply("88888", lo_sh, fg=True)
-    assert "VELA_FG_QUALITY=quality" in lo_fgq
+    assert "VELA_FG_QUALITY=fast" in lo_fgq
+    assert "fg_quality=fast\n" in open(nx.live_fg_path("88888")).read()
+    assert nx.status("88888")["fg_quality"] == "fast" and nx.status("88888")["fg_quality_pinned"] is False
+    # Explicit fg_quality="quality" pins the user's choice
+    lo_fgq_pin = nx.apply("88888", lo_fgq, fg_quality="quality")
+    assert "VELA_FG_QUALITY=quality" in lo_fgq_pin
     assert "fg_quality=quality\n" in open(nx.live_fg_path("88888")).read()
-    lo_fgf = nx.apply("88888", lo_fgq, fg_quality="fast")
+    assert nx.status("88888")["fg_quality"] == "quality" and nx.status("88888")["fg_quality_pinned"] is True
+    # Explicit fg_quality="fast" switches back to fast
+    lo_fgf = nx.apply("88888", lo_fgq_pin, fg_quality="fast")
     assert "VELA_FG_QUALITY=fast" in lo_fgf and "VELA_FG_QUALITY=quality" not in lo_fgf
     assert "fg_quality=fast\n" in open(nx.live_fg_path("88888")).read()
     assert nx.status("88888")["fg_quality"] == "fast"
@@ -382,6 +390,62 @@ with tempfile.TemporaryDirectory() as tmp:
         raise AssertionError("expected ValueError for fg_quality='turbo'")
     except ValueError:
         pass
+
+    # Smart fg_quality default on clean game without NPU upscaler -> "quality"; with npu_upscaler_active=True -> "fast"
+    lo_fg_clean = nx.apply("88889", orig, fg=True)
+    assert "VELA_FG_QUALITY=quality" in lo_fg_clean and nx.status("88889")["fg_quality"] == "quality"
+    nx.apply("88889", lo_fg_clean, fg=False)
+    lo_fg_opti = nx.apply("88890", orig, fg=True, npu_upscaler_active=True)
+    assert "VELA_FG_QUALITY=fast" in lo_fg_opti and nx.status("88890")["fg_quality"] == "fast"
+    nx.apply("88890", lo_fg_opti, fg=False)
+
+    # Wave 3: Manual Source Resolution Override (sr_in_res)
+    assert nx.status("88891")["sr_in_res"] == "auto"
+    lo_ir0 = nx.apply("88891", orig, sr="cunny")
+    assert "VELA_NPUSR_IN_RES=" not in lo_ir0
+    assert "in_res=auto\n" in open(nx.live_sr_path("88891")).read()
+    for ir in ("540p", "600p", "720p", "800p", "960p"):
+        lo_ir0 = nx.apply("88891", lo_ir0, sr_in_res=ir)
+        assert f"VELA_NPUSR_IN_RES={ir}" in lo_ir0, (ir, lo_ir0)
+        assert f"in_res={ir}\n" in open(nx.live_sr_path("88891")).read()
+        assert nx.status("88891")["sr_in_res"] == ir
+    # Switching SR model preserves sr_in_res!
+    lo_ir_sw = nx.apply("88891", lo_ir0, sr="qsr")
+    assert "VELA_NPUSR_IN_RES=960p" in lo_ir_sw and nx.status("88891")["sr_in_res"] == "960p"
+    os.remove(nx.live_sr_path("88891"))
+    assert "88891" in nx.ensure_live()
+    assert "in_res=960p\n" in open(nx.live_sr_path("88891")).read()
+    # Returning to auto omits VELA_NPUSR_IN_RES token and writes in_res=auto
+    lo_ir_auto = nx.apply("88891", lo_ir_sw, sr_in_res="auto")
+    assert "VELA_NPUSR_IN_RES=" not in lo_ir_auto and "in_res=auto\n" in open(nx.live_sr_path("88891")).read()
+    try:
+        nx.apply("88891", lo_ir_auto, sr_in_res="1440p")
+        raise AssertionError("expected ValueError for invalid sr_in_res")
+    except ValueError:
+        pass
+    assert nx.apply("88891", lo_ir_auto, sr="off") == orig
+
+    # Wave 3: fg_lowfps_guard persistence & live .ini
+    assert nx.status("88892")["fg_lowfps_guard"] is True
+    lo_lfg = nx.apply("88892", orig, fg=True)
+    assert "lowfps_guard=1\n" in open(nx.live_fg_path("88892")).read()
+    assert nx.status("88892")["fg_lowfps_guard"] is True
+    lo_lfg = nx.apply("88892", lo_lfg, fg_lowfps_guard=False)
+    assert "lowfps_guard=0\n" in open(nx.live_fg_path("88892")).read()
+    assert nx.status("88892")["fg_lowfps_guard"] is False
+    os.remove(nx.live_fg_path("88892"))
+    assert "88892" in nx.ensure_live()
+    assert "lowfps_guard=0\n" in open(nx.live_fg_path("88892")).read()
+    assert nx.apply("88892", lo_lfg, fg=False) == orig
+
+    # Wave 5: _graph_dirs() searches user_graph_dir (+ v79/v81) when graph_dir == npu.GRAPH_DIR
+    import npu as _npu_mod
+    nx_user_gd = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None,
+                                    proc_net_unix=os.path.join(tmp, "no_proc"), graph_dir=_npu_mod.GRAPH_DIR,
+                                    live_dir=live_dir, proc_root=proc_root)
+    gdirs = nx_user_gd._graph_dirs()
+    ug = _npu_mod.user_graph_dir(home)
+    assert ug in gdirs and os.path.join(ug, "v79") in gdirs and os.path.join(ug, "v81") in gdirs, gdirs
     # Simulate RIFE 320 / 288x160 / 256x160 sockets listening in /proc/net/unix -> fg_rife_ready=True
     for rife_graph, rife_sock in (
         ("rife425_lite_320_pyr_gs16.bin", "fsr4npud_rife425_lite_320_pyr_gs16"),

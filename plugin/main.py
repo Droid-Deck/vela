@@ -101,8 +101,8 @@ class Plugin:
         # 0.8.0: the FSR 4 network on the NPU (our layer assets/npu + the system's fsr4npud, py_modules/npu.py)
         # 0.8.16: the chip (device-tree / socinfo) decides whether the NPU and FSR 4 Fast are offered at all
         self.dev = device.detect()
-        self.v79_dirs = device.V79_DIRS + (os.path.join(ASSETS, "npu", "v79"),)
-        self.v81_dirs = device.V81_DIRS + (os.path.join(ASSETS, "npu", "v81"),)
+        self.v79_dirs = device.user_v79_dirs(home) + device.V79_DIRS + (os.path.join(ASSETS, "npu", "v79"),)
+        self.v81_dirs = device.user_v81_dirs(home) + device.V81_DIRS + (os.path.join(ASSETS, "npu", "v81"),)
         self.chip = device.policy(self.dev, self.v79_dirs, self.v81_dirs)
         decky.logger.info(f"Vela device: {device.state(self.dev, self.chip)}")
         self.npu = npu.Npu(os.path.join(ASSETS, "npu"), home, settings, log=decky.logger.info, chip=self.chip)
@@ -143,7 +143,7 @@ class Plugin:
         # the update check: GitHub's latest Vela release, once a day at most (py_modules/updater.py)
         self.upd = updater.Updater(settings, os.path.dirname(os.path.abspath(__file__)), log=decky.logger.info,
                                    ssl_context=report.ssl_context)
-        self.npu_upd = npu_updater.NpuUpdater(settings, log=decky.logger.info, ssl_context=report.ssl_context)
+        self.npu_upd = npu_updater.NpuUpdater(settings, log=decky.logger.info, ssl_context=report.ssl_context, home=home)
         # 0.8.15: the panel lost the window pick, the stretch, the render pick, the NPU toggle, the NPU mode and the advanced
         # section; the clocks they left go back to Vela's defaults once (no control for them any more)
         self._win_restart = set()  # games whose Steam window the panel put back to 1920x1080 while they ran
@@ -598,6 +598,19 @@ class Plugin:
             lock=False,
         )
 
+    async def uninstall_npu_user(self):
+        """Uninstall rootless user-space NPU package (~/.local/share/vela/npu and user systemd unit)."""
+        nu = getattr(self, "npu_upd", None)
+        if nu is None:
+            return {"ok": False, "error": "not_ready"}
+        res = await self._run(nu.uninstall_user, bool(gameutil.running_appids()), lock=False)
+        if res.get("ok") and getattr(self, "npu", None) is not None:
+            try:
+                self.npu.service(fresh=True)
+            except Exception:
+                pass
+        return res
+
     async def update_enable(self, on):
         return await self._run(self.upd.set_enabled, bool(on), lock=False)
 
@@ -708,9 +721,10 @@ class Plugin:
                                "chip": self.dev.get("machine") or self.dev.get("gpu") or ""}  # the panel words it
         o = s3.get("opts") or {}
         nx_fg = bool(getattr(self, "npu_extra", None) and (self.npu_extra.read(appid) or {}).get("fg"))
+        is_ue = (gs.get("scan") or {}).get("engine") == "Unreal"
         out["llfg_on"] = appid in self.up.cfg.get("llfg_pending", []) or \
-            (not nx_fg and bool(self.lat.wanted(appid).get("on"))) or \
-            bool(s3.get("installed") and (o.get("fg") or (not nx_fg and o.get("latency")) or o.get("fps", "off") != "off"))
+            (not (nx_fg and is_ue) and bool(self.lat.wanted(appid).get("on"))) or \
+            bool(s3.get("installed") and (o.get("fg") or o.get("latency") or o.get("fps", "off") != "off"))
         return out
 
     def _live_migrate(self, appid, kind, s3, npu_st):
@@ -737,8 +751,9 @@ class Plugin:
         st = self.s3.status(appid)
         o = st.get("opts") or {}
         nx_fg = bool(getattr(self, "npu_extra", None) and (self.npu_extra.read(appid) or {}).get("fg"))
-        return (not nx_fg and bool(self.lat.wanted(appid).get("on"))) or \
-            bool(st["installed"] and (o.get("fg") or (not nx_fg and o.get("latency")) or o.get("fps", "off") != "off"))
+        is_ue = (st.get("scan") or {}).get("engine") == "Unreal"
+        return (not (nx_fg and is_ue) and bool(self.lat.wanted(appid).get("on"))) or \
+            bool(st["installed"] and (o.get("fg") or o.get("latency") or o.get("fps", "off") != "off"))
 
     def _llfg_pending(self, appid, add):
         with self.up.lock:
@@ -753,7 +768,9 @@ class Plugin:
         launch options without OPTI_SGSRFG=1 (None: the backend's own record; the panel sends Steam's real ones)."""
         running = gameutil.running_appids()
         scan = self.s3.scan(appid, fresh=True)
-        if self.lat.read(appid) is not None or self.lat.wanted(appid).get("on"):
+        nx_fg = bool(getattr(self, "npu_extra", None) and (self.npu_extra.read(appid) or {}).get("fg"))
+        keep_ue_lat = nx_fg and scan.get("engine") == "Unreal"
+        if not keep_ue_lat and (self.lat.read(appid) is not None or self.lat.wanted(appid).get("on")):
             self.lat.set(appid, False, "off", scan, appid in running)
         st = self.s3.status(appid)
         if st["installed"]:
@@ -1167,7 +1184,7 @@ class Plugin:
         )
 
     def _set_fast_grid(self, appid, grid):
-        g = 0 if grid in (None, "", "0", 0) else int(grid)
+        g = 0 if grid in (None, "", "0", 0, "auto") else int(grid)
         if g not in live.FAST_GRID:
             raise ValueError(f"unknown fastgrid {grid!r}")
         lv = self.live.set(appid, {"fastgrid": g if g else None})
@@ -1177,7 +1194,8 @@ class Plugin:
         return await self._run(self._set_fast_grid, str(appid), grid)
 
     def _apply_npu_extra(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None,
-                         sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None):
+                         sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None,
+                         sr_in_res=None, fg_lowfps_guard=None):
         if launch_options is None:
             raise RuntimeError(sgsr3.NOT_READ)
         nx = getattr(self, "npu_extra", None)
@@ -1188,28 +1206,27 @@ class Plugin:
         enabling_fg = fg is True
         if (enabling_sr or enabling_fg) and scan.get("anticheat"):
             raise RuntimeError(f"anti-cheat in the game ({', '.join(scan['anticheat'])}), Vela is not enabled")
+        s3_st = self.s3.status(appid)
+        s3_on = bool(s3_st.get("installed"))
+        live_m = (self.live.get(appid) or {}).get("model") if s3_on else None
+        npu_upscaler_active = bool(s3_on and live_m in ("fsr4", "fsr4fast", "anf"))
         new_launch = nx.apply(
             appid, launch_options, sr=sr, fg=fg, fg_mult=fg_mult, fg_cap=fg_cap,
             sr_res=sr_res, sr_temporal=sr_temporal, sr_sharp=sr_sharp, fg_quality=fg_quality,
+            sr_in_res=sr_in_res, fg_lowfps_guard=fg_lowfps_guard,
+            npu_upscaler_active=npu_upscaler_active,
         )
         if isinstance(new_launch, str):
             self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
         running = appid in gameutil.running_appids()
         st = nx.status(appid, running=running, launch_options=new_launch)
-        s3_st = self.s3.status(appid)
-        s3_on = bool(s3_st.get("installed"))
         ag_on = bool(self.ag.status(appid, scan).get("installed"))
-        if fg is not None:
-            # Auto Low-Latency Stack for FrameGen (-37..-47 ms): UE r.OneFrameThreadLag=0 + Reflex/LatencyFleX
+        if fg is not None and scan.get("engine") == "Unreal":
+            # Auto Low-Latency Engine.ini (r.OneFrameThreadLag=0) for Unreal games only; never inject ForceLatencyFlex!
             try:
                 self.lat.set(appid, bool(fg), "off", scan, running=running)
             except Exception as e:
                 decky.logger.info(f"npu_extra: auto low-latency Engine.ini skipped for {appid}: {e}")
-            if s3_on:
-                try:
-                    self.s3.set_ini(appid, {**(s3_st.get("opts") or {}), "latency": bool(fg)})
-                except Exception as e:
-                    decky.logger.info(f"npu_extra: auto low-latency OptiScaler.ini skipped for {appid}: {e}")
         self._sync_gamescope(appid, s3_on, ag_on or st["sr"] != "off")
         resolution = None
         if (sr is not None or sr_res is not None) and not s3_on:
@@ -1217,7 +1234,7 @@ class Plugin:
             resolution = npu_extra.steam_resolution_for(st["sr"], st.get("sr_res", "auto"))
         return {"launch_options": new_launch, "npu_extra": st, "resolution": resolution}
 
-    async def apply_npu_sr(self, appid, mode, launch_options, res=None, temporal=None, sharp=None):
+    async def apply_npu_sr(self, appid, mode, launch_options, res=None, temporal=None, sharp=None, in_res=None):
         return await self._run(
             self._apply_npu_extra, str(appid), launch_options,
             None if mode is None else str(mode), None, None, None,
@@ -1225,15 +1242,19 @@ class Plugin:
             None if temporal is None else bool(temporal),
             None if sharp is None else int(sharp),
             None,
+            None if in_res is None else str(in_res),
+            None,
         )
 
-    async def apply_npu_fg(self, appid, on, launch_options, mult=None, cap=None, quality=None):
+    async def apply_npu_fg(self, appid, on, launch_options, mult=None, cap=None, quality=None, lowfps_guard=None):
         return await self._run(
             self._apply_npu_extra, str(appid), launch_options, None, bool(on),
             None if mult is None else int(mult),
             None if cap is None else int(cap),
             None, None, None,
             None if quality is None else str(quality),
+            None,
+            None if lowfps_guard is None else bool(lowfps_guard),
         )
 
     def _fix_conflict(self, appid, tokens, launch_options):
@@ -1263,13 +1284,12 @@ class Plugin:
     def _s3_enable(self, appid, opts, launch_options, resolution, mode=None):
         if self.ag.status(appid, self.s3.scan(appid)).get("installed"):
             raise RuntimeError("the layer upscale is on for this game: switch it off first")
-        want = self.lat.wanted(appid)
         # the NPU layer's tokens sit on top of SGSR 3's: off before, on again after, so each restores exactly
         # (0.8.17: Steam's options not read: neither changes them, sgsr3 keeps its record)
         npu_on = bool((self.npu.read(appid) or {}).get("on")) and launch_options is not None
         if npu_on:
             launch_options = self.npu.disable(appid, launch_options)
-        res = self.s3.enable(appid, {**(opts or {}), "latency": want["on"], "fps": want["fps"]}, launch_options,
+        res = self.s3.enable(appid, {**(opts or {}), "latency": False, "fps": "off"}, launch_options,
                              resolution, mode)
         if npu_on:
             res["launch_options"] = self.npu.enable(appid, res["launch_options"])

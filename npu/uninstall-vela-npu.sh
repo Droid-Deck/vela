@@ -8,8 +8,10 @@ OLD_UNITS="vela-npu@nf4_exact.service vela-npu@nf4_k1h.service vela-npu@nf4_k1h_
 [ "$(id -u)" = 0 ] || { echo "Vela NPU uninstall: FAILED - run it with sudo"; exit 1; }
 echo "== stop and disable the Vela NPU services"
 systemctl stop $UNIT $OLD_UNITS "vela-npu@*.service" "vela-npu-slot@*.service" "vela-npu-slot@*.socket" vela-npu-boot.service vela-npu-listener.service vela-npu-setup.service 2>/dev/null || true
+n=0; while pgrep -x cdsprpcd >/dev/null 2>&1 && [ $n -lt 5 ]; do sleep 1; n=$((n + 1)); done
 systemctl disable $UNIT $OLD_UNITS "vela-npu-slot@*.socket" vela-npu-boot.service >/dev/null 2>&1 || true
 rm -f /etc/systemd/system/vela-npu-boot.service /etc/sudoers.d/vela-npu-update /var/lib/vela-npu/vela-npu-update.sh
+rm -rf /var/lib/vela-npu/.stage
 rmdir /var/lib/vela-npu 2>/dev/null || true
 echo "== remove the two extensions (only the files the installer wrote)"
 rm -f /var/lib/extensions/armada-vela-npu.raw /var/lib/extensions/armada-vela-npu.raw.new
@@ -24,7 +26,16 @@ cd /
 systemd-sysext refresh
 systemctl daemon-reload
 udevadm control --reload
+udevadm trigger --action=change --settle --subsystem-match=misc --sysname-match=fastrpc-cdsp 2>/dev/null || true
+udevadm trigger --action=change --settle --subsystem-match=dma_heap --sysname-match=system 2>/dev/null || true
+if systemctl cat cdsprpcd.service >/dev/null 2>&1; then
+  systemctl start cdsprpcd.service 2>/dev/null || true
+fi
 if [ -e /var/lib/extensions/armada-vela-npu.raw ] || [ -e /var/lib/extensions/armada-vela-npu-qnn ] || systemd-sysext status | grep -q armada-vela-npu; then
   echo "Vela NPU uninstall: FAILED - something is left (ls /var/lib/extensions; systemd-sysext status)"; exit 2
 fi
-echo "Vela NPU uninstall: OK - removed. /dev/fastrpc-cdsp goes back to root-only at the next reboot."
+if [ "$(systemctl is-active cdsprpcd.service 2>/dev/null)" = active ]; then
+  echo "Vela NPU uninstall: OK - removed; OS cdsprpcd.service is active (no reboot needed)."
+else
+  echo "Vela NPU uninstall: OK - removed. /dev/fastrpc-cdsp goes back to root-only at the next reboot."
+fi

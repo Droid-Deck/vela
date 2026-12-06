@@ -39,15 +39,15 @@ assert dict(presets.models_for("fsr4"))["fsr4"], "D3D games keep FSR 4"
 src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
 assert 'self._models(v["kind"], s3, bool(v.get("vulkan")), appid)' in src, "_model_state passes the Vulkan verdict"
 
-# ---- 4. the ini: VulkanUpscaler follows the live model (no FSR 4 on Vulkan: SGSR 2); Vulkan spoofing only when asked
+# ---- 4. the ini: VulkanUpscaler follows the live model (fsr4 -> sgsr3); Vulkan spoofing stays "auto" unless explicitly asked
 VK = ("Upscalers", "VulkanUpscaler")
-for model, up in (("fsr3", "ffx"), ("dittosr", "ffx"), ("sgsr2", "sgsr2"), ("fsr4", "sgsr2"), ("fsr4fast", "sgsr2"), ("anf", "sgsr2"),
-                  ("fsr4lite", "sgsr2"), (None, "sgsr2")):
+for model, up in (("fsr3", "ffx"), ("dittosr", "ffx"), ("sgsr2", "sgsr2"), ("fsr4", "sgsr3"), ("fsr4fast", "sgsr2"), ("anf", "sgsr2"),
+                  ("fsr4lite", "sgsr3"), (None, "sgsr2")):
     assert sgsr3.ini_values({"live_model": model})[VK] == up, (model, up)
 assert set(sgsr3.VULKAN_UPSCALER) == set(presets.MODELS), "every panel model has a Vulkan upscaler"
 tpl = "[Upscalers]\nDx12Upscaler=auto\nDx11Upscaler=auto\nVulkanUpscaler=auto\n[Spoofing]\nVulkan=auto\n"
 assert "VulkanUpscaler=ffx" in sgsr3.make_ini(tpl, {"live_model": "fsr3"})
-assert "Vulkan=false" in sgsr3.make_ini(tpl, {"live_model": "fsr3"})
+assert "Vulkan=auto" in sgsr3.make_ini(tpl, {"live_model": "fsr3"})
 assert "Vulkan=true" in sgsr3.make_ini(tpl, {"live_model": "fsr3", "vulkan_spoof": True})
 ini = open(os.path.join(ROOT, "assets", "sgsr3", "OptiScaler.ini"), encoding="utf-8").read()
 assert "\nVulkanUpscaler=auto" in ini.replace("\r\n", "\n"), "the template has the key make_ini sets"

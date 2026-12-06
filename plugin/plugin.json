@@ -6,12 +6,13 @@
   "publish": {
     "tags": [
       "upscaling",
+      "framegen",
+      "npu",
       "vela",
-      "gamescope",
-      "sgsr",
-      "fsr"
+      "fsr4",
+      "snapdragon"
     ],
-    "description": "Vela: per-game upscaling on Snapdragon handhelds. FSR 4 (on the NPU), FSR 3 or SGSR 2 instead of the game's DLSS/FSR, picked by hand; Vela puts the files in place and says what to set in the game.",
+    "description": "Vela: per-game NPU upscaling and frame generation on Snapdragon handhelds. Replace DLSS/FSR/XeSS with FSR 4 on the NPU, upscale any game with CuNNy/QuickSRNet, and enable live 2x/3x/4x NPU Frame Generation.",
     "image": "https://raw.githubusercontent.com/zrprod9-cmyk/vela/main/docs/icon.png"
   },
   "license": "GPL-3.0-only",

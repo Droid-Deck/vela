@@ -339,5 +339,21 @@
   "ui.noBuiltinTitle": "내장 DLSS / FSR / XeSS 없음",
   "ui.noBuiltinDesc": "이 게임에는 내장 업스케일러가 없습니다. 대신 범용 NPU 업스케일링을 사용할 수 있습니다:",
   "ui.enableUniversalCta": "범용 NPU 업스케일링 켜기 ({model})",
-  "ui.openNpuSetup": "시스템 탭에서 NPU 설정"
+  "ui.openNpuSetup": "시스템 탭에서 NPU 설정",
+  "fastgrid.540": "540p 균형",
+  "fastgrid.540Note": "0.75× · 720p/800p",
+  "npu_extra.sr.inRes": "원본 해상도",
+  "ui.pill.fgPaused": "FG · 일시정지 ({fps} FPS)",
+  "ui.status.paused": "일시정지",
+  "npu_extra.fg.pausedHintResume": "기본 {fps} FPS에서 일시정지됨 ({resume} FPS 초과 시 재개). 그래픽을 낮추거나 FrameGen을 계속 실행하세요.",
+  "npu_extra.fg.keepRunning": "FrameGen 계속 실행",
+  "npu_extra.fg.reenableGuard": "저 FPS 자동 일시정지 다시 켜기",
+  "npu_extra.fg.fastTip": "NPU 업스케일링과 FrameGen 품질 모드를 함께 쓰면 부하가 커집니다. 빠름 모드가 프레임 페이싱을 더 매끄럽게 유지합니다.",
+  "npu_extra.fg.switchFast": "빠름으로 전환",
+  "npu_extra.fg.latencyFlexTip": "게임 내 Reflex / 저지연 기능이 켜져 있어 FrameGen 시 기본 FPS가 낮아질 수 있습니다. 게임 설정에서 꺼 보세요.",
+  "npu_upd.uninstallUser": "NPU 패키지 제거",
+  "npu_upd.uninstallConfirm": "제거 확인",
+  "npu_upd.uninstalled": "NPU 패키지가 제거되었습니다",
+  "npu_upd.canMigrate": "현재 OS는 비밀번호 없는 사용자 NPU 설치를 지원합니다.",
+  "up.managedByStore": "Armada Store에서 관리됨"
 }

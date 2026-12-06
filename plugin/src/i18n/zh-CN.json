@@ -339,5 +339,21 @@
   "ui.noBuiltinTitle": "无内置 DLSS / FSR / XeSS",
   "ui.noBuiltinDesc": "该游戏没有内置超分辨率功能，可改用通用 NPU 超分：",
   "ui.enableUniversalCta": "启用通用 NPU 超分（{model}）",
-  "ui.openNpuSetup": "前往系统页配置 NPU"
+  "ui.openNpuSetup": "前往系统页配置 NPU",
+  "fastgrid.540": "540p 均衡",
+  "fastgrid.540Note": "0.75× · 720p/800p",
+  "npu_extra.sr.inRes": "源分辨率",
+  "ui.pill.fgPaused": "FG · 已暂停 ({fps} FPS)",
+  "ui.status.paused": "已暂停",
+  "npu_extra.fg.pausedHintResume": "当前基础帧率 {fps} FPS，已暂停（高于 {resume} FPS 恢复）。可降低画质或保持帧生成运行。",
+  "npu_extra.fg.keepRunning": "保持帧生成运行",
+  "npu_extra.fg.reenableGuard": "重新开启低帧率自动暂停",
+  "npu_extra.fg.fastTip": "帧生成高质量模式与 NPU 超分同时运行负载较高，切换快速模式可获得更平稳的帧节奏。",
+  "npu_extra.fg.switchFast": "切换至快速模式",
+  "npu_extra.fg.latencyFlexTip": "游戏内 Reflex / 低延迟已开启，可能会降低帧生成时的基础帧率。建议在游戏设置中将其关闭。",
+  "npu_upd.uninstallUser": "卸载 NPU 组件包",
+  "npu_upd.uninstallConfirm": "确认卸载",
+  "npu_upd.uninstalled": "已移除 NPU 组件包",
+  "npu_upd.canMigrate": "当前系统已支持免密码用户态 NPU 安装。",
+  "up.managedByStore": "由 Armada Store 管理"
 }

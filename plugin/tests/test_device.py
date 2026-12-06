@@ -188,4 +188,9 @@ for tag, compat, sid in (
 ):
     dg = device.detect(tree(tag, compat, sid, "QCS8650", None))
     assert dg["soc"] == "SM8650" and dg["npu_arch"] == "v75" and dg["gpu"] == "Adreno 750", (tag, dg)
+
+# Wave 5: user_v79_dirs / user_v81_dirs
+assert device.user_v79_dirs("/home/armada") == (os.path.join("/home/armada", ".local", "share", "vela", "npu", "graphs", "v79"),)
+assert device.user_v81_dirs("/home/armada") == (os.path.join("/home/armada", ".local", "share", "vela", "npu", "graphs", "v81"),)
+assert device.user_v79_dirs("") == () and device.user_v81_dirs(None) == ()
 print("test_device: OK")

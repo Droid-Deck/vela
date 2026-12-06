@@ -212,3 +212,37 @@ with tempfile.TemporaryDirectory(prefix="vela_cdsp_") as ctmp:
     sv = n_post.service(fresh=True)
     assert sv["running"] is True and sv["cdsp_missing"] is False and sv["reason"] is None, sv
 print("cDSP missing diagnostics OK")
+
+# ---- Wave 5: rootless user-space NPU detection & dual-mode install_mode
+with tempfile.TemporaryDirectory(prefix="vela_user_npu_") as utmp:
+    uproc = os.path.join(utmp, "unix")
+    open(uproc, "w").write("Num       RefCount Protocol Flags    Type St Inode Path\n")
+    sys_gdir = os.path.join(utmp, "sys_graphs")
+    os.makedirs(sys_gdir)
+    uhome = os.path.join(utmp, "home")
+    ugdir = npu.user_graph_dir(uhome)
+    uldir = npu.user_lib_dir(uhome)
+    os.makedirs(ugdir)
+    os.makedirs(uldir)
+    sys_calls, usr_calls = [], []
+    nu = npu.Npu(utmp, uhome, utmp, log=lambda *_: None, proc_net_unix=uproc,
+                 systemctl=lambda u: sys_calls.append(u) or "inactive",
+                 graph_dir=sys_gdir,
+                 user_graph_dir=ugdir, user_lib_dir=uldir,
+                 user_systemctl=lambda u: usr_calls.append(u) or "active")
+    # Nothing installed -> install_mode None
+    sv0 = nu.service(fresh=True)
+    assert sv0["install_mode"] is None and not sv0["installed"]
+    # User-space graph + QNN lib -> install_mode "user", calls user_systemctl, qnn True
+    open(os.path.join(ugdir, "nf4_k1h.bin"), "wb").write(b"g")
+    open(os.path.join(uldir, npu.QNN_LIB), "wb").write(b"qnn")
+    sv_u = nu.service(fresh=True)
+    assert sv_u["installed"] is True and sv_u["install_mode"] == "user" and sv_u["qnn"] is True, sv_u
+    assert sv_u["unit_state"] == "active" and usr_calls == [npu.UNIT] and not sys_calls, (usr_calls, sys_calls)
+    # Sysext graph present -> sysext takes precedence over user mode
+    open(os.path.join(sys_gdir, "nf4_k1h.bin"), "wb").write(b"g")
+    open(os.path.join(sys_gdir, npu.SIZES_GRAPH), "wb").write(b"g")
+    usr_calls.clear()
+    sv_s = nu.service(fresh=True)
+    assert sv_s["install_mode"] == "sysext" and sys_calls == [npu.UNIT] and not usr_calls, (sv_s, sys_calls, usr_calls)
+print("rootless user-space NPU OK")

@@ -110,6 +110,9 @@ struct ProviderContext {
     VkFormat motion_override = VK_FORMAT_UNDEFINED;
     fsr4core::Buffer fg_marker{};
     uint32_t fg_seq = 0;
+    uint32_t fg_poll_div = 0;
+    bool fg_live_active = false;
+    bool fg_live_inited = false;
     ~ProviderContext() {
         if (fg_marker.mapped && device) vkUnmapMemory(device, fg_marker.memory);
         if (fg_marker.buffer && device) vkDestroyBuffer(device, fg_marker.buffer, nullptr);
@@ -119,16 +122,74 @@ struct ProviderContext {
 
 static std::atomic<uint32_t> g_vela_fg_seq{0};
 
+static bool fgMetaActive(ProviderContext& p) noexcept {
+    // 0 = disabled, 1 = always on (static FG or VELA_FG_META=1), 2 = live-file polled (VELA_NPUFG_LIVE_FILE)
+    struct FgCfg {
+        int mode = 0;
+        std::string livePath;
+    };
+    static const FgCfg cfg = []() -> FgCfg {
+        FgCfg c{};
+        if (const char* e = std::getenv("VELA_FG_META"); e && *e) {
+            c.mode = (e[0] == '0') ? 0 : 1;
+            return c;
+        }
+        if (const char* dis = std::getenv("DISABLE_VELA_NPUFG"); dis && dis[0] == '1' && dis[1] == '\0') {
+            c.mode = 0;
+            return c;
+        }
+        const char* fg = std::getenv("VELA_NPUFG");
+        if (!fg || fg[0] != '1' || fg[1] != '\0') {
+            c.mode = 0;
+            return c;
+        }
+        const char* lp = std::getenv("VELA_NPUFG_LIVE_FILE");
+        if (lp && *lp) {
+            c.mode = 2;
+#if defined(_WIN32)
+            if (lp[0] == '/') c.livePath = std::string("Z:") + lp;
+            else c.livePath = lp;
+#else
+            c.livePath = lp;
+#endif
+        } else {
+            c.mode = 1;
+        }
+        return c;
+    }();
+    if (cfg.mode == 0) return false;
+    if (cfg.mode == 1) return true;
+    // Poll live file on first check and every 16 dispatches (~250-500 ms) so fg=0 standby skips vkCmdUpdateBuffer completely
+    if (!p.fg_live_inited || (++p.fg_poll_div & 15u) == 0u) {
+        p.fg_live_inited = true;
+        bool on = false;
+        bool gm = true;
+        if (FILE* f = std::fopen(cfg.livePath.c_str(), "rb")) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), f)) {
+                const char* s = line;
+                while (*s == ' ' || *s == '\t') ++s;
+                if (std::strncmp(s, "fg=", 3) == 0) on = (std::atoi(s + 3) != 0);
+                else if (std::strncmp(s, "npufg=", 6) == 0) on = (std::atoi(s + 6) != 0);
+                else if (std::strncmp(s, "gamemv=", 7) == 0) gm = (std::atoi(s + 7) != 0);
+            }
+            std::fclose(f);
+        }
+        p.fg_live_active = on && gm;
+    }
+    return p.fg_live_active;
+}
+
 static void emitFgMotionMeta(ProviderContext& p, VkCommandBuffer cb,
                              const fsr4core::Image& motion, const fsr4core::Image& depth,
                              uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh,
                              float mvScaleX, float mvScaleY, float jitterX, float jitterY,
                              bool reset, bool delayed1Frame,
                              uint32_t mvState, uint32_t depthState) noexcept {
+    if (!fgMetaActive(p)) return;
     if (!cb || !motion.image || !depth.image || !rw || !rh) return;
     // Skip 1-frame throw-away prewarm dispatches (e.g. Fsr4Warm 426x240) so they never poison npufg's ring!
     if (p.first_dispatch && reset) return;
-    if (const char* e = std::getenv("VELA_FG_META"); e && e[0] == '0') return;
     try {
         if (!p.fg_marker.buffer) {
             p.fg_marker = fsr4core::create_buffer(
@@ -741,19 +802,25 @@ static ffxReturnCode_t dispatchImpl(
     const auto rw=d.renderSize.width,rh=d.renderSize.height;
     const auto gow=d.upscaleSize.width ? d.upscaleSize.width : provider->maxUpscaleSize.width;
     const auto goh=d.upscaleSize.height ? d.upscaleSize.height : provider->maxUpscaleSize.height;
-    // Fast + VELA_FAST_UP15 / VELA_FAST_GRID=810|720|648:
+    // Fast + VELA_FAST_UP15 / VELA_FAST_GRID=810|720|648|540:
     //   - VELA_FAST_GRID=810|720|648 runs 1080p Fast on a fractional neural grid (1440x810 nf4_k1h_405, 1280x720 nf4_k1h_360, or 1152x648 nf4_k1h_324) + u15c_v3!
-    //   - Default (VELA_FAST_GRID unset): a 3x request (1080p UP) runs the FSR 4 core as Performance at 2 x render (720p) + u15c_v3!
+    //   - VELA_FAST_GRID=540 runs 720p..900p Fast on a 960x540 neural grid (nf4_k1h_270) + u15c_v3!
+    //   - Default (VELA_FAST_GRID unset): a >=2.5x request (1080p UP/DRS) runs the FSR 4 core as Performance at 2/3 output (720p) + u15c_v3!
     if(provider->u15_mode<0) { provider->u15_mode=provider->version==kVersion411Id && fv::fast_setting() ? fv::u15_setting() : 0;
-        if(provider->u15_mode) provider_message(*provider,FFX_API_MESSAGE_TYPE_WARNING,std::string(provider->u15_mode>=3 ? "Fast fractional-grid: separate direct-log pass (VELA_FAST_GRID=810|720|648 or 3x UP->720p; off: fastup15=0 / VELA_FAST_UP15=0), mode " : "Fast 1.5x: Fast UP as P720 + fused 1.5x K2, mode ")+std::to_string(provider->u15_mode)); }
+        if(provider->u15_mode) provider_message(*provider,FFX_API_MESSAGE_TYPE_WARNING,std::string(provider->u15_mode>=3 ? "Fast fractional-grid: separate direct-log pass (VELA_FAST_GRID=810|720|648|540 or 3x UP->720p; off: fastup15=0 / VELA_FAST_UP15=0), mode " : "Fast 1.5x: Fast UP as P720 + fused 1.5x K2, mode ")+std::to_string(provider->u15_mode)); }
     const int fast_grid = (provider->version == kVersion411Id && fv::fast_setting() && provider->u15_mode >= 3) ? fv::fast_grid_setting() : 0;
-    const uint32_t fg_w = fast_grid == 810 ? 1440u : fast_grid == 720 ? 1280u : fast_grid == 648 ? 1152u : 0u;
-    const uint32_t fg_h = fast_grid == 810 ? 810u  : fast_grid == 720 ? 720u  : fast_grid == 648 ? 648u  : 0u;
-    const bool u15_grid = fg_w != 0u && gow == 1920u && goh == 1080u && gow == provider->maxUpscaleSize.width && goh == provider->maxUpscaleSize.height && rw <= fg_w && rh <= fg_h;
-    const bool u15_up   = !u15_grid && provider->u15_mode > 0 && gow == 3 * rw && goh == 3 * rh && gow == provider->maxUpscaleSize.width && goh == provider->maxUpscaleSize.height;
+    const uint32_t fg_w = fast_grid == 810 ? 1440u : fast_grid == 720 ? 1280u : fast_grid == 648 ? 1152u : fast_grid == 540 ? 960u : 0u;
+    const uint32_t fg_h = fast_grid == 810 ? 810u  : fast_grid == 720 ? 720u  : fast_grid == 648 ? 648u  : fast_grid == 540 ? 540u : 0u;
+    const bool fg_out_ok = (fast_grid == 540)
+        ? (goh >= 720u && goh <= 900u && gow > fg_w && goh > fg_h)
+        : (gow == 1920u && goh == 1080u);
+    const bool u15_grid = fg_w != 0u && fg_out_ok && gow == provider->maxUpscaleSize.width && goh == provider->maxUpscaleSize.height && rw <= fg_w && rh <= fg_h;
+    const bool u15_up   = !u15_grid && provider->u15_mode > 0 && (gow % 3u == 0u) && (goh % 3u == 0u) &&
+                          gow * 2u >= 5u * rw && goh * 2u >= 5u * rh &&
+                          gow == provider->maxUpscaleSize.width && goh == provider->maxUpscaleSize.height;
     const bool u15 = u15_grid || u15_up;
-    const auto ow = u15_grid ? fg_w : (u15_up ? 2 * rw : gow);
-    const auto oh = u15_grid ? fg_h : (u15_up ? 2 * rh : goh);
+    const auto ow = u15_grid ? fg_w : (u15_up ? (gow / 3u) * 2u : gow);
+    const auto oh = u15_grid ? fg_h : (u15_up ? (goh / 3u) * 2u : goh);
     const uint32_t capw = u15 ? ow : provider->maxUpscaleSize.width, caph = u15 ? oh : provider->maxUpscaleSize.height;
     const auto reject = [provider](const char* reason) {
         provider_message(*provider,FFX_API_MESSAGE_TYPE_ERROR,
@@ -912,7 +979,7 @@ static ffxReturnCode_t dispatchImpl(
         if(provider->version==kVersion411Id) { fv::g_render_w=rw; fv::g_render_h=rh; fv::g_render_ok=true; fv::g_net_up=selected_preset=="ultraperf"; }   // Network per dispatch (UP graphs in fv_npu.hpp)
         // Repeated dispatches use the same owned core without a map lookup.
         // std::map keeps the other cores alive; switching never frees in-flight work.
-        const std::string core_key = u15 ? (selected_preset + (oh == 720u && !u15_grid ? "/u15" : ("/u" + std::to_string(oh)))) : selected_preset;   // Own core per fractional grid (810/720/648)
+        const std::string core_key = u15 ? (selected_preset + (oh == 720u && !u15_grid ? "/u15" : ("/u" + std::to_string(oh)))) : selected_preset;   // Own core per fractional grid (810/720/648/540)
         auto* core=provider->active_preset==core_key ? provider->active_core : nullptr;
         if (!core) core=provider->cores[core_key].get();
         if(!core) {

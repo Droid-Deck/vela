@@ -39,7 +39,7 @@
 //                 [--backend stub|qnn] [--alloc auto|rpcmem|vk|memfd] [--exec-timeout-ms 2000]
 //                 [--exec-hard-timeout-ms 10000] [--power-grace-ms 2000] [--power-corner turbo] [--stub-bytes 8294400] [--stub-nout 1]
 //                 [--stub-delay-us 0] [--stub-load-ms 0] [--max-clients 4] [--allow-uid U]... [--exit-after-clients K] [--max-seconds S] [--qnn-log L]
-//                 [--power-live PATH|off] [--power-stats-jobs N] [--graph-set auto|released|low]
+//                 [--power-live PATH|off] [--power-stats-jobs N] [--graph-set auto|released|low] [--auto-chip-dir]
 // Governor: the daemon steps the core corner by the measured slack between the start corner (--power-corner, default turbo) and
 // svs_plus (see "R4 governor" below). FSR4NPUD_POWER_GOV=0 or the control-file key gov=0: the fixed vote of package 15.
 // Control-file keys: gov=0|1 govmin=<corner >= svs_plus> govdown=<us> govup=<us> govq=<1..50> govrails=core|both govfloor=<us, 0 = auto>.
@@ -115,7 +115,7 @@ static string optName = FSR4NPU_DEFAULT_NAME, optBackend = "stub", optCtx;
 static uint64_t optStubBytes = 8294400; static int optStubNout = 1, optStubDelayUs = 0, optStubLoadMs = 0, optMaxClients = 4, optExitAfter = 0, optMaxSec = 0, optQnnLog = 0;
 static vector<uid_t> allowUid; static vector<gid_t> allowGid;
 // 3 loaded graphs: a game uses the Performance and Ultra Performance graphs of one output size and may pass through a second size.
-static string optGraphs, optGraphDir, optSocketPrefix = "fsr4npud_"; static int optMaxLoaded = 3, optGraphIdleMs = 120000, optGraphRetryMs = 10000, optLoadHardMs = 20000;
+static string optGraphs, optGraphDir, optSocketPrefix = "fsr4npud_"; static int optMaxLoaded = 3, optGraphIdleMs = 120000, optGraphRetryMs = 10000, optLoadHardMs = 20000; static bool optAutoChipDir = false;
 // --alloc vk|rpcmem. Without /dev/dma_heap, rpcmem is FASTRPC_IOCTL_ALLOC_DMA_BUFF: the dma-buf's release
 // (fastrpc_release -> fastrpc_buf_free) dereferences buf->fl->cctx, and buf->fl is freed with the fastrpc session -> a client
 // or GPU import outliving the daemon's session is a use-after-free (seen as a kernel Oops). vk = a Turnip-exported
@@ -165,7 +165,7 @@ static const struct { const char* n; uint32_t v; } kMode[] = {{"perf", QNN_HTP_P
   {"saver", QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE}, {"saver_aggr", QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_AGGRESSIVE_MODE}};
 enum { HMX_OFF = -1, HMX_DEFAULT = -2 };   // off: no HMX_V2 config at all (package 15); default: hmxPickDefault 1 (HMX scales with the DCVS corner)
 struct PowerSet { uint32_t core, bus, coreMin, busMin; int sleep; uint32_t sleepLat; int dcvs; uint32_t mode; int hmx; int hmxLow;
-  int gov; uint32_t govMin; int govDown, govUp, govQ, govRails, govFloor; };   // R4 governor: on, lowest corner, margins (us), gap percentile, 0 core / 1 core+bus, floor us (0 = auto)
+  int gov; int govAuto; uint32_t govMin; int govDown, govUp, govQ, govRails, govFloor; };   // R4/auto governor: on, auto occupancy/boost mode, lowest corner, margins (us), gap percentile, 0 core / 1 core+bus, floor us (0 = auto)
 static PowerSet gPS, gPS0; static bool gPSFile = false;   // gPS0 = the start values; gPSFile: gPS came from the control file
 static unsigned gPSGen = 0; static unsigned long gPSRc = 0; static bool gPSRcKnown = false; static bool gHmxVoted = false;
 static string optPowerLive = ""; static int optPowerStatsJobs = -1;   // package 16: no control file by default; statistics: -1 = 600 with a control file, else off
@@ -178,17 +178,17 @@ static int optPowerSleep = 1; static uint32_t optPowerSleepLat = 1000;
 static PowerSet powerDefaults() {   // package-19 defaults: --power-corner (turbo), DSP sleep allowed (1000 us), governor core+bus down to svs
   PowerSet s; s.core = s.bus = s.coreMin = s.busMin = gCornerVal; s.sleep = optPowerSleep; s.sleepLat = optPowerSleepLat; s.dcvs = gCornerDcvs ? 1 : 0;
   s.mode = gCornerDcvs ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN : QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE; s.hmx = HMX_OFF; s.hmxLow = 0;
-  s.gov = (optGov && !gCornerDcvs) ? 1 : 0; s.govMin = optGovMin; s.govDown = optGovDownUs; s.govUp = optGovUpUs; s.govQ = optGovQ; s.govRails = optGovRails; s.govFloor = optGovFloorUs; return s; }
+  s.gov = (optGov && !gCornerDcvs) ? 1 : 0; s.govAuto = 0; s.govMin = optGovMin; s.govDown = optGovDownUs; s.govUp = optGovUpUs; s.govQ = optGovQ; s.govRails = optGovRails; s.govFloor = optGovFloorUs; return s; }
 static bool psEq(const PowerSet& a, const PowerSet& b) { return a.core == b.core && a.bus == b.bus && a.coreMin == b.coreMin && a.busMin == b.busMin && a.sleep == b.sleep
   && a.sleepLat == b.sleepLat && a.dcvs == b.dcvs && a.mode == b.mode && a.hmx == b.hmx && a.hmxLow == b.hmxLow
-  && a.gov == b.gov && (!a.gov || (a.govMin == b.govMin && a.govDown == b.govDown && a.govUp == b.govUp && a.govQ == b.govQ && a.govRails == b.govRails && a.govFloor == b.govFloor)); }
+  && a.gov == b.gov && (!a.gov || (a.govAuto == b.govAuto && a.govMin == b.govMin && a.govDown == b.govDown && a.govUp == b.govUp && a.govQ == b.govQ && a.govRails == b.govRails && a.govFloor == b.govFloor)); }
 static string psDesc(const PowerSet& s) {
   char b[480]; char cm[40] = "", bm[40] = "";
   if (s.coreMin != s.core) snprintf(cm, sizeof cm, " (min %s 0x%X)", cName(s.coreMin), s.coreMin);
   if (s.busMin != s.bus) snprintf(bm, sizeof bm, " (min %s 0x%X)", cName(s.busMin), s.busMin);
   snprintf(b, sizeof b, "core %s 0x%X%s bus %s 0x%X%s sleep %d sleeplat %u dcvs %d mode %s hmx %s%s", cName(s.core), s.core, cm, cName(s.bus), s.bus, bm, s.sleep, s.sleepLat, s.dcvs,
            mName(s.mode), eName(s.hmx), s.hmx >= 0 ? (s.hmxLow ? " hmxperf low" : " hmxperf high") : "");
-  if (s.gov) { size_t L = strlen(b); snprintf(b + L, sizeof b - L, " gov 1 (min %s down %d up %d q %d rails %s floor %d)", cName(s.govMin), s.govDown, s.govUp, s.govQ, s.govRails ? "both" : "core", s.govFloor); }
+  if (s.gov) { size_t L = strlen(b); snprintf(b + L, sizeof b - L, " gov 1 (%smin %s down %d up %d q %d rails %s floor %d)", s.govAuto ? "auto " : "", cName(s.govMin), s.govDown, s.govUp, s.govQ, s.govRails ? "both" : "core", s.govFloor); }
   return b; }
 // Parses the control file text into o (missing keys = start values). Returns "" when valid, else the reason.
 static string psParse(const string& txt, PowerSet& o) {
@@ -205,10 +205,10 @@ static string psParse(const string& txt, PowerSet& o) {
     if (ki < 0) return "unknown key '" + k.substr(0, 40) + "'";
     if (seen[ki]) return "key '" + k + "' given twice"; seen[ki] = true;
     if (ki == 17) {
-      if (v == "auto") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 1; s.sleepLat = 1000; s.dcvs = 0; s.gov = 1; s.govMin = DCVS_VOLTAGE_VCORNER_SVS; s.govRails = 1; }
-      else if (v == "eco") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 1; s.sleepLat = 1000; s.dcvs = 0; s.gov = 1; s.govMin = DCVS_VOLTAGE_VCORNER_SVS; s.govRails = 1; s.govDown = 300; }
-      else if (v == "perf") { s.core = s.coreMin = DCVS_VOLTAGE_VCORNER_TURBO; s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER; s.sleep = 0; s.dcvs = 0; s.gov = 0; }
-      else if (v == "max" || v == "burst") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER; s.sleep = 0; s.dcvs = 0; s.gov = 0; }
+      if (v == "auto") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 1; s.sleepLat = 1000; s.dcvs = 0; s.gov = 1; s.govAuto = 1; s.govMin = DCVS_VOLTAGE_VCORNER_SVS_PLUS; s.govRails = 1; }
+      else if (v == "eco") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 1; s.sleepLat = 1000; s.dcvs = 0; s.gov = 1; s.govAuto = 0; s.govMin = DCVS_VOLTAGE_VCORNER_SVS; s.govRails = 1; s.govDown = 300; }
+      else if (v == "perf") { s.core = s.coreMin = DCVS_VOLTAGE_VCORNER_TURBO; s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER; s.sleep = 0; s.dcvs = 0; s.gov = 0; s.govAuto = 0; }
+      else if (v == "max" || v == "burst") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER; s.sleep = 0; s.dcvs = 0; s.gov = 0; s.govAuto = 0; }
       else return "preset=" + v.substr(0, 40) + ": must be auto, eco, perf or max";
     }
     else if (ki <= 3) { bool ok = false; uint32_t cv = 0; for (auto& t : kCorner) if (v == t.n) { ok = true; cv = t.v; } if (!ok) return k + "=" + v.substr(0, 40) + ": not a corner (max turbo_plus turbo nom_plus nom svs_plus svs svs2 dcvs)";
@@ -239,7 +239,9 @@ static string psParse(const string& txt, PowerSet& o) {
   if (!seen[6]) s.dcvs = (anyDis || gPS0.dcvs) ? 1 : 0; else if (anyDis && !s.dcvs) return "dcvs=0 with a rail at dcvs (no corner vote): nothing would set its clock";
   if (!seen[7]) s.mode = s.dcvs ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN : QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
   if (seen[9] && s.hmx < 0) return "hmxperf needs hmx=<corner>";
+  if (!seen[17] && seen[0]) s.govAuto = 0;
   if (s.gov && (s.core == DIS || s.dcvs)) { if (seen[10]) return "gov=1 needs a core corner and dcvs=0 (the governor pins the corner itself)"; s.gov = 0; }   // gov from the start values: off for such a file
+  if (!s.gov) s.govAuto = 0;
   o = s; return ""; }
 // ---------------- R4 governor (AUDIT/REPORT3 A1, AUDIT/REPORT4 part 2): the core corner follows the slack. Main thread only.
 // On by default (package 16); off with env FSR4NPUD_POWER_GOV=0 or the control-file key gov=0.
@@ -276,6 +278,7 @@ struct Gov {
   int probe = 0; double pP = 0, pPm = 0, pH = 0, pG = 0, pGlo = 0;               // -1 / +1: the last step is checked in the next window against these
   int mcDownCnt = 0, spikeCnt = 0; double mcLastT = 0;                          // multi-client Auto-Eco & instant spike guard
   double mcLastDownT = -1e18, mcHoldMs = 4000.0;                                // hysteresis backoff against turbo <-> nom_plus oscillation
+  int scDownCnt = 0; double scLastT = 0, scLastDownT = -1e18, scHoldMs = 3000.0; // single-client --power-preset auto occupancy scaling
   bool sleepForcedOff = false; double sleepHoldUntil = 0.0;                     // hysteresis for HTP sleep=0/1 policy
   int emFloor = 0; double emFloorUntil = 0;                                     // avoid re-entering a corner that triggered >14.5 ms spike
   unsigned nStep = 0, nWin = 0; };
@@ -302,13 +305,16 @@ static PowerSet psEff() {
   e.core = e.coreMin = kGovLadder[gGov.k];
   if (e.bus != DCVS_VOLTAGE_CORNER_DISABLE) {
     if (gPS.govRails) {
-      // Smooth 1-step bus ladder (eliminates the old 3-step MAX -> NOM_PLUS cliff across turbo <-> nom_plus that caused 5s oscillation).
-      const bool eco = gPS.govDown <= 350;
+      // Smooth bus ladder: in --power-preset auto and eco, bus matches core up through TURBO (0x80) so low-occupancy
+      // NOM/SVS_PLUS and default TURBO save both core + bus power, while TURBO_PLUS/MAX burst gets full MAX bus bandwidth.
+      const bool matchCore = gPS.govAuto || gPS.govDown <= 350;
       uint32_t wantBus = e.core;
       if (e.core >= DCVS_VOLTAGE_VCORNER_TURBO_PLUS) wantBus = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-      else if (e.core == DCVS_VOLTAGE_VCORNER_TURBO) wantBus = eco ? DCVS_VOLTAGE_VCORNER_TURBO : DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
-      else if (e.core == DCVS_VOLTAGE_VCORNER_NOM_PLUS) wantBus = eco ? DCVS_VOLTAGE_VCORNER_NOM_PLUS : DCVS_VOLTAGE_VCORNER_TURBO;
-      else if (e.core == DCVS_VOLTAGE_VCORNER_NOM) wantBus = eco ? DCVS_VOLTAGE_VCORNER_NOM : DCVS_VOLTAGE_VCORNER_NOM_PLUS;
+      else if (!matchCore) {
+        if (e.core == DCVS_VOLTAGE_VCORNER_TURBO) wantBus = DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
+        else if (e.core == DCVS_VOLTAGE_VCORNER_NOM_PLUS) wantBus = DCVS_VOLTAGE_VCORNER_TURBO;
+        else if (e.core == DCVS_VOLTAGE_VCORNER_NOM) wantBus = DCVS_VOLTAGE_VCORNER_NOM_PLUS;
+      }
       e.bus = e.busMin = wantBus;
     } else if (e.bus < e.core) {
       e.bus = e.busMin = e.core;
@@ -416,6 +422,7 @@ static int detectHtpArchSysfs() {
 }
 
 static int effectiveHtpArch() {
+  if (!isQnn) { if (const char* ea = getenv("FSR4NPUD_STUB_HTP_ARCH")) { const int a = atoi(ea); if (a > 0) return a; } }
   if (gHtpArch > 0) return gHtpArch;
   const int a = detectHtpArchSysfs();
   if (a > 0) return a;
@@ -744,9 +751,10 @@ static void govLogCfg(const char* src) {
   if (gPS.gov && !gGov.active) { logf("power_gov OFF (%s): gov=1 but the core corner %s has no corner vote or is below svs: nothing to steer", src, cName(gPS.core)); was = 0; return; }
   if (!gGov.active) { if (was == 1) logf("power_gov OFF (%s): core back to %s 0x%X", src, cName(gPS.core), gPS.core); was = 0; return; }
   char fl[64]; if (gPS.govFloor > 0) snprintf(fl, sizeof fl, "%d us (govfloor)", gPS.govFloor); else snprintf(fl, sizeof fl, "%d %% of the exec time at the top", optGovFloorPct);
-  logf("power_gov ON (%s): core between %s 0x%X and %s 0x%X, start at the top, rails %s | window >= %d jobs and >= %d ms | down: slack - predicted step >= %d us in %d windows, "
+  logf("power_gov ON (%s): core between %s 0x%X and %s 0x%X%s, start at %s, rails %s | window >= %d jobs and >= %d ms | down: slack - predicted step >= %d us in %d windows, "
        "checked by the kick period | up: slack < %d us or an up probe | slack = gap p%d - floor; gap = kick(N+1) - done(N); floor: learned at a stall, else min(low gap, prior %s)",
-       src, cName(kGovLadder[gGov.lo]), kGovLadder[gGov.lo], cName(kGovLadder[gGov.hi]), kGovLadder[gGov.hi], gPS.govRails ? "core+bus" : "core",
+       src, cName(kGovLadder[gGov.lo]), kGovLadder[gGov.lo], cName(kGovLadder[gGov.hi]), kGovLadder[gGov.hi],
+       gPS.govAuto ? " (auto boost to max 0xA0 >60% occ, smooth eco <26% occ)" : "", cName(kGovLadder[gGov.hi]), gPS.govRails ? "core+bus" : "core",
        optGovWinJobs, optGovWinMs, gPS.govDown, optGovDownWins, gPS.govUp, gPS.govQ, fl);
   was = 1; }
 static void govClearWin() { gGov.vG.clear(); gGov.vP.clear(); gGov.vH.clear(); gGov.okWins = 0; }
@@ -817,19 +825,48 @@ static void govNotChain() {
 // Called after every good execute: tKick = when the daemon read the kick/run, tDone = after done was signalled.
 static void govJob(int clientId, int activeClients, double tKick, double tDone, double exMs, double totalDuty, double critMs, double dtEma) {
   Gov& g = gGov; if (!g.active) return;
-  // 1. Instant emergency step-up (zero-window delay): never approach VELA_NPU_SLOW_MS=20ms or starve concurrent clients!
-  if (g.k < g.hi && (exMs > 14.5 || (dtEma > 4.0 && exMs > 0.62 * dtEma && ++g.spikeCnt >= 2))) {
-    const int badK = g.k;
-    g.spikeCnt = 0; g.mcDownCnt = 0; g.holdUntil = tDone + 4000;
-    if (exMs > 14.5 && badK + 1 <= g.hi) {
-      g.emFloor = max(g.emFloor, badK + 1);
-      g.emFloorUntil = tDone + 120000.0;
+  // 1. Instant emergency / high-occupancy step-up (zero-window delay): never approach VELA_NPU_SLOW_MS=20ms or starve concurrent clients!
+  if (gPS.govAuto && activeClients <= 1) {
+    const int kBoostMax = GOV_NL - 1; // max (0xA0)
+    const bool budgetTight = dtEma > 4.0 && exMs > 0.62 * dtEma;
+    const bool budgetWarn = dtEma > 4.0 && exMs > 0.50 * dtEma;
+    if (budgetTight || (g.k < g.hi && budgetWarn)) g.spikeCnt++;
+    else if (exMs <= 14.5) g.spikeCnt = 0;
+    // Boost immediately to MAX if 250ms sliding-window occupancy > 60% or exec approaches budget at >= TURBO.
+    if (g.k < kBoostMax && (totalDuty > 0.60 || (g.k >= g.hi && (exMs > 14.5 || (budgetTight && g.spikeCnt >= 2))))) {
+      g.spikeCnt = 0; g.scDownCnt = 0; g.mcDownCnt = 0; g.scLastT = tDone;
+      g.holdUntil = tDone + 5000.0; g.sleepForcedOff = true; g.sleepHoldUntil = tDone + 2000.0;
+      char why[160]; snprintf(why, sizeof why, "auto boost to max: occ %.0f%% exec %.2f ms (dt %.1f ms)", totalDuty * 100.0, exMs, dtEma);
+      govApply(kBoostMax, why); return;
     }
-    char why[160]; snprintf(why, sizeof why, "emergency step-up: exec %.2f ms (dt %.1f ms duty %.0f%%, floor %s)",
-                            exMs, dtEma, totalDuty * 100.0, cName(kGovLadder[max(g.lo, g.emFloor)]));
-    govApply(g.hi, why); return;
+    // Jump immediately back to TURBO if stepped down and occupancy > 42% or exec spikes toward frame budget.
+    if (g.k < g.hi && (exMs > 14.5 || totalDuty > 0.42 || (budgetWarn && g.spikeCnt >= 2))) {
+      const int badK = g.k;
+      g.spikeCnt = 0; g.scDownCnt = 0; g.mcDownCnt = 0; g.scLastT = tDone;
+      g.scHoldMs = (tDone - g.scLastDownT < 20000.0) ? min(g.scHoldMs * 2.0, 30000.0) : 3000.0;
+      g.holdUntil = tDone + g.scHoldMs;
+      if (exMs > 14.5 && badK + 1 <= g.hi) {
+        g.emFloor = max(g.emFloor, badK + 1);
+        g.emFloorUntil = tDone + 120000.0;
+      }
+      char why[160]; snprintf(why, sizeof why, "auto step-up to turbo: exec %.2f ms (dt %.1f ms occ %.0f%%, hold %.0fs)",
+                              exMs, dtEma, totalDuty * 100.0, g.scHoldMs / 1000.0);
+      govApply(g.hi, why); return;
+    }
+  } else {
+    if (g.k < g.hi && (exMs > 14.5 || (dtEma > 4.0 && exMs > 0.62 * dtEma && ++g.spikeCnt >= 2))) {
+      const int badK = g.k;
+      g.spikeCnt = 0; g.mcDownCnt = 0; g.holdUntil = tDone + 4000;
+      if (exMs > 14.5 && badK + 1 <= g.hi) {
+        g.emFloor = max(g.emFloor, badK + 1);
+        g.emFloorUntil = tDone + 120000.0;
+      }
+      char why[160]; snprintf(why, sizeof why, "emergency step-up: exec %.2f ms (dt %.1f ms duty %.0f%%, floor %s)",
+                              exMs, dtEma, totalDuty * 100.0, cName(kGovLadder[max(g.lo, g.emFloor)]));
+      govApply(g.hi, why); return;
+    }
+    if (exMs <= 14.5 && !(dtEma > 4.0 && exMs > 0.62 * dtEma)) g.spikeCnt = 0;
   }
-  if (exMs <= 14.5 && !(dtEma > 4.0 && exMs > 0.62 * dtEma)) g.spikeCnt = 0;
 
   // 2. Multi-client Auto-Eco & Boost (e.g. Upscaler + ML FrameGen running together!)
   // Uses true 250 ms sliding-window cDSP occupancy (totalDuty) with hysteresis so turbo <-> nom_plus never oscillates.
@@ -882,17 +919,30 @@ static void govJob(int clientId, int activeClients, double tKick, double tDone, 
     }
     return;
   }
-  // Single active client: hysteretic sleep policy (allow sleep=1 at 30/40 FPS and low-duty 60 FPS; force sleep=0 only under >55% duty).
+  // Single active client: hysteretic sleep policy (allow sleep=1 at 30/40 FPS and low-duty 60 FPS; force sleep=0 only under >55% duty or MAX boost).
   if (!g.sleepForcedOff && (totalDuty > 0.55 || g.k > g.hi)) {
     g.sleepForcedOff = true; g.sleepHoldUntil = tDone + 2000.0;
   } else if (g.sleepForcedOff && totalDuty < 0.40 && g.k <= g.hi && tDone >= g.sleepHoldUntil) {
     g.sleepForcedOff = false; g.sleepHoldUntil = tDone + 2000.0;
   }
-  // Single active client: return from multi-client burst above g.hi cleanly back to g.hi
-  if (g.k > g.hi) { govApply(g.hi, "back to single active client: restore top corner"); return; }
+  // Single active client above g.hi (MAX / TURBO_PLUS boost): in --power-preset auto, smoothly relax once load drops; else restore g.hi immediately.
+  if (g.k > g.hi) {
+    if (!gPS.govAuto) { govApply(g.hi, "back to single active client: restore top corner"); return; }
+    if (tDone >= g.holdUntil && totalDuty < 0.45 && exMs < 11.5 && (dtEma <= 4.0 || exMs < 0.45 * dtEma)) {
+      if (++g.scDownCnt >= 20 && tDone - g.scLastT >= 1000.0) {
+        g.scDownCnt = 0; g.scLastT = tDone;
+        char why[160]; snprintf(why, sizeof why, "auto relax from boost: occ %.0f%% exec %.2f ms (dt %.1f ms)", totalDuty * 100.0, exMs, dtEma);
+        govApply(g.k - 1, why); return;
+      }
+    } else {
+      g.scDownCnt = 0; g.scLastT = tDone;
+    }
+    return;
+  }
 
-  if (clientId != g.client) {   // new single client: top corner, start again
+  if (clientId != g.client) {   // new single client: start at TURBO (g.hi), reset adaptive state
     const bool had = g.client >= 0; g.client = clientId; g.lastKick = tKick; g.lastDone = tDone; govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0;
+    g.scDownCnt = 0; g.scLastT = tDone; g.scHoldMs = 3000.0;
     if (g.k != g.hi) govApply(g.hi, had ? "another client: top corner" : "first client: top corner");
     else if (gGovLastSleep >= 0 && (psEff().sleep ? 1 : 0) != gGovLastSleep && tDone >= gGovSleepRetryAt)
       govApply(g.k, "single active client: restore sleep policy");
@@ -902,7 +952,41 @@ static void govJob(int clientId, int activeClients, double tKick, double tDone, 
       char why[160]; snprintf(why, sizeof why, "single-client sleep=%d sync (occ %.0f%%, dt %.1f ms)", wantSleep, totalDuty * 100.0, dtEma);
       govApply(g.k, why); } }
   const double P = tKick - g.lastKick, G = tKick - g.lastDone; g.lastKick = tKick; g.lastDone = tDone;
-  if (P > 2000) { govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0; if (g.k != g.hi) govApply(g.hi, "first job after a pause > 2 s: top corner"); return; }
+  if (P > 2000) { govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0; g.scDownCnt = 0; g.scLastT = tDone; if (g.k != g.hi) govApply(g.hi, "first job after a pause > 2 s: top corner"); return; }
+
+  // Single-client --power-preset auto: 250ms sliding-window occupancy + frame-budget governor.
+  // Smoothly steps down TURBO -> NOM_PLUS -> NOM -> SVS_PLUS when occupancy < 26% (predicted <= 30% and exec well within frame budget),
+  // saving ~1 W on the cDSP and freeing thermal headroom for Adreno GPU clocks without false GPU-bound stall resets.
+  if (gPS.govAuto) {
+    const double curEx = critMs > 0.0 ? critMs : exMs;
+    const int effLo = (tDone < g.emFloorUntil) ? max(g.lo, g.emFloor) : g.lo;
+    // Gentle 1-step climb when occupancy rises into 34..42% or exec grows past 42% of frame budget.
+    if (g.k < g.hi && (totalDuty > 0.34 || (dtEma > 4.0 && curEx > 0.42 * dtEma))) {
+      g.scDownCnt = 0; g.scLastT = tDone;
+      g.scHoldMs = (tDone - g.scLastDownT < 20000.0) ? min(g.scHoldMs * 2.0, 30000.0) : 3000.0;
+      g.holdUntil = tDone + g.scHoldMs;
+      char why[160]; snprintf(why, sizeof why, "auto step-up: occ %.0f%% exec %.2f ms (dt %.1f ms, hold %.0fs)",
+                              totalDuty * 100.0, curEx, dtEma, g.scHoldMs / 1000.0);
+      govApply(g.k + 1, why); return;
+    }
+    const double ratio = (g.k > 0) ? kGovRatio[g.k] : 1.0;
+    const double predOcc = totalDuty * ratio;
+    const double predEx = curEx * ratio;
+    const double maxExForBudget = (dtEma > 4.0) ? min(10.0, 0.35 * dtEma) : 8.5;
+    if (g.k > effLo && tDone >= g.holdUntil && totalDuty > 0.005 && totalDuty < 0.26 &&
+        predOcc <= 0.30 && predEx <= maxExForBudget) {
+      if (++g.scDownCnt >= 15 && tDone - g.scLastT >= 750.0) {
+        g.scDownCnt = 0; g.scLastT = tDone; g.scLastDownT = tDone;
+        char why[160]; snprintf(why, sizeof why, "auto eco: occ %.0f%% -> %.0f%% exec %.2f -> %.2f ms (dt %.1f ms)",
+                                totalDuty * 100.0, predOcc * 100.0, curEx, predEx, dtEma);
+        govApply(g.k - 1, why); return;
+      }
+    } else {
+      g.scDownCnt = 0; g.scLastT = tDone;
+    }
+    return;
+  }
+
   if (P > 100) { govClearWin(); g.probe = 0; return; }   // a menu or a hitch: not a frame cadence
   if (g.skip > 0) { g.skip--; return; }
   if (g.vG.empty()) g.winT0 = tKick;
@@ -1735,11 +1819,11 @@ static int graphSetChoose() {
   if (useTolerance || gname.empty()) {
     // HTP v79 (SM8750) / v81 (SM8850) under default auto/warn: 3x nf4_k1h_360 quality-tolerance repeatability check.
     // Strict mode (or v73/v75 without low4/SELFCHECK): 3x nf4_k1h_360 bit-exact repeatability check.
-    string probe;
-    for (Graph* g : graphs) if (g->name == "nf4_k1h_360") { probe = g->name; break; }
+    string probe, probePath;
+    for (Graph* g : graphs) if (g->name == "nf4_k1h_360") { probe = g->name; probePath = g->path; break; }
     if (probe.empty()) { logf("graph set: released, no self-check (no %s/SELFCHECK)", low.c_str()); return 0; }
     uint64_t got = 0; double ex = 0; string why; SelfCheckMetrics met; const double t0 = now_ms();
-    const int r = selfCheckRun(optGraphDir + "/" + probe + ".bin", 0, useTolerance, &got, &ex, &why, &met);
+    const int r = selfCheckRun(probePath, 0, useTolerance, &got, &ex, &why, &met);
     if (r == 1) {
       if (useTolerance) {
         gSetTxt = "released (v79/v81 tolerance ok)";
@@ -1763,8 +1847,10 @@ static int graphSetChoose() {
          "The NPU of this unit is unstable: exit 4, no restart; Vela runs FSR 4 on the GPU",
          probe.c_str(), why.c_str(), (unsigned long long)got, useTolerance ? "v79/v81-tolerance" : "strict", arch);
     sdNotify("STATUS=FAIL NPU repeatability self-check: unstable output, NPU off"); return 4; }
+  string scPath = optGraphDir + "/" + gname + ".bin";
+  for (Graph* g : graphs) if (g->name == gname) { scPath = g->path; break; }
   uint64_t got = 0, gotL = 0; double ex = 0, exL = 0; string why, whyL; const double t0 = now_ms();
-  const int r = selfCheckRun(optGraphDir + "/" + gname + ".bin", want, false, &got, &ex, &why);
+  const int r = selfCheckRun(scPath, want, false, &got, &ex, &why);
   if (r == 1) { gSetTxt = "released (self-check ok)";
     logf("graph set: released. Self-check ok: %s hash %016llx in 3 of 3 runs, execute %.2f ms without a power vote, %.0f ms in all", gname.c_str(), (unsigned long long)got, ex, now_ms() - t0); return 0; }
   if (r == -1) { logf("graph set: released. The self-check could not run (%s %s): nothing is known about this unit's NPU memory", gname.c_str(), why.c_str()); return 0; }
@@ -1791,6 +1877,7 @@ int main(int argc, char** argv) {
   if (const char* gs = getenv("FSR4NPUD_GRAPH_SET")) optGraphSet = gs;
   if (const char* sc = getenv("FSR4NPUD_SELFCHECK")) optSelfCheck = sc;
   if (const char* lc = getenv("FSR4NPUD_LOAD_CONCURRENT")) optLoadConc = atoi(lc) != 0;
+  if (const char* ac = getenv("FSR4NPUD_AUTO_CHIP_DIR")) optAutoChipDir = atoi(ac) != 0;
   { const string ge = govEnv(); if (!ge.empty()) { fprintf(stderr, "%s\n", ge.c_str()); return 2; } }   // R4 governor
   if (const char* pc = getenv("FSR4NPUD_POWER_CORNER")) if (*pc && !powerCornerParse(pc)) { fprintf(stderr, "FSR4NPUD_POWER_CORNER must be max, turbo_plus, turbo, nom_plus, nom, svs_plus, svs, svs2 or dcvs\n"); return 2; }
   string optPowerPreset;
@@ -1804,6 +1891,7 @@ int main(int argc, char** argv) {
     else if (a == "--exec-hard-timeout-ms") optExecHardMs = atoi(nx()); else if (a == "--power-grace-ms") optPowerGraceMs = atoi(nx());
     else if (a == "--graph-set") optGraphSet = nx(); else if (a == "--selfcheck") optSelfCheck = nx(); else if (a == "--power-live") optPowerLive = nx(); else if (a == "--power-stats-jobs") optPowerStatsJobs = atoi(nx());
     else if (a == "--power-preset") optPowerPreset = nx();
+    else if (a == "--auto-chip-dir") optAutoChipDir = true;
     else if (a == "--power-corner") { if (!powerCornerParse(nx())) { fprintf(stderr, "--power-corner must be max, turbo_plus, turbo, nom_plus, nom, svs_plus, svs, svs2 or dcvs\n"); return 2; } }
     else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; } }
   if (optAlloc != "auto" && optAlloc != "rpcmem" && optAlloc != "vk" && optAlloc != "memfd") { fprintf(stderr, "--alloc must be auto, rpcmem, vk or memfd\n"); return 2; }
@@ -1853,11 +1941,27 @@ int main(int argc, char** argv) {
   else { Graph* g = new Graph(); g->sock = optName; g->path = optCtx; g->keep = true; graphs.push_back(g); }
   const bool oneGraph = graphs[0]->keep;
   if (getenv("NOTIFY_SOCKET")) sdNotify(isQnn ? "STATUS=opening the QNN backend" : "STATUS=stub backend");
-  if (isQnn) { if (qnnOpen()) allocDecide(); else { logf("FAIL qnn init (is vela-npu-listener.service running? journalctl -u vela-npu-listener)"); sdNotify("STATUS=FAIL qnn init"); return 3; } }
+  if (isQnn) { if (qnnOpen()) allocDecide(); else { logf("FAIL qnn init (is cdsprpcd.service or vela-npu-listener.service running?)"); sdNotify("STATUS=FAIL qnn init"); return 3; } }
+  if (optAutoChipDir && !oneGraph) {
+    const int arch = effectiveHtpArch();
+    const char* sub = (arch == 79) ? "v79" : (arch == 81) ? "v81" : nullptr;
+    if (sub) {
+      int mapped = 0, kept = 0;
+      for (Graph* g : graphs) {
+        if (strncmp(g->name.c_str(), "anf", 3) == 0) { kept++; continue; }
+        const string cp = optGraphDir + "/" + sub + "/" + g->name + ".bin";
+        if (access(cp.c_str(), R_OK) == 0) { g->path = cp; mapped++; }
+        else kept++;
+      }
+      logf("auto-chip-dir: HTP v%d -> %s/%s/ (%d graph(s) mapped, %d kept on base dir)", arch, optGraphDir.c_str(), sub, mapped, kept);
+    } else {
+      logf("auto-chip-dir: HTP v%d -> base dir %s/ (no chip subdir override)", arch, optGraphDir.c_str());
+    }
+  }
   if (!oneGraph) { const int gr = graphSetChoose(); if (gr) { logf("fsr4npud exit %d", gr); return gr; } }   // package 16: before any socket is bound
   gWakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); if (gWakeFd < 0) { logf("FAIL eventfd: %s", strerror(errno)); return 1; }
   if (oneGraph) {   // one graph: loaded before READY, a failure ends the process, as always
-    Graph* g = graphs[0]; Result r; r.g = g; double t0 = now_ms(); if (!contextLoad(&r)) { logf("FAIL qnn init (is vela-npu-listener.service running? journalctl -u vela-npu-listener)"); sdNotify("STATUS=FAIL qnn init"); return 3; }
+    Graph* g = graphs[0]; Result r; r.g = g; double t0 = now_ms(); if (!contextLoad(&r)) { logf("FAIL qnn init (is cdsprpcd.service or vela-npu-listener.service running?)"); sdNotify("STATUS=FAIL qnn init"); return 3; }
     loadedApply(g, &r); logf("context loaded %.1f ms", now_ms() - t0); if (!gAllocReady) allocVkTest(g); }
   int bound = 0;
   for (Graph* g : graphs) { int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0); sockaddr_un a{}; a.sun_family = AF_UNIX;

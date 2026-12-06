@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.20.0 (2026-12-07, with NPU Package 35)
+
+- **Higher FPS, faster NPU, and lighter GPU work across all modes:**
+  - Rebuilt the flagship FSR 4 NPU models to cut memory traffic by over a third with identical image quality, lowering NPU frame times and improving FPS in demanding games like *Cyberpunk 2077*.
+  - Optimized GPU passes across FSR 4, Frame Generation, and Universal NPU Upscaling so every mode leaves more graphics headroom for the game itself.
+  - Added lighter `648p` and `540p` internal grid options for **FSR 4 Fast**, switchable live in the Upscale tab for extra FPS on `1080p` and `720p` screens.
+  - Fixed an issue where enabling Frame Generation silently turned on a third-party low-latency limiter that lowered base FPS in heavy DirectX 12 games; affected games now recover automatically.
+  - Sped up DirectX 11 games using in-game upscalers by removing redundant frame flushes and unnecessary per-frame overhead, and brought full motion-vector Frame Generation, dynamic resolution, and sharpness support to native Vulkan games (such as *Red Dead Redemption 2*, *Baldur's Gate 3*, and *No Man's Sky*).
+- **Smoother Frame Generation and true VRR OLED pacing (`120 Hz` and `144 Hz`):**
+  - Fixed Frame Generation getting stuck in a paused state after loading screens or brief dips in heavy games (`20 to 25 FPS`), added an amber status indicator when paused, and added a 1-click **Keep FrameGen running** option right in the FrameGen tab.
+  - Added adaptive pacing for VRR OLED screens (Retroid Pocket 6, Odin 2 Portal, Odin 3) and stopped high-multiplier `3×` and `4×` modes from dropping generated frames during busy scenes.
+  - Removed cross-queue stalls and cut presentation wait time sharply so `1%` low frametimes stay smoother, and moved Vela's background worker threads off the main CPU core so they do not interrupt the game.
+  - When an NPU upscaler is already active, Frame Generation now picks **Fast** mode automatically by default (while still letting you choose **Quality** manually) and offers a 1-click switch if both compete for NPU time.
+- **Manual Source Resolution override for Universal NPU Upscaling (community request):**
+  - Added a live **Source Resolution** selector (`Auto`, `540p`, `720p`, `800p`, and `960p` on `1440p+` screens) under Universal NPU Upscaling. Games that render internally at `720p` inside a `1080p` Steam or borderless window can now be upscaled cleanly on the fly with no game restart and no black bars on `16:10` or ultrawide displays.
+- **Rootless NPU support for Armada Store and upcoming armadaOS updates:**
+  - Added a rootless NPU package (`vela-npu-user-35`) that installs in 1 click directly into the user's home folder with no password prompt on armadaOS builds with built-in NPU runtime support, while keeping full automatic support for existing system-extension installs.
+  - Updating from the legacy system extension to rootless mode now hands off to the OS NPU service with no reboot required, and Vela automatically detects Armada Store installs to prevent duplicate copies.
+- **Broad game compatibility fixes:**
+  - Restored built-in per-game safety profiles across 67+ titles (including *Resident Evil Requiem*, *Red Dead Redemption 2*, *Baldur's Gate 3*, *The Witcher 3*, *Elden Ring*, *Monster Hunter Wilds*, and Unreal Engine 5 games) that were previously overridden by default config entries.
+  - Added automatic launcher skipping for `REDprelauncher` and `LariLauncher`, preserved full graphics bandwidth when Frame Generation is left off in standby, and updated all 11 supported interface languages.
+
 ## 0.19.0 (2026-12-06, with NPU Package 34)
 
 - **Much lighter `3×` and `4×` Frame Generation:** reduced NPU work in `4×` mode by two-thirds so high refresh rate screens (`120 Hz` and `144 Hz`) stay smooth and cool with less battery drain.

@@ -326,4 +326,17 @@ try:
 except U.UpdateError as e:
     assert str(e) == "not_newer"
 
+# ---- Wave 5: store-managed install detection (plugin folder name != ZIP_DIR "upscale")
+with tempfile.TemporaryDirectory(prefix="vela_store_") as sd:
+    p_zip = os.path.join(sd, "upscale")
+    p_store = os.path.join(sd, "Vela")
+    for p in (p_zip, p_store):
+        os.makedirs(p)
+        json.dump({"name": "Vela"}, open(os.path.join(p, "plugin.json"), "w"))
+        json.dump({"name": "upscale", "version": "0.20.0"}, open(os.path.join(p, "package.json"), "w"))
+    u_zip = U.Updater(os.path.join(sd, "s1"), p_zip, log=lambda *_: None)
+    u_store = U.Updater(os.path.join(sd, "s2"), p_store, log=lambda *_: None)
+    assert u_zip.managed_by_store() is False and u_zip.state()["managed_by_store"] is False
+    assert u_store.managed_by_store() is True and u_store.state()["managed_by_store"] is True
+
 print("test_updater: ok")

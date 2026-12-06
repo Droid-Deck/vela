@@ -1,15 +1,10 @@
 #version 450
 // Upgraded ML FG Stage 1 Flow Decode + 480x270 Edge-Aware Photometric Refinement + Agent 2 Exp D Temporal Flow Prior
-// Reads coarse s1W x s1H (320x192 RIFE, 240x135, 160x90, or 128x72) FP16 flow_px SSBO -> 5-tap cross median ->
-// 480x270 edge-gated 2x2 corner pick + advected/direct temporal flow prior + wide neighbor recovery +
-// 2-scale sub-pixel refinement -> tile-local 5-tap cross median -> 480x270 RGBA16F uFlowTex (normalized UV offsets).
-#if defined(GL_AMD_gpu_shader_half_float)
-#extension GL_AMD_gpu_shader_half_float : require
-#elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
+// Adreno 740 ir3 Wave 2: sOut aliased into dead sRaw (7,840 B -> 5,792 B LM -> 5 WG/SP!),
+// pure FP16 med5h/med5vh/candidate paths + dot() threshold checks (0 SFU sqrt ops!).
+#extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#else
-#error No FP16 extension
-#endif
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -31,47 +26,43 @@ layout(push_constant) uniform PC {
     float t;
 } pc;
 
-// FG 2.2 LDS Halving (15,680 B -> 7,840 B/WG): packed FP16 uvec2 doubles Adreno 740 occupancy 2 -> 4 WG/SP!
-// Coarse s1W x s1H tile with halo: up to 13x13 active (for 320x192 / 288x160 / 256x160 -> 480x270) + 3-cell halo = 20x20 (3,200 B)
+// Adreno 740 LM optimization (7,840 B -> 5,792 B/WG -> 5 WGs/SP!):
+// sRaw[20][20] (3,200 B) is dead after Step 2 barrier() and reused as sOut[16][16] in Step 3!
 shared uvec2 sRaw[20][20];
 // Median-filtered coarse tile: up to 13x13 active + 2-cell halo = 18x18 (2,592 B)
 shared uvec2 sMed[18][18];
-// Refined 480x270 output tile for final 5-tap cross median (16x16, 2,048 B)
-shared uvec2 sOut[16][16];
 
-uvec2 packV4(vec4 v) {
-    return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+uvec2 packV4h(f16vec4 v) {
+    return uvec2(pack32(float16BitsToUint16(v.xy)), pack32(float16BitsToUint16(v.zw)));
 }
 
-vec4 unpackV4(uvec2 p) {
-    return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y));
+f16vec4 unpackV4h(uvec2 p) {
+    return f16vec4(uint16BitsToFloat16(unpack16(p.x)), uint16BitsToFloat16(unpack16(p.y)));
 }
 
-float med5f(float a, float b, float c, float d, float e) {
-    float mn, mx;
-    // Fast 5-element sorting network to find median (7 compare-swaps)
+float16_t med5h(float16_t a, float16_t b, float16_t c, float16_t d, float16_t e) {
+    float16_t mn, mx;
+    // Fast 5-element sorting network to find median (7 compare-swaps, dual-issue FP16)
     mn = min(a, b); mx = max(a, b); a = mn; b = mx;
     mn = min(c, d); mx = max(c, d); c = mn; d = mx;
-    if (a > c) { float t = a; a = c; c = t; t = b; b = d; d = t; }
-    // Now a <= c <= d and a <= b; eliminate a (cannot be median)
+    if (a > c) { float16_t t = a; a = c; c = t; t = b; b = d; d = t; }
     mn = min(b, e); mx = max(b, e); b = mn; e = mx;
-    if (b > c) { float t = b; b = c; c = t; t = e; e = d; d = t; }
-    // Now b <= c <= d and b <= e; median is min(c, e)
+    if (b > c) { float16_t t = b; b = c; c = t; t = e; e = d; d = t; }
     return min(c, e);
 }
 
-vec4 med5v(vec4 v0, vec4 v1, vec4 v2, vec4 v3, vec4 v4) {
-    return vec4(
-        med5f(v0.x, v1.x, v2.x, v3.x, v4.x),
-        med5f(v0.y, v1.y, v2.y, v3.y, v4.y),
-        med5f(v0.z, v1.z, v2.z, v3.z, v4.z),
-        med5f(v0.w, v1.w, v2.w, v3.w, v4.w)
+f16vec4 med5vh(f16vec4 v0, f16vec4 v1, f16vec4 v2, f16vec4 v3, f16vec4 v4) {
+    return f16vec4(
+        med5h(v0.x, v1.x, v2.x, v3.x, v4.x),
+        med5h(v0.y, v1.y, v2.y, v3.y, v4.y),
+        med5h(v0.z, v1.z, v2.z, v3.z, v4.z),
+        med5h(v0.w, v1.w, v2.w, v3.w, v4.w)
     );
 }
 
-float patchSad5(vec2 uv, vec4 fl, vec2 tapStep) {
-    vec2 u0 = uv + fl.xy;
-    vec2 u1 = uv + fl.zw;
+float16_t patchSad5(vec2 uv, f16vec4 fl, vec2 tapStep) {
+    vec2 u0 = uv + vec2(fl.xy);
+    vec2 u1 = uv + vec2(fl.zw);
     bool oob = (u0.x < 0.0 || u0.x > 1.0 || u0.y < 0.0 || u0.y > 1.0 ||
                 u1.x < 0.0 || u1.x > 1.0 || u1.y < 0.0 || u1.y > 1.0);
     vec2 o0 = vec2(tapStep.x, 0.0);
@@ -90,8 +81,8 @@ float patchSad5(vec2 uv, vec4 fl, vec2 tapStep) {
     float16_t b4 = float16_t(texture(uImg1, u1 + o1).r);
 
     float16_t d = abs(a0 - b0) + abs(a1 - b1) + abs(a2 - b2) + abs(a3 - b3) + abs(a4 - b4);
-    float sad = float(d) * 0.2;
-    return sad + (oob ? 0.5 : 0.0);
+    float16_t sad = d * float16_t(0.2);
+    return sad + (oob ? float16_t(0.5) : float16_t(0.0));
 }
 
 void main() {
@@ -118,7 +109,7 @@ void main() {
         vec2 f1 = unpackHalf2x16(raw.y);
         if (any(isnan(f0)) || any(isinf(f0))) f0 = vec2(0.0);
         if (any(isnan(f1)) || any(isinf(f1))) f1 = vec2(0.0);
-        sRaw[ty][tx] = packV4(vec4(f0 * inv, f1 * inv));
+        sRaw[ty][tx] = packV4h(f16vec4(f0 * inv, f1 * inv));
     }
     barrier();
 
@@ -128,12 +119,12 @@ void main() {
         int tx = idx - ty * 18;
         int ry = ty + 1;
         int rx = tx + 1;
-        sMed[ty][tx] = packV4(med5v(
-            unpackV4(sRaw[ry][rx]),
-            unpackV4(sRaw[ry][rx - 1]),
-            unpackV4(sRaw[ry][rx + 1]),
-            unpackV4(sRaw[ry - 1][rx]),
-            unpackV4(sRaw[ry + 1][rx])
+        sMed[ty][tx] = packV4h(med5vh(
+            unpackV4h(sRaw[ry][rx]),
+            unpackV4h(sRaw[ry][rx - 1]),
+            unpackV4h(sRaw[ry][rx + 1]),
+            unpackV4h(sRaw[ry - 1][rx]),
+            unpackV4h(sRaw[ry + 1][rx])
         ));
     }
     barrier();
@@ -146,139 +137,149 @@ void main() {
     vec2 cPos = clamp(uv * vec2(float(s1W), float(s1H)) - 0.5, vec2(0.0), vec2(float(s1W) - 1.001, float(s1H) - 1.001));
     ivec2 c0 = ivec2(floor(cPos));
     ivec2 c1 = min(c0 + ivec2(1), ivec2(s1W - 1, s1H - 1));
-    vec2 f = cPos - vec2(c0);
+    f16vec2 f = f16vec2(cPos - vec2(c0));
 
     ivec2 medOrig = baseOrig - ivec2(2);
     ivec2 m0 = clamp(c0 - medOrig, ivec2(0), ivec2(17));
     ivec2 m1 = clamp(c1 - medOrig, ivec2(0), ivec2(17));
 
-    vec4 fa = unpackV4(sMed[m0.y][m0.x]);
-    vec4 fb = unpackV4(sMed[m0.y][m1.x]);
-    vec4 fc = unpackV4(sMed[m1.y][m0.x]);
-    vec4 fd = unpackV4(sMed[m1.y][m1.x]);
-    vec4 fbil = mix(mix(fa, fb, f.x), mix(fc, fd, f.x), f.y);
+    f16vec4 fa = unpackV4h(sMed[m0.y][m0.x]);
+    f16vec4 fb = unpackV4h(sMed[m0.y][m1.x]);
+    f16vec4 fc = unpackV4h(sMed[m1.y][m0.x]);
+    f16vec4 fd = unpackV4h(sMed[m1.y][m1.x]);
+    f16vec4 fbil = mix(mix(fa, fb, f.x), mix(fc, fd, f.x), f.y);
 
     vec2 outSz = vec2(max(pc.outW, 320), max(pc.outH, 180));
-    vec2 invOut = 1.0 / outSz;
-    float tFrac = (pc.t > 0.01 && pc.t < 0.99) ? pc.t : 0.5;
-    bool isMid = abs(tFrac - 0.5) <= 0.01;
+    f16vec2 invOut = f16vec2(1.0 / outSz);
+    float16_t tFrac = (pc.t > 0.01 && pc.t < 0.99) ? float16_t(pc.t) : float16_t(0.5);
+    bool isMid = abs(float(tFrac) - 0.5) <= 0.01;
 
-    vec4 fMax = max(max(fa, fb), max(fc, fd));
-    vec4 fMin = min(min(fa, fb), min(fc, fd));
-    vec2 d0 = abs(fMax.xy - fMin.xy) * outSz;
-    vec2 d1 = abs(fMax.zw - fMin.zw) * outSz;
+    f16vec4 fMax = max(max(fa, fb), max(fc, fd));
+    f16vec4 fMin = min(min(fa, fb), min(fc, fd));
+    vec2 d0 = abs(vec2(fMax.xy - fMin.xy)) * outSz;
+    vec2 d1 = abs(vec2(fMax.zw - fMin.zw)) * outSz;
     float spread = max(max(d0.x, d0.y), max(d1.x, d1.y));
-    float mvPx = max(length(fbil.xy * outSz), length(fbil.zw * outSz));
+    vec2 b0px = vec2(fbil.xy) * outSz;
+    vec2 b1px = vec2(fbil.zw) * outSz;
+    float mvPx2 = max(dot(b0px, b0px), dot(b1px, b1px));
 
-    vec4 bestFl = fbil;
+    f16vec4 bestFl = fbil;
 
     // Agent 2 Exp D: prepare advected & direct temporal flow prior from frame N-1 (disabled on sceneCut / frame 0)
-    vec4 prevFl = vec4(0.0);
-    vec4 fPrevAdv = vec4(0.0);
+    f16vec4 prevFl = f16vec4(0.0);
+    f16vec4 fPrevAdv = f16vec4(0.0);
     bool hasPrevCand = false;
     if (inBounds && pc.usePrevFlow != 0) {
-        prevFl = texture(uPrevFlowTex, uv);
-        vec2 pVel = prevFl.zw - prevFl.xy;
+        prevFl = f16vec4(texture(uPrevFlowTex, uv));
+        vec2 pVel = vec2(prevFl.zw - prevFl.xy);
         vec2 uvAdv = clamp(uv - pVel, vec2(0.0), vec2(1.0));
-        fPrevAdv = texture(uPrevFlowTex, uvAdv);
+        fPrevAdv = f16vec4(texture(uPrevFlowTex, uvAdv));
         if (!isMid) {
-            vec2 vAdv = fPrevAdv.zw - fPrevAdv.xy;
-            fPrevAdv = vec4(-tFrac * vAdv, (1.0 - tFrac) * vAdv);
-            prevFl   = vec4(-tFrac * pVel, (1.0 - tFrac) * pVel);
+            f16vec2 vAdv = fPrevAdv.zw - fPrevAdv.xy;
+            f16vec2 pVelH = f16vec2(pVel);
+            fPrevAdv = f16vec4(-tFrac * vAdv, (float16_t(1.0) - tFrac) * vAdv);
+            prevFl   = f16vec4(-tFrac * pVelH, (float16_t(1.0) - tFrac) * pVelH);
         }
-        float pMv = max(
-            max(length(prevFl.xy * outSz), length(prevFl.zw * outSz)),
-            max(length(fPrevAdv.xy * outSz), length(fPrevAdv.zw * outSz))
-        );
-        hasPrevCand = (pMv > 2.0);
+        vec2 p0 = vec2(prevFl.xy) * outSz;
+        vec2 p1 = vec2(prevFl.zw) * outSz;
+        vec2 a0 = vec2(fPrevAdv.xy) * outSz;
+        vec2 a1 = vec2(fPrevAdv.zw) * outSz;
+        float pMv2 = max(max(dot(p0, p0), dot(p1, p1)), max(dot(a0, a0), dot(a1, a1)));
+        hasPrevCand = (pMv2 > 4.0);
     }
 
-    bool isActive = (mvPx > 1.8 || spread > 1.8);
+    bool isActive = (mvPx2 > 3.24 || spread > 1.8);
 
     // Early-out on static/near-static flat blocks (zero texture bandwidth!)
     if (inBounds && (isActive || hasPrevCand)) {
         // 1-texel cross on 480x270 L2-resident R8 luma pyramid (aspect-ratio-invariant across 16:9 / 16:10 / 21:9)
         vec2 tapStep = vec2(1.0 / 480.0, 1.0 / 270.0);
-        float bestE = patchSad5(uv, bestFl, tapStep);
+        float16_t bestE = patchSad5(uv, bestFl, tapStep);
 
         if (isActive) {
             // A) Collinear / symmetrized midpoint candidate (fixes W8A8 asymmetry between fl0 and fl1)
-            vec2 vTot = fbil.zw - fbil.xy;
-            vec4 fSym = vec4(-tFrac * vTot, (1.0 - tFrac) * vTot);
-            float eSym = patchSad5(uv, fSym, tapStep);
-            if (eSym < bestE * 0.96 && (bestE - eSym) > 0.0005) {
+            f16vec2 vTot = fbil.zw - fbil.xy;
+            f16vec4 fSym = f16vec4(-tFrac * vTot, (float16_t(1.0) - tFrac) * vTot);
+            float16_t eSym = patchSad5(uv, fSym, tapStep);
+            if (eSym < bestE * float16_t(0.96) && (bestE - eSym) > float16_t(0.0005)) {
                 bestFl = fSym;
                 bestE = eSym;
             }
 
             // B) Edge-gated 2x2 corner snapping (crisp silhouettes without 1080p speckle)
             if (spread > 1.8) {
-                vec4 corners[4] = vec4[4](fa, fb, fc, fd);
+                f16vec4 corners[4] = f16vec4[4](fa, fb, fc, fd);
                 for (int k = 0; k < 4; k++) {
-                    float ec = patchSad5(uv, corners[k], tapStep);
-                    if (ec < bestE * 0.88 && (bestE - ec) > 0.003) { bestFl = corners[k]; bestE = ec; }
+                    float16_t ec = patchSad5(uv, corners[k], tapStep);
+                    if (ec < bestE * float16_t(0.88) && (bestE - ec) > float16_t(0.003)) { bestFl = corners[k]; bestE = ec; }
                 }
             }
         }
 
         // B2) Agent 2 Exp D Temporal Flow Prior: test advected fPrevAdv and direct prevFl
         if (pc.usePrevFlow != 0) {
-            vec4 tCands[2] = vec4[2](fPrevAdv, prevFl);
+            f16vec4 tCands[2] = f16vec4[2](fPrevAdv, prevFl);
             for (int k = 0; k < 2; k++) {
-                float cmv = max(length(tCands[k].xy * outSz), length(tCands[k].zw * outSz));
-                if (isActive || cmv > 2.0) {
-                    float et = patchSad5(uv, tCands[k], tapStep);
-                    if (et < bestE * 0.82 && (bestE - et) > 0.003) { bestFl = tCands[k]; bestE = et; }
+                vec2 c0px = vec2(tCands[k].xy) * outSz;
+                vec2 c1px = vec2(tCands[k].zw) * outSz;
+                float cmv2 = max(dot(c0px, c0px), dot(c1px, c1px));
+                if (isActive || cmv2 > 4.0) {
+                    float16_t et = patchSad5(uv, tCands[k], tapStep);
+                    if (et < bestE * float16_t(0.82) && (bestE - et) > float16_t(0.003)) { bestFl = tCands[k]; bestE = et; }
                 }
             }
         }
 
         if (isActive) {
             // C) Wide +/-2 coarse-cell spatial neighbor recovery when residual is still high
-            if (bestE > 0.012) {
+            if (bestE > float16_t(0.012)) {
                 ivec2 ci = clamp(ivec2(round(cPos)) - medOrig, ivec2(2), ivec2(15));
-                vec4 nbrs[4] = vec4[4](
-                    unpackV4(sMed[ci.y][ci.x - 2]),
-                    unpackV4(sMed[ci.y][ci.x + 2]),
-                    unpackV4(sMed[ci.y - 2][ci.x]),
-                    unpackV4(sMed[ci.y + 2][ci.x])
+                f16vec4 nbrs[4] = f16vec4[4](
+                    unpackV4h(sMed[ci.y][ci.x - 2]),
+                    unpackV4h(sMed[ci.y][ci.x + 2]),
+                    unpackV4h(sMed[ci.y - 2][ci.x]),
+                    unpackV4h(sMed[ci.y + 2][ci.x])
                 );
                 for (int k = 0; k < 4; k++) {
-                    float en = patchSad5(uv, nbrs[k], tapStep);
-                    if (en < bestE * 0.72 && (bestE - en) > 0.006) { bestFl = nbrs[k]; bestE = en; }
+                    float16_t en = patchSad5(uv, nbrs[k], tapStep);
+                    if (en < bestE * float16_t(0.72) && (bestE - en) > float16_t(0.006)) { bestFl = nbrs[k]; bestE = en; }
                 }
             }
 
             // D) 2-scale sub-pixel refinement (+/-3.0 px, +/-1.25 px at outW x outH)
-            mvPx = max(length(bestFl.xy * outSz), length(bestFl.zw * outSz));
-            const vec2 dirs[4] = vec2[4](vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0));
-            float k0 = 2.0 * tFrac;
-            float k1 = 2.0 * (1.0 - tFrac);
-            if (mvPx > 2.5 && bestE > 0.005) {
-                vec2 step1 = invOut * 3.0;
-                vec4 baseFl = bestFl;
+            vec2 r0px = vec2(bestFl.xy) * outSz;
+            vec2 r1px = vec2(bestFl.zw) * outSz;
+            mvPx2 = max(dot(r0px, r0px), dot(r1px, r1px));
+            const f16vec2 dirs[4] = f16vec2[4](
+                f16vec2(1.0, 0.0), f16vec2(-1.0, 0.0), f16vec2(0.0, 1.0), f16vec2(0.0, -1.0)
+            );
+            float16_t k0 = float16_t(2.0) * tFrac;
+            float16_t k1 = float16_t(2.0) * (float16_t(1.0) - tFrac);
+            if (mvPx2 > 6.25 && bestE > float16_t(0.005)) {
+                f16vec2 step1 = invOut * float16_t(3.0);
+                f16vec4 baseFl = bestFl;
                 for (int k = 0; k < 4; k++) {
-                    vec2 d = dirs[k] * step1;
-                    vec4 cand = baseFl + vec4(d * k0, -d * k1);
-                    float e = patchSad5(uv, cand, tapStep);
-                    if (e < bestE * 0.88 && (bestE - e) > 0.0012) { bestFl = cand; bestE = e; }
+                    f16vec2 d = dirs[k] * step1;
+                    f16vec4 cand = baseFl + f16vec4(d * k0, -d * k1);
+                    float16_t e = patchSad5(uv, cand, tapStep);
+                    if (e < bestE * float16_t(0.88) && (bestE - e) > float16_t(0.0012)) { bestFl = cand; bestE = e; }
                 }
             }
-            if (mvPx > 2.5 && bestE > 0.003) {
-                vec2 step2 = invOut * 1.25;
-                vec4 baseFl = bestFl;
+            if (mvPx2 > 6.25 && bestE > float16_t(0.003)) {
+                f16vec2 step2 = invOut * float16_t(1.25);
+                f16vec4 baseFl = bestFl;
                 for (int k = 0; k < 4; k++) {
-                    vec2 d = dirs[k] * step2;
-                    vec4 cand = baseFl + vec4(d * k0, -d * k1);
-                    float e = patchSad5(uv, cand, tapStep);
-                    if (e < bestE * 0.90 && (bestE - e) > 0.0008) { bestFl = cand; bestE = e; }
+                    f16vec2 d = dirs[k] * step2;
+                    f16vec4 cand = baseFl + f16vec4(d * k0, -d * k1);
+                    float16_t e = patchSad5(uv, cand, tapStep);
+                    if (e < bestE * float16_t(0.90) && (bestE - e) > float16_t(0.0008)) { bestFl = cand; bestE = e; }
                 }
             }
         }
     }
 
-    // 3) Final tile-local 5-tap cross median at 480x270 (zero extra pass!)
-    sOut[lid2.y][lid2.x] = packV4(bestFl);
+    // 3) Final tile-local 5-tap cross median at 480x270 aliased into dead sRaw (zero extra LM!)
+    sRaw[lid2.y][lid2.x] = packV4h(bestFl);
     barrier();
 
     if (inBounds) {
@@ -288,13 +289,13 @@ void main() {
         int ly1 = min(lid2.y + 1, 15);
         if (gid.x + 1 >= 480) lx1 = lid2.x;
         if (gid.y + 1 >= 270) ly1 = lid2.y;
-        vec4 finalFl = med5v(
-            unpackV4(sOut[lid2.y][lid2.x]),
-            unpackV4(sOut[lid2.y][lx0]),
-            unpackV4(sOut[lid2.y][lx1]),
-            unpackV4(sOut[ly0][lid2.x]),
-            unpackV4(sOut[ly1][lid2.x])
+        f16vec4 finalFl = med5vh(
+            unpackV4h(sRaw[lid2.y][lid2.x]),
+            unpackV4h(sRaw[lid2.y][lx0]),
+            unpackV4h(sRaw[lid2.y][lx1]),
+            unpackV4h(sRaw[ly0][lid2.x]),
+            unpackV4h(sRaw[ly1][lid2.x])
         );
-        imageStore(uFlowTex, gid, finalFl);
+        imageStore(uFlowTex, gid, vec4(finalFl));
     }
 }

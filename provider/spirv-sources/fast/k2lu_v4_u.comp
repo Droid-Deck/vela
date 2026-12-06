@@ -1,10 +1,11 @@
 #version 450
 // Derived from AMD FidelityFX SDK shaders (MIT); see ../amd/NOTICE.md. Modifications: GPL-3.0.
-// k2lu_v4: Deferred row-3 + rep2/rep3 register-lifetime split (3-row live cache, <48 regs on A740),
-// pure f16vec3 3x3 anisotropic Gaussian, FP16 Horner rational sigmoid for 8-bit rec4,
-// 0.75x/1.3333x HDR10 ceiling scale (cb7f.xy), and zero-u15_mid skipU2Write (cb7u.z).
+// k2lu_v4: Cooperative LM tiling of loadLogH (shared uvec2 sLog[31][31], 7.51 KB, safe span guard),
+// exact 6-SFU parallel Gaussian, pure f16vec3 3x3 anisotropic Gaussian, FP16 Horner rational sigmoid for rec4,
+// zero-conv FP16 bitpack, subgroupBroadcastFirst exposure, 0.75x/1.3333x HDR10 lift (cb7f.xy), skipU2Write (cb7u.z).
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #if defined(GL_AMD_gpu_shader_half_float)
 #extension GL_AMD_gpu_shader_half_float : require
 #elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
@@ -18,6 +19,8 @@
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_spirv_intrinsics : require
 #extension GL_EXT_samplerless_texture_functions : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, buffer_reference_align = 16, std430) readonly buffer CBVu { uvec4 value[4096]; };
@@ -45,11 +48,29 @@ spirv_instruction(set = "GLSL.std.450", id = 80) vec3 spvNMax(vec3, vec3);
 spirv_instruction (extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6019, 6018], id = 4452)
 uint spvSUDot_uint_uint_uint(uint arg0, uint arg1, spirv_literal uint packedFormat);
 
-const float kLogScale = 0.08137547969818115234375;
-const float kExpScale = 12.28870391845703125;
-const float kInv150   = 0.006666666828095912933349609375;
-const float kDotScale = 0.0007044409285299479961395263671875;
-const float kGaussK   = -3.2654933929443359375;
+const float kLogScale   = 0.08137547969818115234375;
+const float kExpScale   = 12.28870391845703125;
+const float kInv150     = 0.006666666828095912933349609375;
+const float kDotScale   = 0.0007044409285299479961395263671875;
+const float kHalfGaussK = -1.63274669647216796875; // 0.5 * (-3.2654933929443359375) exact IEEE-754
+
+// Cooperative render-log tile: 31x31x8B = 7,688 B (<= 8 KB = max 4 WGs/SP on A740 @ 256 threads/WG, odd stride = 0 bank conflicts).
+shared uvec2 sLog[31][31];
+
+uvec2 packLogH(f16vec3 v)
+{
+    return uvec2(
+        pack32(u16vec2(float16BitsToUint16(v.x), float16BitsToUint16(v.y))),
+        uint(float16BitsToUint16(v.z))
+    );
+}
+
+f16vec3 unpackLogH(uvec2 p)
+{
+    f16vec2 xy = uint16BitsToFloat16(unpack16(p.x));
+    float16_t z = uint16BitsToFloat16(uint16_t(p.y));
+    return f16vec3(xy.x, xy.y, z);
+}
 
 float dotRow(uvec4 xw, uint bias, uint w0, uint w1, uint w2, uint w3)
 {
@@ -92,20 +113,12 @@ f16vec3 loadLogH(uint t3Idx, int x, int y, float scale150)
     return f16vec3(lc);
 }
 
-float16_t q4h(float v)
-{
-    float v2 = v * v;
-    return float16_t(v2 * v2);
-}
-
 void doPixel(
     uvec2 coord, float cx, float cy, int ix, int iy,
     float thetaRaw, float sx, float sy, float blend, f16vec4 rec4, f16vec3 repH,
     vec4 cb0, float invExpVal, bool doInvLog, bool skipU2Write,
     float16_t histStoreScale,
-    f16vec3 c00, f16vec3 c10, f16vec3 c20,
-    f16vec3 c01, f16vec3 c11, f16vec3 c21,
-    f16vec3 c02, f16vec3 c12, f16vec3 c22)
+    bool useLm, int rxMin, int ryMin, uint t3Idx, int rwMax, int rhMax, float scale150)
 {
     imageStore(gImg16[pc.uavBase + 6u], ivec2(coord), vec4(rec4));
 
@@ -122,42 +135,64 @@ void doPixel(
     float dx0 = (float(ix) - cx) * hx;
     float dy0 = (float(iy) - cy) * hy;
 
-    float alpha = (kGaussK * hx) * (2.0 * a * dx0 + c * dy0);
-    float beta  = (kGaussK * a) * (hx * hx);
-    float gamma = (kGaussK * hy) * (2.0 * b * dy0 + c * dx0);
-    float delta = (kGaussK * b) * (hy * hy);
-    float eps   = (kGaussK * c) * (hx * hy);
+    // Exact 6-SFU parallel Gaussian (half-exponent form: 6 parallel exp2, 0 reciprocals, safe past 3x UP!)
+    float alpha = (kHalfGaussK * hx) * (2.0 * a * dx0 + c * dy0);
+    float beta  = (kHalfGaussK * a) * (hx * hx);
+    float gamma = (kHalfGaussK * hy) * (2.0 * b * dy0 + c * dx0);
+    float delta = (kHalfGaussK * b) * (hy * hy);
+    float eps   = (kHalfGaussK * c) * (hx * hy);
 
-    float Ax = exp2(0.25 * alpha); float invAx = 1.0 / Ax;
-    float Bx = exp2(0.25 * beta);
-    float Ay = exp2(0.25 * gamma); float invAy = 1.0 / Ay;
-    float By = exp2(0.25 * delta);
-    float Cq = exp2(0.25 * eps);   float invCq = 1.0 / Cq;
+    float h01 = exp2(beta - alpha);
+    float h21 = exp2(beta + alpha);
+    float h10 = exp2(delta - gamma);
+    float h12 = exp2(delta + gamma);
+    float hC  = exp2(eps);
+    float hiC = exp2(-eps);
 
-    float xm = invAx * Bx;
-    float xp = Ax * Bx;
-    float ym = invAy * By;
-    float yp = Ay * By;
+    float t00 = (h01 * hC)  * h10; float16_t w00 = float16_t(t00 * t00);
+    float16_t w10 = float16_t(h10 * h10);
+    float t20 = (h21 * hiC) * h10; float16_t w20 = float16_t(t20 * t20);
+    float16_t w01 = float16_t(h01 * h01);
+    float16_t w21 = float16_t(h21 * h21);
+    float t02 = (h01 * hiC) * h12; float16_t w02 = float16_t(t02 * t02);
+    float16_t w12 = float16_t(h12 * h12);
+    float t22 = (h21 * hC)  * h12; float16_t w22 = float16_t(t22 * t22);
 
-    float16_t w00 = q4h((xm * ym) * Cq);
-    float16_t w10 = q4h(ym);
-    float16_t w20 = q4h((xp * ym) * invCq);
-    float16_t w01 = q4h(xm);
-    float16_t w21 = q4h(xp);
-    float16_t w02 = q4h((xm * yp) * invCq);
-    float16_t w12 = q4h(yp);
-    float16_t w22 = q4h((xp * yp) * Cq);
+    int lx0 = clamp(ix - 1, 0, rwMax);
+    int lx1 = clamp(ix,     0, rwMax);
+    int lx2 = clamp(ix + 1, 0, rwMax);
+    int ly0 = clamp(iy - 1, 0, rhMax);
+    int ly1 = clamp(iy,     0, rhMax);
+    int ly2 = clamp(iy + 1, 0, rhMax);
 
-    // Pure f16vec3 3x3 anisotropic Gaussian accumulation (2x Adreno FP16 rate, half regs!)
-    f16vec3 acc = c11;
-    acc = fma(c00, f16vec3(w00), acc);
-    acc = fma(c10, f16vec3(w10), acc);
-    acc = fma(c20, f16vec3(w20), acc);
-    acc = fma(c01, f16vec3(w01), acc);
-    acc = fma(c21, f16vec3(w21), acc);
-    acc = fma(c02, f16vec3(w02), acc);
-    acc = fma(c12, f16vec3(w12), acc);
-    acc = fma(c22, f16vec3(w22), acc);
+    // Stream 3x3 LM taps directly into f16vec3 FMA accumulator (1 uniform branch, 0 inner branches, frees ~18 full regs!)
+    f16vec3 acc;
+    if (useLm)
+    {
+        int sx0 = lx0 - rxMin, sx1 = lx1 - rxMin, sx2 = lx2 - rxMin;
+        int sy0 = ly0 - ryMin, sy1 = ly1 - ryMin, sy2 = ly2 - ryMin;
+        acc = unpackLogH(sLog[sy1][sx1]);
+        acc = fma(unpackLogH(sLog[sy0][sx0]), f16vec3(w00), acc);
+        acc = fma(unpackLogH(sLog[sy0][sx1]), f16vec3(w10), acc);
+        acc = fma(unpackLogH(sLog[sy0][sx2]), f16vec3(w20), acc);
+        acc = fma(unpackLogH(sLog[sy1][sx0]), f16vec3(w01), acc);
+        acc = fma(unpackLogH(sLog[sy1][sx2]), f16vec3(w21), acc);
+        acc = fma(unpackLogH(sLog[sy2][sx0]), f16vec3(w02), acc);
+        acc = fma(unpackLogH(sLog[sy2][sx1]), f16vec3(w12), acc);
+        acc = fma(unpackLogH(sLog[sy2][sx2]), f16vec3(w22), acc);
+    }
+    else
+    {
+        acc = loadLogH(t3Idx, lx1, ly1, scale150);
+        acc = fma(loadLogH(t3Idx, lx0, ly0, scale150), f16vec3(w00), acc);
+        acc = fma(loadLogH(t3Idx, lx1, ly0, scale150), f16vec3(w10), acc);
+        acc = fma(loadLogH(t3Idx, lx2, ly0, scale150), f16vec3(w20), acc);
+        acc = fma(loadLogH(t3Idx, lx0, ly1, scale150), f16vec3(w01), acc);
+        acc = fma(loadLogH(t3Idx, lx2, ly1, scale150), f16vec3(w21), acc);
+        acc = fma(loadLogH(t3Idx, lx0, ly2, scale150), f16vec3(w02), acc);
+        acc = fma(loadLogH(t3Idx, lx1, ly2, scale150), f16vec3(w12), acc);
+        acc = fma(loadLogH(t3Idx, lx2, ly2, scale150), f16vec3(w22), acc);
+    }
 
     float16_t invSumW = float16_t(1.0) / (float16_t(1.0) + (w00 + w10) + (w20 + w01) + (w21 + w02) + (w12 + w22));
     f16vec3 filt = acc * invSumW;
@@ -185,11 +220,15 @@ void main()
     uvec4 cb4u = CBVu(pc.cbAddr).value[4u];
     uint halfW = cb4u.x >> 1u;
     uint halfH = cb4u.y >> 1u;
+    uint wgBx0 = gl_WorkGroupID.x << 4u;
+    uint wgBy0 = gl_WorkGroupID.y << 4u;
+    if (wgBx0 >= halfW || wgBy0 >= halfH) return;
+
     uint lid = gl_LocalInvocationID.x;
     uint lid2 = lid >> 1u;
-    uint bx = ((lid & 1u) | (gl_WorkGroupID.x << 4u)) | (lid2 & 14u);
-    uint by = (((lid >> 5u) << 1u) | (lid2 & 1u)) + (gl_WorkGroupID.y << 4u);
-    if (bx >= halfW || by >= halfH) return;
+    uint bx = ((lid & 1u) | wgBx0) | (lid2 & 14u);
+    uint by = (((lid >> 5u) << 1u) | (lid2 & 1u)) + wgBy0;
+    bool inBounds = (bx < halfW && by < halfH);
 
     vec4 cb0  = CBVf(pc.cbAddr).value[0u];
     vec4 cb1  = CBVf(pc.cbAddr).value[1u];
@@ -198,14 +237,46 @@ void main()
     vec4 cb7f = CBVf(pc.cbAddr).value[7u];
     uvec4 cb7u = CBVu(pc.cbAddr).value[7u];
 
-    uvec4 xw = InterBuf(pc.interAddr).value[by * halfW + bx];
-
-    float expVal = texelFetch(gTex32[pc.srvBase + 17u], ivec2(0, 0), 0).x / cb5f.y;
-    float invExpVal = 1.0 / expVal;
-    float scale150 = expVal * 150.0;
+    float expRaw = 0.0;
+    if (subgroupElect()) expRaw = texelFetch(gTex32[pc.srvBase + 17u], ivec2(0, 0), 0).x;
+    float expVal = subgroupBroadcastFirst(expRaw) / cb5f.y;
+    float invExpVal = subgroupBroadcastFirst(1.0 / expVal);
+    float scale150 = subgroupBroadcastFirst(expVal * 150.0);
     uint t3Idx = pc.srvBase + 3u;
     int rwMax = int(cb4u.w - 1u);
     int rhMax = int(cb5u.x - 1u);
+
+    // Cooperative LM tiling of loadLogH across 32x32 output WG (uniform span check + barrier before !inBounds return!)
+    uint wgBx1 = min(wgBx0 + 15u, halfW - 1u);
+    uint wgBy1 = min(wgBy0 + 15u, halfH - 1u);
+    float wgCxMin = (cb1.z - 0.5) + cb1.x * (float(wgBx0 << 1u) + 0.5);
+    float wgCxMax = ((cb1.z - 0.5) + cb1.x * (float(wgBx1 << 1u) + 0.5)) + cb1.x;
+    float wgCyMin = (cb1.w - 0.5) + cb1.y * (float(wgBy0 << 1u) + 0.5);
+    float wgCyMax = ((cb1.w - 0.5) + cb1.y * (float(wgBy1 << 1u) + 0.5)) + cb1.y;
+    int rxMin = clamp(int(roundEven(wgCxMin)) - 1, 0, rwMax);
+    int rxMax = clamp(int(roundEven(wgCxMax)) + 1, 0, rwMax);
+    int ryMin = clamp(int(roundEven(wgCyMin)) - 1, 0, rhMax);
+    int ryMax = clamp(int(roundEven(wgCyMax)) + 1, 0, rhMax);
+    int tileW = rxMax - rxMin + 1;
+    int tileH = ryMax - ryMin + 1;
+    bool useLm = (cb1.x > 0.0 && cb1.y > 0.0 && tileW >= 1 && tileW <= 31 && tileH >= 1 && tileH <= 31);
+
+    if (useLm)
+    {
+        uint total = uint(tileW * tileH);
+        for (uint idx = lid; idx < total; idx += 256u)
+        {
+            uint ly = idx / uint(tileW);
+            uint lx = idx - ly * uint(tileW);
+            sLog[ly][lx] = packLogH(loadLogH(t3Idx, rxMin + int(lx), ryMin + int(ly), scale150));
+        }
+        barrier();
+    }
+
+    if (!inBounds) return;
+
+    uvec4 xw = InterBuf(pc.interAddr).value[by * halfW + bx];
+
     bool doInvLog = (cb5u.w == 0u);
     bool skipU2Write = (cb7u.z != 0u);
     float16_t histStoreScale = (cb7f.x > 0.0) ? float16_t(cb7f.x) : float16_t(1.0);
@@ -223,41 +294,9 @@ void main()
     int ix1 = int(roundEven(cx1));
     int iy0 = int(roundEven(cy0));
     int iy1 = int(roundEven(cy1));
-    bool shiftX = (ix1 != ix0);
-    bool shiftY = (iy1 != iy0);
-
-    int x0 = clamp(ix0 - 1, 0, rwMax);
-    int x1 = clamp(ix0,     0, rwMax);
-    int x2 = clamp(ix0 + 1, 0, rwMax);
-    int x3 = clamp(ix1 + 1, 0, rwMax);
-    int y0 = clamp(iy0 - 1, 0, rhMax);
-    int y1 = clamp(iy0,     0, rhMax);
-    int y2 = clamp(iy0 + 1, 0, rhMax);
-
-    // Phase 1: ONLY top-row reprojected (rep0, rep1) + rows 0..2 (p00..p32) live!
-    // Defers row 3 (p03..p33) and rep2/rep3 until after top-row pixels complete -> drops below 48-reg cliff!
-    f16vec3 rep0 = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0,      oy0), 0).xyz) * histLoadScale;
-    f16vec3 rep1 = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0 | 1u, oy0), 0).xyz) * histLoadScale;
-
-    f16vec3 p00 = loadLogH(t3Idx, x0, y0, scale150);
-    f16vec3 p10 = loadLogH(t3Idx, x1, y0, scale150);
-    f16vec3 p20 = loadLogH(t3Idx, x2, y0, scale150);
-    f16vec3 p01 = loadLogH(t3Idx, x0, y1, scale150);
-    f16vec3 p11 = loadLogH(t3Idx, x1, y1, scale150);
-    f16vec3 p21 = loadLogH(t3Idx, x2, y1, scale150);
-    f16vec3 p02 = loadLogH(t3Idx, x0, y2, scale150);
-    f16vec3 p12 = loadLogH(t3Idx, x1, y2, scale150);
-    f16vec3 p22 = loadLogH(t3Idx, x2, y2, scale150);
-
-    f16vec3 p30 = p20, p31 = p21, p32 = p22;
-    if (shiftX)
-    {
-        p30 = loadLogH(t3Idx, x3, y0, scale150);
-        p31 = loadLogH(t3Idx, x3, y1, scale150);
-        p32 = loadLogH(t3Idx, x3, y2, scale150);
-    }
 
     {
+        f16vec3 repH = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0, oy0), 0).xyz) * histLoadScale;
         f16vec4 rec4 = sigmRec4H(vec4(
             dotRow(xw, 8243u, 4076016118u, 65145851u, 4161015800u, 3607434231u),
             dotRow(xw, 13618u, 4077520126u, 3907839227u, 4212124919u, 3691584503u),
@@ -267,13 +306,12 @@ void main()
         float sxf = 2.0 * sigm(xw, 4294963218u, 484450800u, 571471337u, 3672961521u, 33107756u);
         float syf = 2.0 * sigm(xw, 1547u, 433916658u, 620227561u, 218820826u, 3995140127u);
         float blf = sigm(xw, 26031u, 739642589u, 2447388427u, 3457802983u, 4015050658u);
-        doPixel(uvec2(ox0, oy0), cx0, cy0, ix0, iy0, thetaRaw, sxf, syf, blf, rec4, rep0,
+        doPixel(uvec2(ox0, oy0), cx0, cy0, ix0, iy0, thetaRaw, sxf, syf, blf, rec4, repH,
                 cb0, invExpVal, doInvLog, skipU2Write, histStoreScale,
-                p00, p10, p20,
-                p01, p11, p21,
-                p02, p12, p22);
+                useLm, rxMin, ryMin, t3Idx, rwMax, rhMax, scale150);
     }
     {
+        f16vec3 repH = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0 | 1u, oy0), 0).xyz) * histLoadScale;
         f16vec4 rec4 = sigmRec4H(vec4(
             dotRow(xw, 9651u, 3891794414u, 81921028u, 4110752496u, 3624276725u),
             dotRow(xw, 15282u, 4277600263u, 3924352503u, 4110739456u, 3758957304u),
@@ -283,28 +321,12 @@ void main()
         float sxf = 2.0 * sigm(xw, 4294967058u, 100076519u, 704771042u, 3706650618u, 255136500u);
         float syf = 2.0 * sigm(xw, 7691u, 82444525u, 535227874u, 101316829u, 4232572668u);
         float blf = sigm(xw, 44079u, 854003165u, 2834892542u, 3292192784u, 2831992537u);
-        doPixel(uvec2(ox0 | 1u, oy0), cx1, cy0, ix1, iy0, thetaRaw, sxf, syf, blf, rec4, rep1,
+        doPixel(uvec2(ox0 | 1u, oy0), cx1, cy0, ix1, iy0, thetaRaw, sxf, syf, blf, rec4, repH,
                 cb0, invExpVal, doInvLog, skipU2Write, histStoreScale,
-                shiftX ? p10 : p00, shiftX ? p20 : p10, shiftX ? p30 : p20,
-                shiftX ? p11 : p01, shiftX ? p21 : p11, shiftX ? p31 : p21,
-                shiftX ? p12 : p02, shiftX ? p22 : p12, shiftX ? p32 : p22);
+                useLm, rxMin, ryMin, t3Idx, rwMax, rhMax, scale150);
     }
-
-    // Phase 2: rep0/rep1 dead; shift 3-row cache in-place when shiftY and load deferred row 3 + rep2/rep3!
-    if (shiftY)
     {
-        int y3 = clamp(iy1 + 1, 0, rhMax);
-        p00 = p01; p10 = p11; p20 = p21; p30 = p31;
-        p01 = p02; p11 = p12; p21 = p22; p31 = p32;
-        p02 = loadLogH(t3Idx, x0, y3, scale150);
-        p12 = loadLogH(t3Idx, x1, y3, scale150);
-        p22 = loadLogH(t3Idx, x2, y3, scale150);
-        p32 = shiftX ? loadLogH(t3Idx, x3, y3, scale150) : p22;
-    }
-    f16vec3 rep2 = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0,      oy0 | 1u), 0).xyz) * histLoadScale;
-    f16vec3 rep3 = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0 | 1u, oy0 | 1u), 0).xyz) * histLoadScale;
-
-    {
+        f16vec3 repH = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0, oy0 | 1u), 0).xyz) * histLoadScale;
         f16vec4 rec4 = sigmRec4H(vec4(
             dotRow(xw, 2099u, 4143582211u, 82648308u, 4262006270u, 3657765358u),
             dotRow(xw, 14514u, 4079485179u, 3808558831u, 335865326u, 3707371497u),
@@ -314,13 +336,12 @@ void main()
         float sxf = 2.0 * sigm(xw, 2706u, 82000116u, 67568597u, 3706646509u, 435886618u);
         float syf = 2.0 * sigm(xw, 4235u, 4225251584u, 4210425300u, 403631319u, 504165129u);
         float blf = sigm(xw, 4294944687u, 2132404176u, 335151977u, 219214022u, 4044113365u);
-        doPixel(uvec2(ox0, oy0 | 1u), cx0, cy1, ix0, iy1, thetaRaw, sxf, syf, blf, rec4, rep2,
+        doPixel(uvec2(ox0, oy0 | 1u), cx0, cy1, ix0, iy1, thetaRaw, sxf, syf, blf, rec4, repH,
                 cb0, invExpVal, doInvLog, skipU2Write, histStoreScale,
-                p00, p10, p20,
-                p01, p11, p21,
-                p02, p12, p22);
+                useLm, rxMin, ryMin, t3Idx, rwMax, rhMax, scale150);
     }
     {
+        f16vec3 repH = f16vec3(texelFetch(gTex16[pc.srvBase + 9u], ivec2(ox0 | 1u, oy0 | 1u), 0).xyz) * histLoadScale;
         f16vec4 rec4 = sigmRec4H(vec4(
             dotRow(xw, 7219u, 3958444789u, 81988095u, 4094302196u, 3641251828u),
             dotRow(xw, 25394u, 4228648175u, 3974163444u, 166715386u, 3320908029u),
@@ -330,10 +351,8 @@ void main()
         float sxf = 2.0 * sigm(xw, 4294960530u, 183574763u, 655487199u, 3924427524u, 405083382u);
         float syf = 2.0 * sigm(xw, 4294965131u, 64696313u, 251522015u, 571144163u, 455340541u);
         float blf = sigm(xw, 20911u, 989003236u, 4006483742u, 3678458846u, 4274259915u);
-        doPixel(uvec2(ox0 | 1u, oy0 | 1u), cx1, cy1, ix1, iy1, thetaRaw, sxf, syf, blf, rec4, rep3,
+        doPixel(uvec2(ox0 | 1u, oy0 | 1u), cx1, cy1, ix1, iy1, thetaRaw, sxf, syf, blf, rec4, repH,
                 cb0, invExpVal, doInvLog, skipU2Write, histStoreScale,
-                shiftX ? p10 : p00, shiftX ? p20 : p10, shiftX ? p30 : p20,
-                shiftX ? p11 : p01, shiftX ? p21 : p11, shiftX ? p31 : p21,
-                shiftX ? p12 : p02, shiftX ? p22 : p12, shiftX ? p32 : p22);
+                useLm, rxMin, ryMin, t3Idx, rwMax, rhMax, scale150);
     }
 }

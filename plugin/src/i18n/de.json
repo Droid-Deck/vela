@@ -339,5 +339,21 @@
   "ui.noBuiltinTitle": "Kein integriertes DLSS / FSR / XeSS",
   "ui.noBuiltinDesc": "Dieses Spiel hat keinen integrierten Upscaler. Nutze stattdessen Universal NPU Upscaling:",
   "ui.enableUniversalCta": "Universal NPU Upscaling aktivieren ({model})",
-  "ui.openNpuSetup": "System-Tab zur NPU-Einrichtung öffnen"
+  "ui.openNpuSetup": "System-Tab zur NPU-Einrichtung öffnen",
+  "fastgrid.540": "540p Ausgewogen",
+  "fastgrid.540Note": "0,75× · 720p/800p",
+  "npu_extra.sr.inRes": "Quellauflösung",
+  "ui.pill.fgPaused": "FG · Pausiert ({fps} FPS)",
+  "ui.status.paused": "Pausiert",
+  "npu_extra.fg.pausedHintResume": "Pausiert bei {fps} Basis-FPS (setzt über {resume} FPS fort). Grafik senken oder FrameGen weiterlaufen lassen.",
+  "npu_extra.fg.keepRunning": "FrameGen weiterlaufen lassen",
+  "npu_extra.fg.reenableGuard": "Auto-Pause bei niedrigen FPS aktivieren",
+  "npu_extra.fg.fastTip": "FrameGen Qualität zusammen mit NPU-Upscaling erzeugt hohe Last. Der Modus Schnell sorgt für ruhigere Frametimes.",
+  "npu_extra.fg.switchFast": "Auf Schnell wechseln",
+  "npu_extra.fg.latencyFlexTip": "Reflex / Niedrige Latenz im Spiel ist aktiv und kann die Basis-FPS mit FrameGen senken. Deaktiviere es in den Spieleinstellungen.",
+  "npu_upd.uninstallUser": "NPU-Paket deinstallieren",
+  "npu_upd.uninstallConfirm": "Deinstallation bestätigen",
+  "npu_upd.uninstalled": "NPU-Paket entfernt",
+  "npu_upd.canMigrate": "Dein System unterstützt jetzt passwortfreie Benutzer-NPU-Installationen.",
+  "up.managedByStore": "Verwaltet vom Armada Store"
 }

@@ -1,25 +1,25 @@
 #!/bin/sh
-# Vela NPU system part, package 34: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR (CuNNy-4x24/4x32/8x32 2x & 1.5x SSAA incl. 1080p/1200p/1440p/1600p, QuickSRNet) & ML FrameGen 2.2 on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
+# Vela NPU system part, package 35: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR (CuNNy-4x24/4x32/8x32 2x & 1.5x SSAA incl. 1080p/1200p/1440p/1600p, QuickSRNet) & ML FrameGen 2.2 on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
 # Snapdragon 8 Gen 3, SM8650; Snapdragon 8 Elite, SM8750, experimental; Snapdragon 8 Elite Gen 5, SM8850, experimental).
 # Needs sudo ONCE (it adds a system extension, a udev rule and system services). Run in Desktop mode -> Konsole, game closed:
 #   curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh | sudo sh
 # What it does:
-#   1. downloads vela-npu-sysext-34.raw (hardened NPU daemon with SR+FG co-scheduling, distro-agnostic ID=_any extension metadata, 18 One-View v3 FSR 4 graphs incl. 1440p, 22 Universal NPU SR graphs incl. 0-spill CuNNy-4x32/8x32-NVL 1080p/1200p/1440p 2x & 1.5x SSAA, CuNNy-4x24-NVL 2x/1.5x/1440p/1600p & SESR-M11, 6 ML FrameGen graphs incl. 0-spill MIT Practical-RIFE v4.25-lite 288x160/256x160 & U8 FG 2.0 across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
+#   1. downloads vela-npu-sysext-35.raw (hardened NPU daemon with SR+FG co-scheduling, adaptive power scaling & --auto-chip-dir, distro-agnostic ID=_any extension metadata, 18 zero-spill P=6 One-View v3 FSR 4 graphs incl. 1440p, 22 Universal NPU SR graphs incl. 0-spill CuNNy-4x32/8x32-NVL 1080p/1200p/1440p 2x & 1.5x SSAA, CuNNy-4x24-NVL 2x/1.5x/1440p/1600p & SESR-M11, 6 ML FrameGen graphs incl. 0-spill MIT Practical-RIFE v4.25-lite 288x160/256x160, O=2 mlfi_fused_320_w8a8 & U8 FG 2.0 across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
 #      Qualcomm AI Engine Direct (QNN) runtime 2.47.0.260601, unmodified) and checks its sha256;
 #   2. reads the DSP shell and C++ runtime (3 files) read-only from your device's own dsp partition;
 #   3. installs both as systemd system extensions in /var/lib/extensions (nothing in armadaOS is overwritten), enables the
 #      NPU daemon, and checks each graph with a fixed input. Prints "Vela NPU: OK" or "Vela NPU: FAILED" + the reason.
-# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-34.raw>, --force.
+# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-35.raw>, --force.
 # The image carries the QNN runtime (no SDK download); library search paths: /usr/lib64/vela-npu only; root:root, umask 022.
 set -u
 umask 022
 export LC_ALL=C
-VER=34
-# TAG: the release that carries vela-npu-sysext-34.raw (Vela 0.19.0; the image is attached to that release as an asset)
-TAG=v0.19.0
+VER=35
+# TAG: the release that carries vela-npu-sysext-35.raw (Vela 0.20.0; the image is attached to that release as an asset)
+TAG=v0.20.0
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
-IMAGE_SHA256=f6128839716abea9a076c330ca6b08f7d2ab77ba4da4e64aefc09de290581e13
+IMAGE_SHA256=c47b969d85297a553f925ae6798d3a025f53baf19599221bd0144a421f4cd9c7
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.
@@ -248,7 +248,15 @@ npu_off() {
   say "To remove Vela NPU: uninstall-vela-npu.sh (with sudo)"
   exit 3
 }
-if ! systemctl restart $UNIT 2>/dev/null; then npu_exit4 && npu_off; fail "$UNIT did not start (journalctl -b -u $UNIT -u vela-npu-listener)"; fi
+# Stop OS-provided cdsprpcd.service (armadaOS PR #1035+) before starting vela-npu-listener.service to avoid AEE_EITEMBUSY (exit 32).
+systemctl stop cdsprpcd.service 2>/dev/null || true
+n=0; while pgrep -x cdsprpcd >/dev/null 2>&1 && [ $n -lt 5 ]; do sleep 1; n=$((n + 1)); done
+if ! systemctl restart $UNIT 2>/dev/null; then
+  npu_exit4 && npu_off
+  say "  --- service journal (last 20 lines) ---"
+  journalctl -b -u vela-npu-listener.service -u $UNIT --no-pager -n 20 2>/dev/null | sed 's/^/  /' || true
+  fail "$UNIT did not start (journalctl -b -u $UNIT -u vela-npu-listener)"
+fi
 sleep 3
 [ "$(systemctl is-active $UNIT)" = active ] || ! npu_exit4 || npu_off
 

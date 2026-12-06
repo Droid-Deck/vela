@@ -122,7 +122,11 @@ assert sgsr3.launch_off("x %command% -dx12", "x %command% -dx12", "y", False) ==
 # ---- ini
 ini = sgsr3.make_ini(template, {"ratio": "2.25"})
 assert sgsr3.ini_get(ini, "Upscalers", "Dx12Upscaler") == "sgsr3"
-assert sgsr3.ini_get(ini, "Spoofing", "Vulkan") == "false" and sgsr3.ini_get(ini, "Spoofing", "Dxgi") == "true"
+assert sgsr3.ini_get(ini, "Spoofing", "Vulkan") == "auto" and sgsr3.ini_get(ini, "Spoofing", "Dxgi") == "true"
+assert sgsr3.ini_get(ini, "Spoofing", "StreamlineSpoofing") == "auto"
+assert sgsr3.ini_get(ini, "Spoofing", "VulkanExtensionSpoofing") == "auto"
+ini_vk = sgsr3.make_ini(template, {"vulkan_spoof": True})
+assert sgsr3.ini_get(ini_vk, "Spoofing", "Vulkan") == "true" and sgsr3.ini_get(ini_vk, "Spoofing", "VulkanExtensionSpoofing") == "true"
 assert sgsr3.ini_get(ini, "Plugins", "LoadAsiPlugins") == "true"
 # 0.8.15: never an UpscaleRatioOverride (the game's preset sets the render), always LogLevel 2 (Info)
 assert sgsr3.ini_get(ini, "UpscaleRatio", "UpscaleRatioOverrideEnabled") == "false"
@@ -135,7 +139,8 @@ assert sgsr3.ini_set("[A]\nx=1\n", "C", "y", "2") == "[A]\nx=1\n\n[C]\ny=2\n"
 
 # the menu is hidden; FG, low latency and the limit off by default
 assert sgsr3.ini_get(ini, "Menu", "ShortcutKey") == "-1" and sgsr3.ini_get(ini, "Menu", "DisableSplash") == "true"
-assert sgsr3.ini_get(ini, "FrameGen", "Enabled") == "false" and sgsr3.ini_get(ini, "fakenvapi", "ForceReflex") == "auto"
+assert sgsr3.ini_get(ini, "FrameGen", "Enabled") == "false" and sgsr3.ini_get(ini, "fakenvapi", "ForceReflex") == "1"
+assert sgsr3.ini_get(ini, "fakenvapi", "ForceLatencyFlex") == "false"
 assert sgsr3.ini_get(ini, "Framerate", "FramerateLimit") == "auto"
 ini2 = sgsr3.make_ini(template, {"fg": True, "latency": True, "fps": "30"})
 # NOFG: frame generation off whatever an older Vela stored
@@ -144,10 +149,12 @@ assert sgsr3.ini_get(ini2, "FrameGen", "FGOutput") == "auto" and sgsr3.ini_get(i
 assert sgsr3.ini_get(ini2, "fakenvapi", "ForceReflex") == "2" and sgsr3.ini_get(ini2, "fakenvapi", "ForceLatencyFlex") == "true"
 assert sgsr3.ini_get(ini2, "Framerate", "FramerateLimit") == "30"
 assert len(ini2.splitlines()) == len(template.splitlines()), "every key exists in the template"
-# every input of the game is replaced; FSR pattern search only without an FSR DLL in the folder
-for k in ("EnableDlssInputs", "EnableXeSSInputs", "EnableFsr2Inputs", "UseFsr2Inputs", "EnableFsr3Inputs", "UseFsr3Inputs",
+# every input of the game is replaced; EnableFsr2/3Inputs stay "auto" so OptiScaler GameConfigs.cpp quirks apply; FSR pattern search only without an FSR DLL in the folder
+for k in ("EnableDlssInputs", "EnableXeSSInputs", "UseFsr2Inputs", "UseFsr3Inputs",
           "EnableFfxInputs", "UseFfxInputs"):
     assert sgsr3.ini_get(ini2, "Inputs", k) == "true", k
+for k in ("EnableFsr2Inputs", "EnableFsr3Inputs"):
+    assert sgsr3.ini_get(ini2, "Inputs", k) == "auto", k
 assert sgsr3.ini_get(sgsr3.make_ini(template, {"fsr_pattern": True}), "Inputs", "Fsr2Pattern") == "true"
 assert sgsr3.ini_get(ini2, "Inputs", "Fsr3Pattern") == "auto"
 assert sgsr3.fsr_pattern({"inputs": ["DLSS"]}) and not sgsr3.fsr_pattern({"inputs": ["FSR 2", "DLSS"]})

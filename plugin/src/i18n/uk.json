@@ -339,5 +339,21 @@
   "ui.noBuiltinTitle": "Немає вбудованого DLSS / FSR / XeSS",
   "ui.noBuiltinDesc": "У цій грі немає вбудованого апскейлера. Увімкніть універсальний NPU-апскейлінг:",
   "ui.enableUniversalCta": "Увімкнути універсальний NPU-апскейлінг ({model})",
-  "ui.openNpuSetup": "Відкрити вкладку Система для налаштування NPU"
+  "ui.openNpuSetup": "Відкрити вкладку Система для налаштування NPU",
+  "fastgrid.540": "540p Баланс",
+  "fastgrid.540Note": "0.75× · 720p/800p",
+  "npu_extra.sr.inRes": "Вихідна роздільність",
+  "ui.pill.fgPaused": "FG · Пауза ({fps} FPS)",
+  "ui.status.paused": "Пауза",
+  "npu_extra.fg.pausedHintResume": "Пауза при {fps} базових FPS (відновиться вище {resume} FPS). Знизьте графіку або залиште FrameGen увімкненим.",
+  "npu_extra.fg.keepRunning": "Залишити FrameGen увімкненим",
+  "npu_extra.fg.reenableGuard": "Увімкнути автопаузу за низького FPS",
+  "npu_extra.fg.fastTip": "Режим Якість FrameGen разом з апскейлом NPU додає навантаження. Швидкий режим забезпечує рівніший фреймпейсинг.",
+  "npu_extra.fg.switchFast": "Перемкнути на Швидкий",
+  "npu_extra.fg.latencyFlexTip": "У грі активний Reflex / Low Latency, що може знижувати базовий FPS із FrameGen. Спробуйте вимкнути його в налаштуваннях гри.",
+  "npu_upd.uninstallUser": "Видалити пакет NPU",
+  "npu_upd.uninstallConfirm": "Підтвердити видалення",
+  "npu_upd.uninstalled": "Пакет NPU видалено",
+  "npu_upd.canMigrate": "Ваша ОС тепер підтримує встановлення NPU для користувача без пароля.",
+  "up.managedByStore": "Керується через Armada Store"
 }

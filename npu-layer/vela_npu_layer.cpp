@@ -102,8 +102,8 @@ static void worker_live(long jobs) {
 #define VL_BUILD 26u   /* layer build number: reported in every ack and in the log; the manifest's implementation_version is the same number */
 #define VL_BUILD_PREV 12u   /* previous shipped layer build number (13 = PUB/lay13, not shipped) */
 #define NSLOT 8
-#define KSTEP 10  /* smooth 10-step bounded wait ladder + per-step UCHE invalidate (237k iters total: ~55 ms @ 680 MHz, ~165 ms @ 220 MHz) */
-static const uint32_t kWaitSteps[KSTEP] = {512u, 1024u, 2048u, 4096u, 8192u, 16384u, 24576u, 32768u, 49152u, 98304u};
+#define KSTEP 4  /* 4-step exponential bounded wait ladder + per-step UCHE invalidate (173k iters total: ~40-55 ms @ 680 MHz, ~120-165 ms @ 220 MHz; 8 barriers / 4 L2 flushes vs 20/10) */
+static const uint32_t kWaitSteps[KSTEP] = {1024u, 8192u, 32768u, 131072u};
 
 static double now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static int env_int(const char* n, int def) { const char* v = getenv(n); return v && *v ? atoi(v) : def; }
@@ -130,8 +130,8 @@ static void vlog(const char* f, ...) {
 }
 
 // Build 26: per-job events (kick recorded, executed secondary buffers merged, submit queued, worker got the job, E1 seen, kick sent, daemon done, WAIT recorded).
-// On with VELA_NPU_JOBLOG=1, or with VELA_VK_FSR4=1 (the Vulkan path the plugin sets); first 40 seqs and every 600th, plus every abnormal event (<= 200).
-static bool jl_env() { static const int on = [] { const char* v = getenv("VELA_NPU_JOBLOG"); if (v && *v) return v[0] != '0' ? 1 : 0; const char* f = getenv("VELA_VK_FSR4"); return f && !strcmp(f, "1") ? 1 : 0; }(); return on != 0; }
+// Strictly opt-in via VELA_NPU_JOBLOG=1 (never auto-enabled by VELA_VK_FSR4=1); first 40 seqs and every 600th, plus every abnormal event (<= 200).
+static bool jl_env() { static const int on = [] { const char* v = getenv("VELA_NPU_JOBLOG"); return (v && *v && v[0] != '0') ? 1 : 0; }(); return on != 0; }
 static bool jl_seq(uint64_t seq) { return jl_env() && (seq <= 40 || seq % 600 == 0); }
 static std::atomic<int> g_jlBad{0};
 static bool jl_bad() { return jl_env() && g_jlBad.fetch_add(1) < 200; }

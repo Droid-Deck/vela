@@ -1,14 +1,12 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-#if defined(GL_AMD_gpu_shader_half_float)
-#extension GL_AMD_gpu_shader_half_float : require
-#elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
+#extension GL_EXT_shader_explicit_arithmetic_types : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#else
-#error No FP16 extension
-#endif
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 // GPU FP16 GameMV -> Stage 3 bridge with 4-metric scene-cut + dead-GameMV detector in existing 16-byte cutBuf!
-layout(local_size_x = 16, local_size_y = 16) in;
+// Adreno 740 ir3: 16x8 THREAD128 eliminates sWgSum barriers when gl_NumSubgroups == 1 + zero-conv FP16 pack32!
+layout(local_size_x = 16, local_size_y = 8) in;
 
 layout(set = 0, binding = 0) uniform mediump sampler2D uImg0;
 layout(set = 0, binding = 1) uniform mediump sampler2D uImg1;
@@ -45,9 +43,16 @@ f16vec3 samplePerceptual(mediump sampler2D img, vec2 uv, vec2 halfTexel) {
     return c;
 }
 
+uint pack2h(float16_t a, float16_t b) {
+    return pack32(u16vec2(float16BitsToUint16(a), float16BitsToUint16(b)));
+}
+
 void main() {
-    if (gl_LocalInvocationIndex < 4u) sWgSum[gl_LocalInvocationIndex] = 0u;
-    barrier();
+    bool multiSg = (gl_NumSubgroups > 1u);
+    if (multiSg) {
+        if (gl_LocalInvocationIndex < 4u) sWgSum[gl_LocalInvocationIndex] = 0u;
+        barrier();
+    }
 
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     uvec4 localStats = uvec4(0u);
@@ -98,35 +103,44 @@ void main() {
             );
 
             uS3In.data[base4 + 0u] = uvec4(
-                packHalf2x16(vec2(gw0.r, gw0.g)),
-                packHalf2x16(vec2(gw0.b, gw1.r)),
-                packHalf2x16(vec2(gw1.g, gw1.b)),
-                packHalf2x16(vec2(ml0.r, ml0.g)));
+                pack2h(gw0.r, gw0.g),
+                pack2h(gw0.b, gw1.r),
+                pack2h(gw1.g, gw1.b),
+                pack2h(ml0.r, ml0.g));
             uS3In.data[base4 + 1u] = uvec4(
-                packHalf2x16(vec2(ml0.b, ml1.r)),
-                packHalf2x16(vec2(ml1.g, ml1.b)),
-                packHalf2x16(vec2(v0,    v1)),
-                packHalf2x16(vec2(c0.r,  c0.g)));
+                pack2h(ml0.b, ml1.r),
+                pack2h(ml1.g, ml1.b),
+                pack2h(v0,    v1),
+                pack2h(c0.r,  c0.g));
             uS3In.data[base4 + 2u] = uvec4(
-                packHalf2x16(vec2(c0.b,  c1.r)),
-                packHalf2x16(vec2(c1.g,  c1.b)),
-                packHalf2x16(vec2(dy01,  abs(ygw0 - ygw1))),
-                packHalf2x16(vec2(abs(ygw0 - yml0), warpErr)));
+                pack2h(c0.b,  c1.r),
+                pack2h(c1.g,  c1.b),
+                pack2h(dy01,  abs(ygw0 - ygw1)),
+                pack2h(abs(ygw0 - yml0), warpErr));
         }
     }
 
     uvec4 sgSum = subgroupAdd(localStats);
-    if (subgroupElect()) {
-        if (sgSum.x != 0u) atomicAdd(sWgSum[0], sgSum.x);
-        if (sgSum.y != 0u) atomicAdd(sWgSum[1], sgSum.y);
-        if (sgSum.z != 0u) atomicAdd(sWgSum[2], sgSum.z);
-        if (sgSum.w != 0u) atomicAdd(sWgSum[3], sgSum.w);
-    }
-    barrier();
-    if (gl_LocalInvocationIndex == 0u) {
-        if (sWgSum[0] != 0u) atomicAdd(uCut.sumDy, sWgSum[0]);
-        if (sWgSum[1] != 0u) atomicAdd(uCut.sumWarpErr, sWgSum[1]);
-        if (sWgSum[2] != 0u) atomicAdd(uCut.sumWeber, sWgSum[2]);
-        if (sWgSum[3] != 0u) atomicAdd(uCut.brokenCnt, sWgSum[3]);
+    if (!multiSg) {
+        if (subgroupElect()) {
+            if (sgSum.x != 0u) atomicAdd(uCut.sumDy, sgSum.x);
+            if (sgSum.y != 0u) atomicAdd(uCut.sumWarpErr, sgSum.y);
+            if (sgSum.z != 0u) atomicAdd(uCut.sumWeber, sgSum.z);
+            if (sgSum.w != 0u) atomicAdd(uCut.brokenCnt, sgSum.w);
+        }
+    } else {
+        if (subgroupElect()) {
+            if (sgSum.x != 0u) atomicAdd(sWgSum[0], sgSum.x);
+            if (sgSum.y != 0u) atomicAdd(sWgSum[1], sgSum.y);
+            if (sgSum.z != 0u) atomicAdd(sWgSum[2], sgSum.z);
+            if (sgSum.w != 0u) atomicAdd(sWgSum[3], sgSum.w);
+        }
+        barrier();
+        if (gl_LocalInvocationIndex == 0u) {
+            if (sWgSum[0] != 0u) atomicAdd(uCut.sumDy, sWgSum[0]);
+            if (sWgSum[1] != 0u) atomicAdd(uCut.sumWarpErr, sWgSum[1]);
+            if (sWgSum[2] != 0u) atomicAdd(uCut.sumWeber, sWgSum[2]);
+            if (sWgSum[3] != 0u) atomicAdd(uCut.brokenCnt, sWgSum[3]);
+        }
     }
 }

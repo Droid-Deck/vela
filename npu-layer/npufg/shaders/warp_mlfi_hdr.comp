@@ -1,7 +1,6 @@
 #version 450
-// Sprint 1+2 Overhaul: Native rgba16f HDR scRGB / HDR10 Synthesis Pass
-// Full parity with warp_mlfi.comp: anti-ringing 5-tap Catmull-Rom (preserves full scRGB range via [cMin,cMax]),
-// sparse 2x2 flow snapping, B1 GameMV fix + occHard, half-res L2 HUD mask, Wave64 (8x8), single invDenom, 3x kinematics.
+// FrameGen 2.2 Wave 2 Adreno 740 ir3: Specialized 16x8 THREAD128 Native rgba16f HDR scRGB / HDR10 Synthesis Pass
+// Full parity with warp_mlfi.comp: spec constants fold dead sTile/barrier()/unused quad-swaps + 2x2 quad-tiled subgroup!
 #extension GL_KHR_shader_subgroup_quad : require
 #extension GL_KHR_shader_subgroup_vote : require
 #if defined(GL_AMD_gpu_shader_half_float)
@@ -12,7 +11,13 @@
 #error No FP16 extension
 #endif
 
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(constant_id = 0) const uint SPEC_IS_RIFE     = 0u;
+layout(constant_id = 1) const uint SPEC_HAS_GAMEMV  = 0u;
+layout(constant_id = 2) const uint SPEC_IS_UNBIASED = 0u;
+layout(constant_id = 3) const uint SPEC_HUD_ON      = 1u;
+layout(constant_id = 4) const uint SPEC_IS_3X       = 0u;
 
 layout(set = 0, binding = 0) uniform mediump sampler2D uImg0;
 layout(set = 0, binding = 1) uniform mediump sampler2D uImg1;
@@ -31,7 +36,7 @@ layout(push_constant) uniform PC {
     float t;
 } pc;
 
-shared uvec2 sTile[8][8];
+shared uvec2 sTile[8][16];
 
 uvec2 packRgb16(f16vec3 c) {
     return uvec2(packHalf2x16(vec2(c.r, c.g)), packHalf2x16(vec2(c.b, 0.0)));
@@ -123,20 +128,25 @@ f16vec3 sampleCatmullRom5(mediump sampler2D tex, vec2 uv, vec2 texSize, vec2 inv
 }
 
 void main() {
-    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    uint qIdx = gl_LocalInvocationIndex >> 2u;
+    uint qLane = gl_LocalInvocationIndex & 3u;
+    ivec2 lid = ivec2(((qIdx & 7u) << 1u) | (qLane & 1u), ((qIdx >> 3u) << 1u) | (qLane >> 1u));
+    ivec2 gid = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8) + lid;
     bool inBounds = (gid.x < pc.outW && gid.y < pc.outH);
     ivec2 pgid = min(gid, ivec2(pc.outW - 1, pc.outH - 1));
     ivec2 hgid = pgid >> 1;
-    bool isQuadLeader = inBounds && (((gid.x | gid.y) & 1) == 0);
+    bool isQuadLeader = inBounds && (qLane == 0u);
 
-    bool sceneCut   = (pc.flags & 1) != 0;
-    bool isHdr      = (pc.flags & 2) != 0;
-    bool hasGameMv  = (pc.flags & 4) != 0;
-    bool hudOn      = (pc.flags & 8) != 0;
-    bool updHud     = (pc.flags & 16) != 0;
-    bool resetHud   = (pc.flags & 32) != 0;
-    bool isUnbiased = (pc.flags & 64) != 0;
-    bool isRife      = (pc.flags & 128) != 0;
+    const bool isRife     = (SPEC_IS_RIFE != 0u);
+    const bool hasGameMv  = (SPEC_HAS_GAMEMV != 0u);
+    const bool isUnbiased = (SPEC_IS_UNBIASED != 0u);
+    const bool hudOn      = (SPEC_HUD_ON != 0u);
+    const bool is3x       = (SPEC_IS_3X != 0u);
+
+    bool sceneCut    = (pc.flags & 1) != 0;
+    bool isHdr       = (pc.flags & 2) != 0;
+    bool updHud      = (pc.flags & 16) != 0;
+    bool resetHud    = (pc.flags & 32) != 0;
     bool isNativeT   = (pc.flags & 256) != 0;
     bool useSplatOcc = (pc.flags & 512) != 0;
     bool isPqHdr     = (pc.flags & 1024) != 0;
@@ -155,7 +165,6 @@ void main() {
         vec2 texSize = vec2(pc.outW, pc.outH);
         vec2 invSize = 1.0 / texSize;
         vec2 uv = (vec2(pgid) + 0.5) * invSize;
-        bool is3x = (!isNativeT) && (abs(pc.t - 0.5) > 0.01);
 
         vec4 fl = texture(uFlowTex, uv);
         vec2 flSampleUv = uv;
@@ -186,11 +195,16 @@ void main() {
         float mvMag2 = max(dot(fl0, fl0), dot(fl1, fl1));
         float mvBase2 = is3x ? max(dot(fl.xy, fl.xy), dot(fl.zw, fl.zw)) : mvMag2;
 
-        f16vec2 prevHudRg = (hudOn && !resetHud) ? f16vec2(texelFetch(uPrevHudMask, hgid, 0).rg) : f16vec2(0.0);
+        // 4x fewer uPrevHudMask fetches (-1.55M fetches/f @ 1080p) via exact 2x2 quad-leader fetch + subgroupQuadBroadcast!
+        f16vec2 prevHudRg = f16vec2(0.0);
+        if (hudOn && !resetHud) {
+            vec2 pH = (qLane == 0u) ? texelFetch(uPrevHudMask, hgid, 0).rg : vec2(0.0);
+            prevHudRg = f16vec2(subgroupQuadBroadcast(pH, 0u));
+        }
         float16_t prevHud = prevHudRg.r;
         float16_t prevStatCnt = prevHudRg.g;
 
-        // FG 2.2 Wave64 subgroupAll(isStatic) early-out (strictly inside RIFE's 0.35px/0.006 static deadzone -> 0.00 dB delta!)
+        // FG 2.2 subgroupAll(isStatic) early-out (strictly inside RIFE's 0.35px/0.006 static deadzone -> 0.00 dB delta!)
         if (isRife || hasGameMv) {
             bool isStaticPx = (mvMag2 < (hasGameMv ? 1.7e-8 : 3.2e-8)) && (staticDiff < float16_t(0.006));
             if (subgroupAll(isStaticPx)) {
@@ -211,6 +225,9 @@ void main() {
             }
         }
 
+        // Single uGameValTex fetch reused across both Catmull-Rom and GameMV blend (eliminates duplicate fetch!)
+        f16vec2 gameVal = hasGameMv ? f16vec2(texture(uGameValTex, flSampleUv).rg) : f16vec2(0.0);
+
         f16vec4 wr = f16vec4(texture(uWeightsTex, flSampleUv));
         float16_t wsum4 = wr.x + wr.y + wr.z + wr.w;
         float16_t w4 = max(float16_t(0.0), float16_t(1.0) - wsum4);
@@ -224,18 +241,22 @@ void main() {
         w4 = (ws > float16_t(0.05)) ? (w4 * invWs) : float16_t(1.0);
 
         vec3 lwF = (isHdr || isPqHdr) ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.299, 0.587, 0.114);
-        vec3 q01s = vec3(dot(vec3(pI0), lwF) * float(pqScale), dot(vec3(pI1), lwF) * float(pqScale), float(staticDiff));
-        vec3 qH = subgroupQuadSwapHorizontal(q01s);
-        vec3 qV = subgroupQuadSwapVertical(q01s);
-        float16_t g0x = float16_t(q01s.x - qH.x);
-        float16_t g0y = float16_t(q01s.x - qV.x);
-        float16_t g1x = float16_t(q01s.y - qH.y);
-        float16_t g1y = float16_t(q01s.y - qV.y);
-        float16_t spGrad = max(abs(g1x), abs(g1y));
-        float sgQ = max(float(spGrad), subgroupQuadSwapHorizontal(float(spGrad)));
-        float16_t spGradMax = float16_t(max(sgQ, subgroupQuadSwapVertical(sgQ)));
-        float sdQ = q01s.z + qH.z;
-        float16_t sdQuad = float16_t((sdQ + subgroupQuadSwapVertical(sdQ)) * 0.25);
+        float16_t g0x = float16_t(0.0), g0y = float16_t(0.0), g1x = float16_t(0.0), g1y = float16_t(0.0);
+        float16_t spGradMax = float16_t(0.0), sdQuad = float16_t(0.0);
+        if (hudOn) {
+            vec3 q01s = vec3(dot(vec3(pI0), lwF) * float(pqScale), dot(vec3(pI1), lwF) * float(pqScale), float(staticDiff));
+            vec3 qH = subgroupQuadSwapHorizontal(q01s);
+            vec3 qV = subgroupQuadSwapVertical(q01s);
+            g0x = float16_t(q01s.x - qH.x);
+            g0y = float16_t(q01s.x - qV.x);
+            g1x = float16_t(q01s.y - qH.y);
+            g1y = float16_t(q01s.y - qV.y);
+            float16_t spGrad = max(abs(g1x), abs(g1y));
+            float sgQ = max(float(spGrad), subgroupQuadSwapHorizontal(float(spGrad)));
+            spGradMax = float16_t(max(sgQ, subgroupQuadSwapVertical(sgQ)));
+            float sdQ = q01s.z + qH.z;
+            sdQuad = float16_t((sdQ + subgroupQuadSwapVertical(sdQ)) * 0.25);
+        }
 
         float16_t hHere = prevHud;
         float16_t h0 = float16_t(0.0);
@@ -339,9 +360,8 @@ void main() {
                         need0 = !oob0 && dom0;
                         need1 = !oob1 && !dom0;
                     } else if (hasGameMv) {
-                        f16vec2 valCr = f16vec2(texture(uGameValTex, flSampleUv).rg);
-                        bool gv0 = (valCr.x > float16_t(0.5)) && !(oob0 && !oob1);
-                        bool gv1 = (valCr.y > float16_t(0.5)) && !(oob1 && !oob0);
+                        bool gv0 = (gameVal.x > float16_t(0.5)) && !(oob0 && !oob1);
+                        bool gv1 = (gameVal.y > float16_t(0.5)) && !(oob1 && !oob0);
                         need0 = !oob0 && !(gv1 && !gv0);
                         need1 = !oob1 && !(gv0 && !gv1);
                     }
@@ -382,15 +402,16 @@ void main() {
         }
 
         f16vec3 iMix = mix(i0, i1, t);
-        float mvPx = (mvMag2 > 1e-8) ? max(length(fl0 * texSize), length(fl1 * texSize)) : 0.0;
+        vec2 f0px = fl0 * texSize;
+        vec2 f1px = fl1 * texSize;
+        float mvPx = (mvMag2 > 1e-8) ? sqrt(max(dot(f0px, f0px), dot(f1px, f1px))) : 0.0;
         float16_t warpDiff = max3h(abs(pMl0 - pMl1)) * pqScale;
         float16_t warpDisagree = max(float16_t(abs(dot(vec3(pMl0) - vec3(pMl1), lwF))) * pqScale, float16_t(0.5) * warpDiff);
         float16_t occHard = smoothsteph(float16_t(0.05), float16_t(0.16), warpDisagree);
 
         if (hasGameMv) {
-            f16vec2 val = f16vec2(texture(uGameValTex, flSampleUv).rg);
-            bool v0 = (val.x > float16_t(0.5)) && !(oob0 && !oob1);
-            bool v1 = (val.y > float16_t(0.5)) && !(oob1 && !oob0);
+            bool v0 = (gameVal.x > float16_t(0.5)) && !(oob0 && !oob1);
+            bool v1 = (gameVal.y > float16_t(0.5)) && !(oob1 && !oob0);
             if (v0 != v1) {
                 outRgb = v0 ? ml0 : ml1;
             } else {
@@ -524,7 +545,6 @@ void main() {
 
                 // Agent 2 Exp E2: strictly [nmin, nmax]-clamped 5-tap anti-ringing sharpness restoration for AMD Proto C/D
                 if (isUnbiased) {
-                    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
                     sTile[lid.y][lid.x] = packRgb16(outRgb);
                     barrier();
                     float16_t sharpGain = float16_t(0.24);
@@ -538,9 +558,9 @@ void main() {
                         f16vec3 nbL = (lid.x > 0) ? unpackRgb16(sTile[lid.y][lid.x - 1])
                                                   : mix(f16vec3(texture(uImg0, clamp(uv0 - vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0))).rgb),
                                                         f16vec3(texture(uImg1, clamp(uv1 - vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0))).rgb), p1);
-                        f16vec3 nbR = (lid.x < 7) ? unpackRgb16(sTile[lid.y][lid.x + 1])
-                                                  : mix(f16vec3(texture(uImg0, clamp(uv0 + vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0))).rgb),
-                                                        f16vec3(texture(uImg1, clamp(uv1 + vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0))).rgb), p1);
+                        f16vec3 nbR = (lid.x < 15) ? unpackRgb16(sTile[lid.y][lid.x + 1])
+                                                   : mix(f16vec3(texture(uImg0, clamp(uv0 + vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0))).rgb),
+                                                         f16vec3(texture(uImg1, clamp(uv1 + vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0))).rgb), p1);
                         f16vec3 nbU = (lid.y > 0) ? unpackRgb16(sTile[lid.y - 1][lid.x])
                                                   : mix(f16vec3(texture(uImg0, clamp(uv0 - vec2(0.0, invSize.y), vec2(0.0), vec2(1.0))).rgb),
                                                         f16vec3(texture(uImg1, clamp(uv1 - vec2(0.0, invSize.y), vec2(0.0), vec2(1.0))).rgb), p1);

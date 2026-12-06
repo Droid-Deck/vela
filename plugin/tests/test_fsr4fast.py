@@ -99,13 +99,13 @@ print("test_fsr4fast OK")
 assert "427567f6d2c7abe12ca170f7bf603814" in sgsr3.OLD_STATIC_DXGI  # the 0.8.15 RE4 interceptor is replaced by the Fast-aware one
 print("test_fsr4fast OLD_STATIC_DXGI OK")
 
-# ---- fastgrid=0|810|720|648 live key regression checks ----
-assert live.FAST_GRID == (0, 810, 720, 648)
-for g in (810, 720, 648):
+# ---- fastgrid=0|810|720|648|540 live key regression checks ----
+assert live.FAST_GRID == (0, 810, 720, 648, 540)
+for g in (810, 720, 648, 540):
     assert live.clean({"model": "fsr4fast", "fastgrid": g}) == {"model": "fsr4fast", "fastgrid": g}
     assert live.clean({"fastgrid": str(g)}) == {"fastgrid": g}
 assert live.clean({"model": "fsr4fast", "fastgrid": 0}) == {"model": "fsr4fast"}
-assert all("fastgrid" not in live.clean({"fastgrid": v}) for v in (1080, 540, -1, "auto", 720.0, True, ""))
+assert all("fastgrid" not in live.clean({"fastgrid": v}) for v in (1080, 480, -1, "auto", 720.0, True, ""))
 _fg_tmp = tempfile.mkdtemp(prefix="vela_fggrid_")
 _tmp1 = live.TMP_DIR
 live.TMP_DIR = os.path.join(_fg_tmp, "tmp")

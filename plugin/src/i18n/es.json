@@ -339,5 +339,21 @@
   "ui.noBuiltinTitle": "Sin DLSS / FSR / XeSS integrado",
   "ui.noBuiltinDesc": "Este juego no tiene reescalador integrado. Usa el reescalado NPU universal:",
   "ui.enableUniversalCta": "Activar reescalado NPU universal ({model})",
-  "ui.openNpuSetup": "Abrir pestaña Sistema para configurar NPU"
+  "ui.openNpuSetup": "Abrir pestaña Sistema para configurar NPU",
+  "fastgrid.540": "540p Equilibrado",
+  "fastgrid.540Note": "0,75× · 720p/800p",
+  "npu_extra.sr.inRes": "Resolución de origen",
+  "ui.pill.fgPaused": "FG · En pausa ({fps} FPS)",
+  "ui.status.paused": "En pausa",
+  "npu_extra.fg.pausedHintResume": "En pausa a {fps} FPS base (se reanuda sobre {resume} FPS). Baja los gráficos o mantén FrameGen activo.",
+  "npu_extra.fg.keepRunning": "Mantener FrameGen activo",
+  "npu_extra.fg.reenableGuard": "Reactivar pausa automática por FPS bajos",
+  "npu_extra.fg.fastTip": "Usar FrameGen Calidad junto con reescalado NPU añade carga extra. El modo Rápido mantiene un ritmo más fluido.",
+  "npu_extra.fg.switchFast": "Cambiar a Rápido",
+  "npu_extra.fg.latencyFlexTip": "Reflex / Baja latencia del juego está activo y puede bajar los FPS base con FrameGen. Prueba desactivarlo en los ajustes del juego.",
+  "npu_upd.uninstallUser": "Desinstalar paquete NPU",
+  "npu_upd.uninstallConfirm": "Confirmar desinstalación",
+  "npu_upd.uninstalled": "Paquete NPU eliminado",
+  "npu_upd.canMigrate": "Tu sistema ya admite instalaciones NPU de usuario sin contraseña.",
+  "up.managedByStore": "Gestionado por Armada Store"
 }

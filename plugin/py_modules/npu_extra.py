@@ -52,6 +52,8 @@ SR_LEGACY_MODES = ("off", "quality", "ultra", "performance", "sesr")
 SR_MODES = ("off", "cunny", "cunny_hq", "qsr", "sesr", "quality", "ultra", "performance")
 SR_SHARP_LEVELS = (0, 1, 2, 3)
 SR_SHARP_DEFAULT = 2
+SR_IN_RESES = ("auto", "540p", "600p", "720p", "800p", "960p")
+SR_IN_RES_DEFAULT = "auto"
 SR_RESOLUTIONS = ("game", "480p", "540p", "600p", "648p", "720p", "800p")
 SR_RES_TO_STEAM = {
     "game": "Default",
@@ -74,6 +76,12 @@ def normalize_sr_sharp(val):
     except (TypeError, ValueError):
         return SR_SHARP_DEFAULT
     return n if n in SR_SHARP_LEVELS else SR_SHARP_DEFAULT
+
+
+def normalize_sr_in_res(val):
+    """Normalize Universal NPU SR manual source resolution override ('auto'|'540p'|'600p'|'720p'|'800p'|'960p')."""
+    raw = str(val or "").strip().lower()
+    return raw if raw in SR_IN_RESES else SR_IN_RES_DEFAULT
 
 
 def normalize_fg_quality(val):
@@ -442,6 +450,11 @@ class NpuExtra:
 
     def _graph_dirs(self):
         dirs = [self._graph_dir]
+        if self._graph_dir == npu.GRAPH_DIR and self.home:
+            ug = npu.user_graph_dir(self.home)
+            for d in (ug, os.path.join(ug, "v79"), os.path.join(ug, "v81")):
+                if d not in dirs:
+                    dirs.append(d)
         gd = self.chip.get("graph_dir") if isinstance(self.chip, dict) else None
         if gd and gd not in dirs:
             dirs.append(gd)
@@ -565,11 +578,12 @@ class NpuExtra:
         except (OSError, ValueError, TypeError):
             return None
 
-    def write_live_fg(self, appid, on, mult=2, cap=0, quality=FG_QUALITY_DEFAULT):
+    def write_live_fg(self, appid, on, mult=2, cap=0, quality=FG_QUALITY_DEFAULT, lowfps_guard=True):
         path = self.live_fg_path(appid)
         m = normalize_fg_mult(mult)
         c = normalize_fg_cap(cap)
         q = normalize_fg_quality(quality)
+        lfg = 1 if (lowfps_guard is None or bool(lowfps_guard)) else 0
         try:
             os.makedirs(self._live_dir, exist_ok=True)
             tmp = path + ".new"
@@ -579,17 +593,19 @@ class NpuExtra:
                     f.write(f"mult={m}\n")
                     f.write(f"cap={c}\n")
                     f.write(f"fg_quality={q}\n")
+                    f.write(f"lowfps_guard={lfg}\n")
             os.replace(tmp, path)
             return True
         except OSError as e:
             self.log(f"npu_extra: live file {path}: {e}")
             return False
 
-    def write_live_sr(self, appid, mode, res="auto", temporal=False, sharp=SR_SHARP_DEFAULT):
+    def write_live_sr(self, appid, mode, res="auto", temporal=False, sharp=SR_SHARP_DEFAULT, in_res=SR_IN_RES_DEFAULT):
         path = self.live_sr_path(appid)
         m, r = normalize_sr_state(mode, res)
         t_on = 1 if bool(temporal) else 0
         sh = normalize_sr_sharp(sharp)
+        ir = normalize_sr_in_res(in_res)
         try:
             os.makedirs(self._live_dir, exist_ok=True)
             tmp = path + ".new"
@@ -599,6 +615,7 @@ class NpuExtra:
                     f.write(f"res={r}\n")
                     f.write(f"temporal={t_on}\n")
                     f.write(f"sharp={sh}\n")
+                    f.write(f"in_res={ir}\n")
             os.replace(tmp, path)
             return True
         except OSError as e:
@@ -613,13 +630,21 @@ class NpuExtra:
             if st.get("fg"):
                 path = self.live_fg_path(appid)
                 if not os.path.exists(path):
-                    if self.write_live_fg(appid, True, st.get("fg_mult", 2), st.get("fg_cap", 0), normalize_fg_quality(st.get("fg_quality"))):
+                    if self.write_live_fg(
+                        appid, True, st.get("fg_mult", 2), st.get("fg_cap", 0),
+                        normalize_fg_quality(st.get("fg_quality")),
+                        lowfps_guard=st.get("fg_lowfps_guard", True),
+                    ):
                         did = True
             sr_m, sr_r = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
             if sr_m != "off":
                 sr_path = self.live_sr_path(appid)
                 if not os.path.exists(sr_path):
-                    if self.write_live_sr(appid, sr_m, sr_r, bool(st.get("sr_temporal")), normalize_sr_sharp(st.get("sr_sharp"))):
+                    if self.write_live_sr(
+                        appid, sr_m, sr_r, bool(st.get("sr_temporal")),
+                        normalize_sr_sharp(st.get("sr_sharp")),
+                        in_res=normalize_sr_in_res(st.get("sr_in_res")),
+                    ):
                         did = True
             if did:
                 written.append(appid)
@@ -721,10 +746,12 @@ class NpuExtra:
                 out[a] = st
         return out
 
-    def tokens_for(self, sr, fg, appid=None, fg_mult=2, sr_res="auto", sr_sharp=SR_SHARP_DEFAULT, fg_quality=FG_QUALITY_DEFAULT):
+    def tokens_for(self, sr, fg, appid=None, fg_mult=2, sr_res="auto", sr_sharp=SR_SHARP_DEFAULT,
+                   fg_quality=FG_QUALITY_DEFAULT, sr_in_res=SR_IN_RES_DEFAULT):
         out = []
         sr_m, sr_r = normalize_sr_state(sr, sr_res)
         sh = normalize_sr_sharp(sr_sharp)
+        ir = normalize_sr_in_res(sr_in_res)
         fq = normalize_fg_quality(fg_quality)
         if sr_m != "off":
             out.extend([
@@ -735,6 +762,8 @@ class NpuExtra:
                 f"VELA_NPUSR_RES={sr_r}",
                 f"VELA_NPUSR_SHARP={sh}",
             ])
+            if ir != SR_IN_RES_DEFAULT:
+                out.append(f"VELA_NPUSR_IN_RES={ir}")
             if appid is not None:
                 out.append(f"VELA_NPUSR_LIVE_FILE={self.live_sr_path(appid)}")
                 out.append(f"VELA_NPUSR_LOG_FILE={os.path.join(self._live_dir, f'npusr-{appid}.log')}")
@@ -791,8 +820,9 @@ class NpuExtra:
         return cleaned
 
     def apply(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None,
-              sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None):
-        """Update per-game Universal NPU Upscaler (sr, sr_res, sr_temporal, sr_sharp=0..3) and/or NPU FrameGen (fg, fg_mult=2|3|4, fg_cap=0|30|36|40|45|60, fg_quality=quality|fast)."""
+              sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None,
+              sr_in_res=None, fg_lowfps_guard=None, npu_upscaler_active=False):
+        """Update per-game Universal NPU Upscaler (sr, sr_res, sr_temporal, sr_sharp=0..3, sr_in_res) and/or NPU FrameGen (fg, fg_mult=2|3|4, fg_cap=0|30|36|40|45|60, fg_quality=quality|fast, fg_lowfps_guard=bool)."""
         appid = str(appid)
         st = self.read(appid) or {}
         cur_sr, cur_res = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
@@ -800,6 +830,8 @@ class NpuExtra:
             raise ValueError(f"unknown npu_sr mode {sr}")
         if sr_res is not None and str(sr_res) not in (*SR_RESOLUTIONS, "auto"):
             raise ValueError(f"unknown npu_sr res {sr_res}")
+        if sr_in_res is not None and str(sr_in_res).strip().lower() not in SR_IN_RESES:
+            raise ValueError(f"unknown npu_sr in_res {sr_in_res}")
         if sr_sharp is not None:
             if isinstance(sr_sharp, bool):
                 raise ValueError(f"unknown npu_sr sharp {sr_sharp}")
@@ -814,26 +846,38 @@ class NpuExtra:
         new_sr, new_res = normalize_sr_state(cur_sr if sr is None else sr, cur_res if sr_res is None else sr_res)
         new_temporal = bool(st.get("sr_temporal")) if sr_temporal is None else bool(sr_temporal)
         new_sharp = normalize_sr_sharp(st.get("sr_sharp")) if sr_sharp is None else normalize_sr_sharp(sr_sharp)
-        new_fg = bool(st.get("fg")) if fg is None else bool(fg)
+        new_in_res = normalize_sr_in_res(st.get("sr_in_res")) if sr_in_res is None else normalize_sr_in_res(sr_in_res)
+        was_fg = bool(st.get("fg"))
+        new_fg = was_fg if fg is None else bool(fg)
         cur_mult = normalize_fg_mult(st.get("fg_mult"))
         new_mult = cur_mult if fg_mult is None else normalize_fg_mult(fg_mult)
         cur_cap = normalize_fg_cap(st.get("fg_cap"))
         new_cap = cur_cap if fg_cap is None else normalize_fg_cap(fg_cap)
-        new_fg_quality = normalize_fg_quality(st.get("fg_quality")) if fg_quality is None else normalize_fg_quality(fg_quality)
+        pinned = bool(st.get("fg_quality_pinned"))
+        if fg_quality is not None:
+            new_fg_quality = normalize_fg_quality(fg_quality)
+            pinned = True
+        elif fg is True and not was_fg and not pinned:
+            any_npu_sr = bool(npu_upscaler_active) or (new_sr != "off")
+            new_fg_quality = "fast" if any_npu_sr else FG_QUALITY_DEFAULT
+        else:
+            new_fg_quality = normalize_fg_quality(st.get("fg_quality"))
+        cur_lfg = bool(st.get("fg_lowfps_guard", True))
+        new_lfg = cur_lfg if fg_lowfps_guard is None else bool(fg_lowfps_guard)
         if new_sr != "off" and not self.sr_layer_found():
             raise RuntimeError(f"plugin files assets/npu ({SR_LIB}, {SR_MANIFEST}) are missing")
         if new_fg and not self.fg_layer_found():
             raise RuntimeError(f"plugin files assets/npu ({FG_LIB}, {FG_MANIFEST}) are missing")
 
         # Always update the live control files so a running game reacts immediately
-        if fg is not None or fg_mult is not None or fg_cap is not None or fg_quality is not None:
-            self.write_live_fg(appid, new_fg, new_mult, new_cap, new_fg_quality)
-        if sr is not None or sr_res is not None or sr_temporal is not None or sr_sharp is not None:
-            self.write_live_sr(appid, new_sr, new_res, new_temporal, new_sharp)
+        if fg is not None or fg_mult is not None or fg_cap is not None or fg_quality is not None or fg_lowfps_guard is not None:
+            self.write_live_fg(appid, new_fg, new_mult, new_cap, new_fg_quality, lowfps_guard=new_lfg)
+        if sr is not None or sr_res is not None or sr_temporal is not None or sr_sharp is not None or sr_in_res is not None:
+            self.write_live_sr(appid, new_sr, new_res, new_temporal, new_sharp, in_res=new_in_res)
 
         tokens = self.tokens_for(
             new_sr, new_fg, appid=appid, fg_mult=new_mult, sr_res=new_res,
-            sr_sharp=new_sharp, fg_quality=new_fg_quality,
+            sr_sharp=new_sharp, fg_quality=new_fg_quality, sr_in_res=new_in_res,
         )
         had = bool(st.get("tokens"))
         if not tokens:
@@ -863,12 +907,15 @@ class NpuExtra:
         st.update({
             "sr": new_sr,
             "sr_res": new_res,
+            "sr_in_res": new_in_res,
             "sr_temporal": new_temporal,
             "sr_sharp": new_sharp,
             "fg": new_fg,
             "fg_mult": new_mult,
             "fg_cap": new_cap,
             "fg_quality": new_fg_quality,
+            "fg_quality_pinned": pinned,
+            "fg_lowfps_guard": new_lfg,
             "tokens": tokens,
             "added": rec,
             "launch_set": new,
@@ -877,8 +924,8 @@ class NpuExtra:
         self._write(appid, st)
         self.sync_manifests()
         self.log(
-            f"npu_extra: {appid} sr={new_sr} res={new_res} temporal={int(new_temporal)} sharp={new_sharp} "
-            f"fg={int(new_fg)} mult={new_mult}x cap={new_cap} fg_quality={new_fg_quality}, launch: {new}"
+            f"npu_extra: {appid} sr={new_sr} res={new_res} in_res={new_in_res} temporal={int(new_temporal)} sharp={new_sharp} "
+            f"fg={int(new_fg)} mult={new_mult}x cap={new_cap} fg_quality={new_fg_quality} lowfps_guard={int(new_lfg)}, launch: {new}"
         )
         return new
 
@@ -949,6 +996,7 @@ class NpuExtra:
         return {
             "sr": sr,
             "sr_res": sr_res,
+            "sr_in_res": normalize_sr_in_res(st.get("sr_in_res")),
             "sr_temporal": bool(st.get("sr_temporal")),
             "sr_sharp": normalize_sr_sharp(st.get("sr_sharp")),
             "sr_models": self.sr_models(),
@@ -956,6 +1004,8 @@ class NpuExtra:
             "fg_mult": fg_mult,
             "fg_cap": fg_cap,
             "fg_quality": normalize_fg_quality(st.get("fg_quality")),
+            "fg_quality_pinned": bool(st.get("fg_quality_pinned")),
+            "fg_lowfps_guard": bool(st.get("fg_lowfps_guard", True)),
             "fg_rife_ready": self.fg_rife_ready(),
             "gs_fps_limit": gs_fps,
             "gs_refresh": gs_refresh,

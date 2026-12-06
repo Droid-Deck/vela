@@ -329,5 +329,25 @@ assert R2.panel("548430")["pending"]["key"] == "548430-20261102-115500.log"
 # "Don't ask again" clears all remaining prompts across all games
 R2.dismiss("548430-20261102-115500.log", never=True)
 assert not R2.auto_prompt() and R2.panel()["pending"] is None and R2.on_run_end("870780", kept) is None
+# Wave 5: user-mode NPU reads `journalctl --user -u vela-npu` + `cdsprpcd` status/logs
+import types as _types
+seen_user_cmds = []
+def _user_runner(args, **kw):
+    seen_user_cmds.append(list(args))
+    if args[:3] == ["journalctl", "--user", "-u"]:
+        return _types.SimpleNamespace(returncode=0, stdout="2026-12-06T20:00:00Z fsr4npud[99]: ready\n", stderr="")
+    if args[:3] == ["systemctl", "is-active", "cdsprpcd.service"]:
+        return _types.SimpleNamespace(returncode=0, stdout="active\n", stderr="")
+    if args[:4] == ["journalctl", "-b", "-u", "cdsprpcd"]:
+        return _types.SimpleNamespace(returncode=0, stdout="2026-12-06T19:59:00Z cdsprpcd[50]: attached\n", stderr="")
+    return _types.SimpleNamespace(returncode=0, stdout="", stderr="")
+R_usr = report.Reporter(os.path.join(tmp, "settings"), HOME, plugin,
+                        npu=_types.SimpleNamespace(service=lambda: {"install_mode": "user"}),
+                        runner=_user_runner, log=lambda *a: None)
+u_lines = R_usr.npu_daemon_lines(1000, 2000)
+assert any("fsr4npud[99]: ready" in ln for ln in u_lines), u_lines
+assert any("cdsprpcd.service: active" in ln for ln in u_lines), u_lines
+assert any("cdsprpcd[50]: attached" in ln for ln in u_lines), u_lines
+assert any(c[:3] == ["journalctl", "--user", "-u"] for c in seen_user_cmds), seen_user_cmds
 srv.shutdown()
 print("test_report: OK")

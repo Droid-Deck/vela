@@ -255,4 +255,71 @@ mine = "FOO=1  WINEDLLOVERRIDES=winmm=n,b OPTI_SGSR3_LINES=3 /usr/libexec/armada
 assert sgsr3.drop_kit_env(mine, bmi_kit) == mine
 assert sgsr3.drop_kit_env("VELA_NPU=1 FOO=1 %command%", bmi_kit) == "FOO=1 %command%"
 assert sgsr3.drop_kit_env(None, bmi_kit) is None and sgsr3.drop_kit_env("%command%", "%command%") == "%command%"
+
+# ---- Wave 1: VKD3D_CONFIG comma-append in vela_launch.merge_env
+assert vela_launch.APPEND["VKD3D_CONFIG"] == ","
+vm = vela_launch.merge_env({"VKD3D_CONFIG": "dxr11"}, {"VKD3D_CONFIG": "no_upload_hvv"})
+assert vm["VKD3D_CONFIG"] == "dxr11,no_upload_hvv", vm
+assert vela_launch.merge_env({"VKD3D_CONFIG": "no_upload_hvv"}, {"VKD3D_CONFIG": "no_upload_hvv"})["VKD3D_CONFIG"] == "no_upload_hvv"
+assert vela_launch.merge_env({}, {"VKD3D_CONFIG": "no_upload_hvv"})["VKD3D_CONFIG"] == "no_upload_hvv"
+
+# ---- Wave 1: main.py never injects ForceLatencyFlex=true and self-heals v0.19.0 latency=True installs
+import types
+dk = types.ModuleType("decky")
+dk.logger = types.SimpleNamespace(info=lambda *a: None, error=lambda *a: None, exception=lambda *a: None)
+dk.DECKY_USER_HOME = home
+dk.DECKY_PLUGIN_SETTINGS_DIR = settings
+sys.modules["decky"] = dk
+sys.path.insert(0, os.path.join(HERE, ".."))
+import main as vela_main  # noqa: E402
+
+P = vela_main.Plugin()
+set_ini_calls, lat_calls, s3_en_calls = [], [], []
+P.s3 = types.SimpleNamespace(
+    scan=lambda a, fresh=False: {"engine": "REDengine", "anticheat": []},
+    status=lambda a: {"installed": True, "opts": {"latency": True, "fps": "off"}, "scan": {"engine": "REDengine"}},
+    set_ini=lambda a, o: set_ini_calls.append((a, o)),
+    enable=lambda a, opts, lo, res, mode=None: s3_en_calls.append((a, opts)) or {"launch_options": lo, "status": {"scan": {"install_dir": None}}},
+)
+P.ag = types.SimpleNamespace(status=lambda a, sc: {"installed": False})
+P.lat = types.SimpleNamespace(
+    wanted=lambda a: {"on": True, "fps": "off"},
+    read=lambda a: {"on": True},
+    set=lambda *a, **kw: lat_calls.append((a, kw)),
+)
+P.npu = types.SimpleNamespace(read=lambda a: {"on": False})
+P.npu_extra = types.SimpleNamespace(
+    read=lambda a: {"fg": True, "sr": "off"},
+    apply=lambda a, lo, **kw: lo,
+    status=lambda a, **kw: {"sr": "off", "fg": True},
+)
+import threading
+P.live = types.SimpleNamespace(get=lambda a: {"model": "fsr4fast"})
+P.up = types.SimpleNamespace(cfg={"llfg_pending": []}, set_sgsr3=lambda a, on: None, lock=threading.Lock(), _save=lambda: None)
+P.floor = types.SimpleNamespace(enable=lambda a: None, reconcile=lambda r: None)
+P.cfg = types.SimpleNamespace(enable=lambda *a: None)
+P._game_cfg = lambda a: None
+
+# 1. _apply_npu_extra with fg=True on non-Unreal game must NOT call s3.set_ini or lat.set
+P._apply_npu_extra("1091500", "%command%", fg=True)
+assert set_ini_calls == [], f"s3.set_ini must never be called for FG: {set_ini_calls}"
+assert lat_calls == [], f"lat.set must not be called for non-Unreal game: {lat_calls}"
+
+# 2. _apply_npu_extra with fg=True on Unreal game calls lat.set ONLY, never s3.set_ini
+P.s3.scan = lambda a, fresh=False: {"engine": "Unreal", "anticheat": []}
+P._apply_npu_extra("1178830", "%command%", fg=True)
+assert set_ini_calls == [], f"s3.set_ini must never be called for UE FG: {set_ini_calls}"
+assert len(lat_calls) == 1, lat_calls
+
+# 3. _llfg_active detects legacy v0.19.0 o["latency"]=True even while nx_fg=True -> triggers self-heal!
+assert P._llfg_active("1091500") is True
+# 4. _s3_enable always passes latency=False, fps="off" (even when lat.wanted()["on"] is True!)
+P._s3_enable("1091500", {"latency": True, "fps": "30"}, "%command%", None)
+assert s3_en_calls[-1][1]["latency"] is False and s3_en_calls[-1][1]["fps"] == "off", s3_en_calls[-1]
+# 5. _llfg_off keeps UE lat untouched when nx_fg=True, clears OptiScaler latency=False
+lat_calls.clear()
+P._llfg_off("1178830", "%command%")
+assert lat_calls == [], "Unreal Engine.ini low-latency stays untouched while nx_fg=True"
+assert s3_en_calls[-1][1]["latency"] is False
+
 print("test_overlay OK")

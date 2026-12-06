@@ -56,6 +56,7 @@ def emit_q1mkb_v3(rows, out_path: pathlib.Path):
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_samplerless_texture_functions : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_vote : require
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -93,6 +94,24 @@ const float kExpScale = 12.28870391845703125;
 const float kInv150   = 0.006666666828095912933349609375;
 const float kGaussK   = -3.2654933929443359375;
 
+// Cooperative render-log tile: 29x17x8B = 3,944 B (<= 4 KB = max 8 WGs/SP on A740 @ 128 threads/WG, odd stride 17 = 0 bank conflicts).
+shared uvec2 sRenderLog[29][17];
+
+uvec2 packLogH(f16vec3 v)
+{
+    return uvec2(
+        pack32(u16vec2(float16BitsToUint16(v.x), float16BitsToUint16(v.y))),
+        uint(float16BitsToUint16(v.z))
+    );
+}
+
+f16vec3 unpackLogH(uvec2 p)
+{
+    f16vec2 xy = uint16BitsToFloat16(unpack16(p.x));
+    float16_t z = uint16BitsToFloat16(uint16_t(p.y));
+    return f16vec3(xy.x, xy.y, z);
+}
+
 f16vec3 loadRenderLog(int x, int y)
 {
     vec3 raw = texelFetch(gTex32[pc.srvBase + 3u], ivec2(x, y), 0).xyz;
@@ -110,19 +129,19 @@ f16vec3 fetchHistBil(float rx, float ry)
 uvec3 pack2x3(f16vec3 a, f16vec3 b)
 {
     return uvec3(
-        packHalf2x16(vec2(float(a.x), float(a.y))),
-        packHalf2x16(vec2(float(a.z), float(b.x))),
-        packHalf2x16(vec2(float(b.y), float(b.z)))
+        pack32(u16vec2(float16BitsToUint16(a.x), float16BitsToUint16(a.y))),
+        pack32(u16vec2(float16BitsToUint16(a.z), float16BitsToUint16(b.x))),
+        pack32(u16vec2(float16BitsToUint16(b.y), float16BitsToUint16(b.z)))
     );
 }
 
 void unpack2x3(uvec3 p, out f16vec3 a, out f16vec3 b)
 {
-    vec2 u0 = unpackHalf2x16(p.x);
-    vec2 u1 = unpackHalf2x16(p.y);
-    vec2 u2 = unpackHalf2x16(p.z);
-    a = f16vec3(float16_t(u0.x), float16_t(u0.y), float16_t(u1.x));
-    b = f16vec3(float16_t(u1.y), float16_t(u2.x), float16_t(u2.y));
+    f16vec2 u0 = uint16BitsToFloat16(unpack16(p.x));
+    f16vec2 u1 = uint16BitsToFloat16(unpack16(p.y));
+    f16vec2 u2 = uint16BitsToFloat16(unpack16(p.z));
+    a = f16vec3(u0.x, u0.y, u1.x);
+    b = f16vec3(u1.y, u2.x, u2.y);
 }
 
 bool mvClose(vec2 a, vec2 b)
@@ -234,20 +253,30 @@ void main()
     cb7f = CBVf(pc.cbAddr).value[7u];
 
     uint wy = gl_WorkGroupID.y << 1u;
-    uint qx = gl_LocalInvocationID.x & 7u;
-    uint qy = gl_LocalInvocationID.x >> 3u;
-    uint x0 = (gl_WorkGroupID.x << 4u) + (qx << 1u);
-    uint y0 = (wy << 4u) + (qy << 1u);
+    uint wgX0 = gl_WorkGroupID.x << 4u;
+    uint wgY0 = wy << 4u;
     uint ex = cb4u.x & 4294967294u;
     uint ey = cb4u.y & 4294967294u;
-    bool inBounds = (x0 < ex && y0 < ey);
-    if (subgroupAll(!inBounds)) return;
+    if (wgX0 >= ex || wgY0 >= ey) return;
 
-    float fpE0 = texelFetch(gTex32[pc.srvBase + 17u], ivec2(0, 0), 0).x;
-    float fpE1 = texelFetch(gTex32[pc.srvBase + 17u], ivec2(1, 0), 0).x;
-    gCurExp = fpE0 / cb5f.y;
-    gPrevExp = fpE1 / cb5f.z;
-    gScale150 = gCurExp * 150.0;
+    uint lid = gl_LocalInvocationID.x;
+    uint qx = lid & 7u;
+    uint qy = lid >> 3u;
+    uint x0 = wgX0 + (qx << 1u);
+    uint y0 = wgY0 + (qy << 1u);
+    bool inBounds = (x0 < ex && y0 < ey);
+
+    float fpE0 = 0.0, fpE1 = 0.0;
+    if (subgroupElect())
+    {
+        fpE0 = texelFetch(gTex32[pc.srvBase + 17u], ivec2(0, 0), 0).x;
+        fpE1 = texelFetch(gTex32[pc.srvBase + 17u], ivec2(1, 0), 0).x;
+    }
+    fpE0 = subgroupBroadcastFirst(fpE0);
+    fpE1 = subgroupBroadcastFirst(fpE1);
+    gCurExp = subgroupBroadcastFirst(fpE0 / cb5f.y);
+    gPrevExp = subgroupBroadcastFirst(fpE1 / cb5f.z);
+    gScale150 = subgroupBroadcastFirst(gCurExp * 150.0);
     gSameExp = abs(gCurExp - gPrevExp) <= (1e-6 * max(abs(gCurExp), 1e-6));
     gInvRender = vec2(1.0 / float(cb4u.w), 1.0 / float(cb5u.x));
     gInvOut = vec2(1.0 / cb2.z, 1.0 / cb2.w);
@@ -259,6 +288,34 @@ void main()
     bool isReset = (cb4u.z != 0u);
     float s116 = cb1.x * 0.5 - 0.5;
     float s118 = cb1.y * 0.5 - 0.5;
+
+    // Cooperative LM tiling of loadRenderLog across 16x32 output WG (uniform barrier before any subgroup/lane return!)
+    float wgSxMin = s116 + cb1.x * float(wgX0) + cb1.z;
+    float wgSxMax = (s116 + cb1.x * float(min(wgX0 + 14u, ex - 2u)) + cb1.z) + cb1.x;
+    float wgSyMin = s118 + cb1.y * float(wgY0) + cb1.w;
+    float wgSyMax = (s118 + cb1.y * float(min(wgY0 + 30u, ey - 2u)) + cb1.w) + cb1.y;
+    int rlMinX = clamp(int(floor(wgSxMin)),     0, gRwMax);
+    int rlMaxX = clamp(int(floor(wgSxMax)) + 1, 0, gRwMax);
+    int rlMinY = clamp(int(floor(wgSyMin)),     0, gRhMax);
+    int rlMaxY = clamp(int(floor(wgSyMax)) + 1, 0, gRhMax);
+    int rlW = rlMaxX - rlMinX + 1;
+    int rlH = rlMaxY - rlMinY + 1;
+    bool useLm = (cb1.x > 0.0 && cb1.y > 0.0 && rlW >= 1 && rlW <= 17 && rlH >= 1 && rlH <= 29);
+
+    if (useLm)
+    {
+        uint total = uint(rlW * rlH);
+        for (uint idx = lid; idx < total; idx += 128u)
+        {
+            uint ly = idx / uint(rlW);
+            uint lx = idx - ly * uint(rlW);
+            sRenderLog[ly][lx] = packLogH(loadRenderLog(rlMinX + int(lx), rlMinY + int(ly)));
+        }
+        barrier();
+    }
+
+    if (subgroupAll(!inBounds)) return;
+
     float fx0 = float(min(x0, ex - 2u));
     float fy0 = float(min(y0, ey - 2u));
 
@@ -288,11 +345,6 @@ void main()
     f16vec3 B1 = ok1 ? fetchHistBil(rx1, ry0) : f16vec3(0.0);
     f16vec3 B2 = ok2 ? fetchHistBil(rx0, ry1) : f16vec3(0.0);
     f16vec3 B3 = ok3 ? fetchHistBil(rx1, ry1) : f16vec3(0.0);
-
-    f16vec4 rec0 = ok0 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), vec2(rx0 + 0.5, ry0 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
-    f16vec4 rec1 = ok1 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), vec2(rx1 + 0.5, ry0 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
-    f16vec4 rec2 = ok2 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), vec2(rx0 + 0.5, ry1 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
-    f16vec4 rec3 = ok3 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), vec2(rx1 + 0.5, ry1 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
 
     // Wave64 Algebraic Bilinear-Laplacian Exact Catmull-Rom via subgroupShuffle!
     // Exact identity: CR(x0+f) = B(x0+f) - 0.5*f*(1-f)*(B(x0-1+f) - 2*B(x0+f) + B(x0+1+f))
@@ -428,7 +480,13 @@ void main()
         }
     }
 
-    // Deduped log-domain 2x2 render-color patch (4..9 texelFetch instead of 16) + 8-exp2 1D Gaussian!
+    // Deferred recurrent fetches (after Catmull-Rom completes -> cuts 8 full regs off peak CR pressure; rx/ry die here!)
+    f16vec4 rec0 = ok0 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), vec2(rx0 + 0.5, ry0 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
+    f16vec4 rec1 = ok1 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), vec2(rx1 + 0.5, ry0 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
+    f16vec4 rec2 = ok2 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), vec2(rx0 + 0.5, ry1 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
+    f16vec4 rec3 = ok3 ? f16vec4(textureLod(sampler2D(gTex16[pc.srvBase + 4u], gSamp), vec2(rx1 + 0.5, ry1 + 0.5) * gInvOut, 0.0)) : f16vec4(0.0);
+
+    // Cooperative LM-tiled log-domain 2x2 render-color patch + 8-exp2 1D Gaussian!
     float sx0 = s116 + cb1.x * fx0 + cb1.z;
     float sx1 = sx0 + cb1.x;
     float sy0 = s118 + cb1.y * fy0 + cb1.w;
@@ -446,22 +504,40 @@ void main()
     int ryp1 = clamp(iy0 + 1, 0, gRhMax);
     int ryp2 = clamp(iy1 + 1, 0, gRhMax);
 
-    f16vec3 c00 = loadRenderLog(rxp0, ryp0);
-    f16vec3 c10 = loadRenderLog(rxp1, ryp0);
-    f16vec3 c01 = loadRenderLog(rxp0, ryp1);
-    f16vec3 c11 = loadRenderLog(rxp1, ryp1);
-    f16vec3 c20 = c10, c21 = c11;
-    if (shiftX)
+    f16vec3 c00, c10, c01, c11, c20, c21, c02, c12, c22;
+    if (useLm)
     {
-        c20 = loadRenderLog(rxp2, ryp0);
-        c21 = loadRenderLog(rxp2, ryp1);
+        int lx0 = rxp0 - rlMinX, lx1 = rxp1 - rlMinX, lx2 = rxp2 - rlMinX;
+        int ly0 = ryp0 - rlMinY, ly1 = ryp1 - rlMinY, ly2 = ryp2 - rlMinY;
+        c00 = unpackLogH(sRenderLog[ly0][lx0]);
+        c10 = unpackLogH(sRenderLog[ly0][lx1]);
+        c01 = unpackLogH(sRenderLog[ly1][lx0]);
+        c11 = unpackLogH(sRenderLog[ly1][lx1]);
+        c20 = shiftX ? unpackLogH(sRenderLog[ly0][lx2]) : c10;
+        c21 = shiftX ? unpackLogH(sRenderLog[ly1][lx2]) : c11;
+        c02 = shiftY ? unpackLogH(sRenderLog[ly2][lx0]) : c01;
+        c12 = shiftY ? unpackLogH(sRenderLog[ly2][lx1]) : c11;
+        c22 = (shiftY && shiftX) ? unpackLogH(sRenderLog[ly2][lx2]) : c21;
     }
-    f16vec3 c02 = c01, c12 = c11, c22 = c21;
-    if (shiftY)
+    else
     {
-        c02 = loadRenderLog(rxp0, ryp2);
-        c12 = loadRenderLog(rxp1, ryp2);
-        if (shiftX) c22 = loadRenderLog(rxp2, ryp2);
+        c00 = loadRenderLog(rxp0, ryp0);
+        c10 = loadRenderLog(rxp1, ryp0);
+        c01 = loadRenderLog(rxp0, ryp1);
+        c11 = loadRenderLog(rxp1, ryp1);
+        c20 = c10; c21 = c11;
+        if (shiftX)
+        {
+            c20 = loadRenderLog(rxp2, ryp0);
+            c21 = loadRenderLog(rxp2, ryp1);
+        }
+        c02 = c01; c12 = c11; c22 = c21;
+        if (shiftY)
+        {
+            c02 = loadRenderLog(rxp0, ryp2);
+            c12 = loadRenderLog(rxp1, ryp2);
+            if (shiftX) c22 = loadRenderLog(rxp2, ryp2);
+        }
     }
 
     float dx0_0 = (float(ix0) - sx0) * cb0.z, dx1_0 = (float(ix0 + 1) - sx0) * cb0.z;
@@ -513,27 +589,24 @@ void main()
 
     uint jw = pc.srvBase + 18u;
     uint jo = pc.uavBase + 11u;
-    vec4 b0 = uintBitsToFloat(gBias[jw].value[64u]);
-    vec4 b1 = uintBitsToFloat(gBias[jw].value[65u]);
-    vec4 b2 = uintBitsToFloat(gBias[jw].value[66u]);
-    vec4 b3 = uintBitsToFloat(gBias[jw].value[67u]);
 """
     lines = [hdr]
-    for r in range(16):
-        w = rows[r]
-        g, c = r // 4, r % 4
-        lines.append(f"    float t{g}{c}; {{ f16vec2 acc = f16vec2(0.0);")
-        for k in range(14):
-            w0 = float(np.float16(w[k * 2]))
-            w1 = float(np.float16(w[k * 2 + 1]))
-            lines.append(f"        acc = fma(f16vec2(float16_t({w0!r}), float16_t({w1!r})), x{k:02d}, acc);")
-        lines.append(f"        t{g}{c} = float(acc.x) + float(acc.y); }}")
+    # Stream 4 bias/output groups sequentially (b0->pk0, b1->pk1, b2->pk2, b3->pk3) to cut ~24 full scalar regs!
+    for g in range(4):
+        lines.append(f"    uint pk{g}; {{")
+        lines.append(f"        vec4 bg = uintBitsToFloat(gBias[jw].value[{64 + g}u]);")
+        for c in range(4):
+            w = rows[g * 4 + c]
+            lines.append(f"        float t{c}; {{ f16vec2 acc = f16vec2(0.0);")
+            for k in range(14):
+                w0 = float(np.float16(w[k * 2]))
+                w1 = float(np.float16(w[k * 2 + 1]))
+                lines.append(f"            acc = fma(f16vec2(float16_t({w0!r}), float16_t({w1!r})), x{k:02d}, acc);")
+            lines.append(f"            t{c} = float(acc.x) + float(acc.y); }}")
+        lines.append(f"        pk{g} = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t0, t1, t2, t3) + bg) * 64.0)), ivec4(-128), ivec4(127)))));")
+        lines.append("    }")
 
     tail = r"""
-    uint pk0 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t00, t01, t02, t03) + b0) * 64.0)), ivec4(-128), ivec4(127)))));
-    uint pk1 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t10, t11, t12, t13) + b1) * 64.0)), ivec4(-128), ivec4(127)))));
-    uint pk2 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t20, t21, t22, t23) + b2) * 64.0)), ivec4(-128), ivec4(127)))));
-    uint pk3 = pack32(u8vec4(i8vec4(clamp(ivec4(roundEven((vec4(t30, t31, t32, t33) + b3) * 64.0)), ivec4(-128), ivec4(127)))));
     uvec4 pk = uvec4(pk0, pk1, pk2, pk3);
 
     uint nr = ((wy << 3u) | 1u) + qy;

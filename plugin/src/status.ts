@@ -13,10 +13,11 @@ export type S3Log = {
   // PANELWHY: why FSR 4 did not start (sgsr3.FSR4_WHY) and which FSR 4 it was (fsr4 / fsr4fast)
   fsr4_why?: string | null; sgsr2_instead?: string | null;
   not_offered?: string | null; npu?: NpuLog | null;
+  low_latency?: string | null;
 };
 export type Live = { model?: string; npu?: number; npuexact?: number; fastgrid?: number };
 export type NpuStatus = {
-  service?: { installed?: boolean; running?: boolean; unit_state?: string | null; cdsp_missing?: boolean; reason?: string | null } | null;
+  service?: { installed?: boolean; running?: boolean; unit_state?: string | null; install_mode?: "user" | "sysext" | null; cdsp_missing?: boolean; reason?: string | null } | null;
   layer?: { daemon?: boolean | null; jobs?: number | null; htp_ms?: number | null } | null;
 };
 export type TargetCandidate = { rel: string; name: string; size: number; auto?: boolean };

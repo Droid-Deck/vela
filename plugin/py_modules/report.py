@@ -908,7 +908,37 @@ class Reporter:
             return None
         return [line for line in out.splitlines() if GAMESCOPE_RX.search(line)][-JOURNAL_LINES:]
 
+    def _is_user_npu(self):
+        n = getattr(self, "npu", None)
+        if n is None:
+            return False
+        try:
+            svc = n.service()
+            return isinstance(svc, dict) and svc.get("install_mode") == "user"
+        except Exception:
+            return False
+
     def npu_daemon_lines(self, start, end):
+        if self._is_user_npu():
+            out = self._cmd(["journalctl", "--user", "-u", "vela-npu", "-q", "--no-pager", "-o", "short-iso",
+                             f"--since=@{start}", f"--until=@{end}"])
+            lines = out.splitlines()[-JOURNAL_LINES:] if out else []
+            if not lines:
+                boot = self._cmd(["journalctl", "--user", "-b", "-u", "vela-npu",
+                                  "-q", "--no-pager", "-o", "short-iso", "-n", "40"])
+                if boot and boot.strip():
+                    lines = ["# (no lines in run window; current boot tail of user vela-npu)"] + boot.splitlines()[-40:]
+            cdsp_st = self._cmd(["systemctl", "is-active", "cdsprpcd.service"], timeout=5)
+            cdsp_log = self._cmd(["journalctl", "-b", "-u", "cdsprpcd", "-q", "--no-pager", "-o", "short-iso", "-n", "20"], timeout=5)
+            extra = []
+            if cdsp_st is not None:
+                extra.append(f"# cdsprpcd.service: {cdsp_st.strip()}")
+            if cdsp_log and cdsp_log.strip():
+                extra.append("# === cdsprpcd (boot tail) ===")
+                extra.extend(cdsp_log.splitlines()[-20:])
+            if out is None and not lines and not extra:
+                return None
+            return lines + extra
         out = self._cmd(["journalctl", "-u", "vela-npu", "-q", "--no-pager", "-o", "short-iso",
                          f"--since=@{start}", f"--until=@{end}"])
         if out is None:

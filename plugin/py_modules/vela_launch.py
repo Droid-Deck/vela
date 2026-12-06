@@ -30,7 +30,7 @@ BWRAP = "bwrap"
 CMD = "%command%"
 DONE = "VELA_LAUNCH_DONE"  # set for the game: a second pass (launch options and the Armada wrapper) adds nothing
 APPID_KEYS = ("STEAM_COMPAT_APP_ID", "SteamAppId", "SteamGameId")
-APPEND = {"WINEDLLOVERRIDES": ";"}  # variables Vela adds to instead of replacing
+APPEND = {"WINEDLLOVERRIDES": ";", "VKD3D_CONFIG": ","}  # variables Vela adds to instead of replacing
 LOG_MAX = 256 * 1024
 MAX_BINDS = 4000  # bwrap takes 9000 arguments at most, the game's command line included
 # CRASHREP: the game's stderr per run (see the module text)
