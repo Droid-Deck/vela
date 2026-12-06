@@ -162,7 +162,8 @@ class Plugin:
         # 0.8.13: the training captures (frames for Vela AI) and their back-button chord left with Vela AI
         aio = asyncio.get_event_loop()
         self.loop = aio.create_task(self._reconcile_loop())
-        self.cpu_loop = aio.create_task(self._cpuboost_loop())
+        cpu_data = getattr(self.cpu, "data", None)
+        self.cpu_loop = aio.create_task(self._cpuboost_loop()) if (isinstance(cpu_data, dict) and cpu_data.get("applied")) else None
         self.update_loop = aio.create_task(self._update_loop())
         decky.logger.info("Vela ready")
 
@@ -196,19 +197,21 @@ class Plugin:
                 # passes; in between a few stats per game (kit_unchanged) and the full check only when a file changed.
                 self._pass = getattr(self, "_pass", 0) + 1
                 done = self.__dict__.setdefault("_idle_done", set())
-                for appid in list(self.up.cfg.get("sgsr3", [])):
-                    if appid in running:
+                if running:
+                    # Never run 5-minute os.walk / kit refresh / MD5 scans while ANY game is actively running
+                    for appid in running:
                         done.discard(appid)
-                        continue
-                    if appid not in done or self._pass % IDLE_FULL_EVERY == 0:
-                        # 0.8.13: the last run's log first (the next launch overwrites it), then the DLL update
-                        kept = await self._step(self.s3.keep_runs, appid, False)
-                        await self._report_run_end(appid, kept)
-                        await self._step(self.s3.refresh_dll, appid)
-                        done.add(appid)
-                    elif not await self._step(self.s3.kit_unchanged, appid):
-                        await self._step(self.s3.refresh_dll, appid)
-                if self.lat.has_pending() or self.ag.has_pending() or self.cfg.has_pending():
+                else:
+                    for appid in list(self.up.cfg.get("sgsr3", [])):
+                        if appid not in done or self._pass % IDLE_FULL_EVERY == 0:
+                            # 0.8.13: the last run's log first (the next launch overwrites it), then the DLL update
+                            kept = await self._step(self.s3.keep_runs, appid, False)
+                            await self._report_run_end(appid, kept)
+                            await self._step(self.s3.refresh_dll, appid)
+                            done.add(appid)
+                        elif not await self._step(self.s3.kit_unchanged, appid):
+                            await self._step(self.s3.refresh_dll, appid)
+                if not running and (self.lat.has_pending() or self.ag.has_pending() or self.cfg.has_pending()):
                     # V14: the pass's own list of running games (cfg.has_pending is true whenever a state file exists, so this
                     # was a second /proc scan on every pass)
                     await self._step(self.lat.reconcile, running)
@@ -223,6 +226,9 @@ class Plugin:
         while True:
             try:
                 await asyncio.to_thread(self.upd.check)
+                nu = getattr(self, "npu_upd", None)
+                if nu is not None:
+                    nu.check_npu_update()
             except Exception:
                 decky.logger.exception("update check")
             await asyncio.sleep(3600)
@@ -329,7 +335,7 @@ class Plugin:
             json.dumps(data)  # an answer Decky cannot send gets no reply at all: the panel would wait for ever (0.8.21)
             return {"ok": True, "data": data}
         except Exception as e:
-            decky.logger.exception(f"{fn.__name__} failed")
+            decky.logger.exception(f"{fn.__name__} failed: {e}")
             return {"ok": False, "error": str(e) or e.__class__.__name__}
 
     def _sync_gamescope(self, appid, s3_on, ag_on):
@@ -427,13 +433,26 @@ class Plugin:
         self._mirror_live(running)
         if getattr(self, "rep", None):
             self.rep.observe(running)
-        self.lat.reconcile(running)
-        self.ag.reconcile(running)
-        self.cfg.reconcile(running)
+        if getattr(self.lat, "has_pending", lambda: True)():
+            self.lat.reconcile(running)
+        if getattr(self.ag, "has_pending", lambda: True)():
+            self.ag.reconcile(running)
+        if getattr(self.cfg, "has_pending", lambda: True)():
+            self.cfg.reconcile(running)
         if isinstance(launch, str):  # V03: Steam's options as the panel read them when it opened (None: not read this time)
             self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: launch}
         # V03 (audit 2026-11-09): a log older than this run's start is the previous run's: not shown as this run's state
-        started = gameutil.run_started(appid) if appid in running else None
+        # Cache run_started per running session so 1.5s QAM polls do not re-scan /proc every time.
+        rs_cache = self.__dict__.setdefault("_run_started_cache", {})
+        if appid in running:
+            started = rs_cache.get(appid)
+            if started is None:
+                started = gameutil.run_started(appid)
+                if started is not None:
+                    rs_cache[appid] = started
+        else:
+            rs_cache.pop(appid, None)
+            started = None
         s3 = self.s3.status(appid, run_since=started)
         s3["game_cfg"] = self.cfg.status(appid)
         s3["live"] = self.live.get(appid)
@@ -445,15 +464,18 @@ class Plugin:
             self.floor.disable(appid, running)  # Vela gone from the game folder (reinstall, verify)
         self.floor.reconcile(running)
         s3["gpu_floor"] = self.floor.status(appid)
-        self.cpu.reconcile(running)
+        cpu_data = getattr(self.cpu, "data", None)
+        if not isinstance(cpu_data, dict) or cpu_data.get("applied") or cpu_data.get("games"):
+            self.cpu.reconcile(running)
         s3["cpu_boost"] = self.cpu.status(appid)
         scan = s3["scan"]
         ag = self.ag.status(appid, scan, appid in running)
         lat = self.lat.status(appid, scan, appid in running)
         # the game folder is the truth (the game may have been reinstalled or verified); keep Gamescope in step
         nx = getattr(self, "npu_extra", None)
+        launch_seen = getattr(self, "_launch_seen", {}).get(appid)
         nx_st = nx.status(appid, running=(appid in running),
-                          launch_options=getattr(self, "_launch_seen", {}).get(appid),
+                          launch_options=launch_seen,
                           window=window) if nx is not None else None
         self._sync_gamescope(appid, s3["installed"], ag["installed"] or bool(nx_st and nx_st.get("sr") != "off"))
         if s3["installed"]:
@@ -469,11 +491,17 @@ class Plugin:
             if cfg:
                 self.cfg.ensure(appid, scan.get("install_dir"), cfg, appid in running)
                 s3["game_cfg"] = self.cfg.status(appid)
+        launch_warnings = sgsr3.detect_launch_warnings(launch_seen, dev=getattr(self, "dev", None), appid=appid)
         out = {"appid": appid, "running": appid in running, "scan": scan, "sgsr3": s3, "anygame": ag,
                "latency": lat, "suggest": suggest(scan, s3, ag), "npu_extra": nx_st,
+               "launch_warnings": launch_warnings,
                # PANELWHY: how long this run has been going (None: not running / unknown); the panel's waiting card uses it
                "run_secs": max(0, int(time.time() - started)) if started else None}
-        out.update(self._model_state(appid, out, window))
+        self._cur_running = running
+        try:
+            out.update(self._model_state(appid, out, window))
+        finally:
+            self._cur_running = None
         try:
             out["report"] = self.rep.panel(appid) if getattr(self, "rep", None) else None  # UPX1: this game's question only
         except Exception:
@@ -789,15 +817,19 @@ class Plugin:
     def _launch_pending(self, appid, s3):
         """Whether Steam's launch options of this game still need _launch_keep (the panel calls launch_fix once when it
         shows the game): the layer's tokens are not in, or VELA_FSR2_ALGO is in what Vela recorded."""
+        runs = getattr(self, "_cur_running", None)
+        if runs is None:
+            runs = gameutil.running_appids()
         nf = getattr(self, "nofg", None)
-        if nf is not None and nf.launch_pending(appid, gameutil.running_appids()):
+        if nf is not None and nf.launch_pending(appid, runs):
             return True  # NOFG: an older build's lp0 layer (frame generation, FSR 4 for any game): launch_fix takes it out
         if not s3.get("installed"):
             return False
-        if self.s3.migrate_pending(appid) and appid not in gameutil.running_appids():
+        seen = getattr(self, "_launch_seen", {}).get(appid)
+        if self.s3.migrate_pending(appid, seen) and appid not in runs:
             return True  # 0.8.20: a copy setup moves to the overlay
-        if self.s3.stub_move_pending(appid) and appid not in gameutil.running_appids():
-            return True  # RSL: an overlay setup of a launcher-stub game moves to the game folder
+        if self.s3.stub_move_pending(appid) and appid not in runs:
+            return True  # RSL / exFAT: an overlay setup moves to the game folder
         if self.s3.launch_legacy(appid):
             return True  # 0.8.17: set up by an older Vela, no record of its own tokens yet
         if self._launch_lost(appid):
@@ -858,7 +890,7 @@ class Plugin:
             launch_options = nf.launch_fix(appid, launch_options)
         if launch_options is None or not self.s3.status(appid)["installed"]:
             return {"launch_options": launch_options}  # Steam's options not read: nothing to rewrite
-        if self.s3.migrate_pending(appid) and appid not in gameutil.running_appids():
+        if self.s3.migrate_pending(appid, launch_options) and appid not in gameutil.running_appids():
             return {"launch_options": self._overlay_migrate(appid, launch_options)}
         if self.s3.stub_move_pending(appid) and appid not in gameutil.running_appids():
             return {"launch_options": self._copy_migrate(appid, launch_options)}
@@ -957,11 +989,17 @@ class Plugin:
             raise RuntimeError(sgsr3.NOT_READ)
         mode = self._kit_mode(appid, model, launch_options)
         if mode is None:
-            return self._apply_model_opts(appid, model, launch_options, resolution)
-        # the kit's options are what is edited, but the API check reads the PLAYER's (Steam's) options: -force-vulkan is in
-        # those, not in the kit's (found on the console 2026-11-24: the check saw the kit's options and never the switch)
+            res = self._apply_model_opts(appid, model, launch_options, resolution)
+            if isinstance(res.get("launch_options"), str):
+                self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: res["launch_options"]}
+            return res
+        # the kit's options are what is edited, but the API check and Universal NPU SR cleanup operate on the PLAYER's
+        # real Steam launch options (VELA-2WACV2: never run nx.apply on kit_options!).
         res = self._apply_model_opts(appid, model, self.s3.kit_options(appid), resolution, mode, steam_options=launch_options)
-        res["launch_options"] = self._kit_out(appid, launch_options, res["launch_options"], mode)
+        steam_out = res.pop("steam_options", launch_options)
+        res["launch_options"] = self._kit_out(appid, steam_out, res["launch_options"], mode)
+        if isinstance(res.get("launch_options"), str):
+            self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: res["launch_options"]}
         return res
 
     def _apply_model_opts(self, appid, model, launch_options, resolution, mode=None, steam_options=None):
@@ -978,13 +1016,25 @@ class Plugin:
         s3 = self.s3.status(appid)
         ag = self.ag.status(appid, scan, appid in gameutil.running_appids())
         model = presets.RETIRED_MODELS.get(model, model)  # 0.8.15: a stale panel's fsr4lite is fsr4; fsr4lite is never written
+        has_steam = isinstance(steam_options, str)
+        steam_out = steam_options if has_steam else None
+        nx = getattr(self, "npu_extra", None)
         if model == "off":
             res = {"launch_options": launch_options, "resolution": None}
             if s3["installed"]:
                 res = self._s3_disable(appid, launch_options)
             elif ag["installed"]:
                 res = self._ag_disable(appid, launch_options)
-            return {"launch_options": res["launch_options"], "resolution": res.get("resolution"), "model": "off"}
+            # Clean any orphaned VELA_NPUSR* tokens from real Steam launch options (VELA-2WACV2)
+            if nx is not None and (nx.read(appid) or {}).get("sr", "off") == "off":
+                if has_steam:
+                    steam_out = nx.clean_orphaned_sr(steam_out)
+                else:
+                    res["launch_options"] = nx.clean_orphaned_sr(res["launch_options"])
+            out = {"launch_options": res["launch_options"], "resolution": res.get("resolution"), "model": "off"}
+            if has_steam:
+                out["steam_options"] = steam_out
+            return out
         if model not in presets.MODELS and model != "auto":
             raise ValueError(f"unknown model {model}")
         if ag["installed"]:
@@ -999,11 +1049,18 @@ class Plugin:
         if not dict(self._models(v["kind"], s3, bool(v.get("vulkan")), appid)).get(model):
             raise RuntimeError(f"{model} is not available for this game")
         override = None
+        # Disable active Universal NPU SR (or strip orphaned VELA_NPUSR* tokens) on the REAL Steam launch options (VELA-2WACV2)
+        if nx is not None:
+            nx_target = steam_out if has_steam else launch_options
+            if (nx.read(appid) or {}).get("sr", "off") != "off":
+                nx_cleaned = nx.apply(appid, nx_target, sr="off")
+            else:
+                nx_cleaned = nx.clean_orphaned_sr(nx_target)
+            if has_steam:
+                steam_out = nx_cleaned
+            else:
+                launch_options = nx_cleaned
         if not s3["installed"]:
-            # If Universal NPU SR was active (e.g. Control DX11 fallback), disable it cleanly before enabling built-in FSR/DLSS
-            nx = getattr(self, "npu_extra", None)
-            if nx is not None and (nx.read(appid) or {}).get("sr", "off") != "off":
-                launch_options = nx.apply(appid, launch_options, sr="off")
             # 0.8.15: no ratio override: the game's own DLSS / FSR preset sets the render
             opts = {**s3["opts"], "mode": "custom", "model": "auto", "res": "auto", "algo": "student", "ratio": "game"}
             res = self._s3_enable(appid, opts, launch_options, resolution, mode)
@@ -1034,7 +1091,10 @@ class Plugin:
             override = "Default"
             if appid in gameutil.running_appids():
                 self._win_restart.add(appid)
-        return {"launch_options": launch, "resolution": override, "model": model}
+        out = {"launch_options": launch, "resolution": override, "model": model}
+        if has_steam:
+            out["steam_options"] = steam_out
+        return out
 
     async def apply_model(self, appid, model, launch_options, resolution):
         res = await self._run(self._apply_model, str(appid), str(model), launch_options, resolution)
@@ -1123,6 +1183,11 @@ class Plugin:
         nx = getattr(self, "npu_extra", None)
         if nx is None:
             raise RuntimeError("npu_extra is not initialized")
+        scan = self.s3.scan(appid)
+        enabling_sr = sr is not None and str(sr).strip().lower() != "off"
+        enabling_fg = fg is True
+        if (enabling_sr or enabling_fg) and scan.get("anticheat"):
+            raise RuntimeError(f"anti-cheat in the game ({', '.join(scan['anticheat'])}), Vela is not enabled")
         new_launch = nx.apply(
             appid, launch_options, sr=sr, fg=fg, fg_mult=fg_mult, fg_cap=fg_cap,
             sr_res=sr_res, sr_temporal=sr_temporal, sr_sharp=sr_sharp, fg_quality=fg_quality,
@@ -1131,7 +1196,6 @@ class Plugin:
             self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
         running = appid in gameutil.running_appids()
         st = nx.status(appid, running=running, launch_options=new_launch)
-        scan = self.s3.scan(appid)
         s3_st = self.s3.status(appid)
         s3_on = bool(s3_st.get("installed"))
         ag_on = bool(self.ag.status(appid, scan).get("installed"))

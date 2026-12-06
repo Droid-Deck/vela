@@ -23,6 +23,7 @@
 static __thread uint64_t tl_out1;   /* v[5] of the last ALLOC on this thread */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stddef.h>
 #include <poll.h>
 #include <stdio.h>
@@ -40,6 +41,28 @@ struct fsr4npu {
 };
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + t.tv_nsec; }
 
+static int poll_retry(struct pollfd* fds, nfds_t nfds, int timeout_ms) {
+  uint64_t deadline_ns = timeout_ms > 0 ? now_ns() + (uint64_t)timeout_ms * 1000000ull : 0;
+  int rem = timeout_ms;
+  for (;;) {
+    int pr = poll(fds, nfds, rem);
+    if (pr >= 0 || errno != EINTR) return pr;
+    if (timeout_ms == 0) return 0;
+    if (timeout_ms > 0) {
+      uint64_t now = now_ns();
+      if (now >= deadline_ns) return 0;
+      uint64_t left_ms = (deadline_ns - now + 999999ull) / 1000000ull;
+      rem = left_ms > (uint64_t)INT_MAX ? INT_MAX : (int)left_ms;
+    }
+  }
+}
+
+static int efd_write(int fd, uint64_t v) {
+  ssize_t r;
+  do { r = write(fd, &v, 8); } while (r < 0 && errno == EINTR);
+  return r == 8 ? 0 : E_SYS;
+}
+
 const char* fsr4npu_strerror(int s) {
   switch (s) { case S_OK: return "ok"; case E_PROTO: return "protocol"; case E_SIZE: return "wrong size/offset";
     case E_FD: return "bad fd (not a dma-buf?)"; case E_STATE: return "wrong state"; case E_EXEC: return "execute failed";
@@ -52,15 +75,18 @@ int fsr4npu_raw_send(fsr4npu* h, const struct fsr4npu_msg* m, const int* fds, in
   struct msghdr mh; memset(&mh, 0, sizeof mh); mh.msg_iov = &io; mh.msg_iovlen = 1;
   if (nfd > 0) { mh.msg_control = cm; mh.msg_controllen = CMSG_SPACE(sizeof(int) * nfd); struct cmsghdr* c = CMSG_FIRSTHDR(&mh);
     c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int) * nfd); memcpy(CMSG_DATA(c), fds, sizeof(int) * nfd); }
-  ssize_t r = sendmsg(h->sock, &mh, MSG_NOSIGNAL);
+  ssize_t r;
+  do { r = sendmsg(h->sock, &mh, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
   return r == (ssize_t)sizeof *m ? 0 : E_DISCONNECTED;
 }
 int fsr4npu_raw_recv(fsr4npu* h, struct fsr4npu_msg* m, int* fds, int* nfd, int timeout_ms) {
-  struct pollfd p = {h->sock, POLLIN, 0}; int pr = poll(&p, 1, timeout_ms);
+  struct pollfd p = {h->sock, POLLIN, 0}; int pr = poll_retry(&p, 1, timeout_ms);
   if (pr == 0) return E_TIMEOUT; if (pr < 0) return E_SYS;
   struct iovec io = {m, sizeof *m}; char cm[CMSG_SPACE(sizeof(int) * FSR4NPU_MAXFD)];
   struct msghdr mh; memset(&mh, 0, sizeof mh); mh.msg_iov = &io; mh.msg_iovlen = 1; mh.msg_control = cm; mh.msg_controllen = sizeof cm;
-  ssize_t r = recvmsg(h->sock, &mh, MSG_CMSG_CLOEXEC); int n = 0;
+  ssize_t r;
+  do { r = recvmsg(h->sock, &mh, MSG_CMSG_CLOEXEC); } while (r < 0 && errno == EINTR);
+  int n = 0;
   for (struct cmsghdr* c = CMSG_FIRSTHDR(&mh); c; c = CMSG_NXTHDR(&mh, c))
     if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) { int k = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
       for (int i = 0; i < k; i++) { int fd; memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof fd); if (fds && n < FSR4NPU_MAXFD) fds[n++] = fd; else close(fd); } }
@@ -139,7 +165,7 @@ static int alloc_impl(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_
 void fsr4npu_set_phase(fsr4npu* h, int phase) { h->phase1 = phase < 0 ? 0 : phase + 1; }
 int fsr4npu_run(fsr4npu* h, int sync_fd, int timeout_ms, fsr4npu_stats* st) {
   uint64_t t0 = now_ns();
-  if (h->use_efd && sync_fd < 0) { if (h->phase1) { uint64_t kv = FSR4NPU_KICK_PHASE(h->phase1 - 1); if (write(h->kick, &kv, 8) != 8) return E_SYS; } int r = h->phase1 ? 0 : fsr4npu_kick(h); if (r) return r; r = fsr4npu_wait(h, timeout_ms); if (st) { memset(st, 0, sizeof *st); st->rtt_ns = now_ns() - t0; } return r; }
+  if (h->use_efd && sync_fd < 0) { if (h->phase1) { uint64_t kv = FSR4NPU_KICK_PHASE(h->phase1 - 1); if (efd_write(h->kick, kv) != 0) return E_SYS; } int r = h->phase1 ? 0 : fsr4npu_kick(h); if (r) return r; r = fsr4npu_wait(h, timeout_ms); if (st) { memset(st, 0, sizeof *st); st->rtt_ns = now_ns() - t0; } return r; }
   struct fsr4npu_msg m; msg_init(&m, M_RUN); m.seq = ++h->seq; int fds[1] = {sync_fd};
   if (sync_fd >= 0) m.flags |= F_SYNCFD; if (h->verify) m.flags |= F_VERIFY; if (h->phase1) { m.flags |= F_PHASE; m.v[1] = (uint64_t)(h->phase1 - 1); }
   int r = fsr4npu_raw_send(h, &m, fds, sync_fd >= 0 ? 1 : 0); if (r) return r;
@@ -151,19 +177,19 @@ int fsr4npu_run(fsr4npu* h, int sync_fd, int timeout_ms, fsr4npu_stats* st) {
 }
 int fsr4npu_alloc(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT]) { return alloc_impl(h, use_efd, fd, total, off, 0, NULL); }
 int fsr4npu_alloc_pp(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT], uint64_t* in1) { return alloc_impl(h, use_efd, fd, total, off, F_PINGPONG, in1); }
-int fsr4npu_kick_slot(fsr4npu* h, int slot) { if (h->kick < 0) return E_STATE; uint64_t v = slot ? FSR4NPU_KICK_IN1 : 1; return write(h->kick, &v, 8) == 8 ? 0 : E_SYS; }
+int fsr4npu_kick_slot(fsr4npu* h, int slot) { if (h->kick < 0) return E_STATE; uint64_t v = slot ? FSR4NPU_KICK_IN1 : 1; return efd_write(h->kick, v); }
 int fsr4npu_alloc_pp2(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT], uint64_t* in1, uint64_t* out1) {
   tl_out1 = 0; int r = alloc_impl(h, use_efd, fd, total, off, F_PINGPONG | F_PINGPONG_OUT, in1); if (out1) *out1 = r ? 0 : tl_out1; return r; }
 int fsr4npu_kick_slots(fsr4npu* h, int in_slot, int out_slot) { if (h->kick < 0) return E_STATE;
-  uint64_t v = 1ull | (in_slot ? (1ull << 32) : 0) | (out_slot ? (1ull << 33) : 0); return write(h->kick, &v, 8) == 8 ? 0 : E_SYS; }
+  uint64_t v = 1ull | (in_slot ? (1ull << 32) : 0) | (out_slot ? (1ull << 33) : 0); return efd_write(h->kick, v); }
 int fsr4npu_kick_phase(fsr4npu* h, int in_slot, int out_slot, int phase) { if (h->kick < 0) return E_STATE;
-  uint64_t v = FSR4NPU_KICK_PHASE(phase) | (in_slot ? (1ull << 32) : 0) | (out_slot ? (1ull << 33) : 0); return write(h->kick, &v, 8) == 8 ? 0 : E_SYS; }
-int fsr4npu_kick(fsr4npu* h) { if (h->kick < 0) return E_STATE; uint64_t one = 1; return write(h->kick, &one, 8) == 8 ? 0 : E_SYS; }
+  uint64_t v = FSR4NPU_KICK_PHASE(phase) | (in_slot ? (1ull << 32) : 0) | (out_slot ? (1ull << 33) : 0); return efd_write(h->kick, v); }
+int fsr4npu_kick(fsr4npu* h) { if (h->kick < 0) return E_STATE; uint64_t one = 1; return efd_write(h->kick, one); }
 int fsr4npu_wait(fsr4npu* h, int timeout_ms) {
   if (h->done < 0) return E_STATE;
   struct pollfd p[2] = {{h->done, POLLIN, 0}, {h->sock, POLLIN, 0}};
-  int pr = poll(p, 2, timeout_ms); if (pr == 0) return E_TIMEOUT; if (pr < 0) return E_SYS;
-  if (p[0].revents & POLLIN) { uint64_t v = 0; if (read(h->done, &v, 8) != 8) return E_SYS; return v == 1 ? 0 : (v >= 2 ? -(int)(v - 2) : E_PROTO); }
+  int pr = poll_retry(p, 2, timeout_ms); if (pr == 0) return E_TIMEOUT; if (pr < 0) return E_SYS;
+  if (p[0].revents & POLLIN) { uint64_t v = 0; ssize_t rr; do { rr = read(h->done, &v, 8); } while (rr < 0 && errno == EINTR); if (rr != 8) return E_SYS; return v == 1 ? 0 : (v >= 2 ? -(int)(v - 2) : E_PROTO); }
   struct fsr4npu_msg m; int r = fsr4npu_raw_recv(h, &m, NULL, NULL, 0); return r ? r : (m.status ? m.status : E_PROTO); /* daemon spoke or hung up */
 }
 int fsr4npu_reconnect(fsr4npu* h, int timeout_ms) {

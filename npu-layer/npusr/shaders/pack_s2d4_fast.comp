@@ -1,10 +1,11 @@
 #version 450
-// Zero-LM fast-path pack: RGBA8 swapchain image (W x H) -> HTP-C64-aligned [1, H/4, W/4, 64] uint8.
+// Zero-LM fast-path pack: RGBA8/BGRA8/RGB10A2 swapchain image (W x H) -> HTP-C64-aligned [1, H/4, W/4, 64] uint8.
 // Used whenever preAA == 0 (all CuNNy & T-NPUSR v2 frames):
-// - 0 bytes shared LM (down from 6,936 B) + 16x8 = 128-thread full Adreno 740/750/830 wave (4x occupancy!).
-// - Exact 1:1 texelFetch when srcSz == (W, H) OR when right-edge padding <= 8px (e.g. 1708x960 -> 1712x960),
-//   clamping x cleanly to srcSz.x - 1 instead of horizontally resampling/blurring the entire image!
-// - Anti-ringing 5-tap Catmull-Rom fallback for arbitrary pre-resample ratios (480p/648p/800p).
+// - 0 bytes shared LM + 16x8 = 128-thread full Adreno 740/750/830 Wave128 (4x occupancy!).
+// - Exact 1:1 texelFetch when srcSz == (W, H) OR when right-edge padding <= 8px (e.g. 1708x960 -> 1712x960).
+// - Anti-ringing 5-tap Catmull-Rom fallback for arbitrary pre-resample ratios.
+// - Fused T-NPUSR v2 L0 R16F luma pyramid output (eliminates separate pyr_luma0 dispatch + 2 barriers!).
+// - Optional ST.2084 HDR10 PQ perceptual shaping (bit 1 of flags) for 10-bit HDR10 swapchains.
 #if defined(GL_AMD_gpu_shader_half_float)
 #extension GL_AMD_gpu_shader_half_float : require
 #elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
@@ -19,14 +20,29 @@ layout(set = 0, binding = 0) uniform sampler2D uSrc;
 layout(set = 0, binding = 1, std430) writeonly buffer DstS2D4 {
     uvec4 data[];
 } uDst;
+layout(set = 0, binding = 2, r16f) writeonly uniform image2D uDstLuma;
 
 layout(push_constant) uniform PC {
     int blkW;  // W / 4 (e.g. 240 for 960x540, 320 for 1280x720, 428 for 1712x960)
     int blkH;  // H / 4 (e.g. 135 for 960x540, 180 for 1280x720, 240 for 1712x960)
-    int preAA; // unused in fast path (always 0)
+    int flags; // bit 0: unused(preAA=0), bit 1: hdrPq, bits 2..3: lumaMode (0=off, 1=1x1 block avg, 2=2x2 quadrant avg)
 } pc;
 
-f16vec3 sampleCatmullRom5(vec2 uv, vec2 texSize, vec2 invSize) {
+vec3 pqToNpu(vec3 pq) {
+    const float invM1 = 16384.0 / 2610.0;
+    const float invM2 = 32.0 / 2523.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+    vec3 p = pow(clamp(pq, vec3(0.0), vec3(1.0)), vec3(invM2));
+    vec3 num = max(p - vec3(c1), vec3(0.0));
+    vec3 den = max(vec3(c2) - vec3(c3) * p, vec3(1e-5));
+    vec3 lin = pow(num / den, vec3(invM1));
+    vec3 tm = (1.025 * lin) / (lin + vec3(0.025));
+    return pow(clamp(tm, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+}
+
+vec3 sampleCatmullRom5(vec2 uv, vec2 texSize, vec2 invSize) {
     vec2 pos = uv * texSize;
     vec2 tc1 = floor(pos - 0.5) + 0.5;
     vec2 f = pos - tc1;
@@ -59,7 +75,7 @@ f16vec3 sampleCatmullRom5(vec2 uv, vec2 texSize, vec2 invSize) {
     f16vec3 cMin = min(min(min(c0, c1), min(c3, c4)), c2);
     f16vec3 cMax = max(max(max(c0, c1), max(c3, c4)), c2);
     f16vec3 col = (c0 * s0 + c1 * s1 + c2 * s2 + c3 * s3 + c4 * s4) * invSum;
-    return clamp(col, cMin, cMax);
+    return vec3(clamp(col, cMin, cMax));
 }
 
 uvec3 pack4Packed(uint p0, uint p1, uint p2, uint p3) {
@@ -78,6 +94,8 @@ void main() {
     int H = pc.blkH * 4;
     ivec2 srcSz = textureSize(uSrc, 0);
     bool directOrPadX = (srcSz.y == H && srcSz.x <= W && (W - srcSz.x) <= 8);
+    bool doHdrPq = ((pc.flags & 2) != 0);
+    int lumaMode = (pc.flags >> 2) & 3;
 
     int x0 = bx * 4;
     int y0 = by * 4;
@@ -86,18 +104,35 @@ void main() {
     vec2 srcSize = vec2(srcSz);
     vec2 invSrcSize = 1.0 / srcSize;
 
+    const vec3 kLuma = vec3(0.299, 0.587, 0.114);
+    float qSum00 = 0.0, qSum10 = 0.0, qSum01 = 0.0, qSum11 = 0.0;
+
     uvec3 rows[4];
     for (int dy = 0; dy < 4; dy++) {
         uint p[4];
         int y = y0 + dy;
         for (int dx = 0; dx < 4; dx++) {
             int x = x0 + dx;
+            vec3 rgb;
             if (directOrPadX) {
-                p[dx] = packUnorm4x8(vec4(texelFetch(uSrc, ivec2(min(x, maxSrcX), y), 0).rgb, 1.0));
+                rgb = texelFetch(uSrc, ivec2(min(x, maxSrcX), y), 0).rgb;
             } else {
                 vec2 uv = (vec2(float(x), float(y)) + 0.5) * invSize;
-                f16vec3 c = sampleCatmullRom5(uv, srcSize, invSrcSize);
-                p[dx] = packUnorm4x8(vec4(vec3(c), 1.0));
+                rgb = sampleCatmullRom5(uv, srcSize, invSrcSize);
+            }
+            if (doHdrPq) {
+                rgb = pqToNpu(rgb);
+            }
+            p[dx] = packUnorm4x8(vec4(rgb, 1.0));
+            if (lumaMode != 0) {
+                float lv = dot(rgb, kLuma);
+                if (dy < 2) {
+                    if (dx < 2) qSum00 += lv;
+                    else        qSum10 += lv;
+                } else {
+                    if (dx < 2) qSum01 += lv;
+                    else        qSum11 += lv;
+                }
             }
         }
         rows[dy] = pack4Packed(p[0], p[1], p[2], p[3]);
@@ -108,4 +143,21 @@ void main() {
     uDst.data[base + 1] = uvec4(rows[1].y, rows[1].z, rows[2].x, rows[2].y);
     uDst.data[base + 2] = uvec4(rows[2].z, rows[3].x, rows[3].y, rows[3].z);
     uDst.data[base + 3] = uvec4(0u, 0u, 0u, 0u);
+
+    // Fused L0 R16F luma output (0 extra texture fetches, eliminates pyr_luma0 dispatch + 2 barriers!)
+    if (lumaMode == 1) {
+        ivec2 dstSz = imageSize(uDstLuma);
+        if (bx < dstSz.x && by < dstSz.y) {
+            float lAvg = clamp((qSum00 + qSum10 + qSum01 + qSum11) * 0.0625, 0.0, 1.0);
+            imageStore(uDstLuma, ivec2(bx, by), vec4(lAvg, 0.0, 0.0, 0.0));
+        }
+    } else if (lumaMode == 2) {
+        ivec2 dstSz = imageSize(uDstLuma);
+        int lx0 = bx * 2;
+        int ly0 = by * 2;
+        if (lx0     < dstSz.x && ly0     < dstSz.y) imageStore(uDstLuma, ivec2(lx0,     ly0    ), vec4(clamp(qSum00 * 0.25, 0.0, 1.0), 0.0, 0.0, 0.0));
+        if (lx0 + 1 < dstSz.x && ly0     < dstSz.y) imageStore(uDstLuma, ivec2(lx0 + 1, ly0    ), vec4(clamp(qSum10 * 0.25, 0.0, 1.0), 0.0, 0.0, 0.0));
+        if (lx0     < dstSz.x && ly0 + 1 < dstSz.y) imageStore(uDstLuma, ivec2(lx0,     ly0 + 1), vec4(clamp(qSum01 * 0.25, 0.0, 1.0), 0.0, 0.0, 0.0));
+        if (lx0 + 1 < dstSz.x && ly0 + 1 < dstSz.y) imageStore(uDstLuma, ivec2(lx0 + 1, ly0 + 1), vec4(clamp(qSum11 * 0.25, 0.0, 1.0), 0.0, 0.0, 0.0));
+    }
 }

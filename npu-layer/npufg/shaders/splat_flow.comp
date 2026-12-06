@@ -39,6 +39,34 @@ const int H2 = 135;
 const float S_W = 4096.0;
 const float S_V = 256.0;
 
+shared vec2 sBgVel;
+
+float med5f(float a, float b, float c, float d, float e) {
+    float mn, mx, t;
+    mn = min(a, b); mx = max(a, b); a = mn; b = mx;
+    mn = min(c, d); mx = max(c, d); c = mn; d = mx;
+    if (a > c) { t = a; a = c; c = t; t = b; b = d; d = t; }
+    mn = min(b, e); mx = max(b, e); b = mn; e = mx;
+    if (b > c) { t = b; b = c; c = t; t = e; e = d; d = t; }
+    return min(c, e);
+}
+
+vec2 estimateBgVel240() {
+    vec4 s0 = textureLod(uFlowIn, vec2(0.12, 0.18), 0.0);
+    vec4 s1 = textureLod(uFlowIn, vec2(0.88, 0.18), 0.0);
+    vec4 s2 = textureLod(uFlowIn, vec2(0.12, 0.82), 0.0);
+    vec4 s3 = textureLod(uFlowIn, vec2(0.88, 0.82), 0.0);
+    vec4 s4 = textureLod(uFlowIn, vec2(0.50, 0.12), 0.0);
+    vec2 sc = vec2(float(W2), float(H2));
+    vec2 v0 = clamp((s0.zw - s0.xy) * sc, vec2(-80.0), vec2(80.0));
+    vec2 v1 = clamp((s1.zw - s1.xy) * sc, vec2(-80.0), vec2(80.0));
+    vec2 v2 = clamp((s2.zw - s2.xy) * sc, vec2(-80.0), vec2(80.0));
+    vec2 v3 = clamp((s3.zw - s3.xy) * sc, vec2(-80.0), vec2(80.0));
+    vec2 v4 = clamp((s4.zw - s4.xy) * sc, vec2(-80.0), vec2(80.0));
+    return vec2(med5f(v0.x, v1.x, v2.x, v3.x, v4.x),
+                med5f(v0.y, v1.y, v2.y, v3.y, v4.y));
+}
+
 vec3 mapSample(vec3 c, bool isHdr) {
     if (isHdr) {
         vec3 p = mix(vec3(0.0), min(c, vec3(65000.0)), greaterThan(c, vec3(0.0)));
@@ -227,17 +255,25 @@ void sampleFlowAndZ0(vec2 uv, out vec2 outFl, out float outZ) {
     uvec4 c01 = uWork.s0[uint(cy1 * W2 + cx0)];
     uvec4 c11 = uWork.s0[uint(cy1 * W2 + cx1)];
 
-    vec2 f00 = unpackHalf2x16(c00.y);
-    vec2 f10 = unpackHalf2x16(c10.y);
-    vec2 f01 = unpackHalf2x16(c01.y);
-    vec2 f11 = unpackHalf2x16(c11.y);
-    outFl = mix(mix(f00, f10, fx), mix(f01, f11, fx), fy);
-
-    float z00 = decodeZmax(c00.w);
-    float z10 = decodeZmax(c10.w);
-    float z01 = decodeZmax(c01.w);
-    float z11 = decodeZmax(c11.w);
-    outZ = mix(mix(z00, z10, fx), mix(z01, z11, fx), fy);
+    // Exclude empty hole sentinels (w == 0u -> -1000.0) from bilinear mix so holes never bleed into silhouettes
+    float w00 = (c00.w > 0u) ? ((1.0 - fx) * (1.0 - fy)) : 0.0;
+    float w10 = (c10.w > 0u) ? (fx * (1.0 - fy))         : 0.0;
+    float w01 = (c01.w > 0u) ? ((1.0 - fx) * fy)         : 0.0;
+    float w11 = (c11.w > 0u) ? (fx * fy)                 : 0.0;
+    float wSum = w00 + w10 + w01 + w11;
+    if (wSum > 1e-5) {
+        float invW = 1.0 / wSum;
+        vec2 f00 = unpackHalf2x16(c00.y);
+        vec2 f10 = unpackHalf2x16(c10.y);
+        vec2 f01 = unpackHalf2x16(c01.y);
+        vec2 f11 = unpackHalf2x16(c11.y);
+        outFl = (f00 * w00 + f10 * w10 + f01 * w01 + f11 * w11) * invW;
+        outZ  = (decodeZmax(c00.w) * w00 + decodeZmax(c10.w) * w10 +
+                 decodeZmax(c01.w) * w01 + decodeZmax(c11.w) * w11) * invW;
+    } else {
+        outFl = vec2(0.0);
+        outZ  = -1000.0;
+    }
 }
 
 void sampleFlowAndZ1(vec2 uv, out vec2 outFl, out float outZ) {
@@ -256,17 +292,24 @@ void sampleFlowAndZ1(vec2 uv, out vec2 outFl, out float outZ) {
     uvec4 c01 = uWork.s1[uint(cy1 * W2 + cx0)];
     uvec4 c11 = uWork.s1[uint(cy1 * W2 + cx1)];
 
-    vec2 f00 = unpackHalf2x16(c00.y);
-    vec2 f10 = unpackHalf2x16(c10.y);
-    vec2 f01 = unpackHalf2x16(c01.y);
-    vec2 f11 = unpackHalf2x16(c11.y);
-    outFl = mix(mix(f00, f10, fx), mix(f01, f11, fx), fy);
-
-    float z00 = decodeZmax(c00.w);
-    float z10 = decodeZmax(c10.w);
-    float z01 = decodeZmax(c01.w);
-    float z11 = decodeZmax(c11.w);
-    outZ = mix(mix(z00, z10, fx), mix(z01, z11, fx), fy);
+    float w00 = (c00.w > 0u) ? ((1.0 - fx) * (1.0 - fy)) : 0.0;
+    float w10 = (c10.w > 0u) ? (fx * (1.0 - fy))         : 0.0;
+    float w01 = (c01.w > 0u) ? ((1.0 - fx) * fy)         : 0.0;
+    float w11 = (c11.w > 0u) ? (fx * fy)                 : 0.0;
+    float wSum = w00 + w10 + w01 + w11;
+    if (wSum > 1e-5) {
+        float invW = 1.0 / wSum;
+        vec2 f00 = unpackHalf2x16(c00.y);
+        vec2 f10 = unpackHalf2x16(c10.y);
+        vec2 f01 = unpackHalf2x16(c01.y);
+        vec2 f11 = unpackHalf2x16(c11.y);
+        outFl = (f00 * w00 + f10 * w10 + f01 * w01 + f11 * w11) * invW;
+        outZ  = (decodeZmax(c00.w) * w00 + decodeZmax(c10.w) * w10 +
+                 decodeZmax(c01.w) * w01 + decodeZmax(c11.w) * w11) * invW;
+    } else {
+        outFl = vec2(0.0);
+        outZ  = -1000.0;
+    }
 }
 
 void main() {
@@ -285,6 +328,9 @@ void main() {
     }
 
     if (pc.mode == 1) {
+        // Uniform-control-flow estimation of dominant background camera velocity (fixes 3rd-person orbit zPrio inversion!)
+        if (gl_LocalInvocationIndex == 0u) sBgVel = estimateBgVel240();
+        barrier();
         if (gid.x >= W2 || gid.y >= H2) return;
         uint idx2 = uint(gid.y * W2 + gid.x);
         vec2 uv = (vec2(gid) + 0.5) * inv240;
@@ -299,8 +345,9 @@ void main() {
         vec2 f0p = fl.xy * vec2(float(W2), float(H2));
         vec2 f1p = fl.zw * vec2(float(W2), float(H2));
         vec2 vp = clamp(f1p - f0p, vec2(-80.0), vec2(80.0));
-        float mvMag = sqrt(dot(vp, vp) + 1e-8);
-        float zPrio = 0.35 * (mvMag * 2.0) - 12.0 * photoErr;
+        vec2 relV = vp - sBgVel;
+        float relMag = sqrt(dot(relV, relV) + 1e-8);
+        float zPrio = 0.35 * (relMag * 2.0) - 12.0 * photoErr;
 
         uWork.meta[idx2] = packHalf2x16(vec2(zPrio, photoErr));
         float ew = exp(clamp(zPrio, -6.0, 6.0));
@@ -314,6 +361,8 @@ void main() {
     }
 
     if (pc.mode == 2) {
+        if (gl_LocalInvocationIndex == 0u) sBgVel = estimateBgVel240();
+        barrier();
         if (gid.x >= W2 || gid.y >= H2) return;
         uint idx2 = uint(gid.y * W2 + gid.x);
 
@@ -331,8 +380,10 @@ void main() {
         uWork.s0[idx2].y = packHalf2x16(f01);
         uWork.s1[idx2].y = packHalf2x16(f10);
 
-        float zSrc0 = (den0 > 1e-4) ? (0.35 * (2.0 * sqrt(dot(f01, f01) + 1e-8))) : -6.0;
-        float zSrc1 = (den1 > 1e-4) ? (0.35 * (2.0 * sqrt(dot(f10, f10) + 1e-8))) : -6.0;
+        vec2 rel0 = f01 - sBgVel;
+        vec2 rel1 = (-f10) - sBgVel;
+        float zSrc0 = (den0 > 1e-4) ? (0.35 * (2.0 * sqrt(dot(rel0, rel0) + 1e-8))) : -6.0;
+        float zSrc1 = (den1 > 1e-4) ? (0.35 * (2.0 * sqrt(dot(rel1, rel1) + 1e-8))) : -6.0;
         float ew0 = exp(clamp(zSrc0, -6.0, 6.0));
         float ew1 = exp(clamp(zSrc1, -6.0, 6.0));
 

@@ -221,11 +221,24 @@ def npu_session(text):
 
 RUN_STARTS_KEEP = 60
 VELA_MARKS = ("vela-launch", "VELA_NPU=", "VELA_NPUSR=", "VELA_NPUFG=", "LP0_ENABLE=", "VELA_LAUNCH_DONE=")
+SEND_RETRY_BACKOFFS = (1.5, 3.0)
+MEMINFO_KEYS = ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree")
+
+
+def _is_prelaunch_parts(parts):
+    """True for Steam's pre-launch install script wrapper (Install=1 / iscriptevaluator.exe), not the real game launch."""
+    for p in parts:
+        if not p:
+            continue
+        lo = p.lower()
+        if lo == b"install=1" or b"iscriptevaluator.exe" in lo:
+            return True
+    return False
 
 
 def launch_command(appid, proc="/proc"):
-    """RPT5: Steam's launch of the game as it runs now: the command line of its oldest "SteamLaunch AppId=<id>" process after
-    AppId (Steam's launch options with %command% expanded). None: the game does not run, or /proc cannot be read."""
+    """RPT5: Steam's launch of the game as it runs now: the command line of its oldest real "SteamLaunch AppId=<id>" process
+    after AppId (ignoring Steam's pre-launch Install=1 / iscriptevaluator.exe wrapper). None: not running or pre-launch only."""
     key = ("AppId=" + str(appid)).encode()
     try:
         pids = sorted((x for x in os.listdir(proc) if x.isdigit()), key=int)
@@ -238,6 +251,8 @@ def launch_command(appid, proc="/proc"):
         except OSError:
             continue
         if b"SteamLaunch" in parts and key in parts:
+            if _is_prelaunch_parts(parts):
+                continue
             rest = [x.decode("utf-8", "replace") for x in parts[parts.index(key) + 1:] if x]
             if rest and rest[0] == "--":
                 rest = rest[1:]
@@ -507,6 +522,23 @@ def file_md5(path):
         return None
 
 
+def read_meminfo(path="/proc/meminfo"):
+    """Compact RAM / Swap summary (MemTotal, MemAvailable, SwapTotal, SwapFree) for OOM/zram diagnosis."""
+    out = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                k, _, rest = line.partition(":")
+                k = k.strip()
+                if k in MEMINFO_KEYS:
+                    parts = rest.strip().split()
+                    if parts and parts[0].isdigit():
+                        out[k] = f"{int(parts[0]) // 1024} MB"
+    except OSError:
+        pass
+    return out
+
+
 def os_release(path="/etc/os-release"):
     out = {}
     try:
@@ -557,9 +589,12 @@ def multipart(fields, files):
 class Reporter:
     def __init__(self, settings_dir, home, plugin_dir, s3=None, npu=None, live=None, log=print, runner=subprocess.run,
                  now=time.time, urlopen=urllib.request.urlopen, plugin_log_dir=None, anon=None, live_tmp="/tmp/vela-live",
-                 os_release_path="/etc/os-release", proc_osrelease="/proc/sys/kernel/osrelease", proc="/proc"):
+                 os_release_path="/etc/os-release", proc_osrelease="/proc/sys/kernel/osrelease", proc="/proc",
+                 proc_meminfo="/proc/meminfo", sleep=time.sleep):
         self.dir = os.path.join(settings_dir, "reports")
         self.proc_osrelease = proc_osrelease
+        self.proc_meminfo = proc_meminfo
+        self._sleep = sleep
         self.settings = settings_dir
         self.home = home
         self.plugin_dir = plugin_dir
@@ -573,10 +608,11 @@ class Reporter:
         self.os_release_path = os_release_path
         self._anon = anon
         self._ssl = None
-        self._runs = {}    # appid -> when the plugin first saw it running (None: it ran before the plugin started)
-        self._ended = {}   # appid -> seconds the last run lasted (None: unknown)
+        self._runs = {}      # appid -> when the plugin first saw it running (None: it ran before the plugin started)
+        self._needs_cmd = set()  # appids first seen while pre-launch (iscriptevaluator.exe) ran: refresh once real cmd appears
+        self._ended = {}     # appid -> seconds the last run lasted (None: unknown)
         self._primed = False
-        self.proc = proc  # RPT5: where launch_command() reads the running game's launch
+        self.proc = proc     # RPT5: where launch_command() reads the running game's launch
 
     def observe(self, running):
         """Called with gameutil.running_appids() (reconcile loop, panel): the run length the bad-run check needs."""
@@ -586,8 +622,13 @@ class Reporter:
                 self._runs[a] = t if self._primed else None
                 if self._primed:
                     self._run_started(a, t)
+            elif a in self._needs_cmd:
+                start = self._runs.get(a)
+                if start is not None:
+                    self._refresh_run_start(a, start)
         for a in [a for a in self._runs if a not in running]:
             start = self._runs.pop(a)
+            self._needs_cmd.discard(a)
             if start is not None:
                 self._run_ended(a, start, t)
             self._ended[a] = None if start is None else t - start
@@ -600,8 +641,29 @@ class Reporter:
             recs = self._read("run_starts.json", [])
             recs.append({"appid": str(appid), "at": int(t), "cmd": cmd, "vela": vela_in_cmd(cmd)})
             self._write("run_starts.json", recs[-RUN_STARTS_KEEP:])
+            if cmd is None:
+                self._needs_cmd.add(appid)
+            else:
+                self._needs_cmd.discard(appid)
         except Exception as e:
             self.log(f"report: run start of {appid} not recorded: {e}")
+
+    def _refresh_run_start(self, appid, start):
+        """Refresh a run_starts.json record once the real game launch replaces Steam's pre-launch iscriptevaluator.exe."""
+        try:
+            cmd = launch_command(appid, self.proc)
+            if not cmd:
+                return
+            recs = self._read("run_starts.json", [])
+            for r in reversed(recs):
+                if r.get("appid") == str(appid) and r.get("at") == int(start):
+                    r["cmd"] = cmd
+                    r["vela"] = vela_in_cmd(cmd)
+                    self._write("run_starts.json", recs)
+                    break
+            self._needs_cmd.discard(appid)
+        except Exception as e:
+            self.log(f"report: run start refresh of {appid} failed: {e}")
 
     def _run_ended(self, appid, start, t):
         try:
@@ -707,6 +769,7 @@ class Reporter:
         return c if isinstance(c, dict) else {}
 
     def set_cfg(self, **kw):
+        os.makedirs(self.settings, exist_ok=True)
         c = {**self.cfg(), **kw}
         tmp = os.path.join(self.settings, "report.json.tmp")
         with open(tmp, "w", encoding="utf-8") as f:
@@ -950,6 +1013,9 @@ class Reporter:
         except OSError:
             pass
         s["proton"] = self.proton(appid)
+        mem = read_meminfo(self.proc_meminfo)
+        if mem:
+            s["meminfo"] = mem
         return s
 
     def proton(self, appid):
@@ -1038,6 +1104,16 @@ class Reporter:
         npu_dmn = self.npu_daemon_lines(start, end)
         npu_path = self.npu.layer_log(appid) if self.npu else None
         npu_text = read_text(npu_path, 0, NPU_TAIL) if npu_path else None
+        if npu_text is None:
+            parent_settings = os.path.dirname(self.settings)
+            for cand in (
+                os.path.join(self.settings, "npu", f"{appid}.log"),
+                os.path.join(parent_settings, "upscale", "npu", f"layer-{appid}.log"),
+                os.path.join(parent_settings, "upscale", "npu", f"{appid}.log"),
+            ):
+                npu_text = read_text(cand, 0, NPU_TAIL)
+                if npu_text is not None:
+                    break
         intercept = bool(path and "intercept" in os.path.basename(path))
         is_layer = bool(path and "layer-" in os.path.basename(path))  # a kept run of an older build's lp0 layer (NOFG: no new ones)
         summary = (game_state or {}).get("sgsr3", {}).get("log") if game_state and not is_layer else None
@@ -1082,6 +1158,9 @@ class Reporter:
             # Kept inside npu_layer.log (relay allowlist rejects extra filenames like npu_daemon.txt with 422)
             dmn_body = A("\n".join(npu_dmn)).rstrip("\n")
             npu_parts.append("# === vela-npu daemon ===\n" + (dmn_body if dmn_body else "(no lines in window)"))
+        inst_log = read_text(os.path.join(self.settings, "npu-install.log"), 0, 64 << 10)
+        if inst_log and inst_log.strip():
+            npu_parts.append("# === npu-install.log ===\n" + A(inst_log).rstrip("\n"))
         if npu_parts:
             files["npu_layer.log"] = "\n\n".join(npu_parts).rstrip("\n") + "\n"
         if game_state is not None:
@@ -1279,20 +1358,33 @@ class Reporter:
             if self._ssl is None:
                 self._ssl = ssl_context()
             kw["context"] = self._ssl
-        try:
-            with self._urlopen(req, **kw) as r:
-                raw = r.read(4096)
-            self._write("sent.json", self.sent_times() + [self.now()])   # the relay took the upload
-            ans = json.loads(raw.decode("utf-8", "replace") or "{}")
-        except urllib.error.HTTPError as e:
-            self._write("sent.json", self.sent_times() + [self.now()])   # the relay answered with an error: its limit counts
+        last_err = None
+        for attempt in range(len(SEND_RETRY_BACKOFFS) + 1):
             try:
-                ans = json.loads(e.read(4096).decode("utf-8", "replace") or "{}")
-            except ValueError:
-                ans = {}
-            raise RuntimeError(f"relay:{e.code}:{str(ans.get('error') or '')[:80]}")
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            raise RuntimeError(f"network:{getattr(e, 'reason', e)}")
+                with self._urlopen(req, **kw) as r:
+                    raw = r.read(4096)
+                self._write("sent.json", self.sent_times() + [self.now()])   # the relay took the upload
+                ans = json.loads(raw.decode("utf-8", "replace") or "{}")
+                last_err = None
+                break
+            except urllib.error.HTTPError as e:
+                self._write("sent.json", self.sent_times() + [self.now()])   # the relay answered with an error: its limit counts
+                try:
+                    ans = json.loads(e.read(4096).decode("utf-8", "replace") or "{}")
+                except ValueError:
+                    ans = {}
+                raise RuntimeError(f"relay:{e.code}:{str(ans.get('error') or '')[:80]}")
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                last_err = e
+                reason = getattr(e, "reason", e)
+                if attempt < len(SEND_RETRY_BACKOFFS):
+                    delay = SEND_RETRY_BACKOFFS[attempt]
+                    self.log(f"report: send {local_id} attempt {attempt + 1} failed ({reason}), retrying in {delay}s")
+                    self._sleep(delay)
+                    continue
+                raise RuntimeError(f"network:{reason}")
+        if last_err is not None:
+            raise RuntimeError(f"network:{getattr(last_err, 'reason', last_err)}")
         rid = str(ans.get("id") or "")
         if not ans.get("ok") or not re.match(r"^VELA-[A-Z0-9]{4,12}$", rid):
             raise RuntimeError(f"relay:bad answer:{str(ans.get('error') or '')[:80]}")

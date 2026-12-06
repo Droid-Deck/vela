@@ -335,5 +335,9 @@
   "npu_upd.stage.dsp": "Reading device DSP files…",
   "npu_upd.stage.installing": "Installing system extension…",
   "npu_upd.stage.starting": "Starting NPU daemon…",
-  "npu_upd.stage.checking": "Checking NPU graphs…"
+  "npu_upd.stage.checking": "Checking NPU graphs…",
+  "ui.noBuiltinTitle": "No built-in DLSS / FSR / XeSS",
+  "ui.noBuiltinDesc": "This game has no built-in upscaler. Enable Universal NPU Upscaling instead:",
+  "ui.enableUniversalCta": "Enable Universal NPU Upscaling ({model})",
+  "ui.openNpuSetup": "Open System tab to set up NPU"
 }

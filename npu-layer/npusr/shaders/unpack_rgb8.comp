@@ -1,22 +1,37 @@
 #version 450
-// Unpack tightly-packed RGB8 NHWC uint8 from fsr4npud dma-buf SSBO -> RGBA8 swapchain image (W x H).
-// v0.15: Shared-memory 1-pass halo-clamped RCAS — reads each uncached DMA-buf byte ONCE instead of 3.3x!
+// Unpack tightly-packed RGB8 NHWC uint8 from fsr4npud dma-buf SSBO -> formatless swapchain image (W x H).
+// - Shared-memory 1-pass halo-clamped RCAS with 1px+2px HUD stroke protection & highlight preservation.
+// - Fixed NaN on pure white (min vs max in hitMax denominator).
+// - Formatless writeonly image2D (native BGRA8 / RGBA8 / RGB10A2 direct write via shaderStorageImageWriteWithoutFormat).
+// - Optional ST.2084 HDR10 PQ inverse curve (pc.swapRB bit 1).
 layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer SrcRgb {
     uint data[];
 } uSrc;
-layout(set = 0, binding = 1, rgba8) writeonly uniform image2D uDst;
+layout(set = 0, binding = 1) writeonly uniform image2D uDst;
 
 layout(push_constant) uniform PC {
     int W;       // must be multiple of 4 (e.g. 1920, 1280)
     int H;       // e.g. 1080, 720
-    int swapRB;  // 1 for BGRA8 swapchain
+    int swapRB;  // bit 0: R<->B swap, bit 1: ST.2084 HDR10 PQ inverse
     int rcas;    // 0 = Off (raw), 1 = Low, 2 = Medium (default), 3 = High
 } pc;
 
 // 18 rows x 66 cols of packed RGB8 (0x00BBGGRR) = 4,752 bytes on-chip Adreno LM
 shared uint sTile[18][66];
+
+vec3 npuToPq(vec3 enc) {
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 32.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+    vec3 tm = pow(clamp(enc, vec3(0.0), vec3(1.0)), vec3(2.2));
+    vec3 lin = clamp((0.025 * tm) / max(vec3(1.025) - tm, vec3(1e-5)), vec3(0.0), vec3(1.0));
+    vec3 ym = pow(lin, vec3(m1));
+    return clamp(pow((vec3(c1) + vec3(c2) * ym) / (vec3(1.0) + vec3(c3) * ym), vec3(m2)), vec3(0.0), vec3(1.0));
+}
 
 void loadQuadPacked(int gx, int y, int stride, out uint q0, out uint q1, out uint q2, out uint q3) {
     int base = y * stride + gx * 3;
@@ -49,17 +64,53 @@ vec3 unpackRgb(uint p) {
     return vec3(float(p & 0xFFu), float((p >> 8u) & 0xFFu), float((p >> 16u) & 0xFFu)) * s;
 }
 
-vec3 applyRcas(vec3 e, vec3 b, vec3 d, vec3 f, vec3 h, float minLobe, float normMul, float haloEps) {
+float unpackLuma(uint p) {
+    return dot(unpackRgb(p), vec3(0.299, 0.587, 0.114));
+}
+
+vec3 applyRcas(vec3 e, vec3 b, vec3 d, vec3 f, vec3 h,
+               float lb2, float ld2, float lf2, float lh2,
+               float minLobe, float thinMul, float normMul, float haloEps) {
+    const vec3 kLuma = vec3(0.299, 0.587, 0.114);
+    float le = dot(e, kLuma);
+    float lb = dot(b, kLuma);
+    float ld = dot(d, kLuma);
+    float lf = dot(f, kLuma);
+    float lh = dot(h, kLuma);
+
     vec3 mn4 = min(min(b, d), min(f, h));
     vec3 mx4 = max(max(b, d), max(f, h));
     vec3 mn = min(mn4, e);
     vec3 mx = max(mx4, e);
-    vec3 hitMin = mn / max(4.0 * mx4, vec3(1e-4));
-    vec3 hitMax = (1.0 - mx) / max(4.0 * mn4 - 4.0, vec3(-1e-4));
+    vec3 hitMin = mn / max(4.0 * mx4, vec3(1e-5));
+    vec3 hitMax = (1.0 - mx) / min(4.0 * mn4 - 4.0, vec3(-1e-5));
     vec3 lobeRGB = max(-hitMin, hitMax);
-    float lobe = clamp(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), minLobe, 0.0) * normMul;
-    vec3 sharp = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
-    return clamp(sharp, mn4 - vec3(haloEps), mx4 + vec3(haloEps));
+    float lobe = clamp(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), minLobe, 0.0);
+
+    // 1px + 2px high-contrast HUD/font stroke protection
+    float lMn = min(le, min(min(lb, ld), min(lf, lh)));
+    float lMx = max(le, max(max(lb, ld), max(lf, lh)));
+    float lRange = lMx - lMn;
+    float dH0 = ld - le, dH1 = lf - le;
+    float dV0 = lb - le, dV1 = lh - le;
+    bool isThin1 = ((dH0 * dH1 > 0.0) && (min(abs(dH0), abs(dH1)) > 0.25 * lRange)) ||
+                   ((dV0 * dV1 > 0.0) && (min(abs(dV0), abs(dV1)) > 0.25 * lRange));
+    bool isThin2 = (lRange > 0.12) && (
+        ((dH0 * (lf2 - le) > 0.0) && (abs(dH1) < 0.20 * lRange) && (min(abs(dH0), abs(lf2 - le)) > 0.25 * lRange)) ||
+        ((dH1 * (ld2 - le) > 0.0) && (abs(dH0) < 0.20 * lRange) && (min(abs(dH1), abs(ld2 - le)) > 0.25 * lRange)) ||
+        ((dV0 * (lh2 - le) > 0.0) && (abs(dV1) < 0.20 * lRange) && (min(abs(dV0), abs(lh2 - le)) > 0.25 * lRange)) ||
+        ((dV1 * (lb2 - le) > 0.0) && (abs(dV0) < 0.20 * lRange) && (min(abs(dV1), abs(lb2 - le)) > 0.25 * lRange)));
+    lobe *= (isThin1 || isThin2) ? thinMul : normMul;
+
+    vec3 sharp = (lobe * (b + d + f + h) + e) / max(4.0 * lobe + 1.0, 1e-5);
+    return clamp(sharp, mn - vec3(haloEps), mx + vec3(haloEps));
+}
+
+void storeOut(ivec2 pos, vec3 c, bool doSwapRB, bool doHdrPq) {
+    c = clamp(c, vec3(0.0), vec3(1.0));
+    if (doHdrPq) c = npuToPq(c);
+    if (doSwapRB) c = c.bgr;
+    imageStore(uDst, pos, vec4(c, 1.0));
 }
 
 void main() {
@@ -70,6 +121,8 @@ void main() {
     int x0 = gx * 4;
     int stride = (pc.W >> 2) * 3;
     bool inBounds = (x0 < pc.W && y < pc.H);
+    bool doSwapRB = ((pc.swapRB & 1) != 0);
+    bool doHdrPq  = ((pc.swapRB & 2) != 0);
 
     uint c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u;
     if (inBounds) {
@@ -78,12 +131,10 @@ void main() {
 
     if (pc.rcas <= 0) {
         if (!inBounds) return;
-        vec3 p0 = unpackRgb(c0), p1 = unpackRgb(c1), p2 = unpackRgb(c2), p3 = unpackRgb(c3);
-        if (pc.swapRB != 0) { p0 = p0.bgr; p1 = p1.bgr; p2 = p2.bgr; p3 = p3.bgr; }
-        imageStore(uDst, ivec2(x0 + 0, y), vec4(p0, 1.0));
-        imageStore(uDst, ivec2(x0 + 1, y), vec4(p1, 1.0));
-        imageStore(uDst, ivec2(x0 + 2, y), vec4(p2, 1.0));
-        imageStore(uDst, ivec2(x0 + 3, y), vec4(p3, 1.0));
+        storeOut(ivec2(x0 + 0, y), unpackRgb(c0), doSwapRB, doHdrPq);
+        storeOut(ivec2(x0 + 1, y), unpackRgb(c1), doSwapRB, doHdrPq);
+        storeOut(ivec2(x0 + 2, y), unpackRgb(c2), doSwapRB, doHdrPq);
+        storeOut(ivec2(x0 + 3, y), unpackRgb(c3), doSwapRB, doHdrPq);
         return;
     }
 
@@ -132,22 +183,32 @@ void main() {
         vec3 pL = (x0 > 0) ? unpackRgb(sTile[sy][sx - 1]) : p0;
         vec3 pR = (x0 + 4 < pc.W) ? unpackRgb(sTile[sy][sx + 4]) : p3;
 
+        int syU2 = max(sy - 2, 0);
+        int syD2 = min(sy + 2, 17);
+        float lb2_0 = unpackLuma(sTile[syU2][sx + 0]), lh2_0 = unpackLuma(sTile[syD2][sx + 0]);
+        float lb2_1 = unpackLuma(sTile[syU2][sx + 1]), lh2_1 = unpackLuma(sTile[syD2][sx + 1]);
+        float lb2_2 = unpackLuma(sTile[syU2][sx + 2]), lh2_2 = unpackLuma(sTile[syD2][sx + 2]);
+        float lb2_3 = unpackLuma(sTile[syU2][sx + 3]), lh2_3 = unpackLuma(sTile[syD2][sx + 3]);
+        float ld2_0 = unpackLuma(sTile[sy][max(sx - 2, 0)]);
+        float lf2_3 = unpackLuma(sTile[sy][min(sx + 5, 65)]);
+        const vec3 kLuma = vec3(0.299, 0.587, 0.114);
+        float lp0 = dot(p0, kLuma), lp1 = dot(p1, kLuma), lp2 = dot(p2, kLuma), lp3 = dot(p3, kLuma);
+        float lpL = dot(pL, kLuma), lpR = dot(pR, kLuma);
+
         float minLobe = (pc.rcas == 1) ? -0.12 : ((pc.rcas >= 3) ? -0.24 : -0.18);
+        float thinMul = (pc.rcas == 1) ?  0.14 : ((pc.rcas >= 3) ?  0.36 :  0.25);
         float normMul = (pc.rcas == 1) ?  0.28 : ((pc.rcas >= 3) ?  0.82 :  0.55);
         float haloEps = (pc.rcas == 1) ? 0.008 : ((pc.rcas >= 3) ? 0.018 : 0.012);
 
-        vec3 q0 = applyRcas(p0, b0, pL, p1, h0, minLobe, normMul, haloEps);
-        vec3 q1 = applyRcas(p1, b1, p0, p2, h1, minLobe, normMul, haloEps);
-        vec3 q2 = applyRcas(p2, b2, p1, p3, h2, minLobe, normMul, haloEps);
-        vec3 q3 = applyRcas(p3, b3, p2, pR, h3, minLobe, normMul, haloEps);
+        vec3 q0 = applyRcas(p0, b0, pL, p1, h0, lb2_0, ld2_0, lp2,   lh2_0, minLobe, thinMul, normMul, haloEps);
+        vec3 q1 = applyRcas(p1, b1, p0, p2, h1, lb2_1, lpL,   lp3,   lh2_1, minLobe, thinMul, normMul, haloEps);
+        vec3 q2 = applyRcas(p2, b2, p1, p3, h2, lb2_2, lp0,   lpR,   lh2_2, minLobe, thinMul, normMul, haloEps);
+        vec3 q3 = applyRcas(p3, b3, p2, pR, h3, lb2_3, lp1,   lf2_3, lh2_3, minLobe, thinMul, normMul, haloEps);
         p0 = q0; p1 = q1; p2 = q2; p3 = q3;
     }
 
-    if (pc.swapRB != 0) {
-        p0 = p0.bgr; p1 = p1.bgr; p2 = p2.bgr; p3 = p3.bgr;
-    }
-    imageStore(uDst, ivec2(x0 + 0, y), vec4(clamp(p0, 0.0, 1.0), 1.0));
-    imageStore(uDst, ivec2(x0 + 1, y), vec4(clamp(p1, 0.0, 1.0), 1.0));
-    imageStore(uDst, ivec2(x0 + 2, y), vec4(clamp(p2, 0.0, 1.0), 1.0));
-    imageStore(uDst, ivec2(x0 + 3, y), vec4(clamp(p3, 0.0, 1.0), 1.0));
+    storeOut(ivec2(x0 + 0, y), p0, doSwapRB, doHdrPq);
+    storeOut(ivec2(x0 + 1, y), p1, doSwapRB, doHdrPq);
+    storeOut(ivec2(x0 + 2, y), p2, doSwapRB, doHdrPq);
+    storeOut(ivec2(x0 + 3, y), p3, doSwapRB, doHdrPq);
 }

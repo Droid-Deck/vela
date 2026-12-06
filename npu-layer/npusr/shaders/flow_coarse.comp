@@ -1,0 +1,201 @@
+#version 450
+// T-NPUSR v2: Single-Workgroup Coarse Pyramid LK-HS + 5-Tap Cross Median Solver (L4 <= 30x19, L3 <= 60x38).
+// Runs ALL iterations + Horn-Schunck Jacobi smoothing + final median5 entirely in 20 KB Adreno LM!
+// Collapses L4 (5 dispatches + 11 barriers) + L3 (5 dispatches + 10 barriers) into just 2 dispatches!
+#if defined(GL_AMD_gpu_shader_half_float)
+#extension GL_AMD_gpu_shader_half_float : require
+#elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#else
+#error No FP16 extension
+#endif
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uCurLuma;
+layout(set = 0, binding = 1) uniform sampler2D uPrevLuma;
+layout(set = 0, binding = 2) uniform sampler2D uFlowIn;
+layout(set = 0, binding = 3, rg16f) writeonly uniform image2D uFlowOut;
+
+layout(push_constant) uniform PC {
+    int w;       // <= 64 (max L3 width = 60)
+    int h;       // <= 40 (max L3 height = 38)
+    int winRad;  // 3 for L4/L3
+    int flags;   // bit 0: initZero (L4), bits 4..6: numIters (1..7, e.g. 4 for L4, 3 for L3)
+    float invW;
+    float invH;
+} pc;
+
+shared float16_t sCur[40][64]; // 5,120 B
+shared float16_t sWrp[40][64]; // 5,120 B
+shared f16vec2   sMv[40][64];  // 10,240 B -> total 20,480 B LM
+
+float median5(float a, float b, float c, float d, float e) {
+    float t;
+    t = min(a, b); b = max(a, b); a = t;
+    t = min(c, d); d = max(c, d); c = t;
+    a = max(a, c);
+    d = min(b, d);
+    return max(min(a, d), min(max(a, d), e));
+}
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int maxX = pc.w - 1;
+    int maxY = pc.h - 1;
+    vec2 invSize = vec2(pc.invW, pc.invH);
+    bool initZero = ((pc.flags & 1) != 0);
+    int numIters = (pc.flags >> 4) & 7;
+    if (numIters <= 0) numIters = 3;
+    int r = pc.winRad;
+    float invN = 1.0 / float((2 * r + 1) * (2 * r + 1));
+
+    // 1) Load entire level curLuma + initial flow into LM once
+    for (int ry = 0; ry < 5; ry++) {
+        int y = ly + ry * 8;
+        if (y >= pc.h) break;
+        for (int rx = 0; rx < 4; rx++) {
+            int x = lx + rx * 16;
+            if (x >= pc.w) break;
+            vec2 uv = (vec2(float(x), float(y)) + 0.5) * invSize;
+            sCur[y][x] = float16_t(textureLod(uCurLuma, uv, 0.0).r);
+            sMv[y][x] = initZero ? f16vec2(0.0) : f16vec2(textureLod(uFlowIn, uv, 0.0).rg);
+        }
+    }
+    barrier();
+
+    f16vec2 myMv[5][4];
+    float16_t mySmW[5][4];
+
+    // 2) Run all LK-HS iterations in LM without VRAM roundtrips
+    for (int it = 0; it < numIters; it++) {
+        for (int ry = 0; ry < 5; ry++) {
+            int y = ly + ry * 8;
+            if (y >= pc.h) break;
+            for (int rx = 0; rx < 4; rx++) {
+                int x = lx + rx * 16;
+                if (x >= pc.w) break;
+                vec2 uv = (vec2(float(x), float(y)) + 0.5) * invSize;
+                sWrp[y][x] = float16_t(textureLod(uPrevLuma, uv + vec2(sMv[y][x]), 0.0).r);
+            }
+        }
+        barrier();
+
+        for (int ry = 0; ry < 5; ry++) {
+            int y = ly + ry * 8;
+            if (y >= pc.h) break;
+            for (int rx = 0; rx < 4; rx++) {
+                int x = lx + rx * 16;
+                if (x >= pc.w) break;
+
+                float Sxx = 0.0, Syy = 0.0, Sxy = 0.0, bx = 0.0, by = 0.0;
+                for (int dy = -r; dy <= r; dy++) {
+                    int gy  = clamp(y + dy, 0, maxY);
+                    int gyU = max(gy - 1, 0);
+                    int gyD = min(gy + 1, maxY);
+                    for (int dx = -r; dx <= r; dx++) {
+                        int gx  = clamp(x + dx, 0, maxX);
+                        int gxL = max(gx - 1, 0);
+                        int gxR = min(gx + 1, maxX);
+                        float ixC = float(sCur[gy][gxR]) - float(sCur[gy][gxL]);
+                        float iyC = float(sCur[gyD][gx]) - float(sCur[gyU][gx]);
+                        float ixP = float(sWrp[gy][gxR]) - float(sWrp[gy][gxL]);
+                        float iyP = float(sWrp[gyD][gx]) - float(sWrp[gyU][gx]);
+                        float Ix = 0.25 * (ixC + ixP);
+                        float Iy = 0.25 * (iyC + iyP);
+                        float It = float(sCur[gy][gx]) - float(sWrp[gy][gx]);
+                        Sxx += Ix * Ix;
+                        Syy += Iy * Iy;
+                        Sxy += Ix * Iy;
+                        bx  += Ix * It;
+                        by  += Iy * It;
+                    }
+                }
+                Sxx *= invN; Syy *= invN; Sxy *= invN; bx *= invN; by *= invN;
+                float trace = Sxx + Syy;
+                float reg = max(0.06 * trace, 1e-4);
+                float SxxR = Sxx + reg;
+                float SyyR = Syy + reg;
+                float det = SxxR * SyyR - Sxy * Sxy;
+                float invDet = 1.0 / max(det, 1e-10);
+                float du = clamp((SyyR * bx - Sxy * by) * invDet, -1.5, 1.5);
+                float dv = clamp((-Sxy * bx + SxxR * by) * invDet, -1.5, 1.5);
+                float conf = smoothstep(4e-5, 4e-4, trace);
+                vec2 mvNew = vec2(sMv[y][x]) + vec2(du * conf * pc.invW, dv * conf * pc.invH);
+                float corner = clamp((Sxx * Syy - Sxy * Sxy) / max(trace * trace, 1e-10), 0.0, 0.25) * 4.0;
+                mySmW[ry][rx] = float16_t((1.0 - 0.85 * corner * conf) * 0.45);
+                myMv[ry][rx] = f16vec2(clamp(mvNew, vec2(-0.5), vec2(0.5)));
+            }
+        }
+        barrier();
+
+        for (int ry = 0; ry < 5; ry++) {
+            int y = ly + ry * 8;
+            if (y >= pc.h) break;
+            for (int rx = 0; rx < 4; rx++) {
+                int x = lx + rx * 16;
+                if (x >= pc.w) break;
+                sMv[y][x] = myMv[ry][rx];
+            }
+        }
+        barrier();
+
+        // 3x3 Horn-Schunck Jacobi smoothness in LM
+        for (int ry = 0; ry < 5; ry++) {
+            int y = ly + ry * 8;
+            if (y >= pc.h) break;
+            int yU = max(y - 1, 0);
+            int yD = min(y + 1, maxY);
+            for (int rx = 0; rx < 4; rx++) {
+                int x = lx + rx * 16;
+                if (x >= pc.w) break;
+                int xL = max(x - 1, 0);
+                int xR = min(x + 1, maxX);
+                vec2 mvAvg = (
+                    vec2(sMv[yU][xL]) + vec2(sMv[yU][x]) + vec2(sMv[yU][xR]) +
+                    vec2(sMv[y ][xL]) + vec2(sMv[y ][x]) + vec2(sMv[y ][xR]) +
+                    vec2(sMv[yD][xL]) + vec2(sMv[yD][x]) + vec2(sMv[yD][xR])
+                ) * (1.0 / 9.0);
+                vec2 mvOut = clamp(mix(vec2(myMv[ry][rx]), mvAvg, float(mySmW[ry][rx])), vec2(-0.5), vec2(0.5));
+                myMv[ry][rx] = f16vec2(mvOut);
+            }
+        }
+        barrier();
+
+        for (int ry = 0; ry < 5; ry++) {
+            int y = ly + ry * 8;
+            if (y >= pc.h) break;
+            for (int rx = 0; rx < 4; rx++) {
+                int x = lx + rx * 16;
+                if (x >= pc.w) break;
+                sMv[y][x] = myMv[ry][rx];
+            }
+        }
+        barrier();
+    }
+
+    // 3) Fused 5-tap cross median filter in LM -> write final level flow
+    for (int ry = 0; ry < 5; ry++) {
+        int y = ly + ry * 8;
+        if (y >= pc.h) break;
+        int yU = max(y - 1, 0);
+        int yD = min(y + 1, maxY);
+        for (int rx = 0; rx < 4; rx++) {
+            int x = lx + rx * 16;
+            if (x >= pc.w) break;
+            int xL = max(x - 1, 0);
+            int xR = min(x + 1, maxX);
+            vec2 c = vec2(sMv[y ][x ]);
+            vec2 l = vec2(sMv[y ][xL]);
+            vec2 rg = vec2(sMv[y ][xR]);
+            vec2 u = vec2(sMv[yU][x ]);
+            vec2 d = vec2(sMv[yD][x ]);
+            vec2 med = vec2(
+                median5(c.x, l.x, rg.x, u.x, d.x),
+                median5(c.y, l.y, rg.y, u.y, d.y)
+            );
+            imageStore(uFlowOut, ivec2(x, y), vec4(clamp(med, vec2(-0.5), vec2(0.5)), 0.0, 0.0));
+        }
+    }
+}

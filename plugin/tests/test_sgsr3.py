@@ -98,7 +98,7 @@ for appid in ("222", "393380", "999"):
 on, dx = sgsr3.launch_on("/usr/libexec/armada/armada-game-launch %command%", "v1f", True)
 assert on == 'WINEDLLOVERRIDES="dxgi=n,b" /usr/libexec/armada/armada-game-launch %command% -dx12' and dx, on
 on2, dx2 = sgsr3.launch_on(on, "student", True, dx)
-assert on2 == 'WINEDLLOVERRIDES="dxgi=n,b" OPTI_SGSR3_STUDENT=1 /usr/libexec/armada/armada-game-launch %command% -dx12' and dx2, on2
+assert on2 == 'WINEDLLOVERRIDES="dxgi=n,b" /usr/libexec/armada/armada-game-launch %command% -dx12' and dx2, on2
 assert sgsr3.launch_on("", "v1f", False) == ('WINEDLLOVERRIDES="dxgi=n,b" %command%', False)
 assert sgsr3.launch_on("", "v1", False)[0] == 'WINEDLLOVERRIDES="dxgi=n,b" OPTI_SGSR3_V1CS=1 %command%'
 # NOFG: an older Vela's SGSR-FG token goes with ours, none is written again
@@ -210,14 +210,14 @@ assert open(os.path.join(win64, "dxgi.dll.phase0"), "rb").read() == b"phase 0 bu
 assert st["log"] is None, "the old log is from before the install"
 
 r2 = s3.enable("1178830", {"model": "student", "mode": "quality"}, r["launch_options"], "Default")
-assert "OPTI_SGSR3_STUDENT=1" in r2["launch_options"] and r2["launch_options"].count("-dx12") == 1, r2
+assert "OPTI_SGSR3_STUDENT=1" not in r2["launch_options"] and r2["launch_options"].count("-dx12") == 1, r2
 assert open(os.path.join(win64, ".upscale-sgsr3/backup/dxgi.dll"), "rb").read() == b"manual sgsr3 build", "backup kept"
 assert s3.read_state(win64)["resolution_prev"] == "1280x720", "first resolution is the one to restore"
 assert sgsr3.ini_get(open(os.path.join(win64, "OptiScaler.ini")).read(), "UpscaleRatio", "UpscaleRatioOverrideValue") == "auto"  # 0.8.15: no override
 
 # NOFG: an older Vela's "fg": True is ignored: no SGSR-FG variable, FrameGen off, the option not kept
 r3 = s3.enable("1178830", {"fg": True}, r2["launch_options"], None)
-assert "OPTI_SGSRFG=1" not in r3["launch_options"] and "OPTI_SGSR3_STUDENT=1" in r3["launch_options"], r3
+assert "OPTI_SGSRFG=1" not in r3["launch_options"] and "OPTI_SGSR3_STUDENT=1" not in r3["launch_options"], r3
 assert sgsr3.ini_get(open(os.path.join(win64, "OptiScaler.ini")).read(), "FrameGen", "FGOutput") == "auto"
 st3 = s3.set_ini("1178830", {"latency": True, "fps": "30"})
 ini3 = open(os.path.join(win64, "OptiScaler.ini")).read()
@@ -225,7 +225,7 @@ assert sgsr3.ini_get(ini3, "fakenvapi", "ForceLatencyFlex") == "true" and sgsr3.
 assert sgsr3.ini_get(ini3, "FrameGen", "Enabled") == "false"
 assert st3["opts"]["fps"] == "30" and "fg" not in st3["opts"]
 r2 = s3.enable("1178830", {"fg": False}, r3["launch_options"], None)
-assert "OPTI_SGSRFG=1" not in r2["launch_options"] and "OPTI_SGSR3_STUDENT=1" in r2["launch_options"]
+assert "OPTI_SGSRFG=1" not in r2["launch_options"] and "OPTI_SGSR3_STUDENT=1" not in r2["launch_options"]
 try:
     s3.clean_opts({"fps": "25"})
     raise AssertionError("unknown fps accepted")
@@ -317,8 +317,8 @@ except RuntimeError:
 # clean folder: everything we add goes away again, including the OptiScaler/plugins folders
 before = tree(uni)
 r = s3.enable("111", {}, "")
-# Vela AI by default; smoothing is Vela SR's (v1f) only
-assert r["launch_options"] == 'WINEDLLOVERRIDES="dxgi=n,b" OPTI_SGSR3_STUDENT=1 %command%', r["launch_options"]
+# Dead legacy OPTI_SGSR3_STUDENT=1 is no longer injected
+assert r["launch_options"] == 'WINEDLLOVERRIDES="dxgi=n,b" %command%', r["launch_options"]
 v = s3.enable("111", {"model": "v1f"}, r["launch_options"])["launch_options"]
 assert "OPTI_SGSR3_FRESH=0.5" in v and "AMAX" not in v, v
 # 0.4.13: amax by the ratio, min(C, 0.6 (2 / r)^2.2) with C <= 0.6 -- off by default; 0.4.14: the fork's fixed amax

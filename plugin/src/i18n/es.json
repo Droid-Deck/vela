@@ -335,5 +335,9 @@
   "npu_upd.stage.dsp": "Leyendo archivos DSP del dispositivo…",
   "npu_upd.stage.installing": "Instalando extensión del sistema…",
   "npu_upd.stage.starting": "Iniciando demonio NPU…",
-  "npu_upd.stage.checking": "Comprobando grafos NPU…"
+  "npu_upd.stage.checking": "Comprobando grafos NPU…",
+  "ui.noBuiltinTitle": "Sin DLSS / FSR / XeSS integrado",
+  "ui.noBuiltinDesc": "Este juego no tiene reescalador integrado. Usa el reescalado NPU universal:",
+  "ui.enableUniversalCta": "Activar reescalado NPU universal ({model})",
+  "ui.openNpuSetup": "Abrir pestaña Sistema para configurar NPU"
 }

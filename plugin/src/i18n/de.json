@@ -335,5 +335,9 @@
   "npu_upd.stage.dsp": "Geräte-DSP-Dateien werden gelesen…",
   "npu_upd.stage.installing": "Systemerweiterung wird installiert…",
   "npu_upd.stage.starting": "NPU-Dienst wird gestartet…",
-  "npu_upd.stage.checking": "NPU-Graphen werden geprüft…"
+  "npu_upd.stage.checking": "NPU-Graphen werden geprüft…",
+  "ui.noBuiltinTitle": "Kein integriertes DLSS / FSR / XeSS",
+  "ui.noBuiltinDesc": "Dieses Spiel hat keinen integrierten Upscaler. Nutze stattdessen Universal NPU Upscaling:",
+  "ui.enableUniversalCta": "Universal NPU Upscaling aktivieren ({model})",
+  "ui.openNpuSetup": "System-Tab zur NPU-Einrichtung öffnen"
 }

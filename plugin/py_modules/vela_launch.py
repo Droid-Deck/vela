@@ -50,6 +50,79 @@ STDERR_RX = re.compile(r"^stderr-(\d{8})-(\d{6})\.log$")
 # PlayRDR.exe (Red Dead Redemption); sources in fsr4r/RDR2/LAUNCH.md.
 LAUNCHER_STUBS = ("playrdr2.exe", "playgtav.exe", "playgtaiv.exe", "playrdr.exe")
 STUB_OVERLAY = "VELA_STUB_OVERLAY"
+ANTICHEAT_MARKERS = (
+    "easyanticheat", "start_protected_game", "eac_launcher",
+    "battleye", "beservice", "vanguard", "xigncode", "nprotect",
+    "equ8", "anticheatexpert", "ace-base", "eaanticheat",
+)
+ANTICHEAT_APPIDS = frozenset({"393380", "578080", "1172470", "252490", "359550", "230410", "1665460"})
+
+
+def is_anticheat(args=None, env=None, game_dir=None):
+    """True when the game is detected as using anti-cheat (EAC, BattlEye, Vanguard, etc.). Never raises."""
+    try:
+        if env:
+            for aid in app_ids(env):
+                if aid in ANTICHEAT_APPIDS:
+                    return True
+        if args:
+            for a in args:
+                lo = str(a).lower()
+                if any(m in lo for m in ANTICHEAT_MARKERS):
+                    return True
+        dirs = []
+        if game_dir and os.path.isdir(game_dir):
+            dirs.append(game_dir)
+            parent = os.path.dirname(os.path.normpath(game_dir))
+            if parent and parent != game_dir and os.path.isdir(parent):
+                dirs.append(parent)
+        elif args:
+            for a in args:
+                s = str(a)
+                if s.lower().endswith(".exe") and os.path.isfile(s):
+                    d = os.path.dirname(s)
+                    if d and d not in dirs:
+                        dirs.append(d)
+        for d in dirs:
+            try:
+                names = os.listdir(d)
+            except OSError:
+                continue
+            for name in names:
+                lo = name.lower()
+                if any(m in lo for m in ANTICHEAT_MARKERS):
+                    full = os.path.join(d, name)
+                    if os.path.isdir(full) or lo.endswith((".exe", ".dll", ".sys")):
+                        return True
+    except Exception:
+        pass
+    return False
+
+
+def is_vela_active(aid, env, kits=None):
+    """True iff Vela is explicitly configured ON for `aid` (active kit, active npu_extra state, or VELA_* env)."""
+    if env:
+        for key in ("VELA_NPU", "VELA_NPUSR", "VELA_NPUFG", "VELA_NPUFG_STANDBY"):
+            if env.get(key) == "1":
+                return True
+    if not aid:
+        return False
+    kits_dir = kits or KITS
+    try:
+        if read_kit(aid, kits_dir) is not None:
+            return True
+    except Exception:
+        pass
+    try:
+        settings_dir = os.path.dirname(os.path.normpath(kits_dir))
+        nx_path = os.path.join(settings_dir, "npu_extra", f"{aid}.json")
+        with open(nx_path, encoding="utf-8") as f:
+            st = json.load(f)
+        if isinstance(st, dict) and (bool(st.get("fg")) or str(st.get("sr") or "off").lower() != "off"):
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
 
 
 def log(msg, appid=None):
@@ -241,6 +314,8 @@ def plan(args, env, kits=None, run=subprocess.run):
     game, layer, work = kit["game_dir"], kit["layer"], kit["work_dir"]
     if not os.path.isdir(game):
         raise RuntimeError(f"game folder {game} not found")
+    if is_anticheat(args, env, game_dir=game):
+        raise RuntimeError("anti-cheat detected: Vela left out of this launch")
     if not os.path.isdir(layer):
         raise RuntimeError("kit folder not found")
     stub = launcher_stub(game)
@@ -251,6 +326,7 @@ def plan(args, env, kits=None, run=subprocess.run):
     if missing:
         raise RuntimeError(f"kit incomplete: {', '.join(missing)}")
     ours, extra = split_options(kit.get("options"))
+    ours.pop("OPTI_SGSR3_STUDENT", None)  # dead legacy env var: never inject into games
     if kit.get("dx12_only"):  # DX12O: this kit runs only on DX12; never -dx12 on top of -dx11 (a fatal UE error)
         api = api_flags(args)
         if api & set(API_DX11):
@@ -496,16 +572,21 @@ NPUFG_MANIFEST = NPUFG_MANIFESTS[0]
 NPUFG_LIVE_DIR = "/tmp/vela-live"
 
 
-def inject_npufg_standby(env, home=None, live_dir=NPUFG_LIVE_DIR):
+def inject_npufg_standby(env, home=None, live_dir=NPUFG_LIVE_DIR, args=None, game_dir=None, kits=None, vela_active=None):
     """Attach VK_LAYER_VELA_npufg in 0ms standby mode so FrameGen can be toggled live mid-game without restarting.
-    Only activates when the plugin installed the FG manifest (NPU package 21+) and DISABLE_VELA_NPUFG != 1."""
+    Never injects into anti-cheat games or games where Vela is completely OFF (zero footprint)."""
     if env.get("DISABLE_VELA_NPUFG") == "1":
+        return env
+    if is_anticheat(args, env, game_dir=game_dir):
         return env
     base = home or env.get("HOME") or os.path.expanduser("~")
     if not base or not any(os.path.isfile(os.path.join(base, m)) for m in NPUFG_MANIFESTS):
         return env
-    aid = app_id(env)
+    aid = app_id(env, kits)
     if not aid:
+        return env
+    active = vela_active if vela_active is not None else is_vela_active(aid, env, kits=kits)
+    if not active:
         return env
     out = dict(env)
     out.setdefault("VELA_NPUFG", "1")
@@ -539,11 +620,11 @@ def main(argv=None):
     if planned:
         cmd, env = planned
         try:
-            env = inject_npufg_standby(env)
+            env = inject_npufg_standby(env, args=args, kits=KITS, vela_active=True)
             os.execvpe(cmd[0], cmd, env)
         except (OSError, ValueError) as e:
             log(f"overlay launch failed: {e}", app_id(os.environ))
-    extra = inject_npufg_standby(dict(os.environ))
+    extra = inject_npufg_standby(dict(os.environ), args=args, kits=KITS)
     for k, v in extra.items():
         if k not in os.environ:
             os.environ[k] = v

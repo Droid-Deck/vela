@@ -288,6 +288,9 @@ void main()
     bool needY = (ay > float16_t(1e-4));
 
     f16vec3 H0 = B0, H1 = B1, H2 = B2, H3 = B3;
+    f16vec3 hMin0 = B0, hMax0 = B0, hMin1 = B1, hMax1 = B1;
+    f16vec3 hMin2 = B2, hMax2 = B2, hMin3 = B3, hMax3 = B3;
+    const float16_t kRingHeadroom = float16_t(0.03);
     if (needX)
     {
         bool useL = (sx > 0u) && mvClose(mvPx, mvL);
@@ -296,29 +299,41 @@ void main()
         {
             f16vec3 bl = useL ? B1_L : fetchHistBil(rx0 - 1.0, ry0);
             f16vec3 br = ok1 ? B1 : fetchHistBil(rx0 + 1.0, ry0);
-            H0 = B0 - ax * (bl - float16_t(2.0) * B0 + br);
+            hMin0 = min(B0, min(bl, br));
+            hMax0 = max(B0, max(bl, br));
+            f16vec3 pad = kRingHeadroom * (hMax0 - hMin0);
+            H0 = clamp(B0 - ax * (bl - float16_t(2.0) * B0 + br), hMin0 - pad, hMax0 + pad);
         }
         if (ok1)
         {
             f16vec3 bl = ok0 ? B0 : fetchHistBil(rx1 - 1.0, ry0);
             f16vec3 br = useR ? B0_R : fetchHistBil(rx1 + 1.0, ry0);
-            H1 = B1 - ax * (bl - float16_t(2.0) * B1 + br);
+            hMin1 = min(B1, min(bl, br));
+            hMax1 = max(B1, max(bl, br));
+            f16vec3 pad = kRingHeadroom * (hMax1 - hMin1);
+            H1 = clamp(B1 - ax * (bl - float16_t(2.0) * B1 + br), hMin1 - pad, hMax1 + pad);
         }
         if (ok2)
         {
             f16vec3 bl = useL ? B3_L : fetchHistBil(rx0 - 1.0, ry1);
             f16vec3 br = ok3 ? B3 : fetchHistBil(rx0 + 1.0, ry1);
-            H2 = B2 - ax * (bl - float16_t(2.0) * B2 + br);
+            hMin2 = min(B2, min(bl, br));
+            hMax2 = max(B2, max(bl, br));
+            f16vec3 pad = kRingHeadroom * (hMax2 - hMin2);
+            H2 = clamp(B2 - ax * (bl - float16_t(2.0) * B2 + br), hMin2 - pad, hMax2 + pad);
         }
         if (ok3)
         {
             f16vec3 bl = ok2 ? B2 : fetchHistBil(rx1 - 1.0, ry1);
             f16vec3 br = useR ? B2_R : fetchHistBil(rx1 + 1.0, ry1);
-            H3 = B3 - ax * (bl - float16_t(2.0) * B3 + br);
+            hMin3 = min(B3, min(bl, br));
+            hMax3 = max(B3, max(bl, br));
+            f16vec3 pad = kRingHeadroom * (hMax3 - hMin3);
+            H3 = clamp(B3 - ax * (bl - float16_t(2.0) * B3 + br), hMin3 - pad, hMax3 + pad);
         }
     }
 
-    // Pass 2: Vertical Catmull-Rom on H0..H3 (full 16-tap separable CR!)
+    // Pass 2: Vertical Catmull-Rom on H0..H3 (full 16-tap separable CR + soft 3x3 anti-ringing clamp!)
     uvec3 shT = subgroupShuffle(pack2x3(H2, H3), sT);
     uvec3 shB = subgroupShuffle(pack2x3(H0, H1), sB);
     vec2  mvT = subgroupShuffle(quadMvOk, sT);
@@ -338,25 +353,41 @@ void main()
         {
             f16vec3 bt = useT ? H2_T : fetchHistBil(rx0, ry0 - 1.0);
             f16vec3 bb = ok2 ? H2 : fetchHistBil(rx0, ry0 + 1.0);
-            C0 = H0 - ay * (bt - float16_t(2.0) * H0 + bb);
+            f16vec3 vMin = min(hMin0, min(bt, bb));
+            f16vec3 vMax = max(hMax0, max(bt, bb));
+            f16vec3 pad = kRingHeadroom * (vMax - vMin);
+            C0 = clamp(H0 - ay * (bt - float16_t(2.0) * H0 + bb),
+                       max(vMin - pad, f16vec3(0.0)), min(vMax + pad, f16vec3(2.0)));
         }
         if (ok1)
         {
             f16vec3 bt = useT ? H3_T : fetchHistBil(rx1, ry0 - 1.0);
             f16vec3 bb = ok3 ? H3 : fetchHistBil(rx1, ry0 + 1.0);
-            C1 = H1 - ay * (bt - float16_t(2.0) * H1 + bb);
+            f16vec3 vMin = min(hMin1, min(bt, bb));
+            f16vec3 vMax = max(hMax1, max(bt, bb));
+            f16vec3 pad = kRingHeadroom * (vMax - vMin);
+            C1 = clamp(H1 - ay * (bt - float16_t(2.0) * H1 + bb),
+                       max(vMin - pad, f16vec3(0.0)), min(vMax + pad, f16vec3(2.0)));
         }
         if (ok2)
         {
             f16vec3 bt = ok0 ? H0 : fetchHistBil(rx0, ry1 - 1.0);
             f16vec3 bb = useB ? H0_B : fetchHistBil(rx0, ry1 + 1.0);
-            C2 = H2 - ay * (bt - float16_t(2.0) * H2 + bb);
+            f16vec3 vMin = min(hMin2, min(bt, bb));
+            f16vec3 vMax = max(hMax2, max(bt, bb));
+            f16vec3 pad = kRingHeadroom * (vMax - vMin);
+            C2 = clamp(H2 - ay * (bt - float16_t(2.0) * H2 + bb),
+                       max(vMin - pad, f16vec3(0.0)), min(vMax + pad, f16vec3(2.0)));
         }
         if (ok3)
         {
             f16vec3 bt = ok1 ? H1 : fetchHistBil(rx1, ry1 - 1.0);
             f16vec3 bb = useB ? H1_B : fetchHistBil(rx1, ry1 + 1.0);
-            C3 = H3 - ay * (bt - float16_t(2.0) * H3 + bb);
+            f16vec3 vMin = min(hMin3, min(bt, bb));
+            f16vec3 vMax = max(hMax3, max(bt, bb));
+            f16vec3 pad = kRingHeadroom * (vMax - vMin);
+            C3 = clamp(H3 - ay * (bt - float16_t(2.0) * H3 + bb),
+                       max(vMin - pad, f16vec3(0.0)), min(vMax + pad, f16vec3(2.0)));
         }
     }
 

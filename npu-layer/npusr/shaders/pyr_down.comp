@@ -1,30 +1,110 @@
 #version 450
-// T-NPUSR v2: 2x area downsample for 5-level R8_UNORM luma pyramid (L0->L1->L2->L3->L4).
-// Uses 4-tap bilinear box at +-0.25 dst texels so odd dimensions (135->68, 34->17, 75->38) stay anti-aliased.
-layout(local_size_x = 8, local_size_y = 8) in;
+// T-NPUSR v2: Single-Pass Downsample (SPD) for 5-level R16F luma pyramid (L0 -> L1, L2, L3, L4 in ONE dispatch!).
+// Adreno Wave128 (16x8 = 128 threads, 336 B LM): collapses 4 dispatches & 8 barriers into 1 dispatch & 2 barriers!
+// Handles odd dimensions (270->135->68->34->17, 300->150->75->38->19) cleanly via edge clamping in LM.
+#if defined(GL_AMD_gpu_shader_half_float)
+#extension GL_AMD_gpu_shader_half_float : require
+#elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#else
+#error No FP16 extension
+#endif
 
-layout(set = 0, binding = 0) uniform sampler2D uSrcLuma;
-layout(set = 0, binding = 1, r8) writeonly uniform image2D uDstLuma;
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrcL0;
+layout(set = 0, binding = 1, r16f) writeonly uniform image2D uDstL1;
+layout(set = 0, binding = 2, r16f) writeonly uniform image2D uDstL2;
+layout(set = 0, binding = 3, r16f) writeonly uniform image2D uDstL3;
+layout(set = 0, binding = 4, r16f) writeonly uniform image2D uDstL4;
 
 layout(push_constant) uniform PC {
-    int dstW;
-    int dstH;
-    float invW;
-    float invH;
+    int w0;
+    int h0;
+    float invW1;
+    float invH1;
 } pc;
 
+shared float16_t sL1[8][16];
+shared float16_t sL2[4][8];
+shared float16_t sL3[2][4];
+
 void main() {
-    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
-    if (gid.x >= pc.dstW || gid.y >= pc.dstH) return;
+    int w1 = (pc.w0 + 1) >> 1;
+    int h1 = (pc.h0 + 1) >> 1;
+    int w2 = (w1 + 1) >> 1;
+    int h2 = (h1 + 1) >> 1;
+    int w3 = (w2 + 1) >> 1;
+    int h3 = (h2 + 1) >> 1;
+    int w4 = (w3 + 1) >> 1;
+    int h4 = (h3 + 1) >> 1;
 
-    vec2 uv = (vec2(gid) + 0.5) * vec2(pc.invW, pc.invH);
-    vec2 q = vec2(pc.invW, pc.invH) * 0.25;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int gx = int(gl_WorkGroupID.x);
+    int gy = int(gl_WorkGroupID.y);
 
-    float l = 0.25 * (
-        textureLod(uSrcLuma, uv + vec2(-q.x, -q.y), 0.0).r +
-        textureLod(uSrcLuma, uv + vec2( q.x, -q.y), 0.0).r +
-        textureLod(uSrcLuma, uv + vec2(-q.x,  q.y), 0.0).r +
-        textureLod(uSrcLuma, uv + vec2( q.x,  q.y), 0.0).r
+    // Level 1: 4-tap bilinear box filter from L0 (each thread computes 1 L1 texel)
+    int x1 = gx * 16 + lx;
+    int y1 = gy * 8 + ly;
+    int cx1 = min(x1, w1 - 1);
+    int cy1 = min(y1, h1 - 1);
+    vec2 inv1 = vec2(pc.invW1, pc.invH1);
+    vec2 uv = (vec2(float(cx1), float(cy1)) + 0.5) * inv1;
+    vec2 q = inv1 * 0.25;
+
+    float l1 = 0.25 * (
+        textureLod(uSrcL0, uv + vec2(-q.x, -q.y), 0.0).r +
+        textureLod(uSrcL0, uv + vec2( q.x, -q.y), 0.0).r +
+        textureLod(uSrcL0, uv + vec2(-q.x,  q.y), 0.0).r +
+        textureLod(uSrcL0, uv + vec2( q.x,  q.y), 0.0).r
     );
-    imageStore(uDstLuma, gid, vec4(clamp(l, 0.0, 1.0), 0.0, 0.0, 0.0));
+    sL1[ly][lx] = float16_t(l1);
+    if (x1 < w1 && y1 < h1) {
+        imageStore(uDstL1, ivec2(x1, y1), vec4(l1, 0.0, 0.0, 0.0));
+    }
+    barrier();
+
+    // Level 2: 8x4 threads reduce 2x2 from sL1
+    if (lx < 8 && ly < 4) {
+        float16_t l2 = float16_t(0.25) * (
+            sL1[ly * 2    ][lx * 2    ] + sL1[ly * 2    ][lx * 2 + 1] +
+            sL1[ly * 2 + 1][lx * 2    ] + sL1[ly * 2 + 1][lx * 2 + 1]
+        );
+        sL2[ly][lx] = l2;
+        int x2 = gx * 8 + lx;
+        int y2 = gy * 4 + ly;
+        if (x2 < w2 && y2 < h2) {
+            imageStore(uDstL2, ivec2(x2, y2), vec4(float(l2), 0.0, 0.0, 0.0));
+        }
+    }
+    barrier();
+
+    // Level 3: 4x2 threads reduce 2x2 from sL2
+    if (lx < 4 && ly < 2) {
+        float16_t l3 = float16_t(0.25) * (
+            sL2[ly * 2    ][lx * 2    ] + sL2[ly * 2    ][lx * 2 + 1] +
+            sL2[ly * 2 + 1][lx * 2    ] + sL2[ly * 2 + 1][lx * 2 + 1]
+        );
+        sL3[ly][lx] = l3;
+        int x3 = gx * 4 + lx;
+        int y3 = gy * 2 + ly;
+        if (x3 < w3 && y3 < h3) {
+            imageStore(uDstL3, ivec2(x3, y3), vec4(float(l3), 0.0, 0.0, 0.0));
+        }
+    }
+    barrier();
+
+    // Level 4: 2x1 threads reduce 2x2 from sL3
+    if (lx < 2 && ly < 1) {
+        float16_t l4 = float16_t(0.25) * (
+            sL3[0][lx * 2    ] + sL3[0][lx * 2 + 1] +
+            sL3[1][lx * 2    ] + sL3[1][lx * 2 + 1]
+        );
+        int x4 = gx * 2 + lx;
+        int y4 = gy;
+        if (x4 < w4 && y4 < h4) {
+            imageStore(uDstL4, ivec2(x4, y4), vec4(float(l4), 0.0, 0.0, 0.0));
+        }
+    }
 }

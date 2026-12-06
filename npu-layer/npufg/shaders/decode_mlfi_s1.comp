@@ -69,12 +69,7 @@ vec4 med5v(vec4 v0, vec4 v1, vec4 v2, vec4 v3, vec4 v4) {
     );
 }
 
-f16vec3 toneMapHdrH(f16vec3 c) {
-    f16vec3 p = mix(f16vec3(0.0), min(c, f16vec3(32768.0)), greaterThan(c, f16vec3(0.0)));
-    return sqrt(p / (f16vec3(1.0) + p));
-}
-
-float patchSad5(vec2 uv, vec4 fl, vec2 tapStep, bool isHdr) {
+float patchSad5(vec2 uv, vec4 fl, vec2 tapStep) {
     vec2 u0 = uv + fl.xy;
     vec2 u1 = uv + fl.zw;
     bool oob = (u0.x < 0.0 || u0.x > 1.0 || u0.y < 0.0 || u0.y > 1.0 ||
@@ -82,27 +77,20 @@ float patchSad5(vec2 uv, vec4 fl, vec2 tapStep, bool isHdr) {
     vec2 o0 = vec2(tapStep.x, 0.0);
     vec2 o1 = vec2(0.0, tapStep.y);
 
-    f16vec3 a0 = f16vec3(texture(uImg0, u0).rgb);
-    f16vec3 b0 = f16vec3(texture(uImg1, u1).rgb);
-    f16vec3 a1 = f16vec3(texture(uImg0, u0 - o0).rgb);
-    f16vec3 b1 = f16vec3(texture(uImg1, u1 - o0).rgb);
-    f16vec3 a2 = f16vec3(texture(uImg0, u0 + o0).rgb);
-    f16vec3 b2 = f16vec3(texture(uImg1, u1 + o0).rgb);
-    f16vec3 a3 = f16vec3(texture(uImg0, u0 - o1).rgb);
-    f16vec3 b3 = f16vec3(texture(uImg1, u1 - o1).rgb);
-    f16vec3 a4 = f16vec3(texture(uImg0, u0 + o1).rgb);
-    f16vec3 b4 = f16vec3(texture(uImg1, u1 + o1).rgb);
+    // Sample 480x270 R8 perceptual luma pyramid (127 KB, L2-resident -> >16x lower bandwidth than full-res RGBA8/16F!)
+    float16_t a0 = float16_t(texture(uImg0, u0).r);
+    float16_t b0 = float16_t(texture(uImg1, u1).r);
+    float16_t a1 = float16_t(texture(uImg0, u0 - o0).r);
+    float16_t b1 = float16_t(texture(uImg1, u1 - o0).r);
+    float16_t a2 = float16_t(texture(uImg0, u0 + o0).r);
+    float16_t b2 = float16_t(texture(uImg1, u1 + o0).r);
+    float16_t a3 = float16_t(texture(uImg0, u0 - o1).r);
+    float16_t b3 = float16_t(texture(uImg1, u1 - o1).r);
+    float16_t a4 = float16_t(texture(uImg0, u0 + o1).r);
+    float16_t b4 = float16_t(texture(uImg1, u1 + o1).r);
 
-    if (isHdr) {
-        a0 = toneMapHdrH(a0); b0 = toneMapHdrH(b0);
-        a1 = toneMapHdrH(a1); b1 = toneMapHdrH(b1);
-        a2 = toneMapHdrH(a2); b2 = toneMapHdrH(b2);
-        a3 = toneMapHdrH(a3); b3 = toneMapHdrH(b3);
-        a4 = toneMapHdrH(a4); b4 = toneMapHdrH(b4);
-    }
-
-    f16vec3 d = abs(a0 - b0) + abs(a1 - b1) + abs(a2 - b2) + abs(a3 - b3) + abs(a4 - b4);
-    float sad = float(d.r + d.g + d.b) * (1.0 / 15.0);
+    float16_t d = abs(a0 - b0) + abs(a1 - b1) + abs(a2 - b2) + abs(a3 - b3) + abs(a4 - b4);
+    float sad = float(d) * 0.2;
     return sad + (oob ? 0.5 : 0.0);
 }
 
@@ -172,7 +160,6 @@ void main() {
 
     vec2 outSz = vec2(max(pc.outW, 320), max(pc.outH, 180));
     vec2 invOut = 1.0 / outSz;
-    bool isHdr = (pc.isHdrFloat != 0);
     float tFrac = (pc.t > 0.01 && pc.t < 0.99) ? pc.t : 0.5;
     bool isMid = abs(tFrac - 0.5) <= 0.01;
 
@@ -210,14 +197,15 @@ void main() {
 
     // Early-out on static/near-static flat blocks (zero texture bandwidth!)
     if (inBounds && (isActive || hasPrevCand)) {
-        vec2 tapStep = invOut * 2.0;
-        float bestE = patchSad5(uv, bestFl, tapStep, isHdr);
+        // 1-texel cross on 480x270 L2-resident R8 luma pyramid (aspect-ratio-invariant across 16:9 / 16:10 / 21:9)
+        vec2 tapStep = vec2(1.0 / 480.0, 1.0 / 270.0);
+        float bestE = patchSad5(uv, bestFl, tapStep);
 
         if (isActive) {
             // A) Collinear / symmetrized midpoint candidate (fixes W8A8 asymmetry between fl0 and fl1)
             vec2 vTot = fbil.zw - fbil.xy;
             vec4 fSym = vec4(-tFrac * vTot, (1.0 - tFrac) * vTot);
-            float eSym = patchSad5(uv, fSym, tapStep, isHdr);
+            float eSym = patchSad5(uv, fSym, tapStep);
             if (eSym < bestE * 0.96 && (bestE - eSym) > 0.0005) {
                 bestFl = fSym;
                 bestE = eSym;
@@ -227,7 +215,7 @@ void main() {
             if (spread > 1.8) {
                 vec4 corners[4] = vec4[4](fa, fb, fc, fd);
                 for (int k = 0; k < 4; k++) {
-                    float ec = patchSad5(uv, corners[k], tapStep, isHdr);
+                    float ec = patchSad5(uv, corners[k], tapStep);
                     if (ec < bestE * 0.88 && (bestE - ec) > 0.003) { bestFl = corners[k]; bestE = ec; }
                 }
             }
@@ -239,7 +227,7 @@ void main() {
             for (int k = 0; k < 2; k++) {
                 float cmv = max(length(tCands[k].xy * outSz), length(tCands[k].zw * outSz));
                 if (isActive || cmv > 2.0) {
-                    float et = patchSad5(uv, tCands[k], tapStep, isHdr);
+                    float et = patchSad5(uv, tCands[k], tapStep);
                     if (et < bestE * 0.82 && (bestE - et) > 0.003) { bestFl = tCands[k]; bestE = et; }
                 }
             }
@@ -256,7 +244,7 @@ void main() {
                     unpackV4(sMed[ci.y + 2][ci.x])
                 );
                 for (int k = 0; k < 4; k++) {
-                    float en = patchSad5(uv, nbrs[k], tapStep, isHdr);
+                    float en = patchSad5(uv, nbrs[k], tapStep);
                     if (en < bestE * 0.72 && (bestE - en) > 0.006) { bestFl = nbrs[k]; bestE = en; }
                 }
             }
@@ -272,7 +260,7 @@ void main() {
                 for (int k = 0; k < 4; k++) {
                     vec2 d = dirs[k] * step1;
                     vec4 cand = baseFl + vec4(d * k0, -d * k1);
-                    float e = patchSad5(uv, cand, tapStep, isHdr);
+                    float e = patchSad5(uv, cand, tapStep);
                     if (e < bestE * 0.88 && (bestE - e) > 0.0012) { bestFl = cand; bestE = e; }
                 }
             }
@@ -282,7 +270,7 @@ void main() {
                 for (int k = 0; k < 4; k++) {
                     vec2 d = dirs[k] * step2;
                     vec4 cand = baseFl + vec4(d * k0, -d * k1);
-                    float e = patchSad5(uv, cand, tapStep, isHdr);
+                    float e = patchSad5(uv, cand, tapStep);
                     if (e < bestE * 0.90 && (bestE - e) > 0.0008) { bestFl = cand; bestE = e; }
                 }
             }

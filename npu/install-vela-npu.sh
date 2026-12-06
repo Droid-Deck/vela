@@ -13,6 +13,7 @@
 # The image carries the QNN runtime (no SDK download); library search paths: /usr/lib64/vela-npu only; root:root, umask 022.
 set -u
 umask 022
+export LC_ALL=C
 VER=33
 # TAG: the release that carries vela-npu-sysext-33.raw (Vela 0.18.0; the image is attached to that release as an asset)
 TAG=v0.18.0
@@ -103,7 +104,7 @@ if [ -n "$DT" ]; then
   sid=$(cat /sys/devices/soc0/soc_id 2>/dev/null || true)
   if echo "$compat" | grep -qx "qcom,sm8550" || echo "$compat" | grep -qx "qcom,qcs8550" || [ "$sid" = 519 ] || [ "$sid" = 536 ] || [ "$sid" = 603 ]; then CHIP=SM8550
   elif echo "$compat" | grep -qx "qcom,sm8650" || echo "$compat" | grep -qx "qcom,sm8650p" || echo "$compat" | grep -qx "qcom,qcs8650" || [ "$sid" = 557 ] || [ "$sid" = 577 ] || [ "$sid" = 657 ] || [ "$sid" = 658 ]; then CHIP=SM8650
-  elif echo "$compat" | grep -qx "qcom,sm8750" || [ "$sid" = 618 ] || [ "$sid" = 639 ] || [ "$sid" = 706 ]; then CHIP=SM8750
+  elif echo "$compat" | grep -qx "qcom,sm8750" || echo "$compat" | grep -qx "qcom,sun" || echo "$compat" | grep -qx "qcom,sunp" || [ "$sid" = 618 ] || [ "$sid" = 639 ] || [ "$sid" = 706 ]; then CHIP=SM8750
   elif echo "$compat" | grep -qx "qcom,kaanapali" || echo "$compat" | grep -qx "qcom,sm8850" || echo "$compat" | grep -qx "qcom,canoe" || echo "$compat" | grep -qx "qcom,canoep" || [ "$sid" = 660 ] || [ "$sid" = 661 ]; then CHIP=SM8850
   else fail "the NPU graphs are built for Snapdragon 8 Gen 2 (SM8550), 8 Gen 3 (SM8650), 8 Elite (SM8750) and 8 Elite Gen 5 (SM8850) only; on this chip Vela runs FSR 4 on the GPU"; fi
 fi
@@ -113,9 +114,6 @@ case $CHIP in
   SM8750) say "  chip: Snapdragon 8 Elite (SM8750): experimental. HTP v79 E-BS graphs (/usr/lib64/vela-npu/v79)"; WANT=$WANT_SM8750;;
   SM8850) say "  chip: Snapdragon 8 Elite Gen 5 (SM8850): experimental. HTP v81 runtime (v81/ graphs if bundled, else HTP v73 graphs; same output hashes as SM8550)";;
 esac
-if [ "${VERSION_ID:-}" != 44 ] && [ $FORCE = 0 ]; then
-  fail "the image is made for armadaOS VERSION_ID=44, this system has ${VERSION_ID:-?} (systemd-sysext would not load it). --force tries anyway"
-fi
 USER_NAME=${SUDO_USER:-armada}; USER_HOME=$(getent passwd "$USER_NAME" | cut -d: -f6); USER_UID=$(id -u "$USER_NAME" 2>/dev/null || echo 1000)
 [ "$USER_UID" = 1000 ] || say "WARNING: the NPU daemon accepts only uid 1000 (the default armadaOS user); $USER_NAME has uid $USER_UID"
 for t in sha256sum systemd-sysext systemctl udevadm debugfs runuser pgrep; do command -v $t >/dev/null 2>&1 || fail "missing tool: $t"; done
@@ -143,8 +141,7 @@ echo "$DSP_FILES" | while read -r sha name; do
 done | grep -qx x && fail "cannot read the /cdsp/ files from $PART"
 chmod 0644 "$W"/stage/usr/lib/rfsa/adsp/*
 cat > "$W/stage/usr/lib/extension-release.d/extension-release.armada-vela-npu-qnn" <<R
-ID=armada
-VERSION_ID=${VERSION_ID:-44}
+ID=_any
 ARCHITECTURE=arm64
 # Not used by systemd-sysext: the device's DSP shell + C++ runtime for Vela NPU package $VER, from $PART (name kept from the first installer)
 X_VELA_NPU_PACKAGE=$VER
@@ -197,6 +194,7 @@ cat > /var/lib/vela-npu/vela-npu-update.sh.tmp <<'UPD'
 # Locked-down Vela NPU updater invoked by the Vela Decky plugin via sudo -n.
 # Strictly pulls from https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh (zero arbitrary args).
 set -eu
+export LC_ALL=C
 if [ "${1:-}" = "--check" ] && [ $# -eq 1 ]; then
   echo "VELA_NPU_UPDATER_READY"
   exit 0
@@ -296,7 +294,7 @@ for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720
     o=$(runuser -u "$USER_NAME" -- /usr/lib64/vela-npu/fsr4npu-check --name "$s" --runs 5 2>&1) || true
     up=$(systemctl is-active "$UNIT")
     if [ "$up" = active ] && echo "$o" | grep -q "backend qnn (NPU)" && ! echo "$o" | grep -q "^FAIL"; then ok=1; break; fi
-    [ "$up" = active ] && echo "$o" | grep -q "timed out" || break
+    [ "$up" = active ] && echo "$o" | grep -qiE "timeout|timed out" || break
     sleep 1
   done
   if [ $ok = 1 ]; then

@@ -24,6 +24,7 @@ module only computes the strings, so it stays testable.
 
 Pure standard library: Decky's frozen Python has no html.parser etc.
 """
+import errno
 import hashlib
 import json
 import os
@@ -318,7 +319,7 @@ V1_ENV = "OPTI_SGSR3_V1CS=1"
 # taken off (OUR_TOKENS) when an older Vela left them in a game's options
 FG_ENV = "OPTI_SGSRFG=1"
 FG_TU_ENV = "TU_AUTOTUNE_FLAGS=preempt_optimize"
-ALGO_ENV = {"v1f": None, "v1": V1_ENV, "student": STUDENT_ENV}
+ALGO_ENV = {"v1f": None, "v1": V1_ENV, "student": None}
 OUR_TOKENS = PROXY_OVERRIDE_TOKENS + _LEGACY_PROXY_OVERRIDE_TOKENS + (STUDENT_ENV, V1_ENV, FG_ENV, FG_TU_ENV) + profiles.ENV_TOKENS + profiles.EXTRA_ENV_TOKENS
 DX12_ARG = "-dx12"
 # 0.8.17: the panel could not read Steam's launch options: nothing is set up or undone on a guess
@@ -1063,6 +1064,10 @@ def ini_values(opts):
     """Keys we set in the template; the rest stays at OptiScaler's defaults ("auto")."""
     lowlat = bool(opts.get("latency"))
     fps = opts.get("fps", "off")
+    inputs = set(opts.get("inputs") or ())
+    # Smart DxgiSpoofing: do NOT force Dxgi=true when the game already has native FSR 3.1 / FFX or XeSS inputs
+    # (prevents Unity HDRP / Adreno spoofing issues unless explicitly required by a game profile).
+    has_native_non_dlss = bool(inputs & {"FSR 3.1", "XeSS"})
     vals = {
         ("Upscalers", "Dx12Upscaler"): "sgsr3",
         ("Upscalers", "Dx11Upscaler"): dx11_upscaler(opts.get("live_model")),
@@ -1070,11 +1075,12 @@ def ini_values(opts):
         # Vulkan spoofing turns Adreno into "NVIDIA" inside vkd3d-proton and D3D12CreateDevice fails;
         # DXGI spoofing and OptiPatcher are what open the DLSS input. VK1: opts "vulkan_spoof" (a native Vulkan game whose
         # only input is DLSS: no vkd3d in the process, and the game shows DLSS only on an NVIDIA GPU) turns it on
-        ("Spoofing", "Dxgi"): "true",
+        ("Spoofing", "Dxgi"): "false" if has_native_non_dlss else "true",
         ("Spoofing", "StreamlineSpoofing"): "true",
         ("Spoofing", "Vulkan"): "true" if opts.get("vulkan_spoof") else "false",
         ("Spoofing", "VulkanExtensionSpoofing"): "true" if opts.get("vulkan_spoof") else "false",
         ("Plugins", "LoadAsiPlugins"): "true",
+        ("Hotfix", "CheckForUpdate"): "false",
         ("Log", "LogToFile"): "true",
         ("Log", "LogLevel"): "2",
         ("UpscaleRatio", "UpscaleRatioOverrideEnabled"): "false",
@@ -1273,6 +1279,39 @@ def drop_kit_env(options, kit_options):
     si = launchopts._cmd_index(st)
     drop = [t for t, _, _ in (st[:si] if si is not None else st) if launchopts.env_name(t) and norm(t) in kit_env]
     return launchopts.remove(options, {"env": drop, "args": [], "cmd": False}) if drop else options
+
+def detect_launch_warnings(launch_options, dev=None, appid=None):
+    """Detect conflicting manual launch flags (e.g. VKD3D_FEATURE_LEVEL=12_2 on Adreno 740 / SM8550, VELA-2WACV2)."""
+    if not isinstance(launch_options, str) or not launch_options.strip():
+        return []
+    words = launchopts.words(launch_options)
+    ci = next((i for i, w in enumerate(words) if w == launchopts.CMD or launchopts.CMD in w), len(words))
+    before = words[:ci]
+    soc = str((dev or {}).get("soc") or "").upper()
+    gpu = str((dev or {}).get("gpu") or "")
+    is_a740 = soc == "SM8550" or "740" in gpu
+    if not is_a740:
+        return []
+    profile_env = set(profiles.env_tokens(appid)) if appid else set()
+    if "VKD3D_FEATURE_LEVEL=12_2" in profile_env:
+        return []
+    bad = []
+    for tok in before:
+        name = launchopts.env_name(tok)
+        if name == "VKD3D_FEATURE_LEVEL":
+            val = tok.split("=", 1)[1].strip().strip('"').strip("'")
+            if val == "12_2":
+                bad.append(tok)
+    if not bad:
+        return []
+    return [{
+        "id": "vkd3d_fl12_2_a740",
+        "scope": "upscale",
+        "title": "VKD3D_FEATURE_LEVEL=12_2",
+        "detail": "VKD3D_FEATURE_LEVEL=12_2 in launch options can prevent DirectX 12 games from starting on Adreno 740 (SM8550).",
+        "tokens": bad,
+    }]
+
 
 # ---- OptiScaler.log -------------------------------------------------------------------------------------------
 
@@ -1489,8 +1528,28 @@ def _atomic_copy(src, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".upscale-tmp"
     shutil.copyfile(src, tmp)
-    shutil.copymode(src, tmp)
+    try:
+        shutil.copymode(src, tmp)
+    except OSError:
+        pass  # FAT/exFAT SD cards may reject POSIX chmod
     os.replace(tmp, path)
+
+
+def _safe_replace(src, dst):
+    """Move src -> dst atomically on the same filesystem, falling back to copy2+unlink across filesystems (e.g. SSD <-> exFAT SD)."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    try:
+        os.replace(src, dst)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        tmp = dst + ".upscale-tmp"
+        try:
+            shutil.copy2(src, tmp)
+        except OSError:
+            shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+        os.remove(src)
 
 
 class Sgsr3:
@@ -1791,13 +1850,24 @@ class Sgsr3:
         return vela_launch.launcher_stub(sc.get("exe_dir"), sc.get("install_dir"))
 
     def stub_move_pending(self, appid):
-        """RSL: an overlay setup (an older Vela) of a game Steam starts through a launcher stub: it moves to the game
-        folder (main's _copy_migrate, game closed); vela-launch leaves its kit out until then."""
-        return self.install_mode(appid) in ("wrapper", "launcher") and bool(self.launcher_stub(appid))
+        """RSL / exFAT move: an overlay setup that must move to copy mode (launcher stub or moved to non-overlay FS like exFAT SD)."""
+        if self.install_mode(appid) not in ("wrapper", "launcher"):
+            return False
+        if bool(self.launcher_stub(appid)):
+            return True
+        k = self._read_json(os.path.join(self.kit_root(appid), "launch.json")) or {}
+        return bool(k.get("overlay_failed"))
 
-    def migrate_pending(self, appid):
+    def migrate_pending(self, appid, launch_options=None):
         """A game set up by copying files into its folder that can move to the overlay (the panel does it, game closed)."""
-        return self.install_mode(appid) == "copy" and self._new_mode(appid) != "copy"
+        if self.install_mode(appid) != "copy":
+            return False
+        lo = launch_options
+        if not isinstance(lo, str):
+            d = self.where(appid)
+            st = self.read_state(d) if d else None
+            lo = (st or {}).get("launch_set") or (st or {}).get("launch_prev")
+        return self._new_mode(appid, lo) != "copy"
 
     def kit_options(self, appid):
         """Vela's own options of an overlay setup (env before %command%, game arguments after it: what vela-launch
@@ -1887,7 +1957,8 @@ class Sgsr3:
     def _launch_follow(self, appid, sc):
         """V03 (audit 2026-11-09): launch.json follows the game's folder. It was written only by enable; after the game was
         moved to another library vela-launch found no game_dir and left the kit out of every launch (the game ran without
-        Vela, the panel said On). True when it was rewritten."""
+        Vela, the panel said On). If the new filesystem cannot mount overlayfs (e.g. exFAT SD card), flag overlay_failed
+        so the setup automatically migrates to copy mode. True when it was rewritten."""
         path = os.path.join(self.kit_root(appid), "launch.json")
         k = self._read_json(path)
         if not isinstance(k, dict) or not k.get("on") or not sc.get("exe_dir") or k.get("game_dir") == sc["exe_dir"]:
@@ -1895,6 +1966,12 @@ class Sgsr3:
         old = k.get("game_dir")
         k["game_dir"] = sc["exe_dir"]
         k["work_dir"] = velakit.work_dir(sc["install_dir"], sc["exe_dir"], sc["appid"])
+        self._probes.pop(str(appid), None)
+        if self.probe is not None or self.new_mode in ("wrapper", "launcher"):
+            if not self.overlay_ok(appid, sc):
+                k["overlay_failed"] = True
+            else:
+                k.pop("overlay_failed", None)
         _atomic_write(path, json.dumps(k, indent=2).encode("utf-8"))
         self.log(f"sgsr3: {appid}: the game folder moved ({old} -> {sc['exe_dir']}): launch.json follows")
         return True
@@ -2332,7 +2409,8 @@ class Sgsr3:
             os.makedirs(self.logs_dir, exist_ok=True)
             extra = {"log_file": wine_path(os.path.join(self.logs_dir, f"{sc['appid']}-OptiScaler.log"))}
         with open(os.path.join(self.assets, "OptiScaler.ini"), encoding="utf-8", newline="") as f:
-            return make_ini(f.read(), {**opts, "appid": sc["appid"], "exe": sc.get("exe"), "fsr_pattern": fsr_pattern(sc),
+            return make_ini(f.read(), {**opts, "appid": sc["appid"], "exe": sc.get("exe"), "inputs": sc.get("inputs"),
+                                       "fsr_pattern": fsr_pattern(sc),
                                        "fsr4_driver": self.fsr4_driver(),
                                        "live_model": live_model(sc["appid"]), **extra})
 
@@ -2670,7 +2748,10 @@ class Sgsr3:
         if os.path.isfile(src):
             dst = os.path.join(bdir, *rel.split("/"))
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(src, dst)
+            try:
+                shutil.copy2(src, dst)
+            except OSError:
+                shutil.copyfile(src, dst)
             return {"existed": True, "md5": md5(src), "size": os.path.getsize(src)}
         return {"existed": False}
 
@@ -2792,7 +2873,7 @@ class Sgsr3:
         os.makedirs(old, exist_ok=True)
         for n in runs[:-self.KEEP_RUNS]:
             try:
-                os.replace(os.path.join(self.logs_dir, n), os.path.join(old, n))
+                _safe_replace(os.path.join(self.logs_dir, n), os.path.join(old, n))
             except OSError as e:
                 self.log(f"sgsr3: {appid} log {n} not moved: {e}")
 

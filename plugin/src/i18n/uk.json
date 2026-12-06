@@ -335,5 +335,9 @@
   "npu_upd.stage.dsp": "Читання DSP-файлів пристрою…",
   "npu_upd.stage.installing": "Встановлення системного розширення…",
   "npu_upd.stage.starting": "Запуск служби NPU…",
-  "npu_upd.stage.checking": "Перевірка графів NPU…"
+  "npu_upd.stage.checking": "Перевірка графів NPU…",
+  "ui.noBuiltinTitle": "Немає вбудованого DLSS / FSR / XeSS",
+  "ui.noBuiltinDesc": "У цій грі немає вбудованого апскейлера. Увімкніть універсальний NPU-апскейлінг:",
+  "ui.enableUniversalCta": "Увімкнути універсальний NPU-апскейлінг ({model})",
+  "ui.openNpuSetup": "Відкрити вкладку Система для налаштування NPU"
 }

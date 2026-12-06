@@ -18,6 +18,7 @@ SPECS = [
     ("unpack_d2s3",           "unpack_d2s3_spv"),
     ("pyr_luma0",             "kPyrLuma0Spv"),
     ("pyr_down",              "kPyrDownSpv"),
+    ("flow_coarse",           "kFlowCoarseSpv"),
     ("flow_cand",             "kFlowCandSpv"),
     ("flow_lk_iter",          "kFlowLkIterSpv"),
     ("flow_med",              "kFlowMedSpv"),

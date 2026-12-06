@@ -2,7 +2,7 @@ import { addEventListener, callable, definePlugin, removeEventListener, toaster,
 import {
   DialogButton, Focusable, GamepadButton, GamepadEvent, PanelSection, PanelSectionRow, Router, staticClasses, TextField,
 } from "@decky/ui";
-import { CSSProperties, ReactNode, useEffect, useState } from "react";
+import { CSSProperties, ReactNode, useEffect, useMemo, useState } from "react";
 import { LuScanEye } from "react-icons/lu";
 import { makePoll, makeSerial } from "./serial";
 import { Check, RED, S3State, statusOf, YELLOW } from "./status";
@@ -41,7 +41,7 @@ type FgTelemetry = {
 };
 type NpuConflict = {
   id: string;
-  scope: "fg" | "sr" | "both";
+  scope: "fg" | "sr" | "both" | "upscale";
   title: string;
   detail: string;
   tokens: string[];
@@ -95,6 +95,7 @@ type GameState = {
   not_in_launch?: "wrapped" | "left_out" | null;
   report?: ReportPanel | null;
   npu_extra?: NpuExtraState | null;
+  launch_warnings?: NpuConflict[];
   run_secs?: number | null;
   vk_dlss?: boolean;
   dx12_choice?: boolean;
@@ -1052,151 +1053,167 @@ function Content() {
     }
   }
 
-  // ---- derived game state ----
-  const s3 = ready && gs ? gs.sgsr3 : null;
-  const npuSvc = s3?.npu?.service;
-  const cdspMissing = !!(npuSvc?.cdsp_missing || npuSvc?.reason === "no_cdsp");
-  const on = !!(s3 && s3.installed);
-  const kind = ready && gs ? gs.check.kind : "none";
-  const supported = !!(ready && gs && kind !== "none" && !gs.layer_on);
-  const model: ModelId | "off" = on && gs ? gs.model : "off";
-  const status = ready && gs ? statusOf(gs) : null;
-  const nx = ready && gs ? gs.npu_extra ?? null : null;
-  const blocked = !!(ready && gs && ["anticheat", "not_installed"].includes(gs.check.reason ?? ""));
-  const fsr1 = !!(ready && gs && kind === "none" && !["not_installed", "non_steam"].includes(gs.check.reason ?? ""));
-  const offered = new Map((ready && gs ? gs.models : []).map((m) => [m.id, m.ok]));
-  const why = new Map((ready && gs ? gs.models : []).map((m) => [m.id, m.why]));
+  // ---- derived game state (memoized so Decky QAM opens/switches stay stutter-free) ----
+  const derived = useMemo(() => {
+    const s3 = ready && gs ? gs.sgsr3 : null;
+    const npuSvc = s3?.npu?.service;
+    const cdspMissing = !!(npuSvc?.cdsp_missing || npuSvc?.reason === "no_cdsp");
+    const on = !!(s3 && s3.installed);
+    const kind = ready && gs ? gs.check.kind : "none";
+    const supported = !!(ready && gs && kind !== "none" && !gs.layer_on);
+    const model: ModelId | "off" = on && gs ? gs.model : "off";
+    const status = ready && gs ? statusOf(gs) : null;
+    const nx = ready && gs ? gs.npu_extra ?? null : null;
+    const blocked = !!(ready && gs && ["anticheat", "not_installed"].includes(gs.check.reason ?? ""));
+    const fsr1 = !!(ready && gs && kind === "none" && !["not_installed", "non_steam"].includes(gs.check.reason ?? ""));
+    const offered = new Map((ready && gs ? gs.models : []).map((m) => [m.id, m.ok]));
+    const why = new Map((ready && gs ? gs.models : []).map((m) => [m.id, m.why]));
 
-  const kitNeedsRestart = !!(ready && gs && supported && on && gs.running && s3 && !s3.log);
-  const srNeedsRestart = !!(ready && gs && gs.running && nx?.sr_needs_restart);
-  const fgNeedsRestart = !!(ready && gs && gs.running && nx?.fg_needs_restart);
-  const needRestart = kitNeedsRestart || srNeedsRestart || fgNeedsRestart;
+    const kitNeedsRestart = !!(ready && gs && supported && on && gs.running && s3 && !s3.log);
+    const srNeedsRestart = !!(ready && gs && gs.running && nx?.sr_needs_restart);
+    const fgNeedsRestart = !!(ready && gs && gs.running && nx?.fg_needs_restart);
+    const needRestart = kitNeedsRestart || srNeedsRestart || fgNeedsRestart;
 
-  // Header status pills
-  const srTel = nx?.sr_telemetry ?? null;
-  const fgTel = nx?.fg_telemetry ?? null;
-  const allConflicts = nx?.conflicts ?? [];
-  const srConflicts = allConflicts.filter((c) => c.scope === "sr" || c.scope === "both");
-  const fgConflicts = allConflicts.filter((c) => c.scope === "fg" || c.scope === "both");
-  const hasConflict = allConflicts.length > 0;
-  const srModel: SrModelId = nx?.sr === "cunny_hq" ? "cunny_hq"
-    : nx?.sr === "cunny" || nx?.sr === "sesr" || nx?.sr === "ultra" ? "cunny"
-    : nx?.sr && nx.sr !== "off" ? "qsr" : "off";
-  const srRes: SrResId = (nx?.sr_res && nx.sr_res !== ("auto" as any)) ? nx.sr_res : "game";
-  const srSurfCap = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "surf_cap");
-  const srNpuErr = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "npu_err");
-  const srIdleRes = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && !srSurfCap && !srNpuErr && srTel.state === "idle_res");
-  const gsLim = nx?.gs_fps_limit ?? 0;
-  const fgMultNow = (nx?.fg_mult ?? 2) >= 4 ? 4 : (nx?.fg_mult ?? 2) >= 3 ? 3 : 2;
-  const fgTelShown = fgTel?.state === "active" ? (fgTel.shownFps ?? 0) : 0;
-  const fgTelBase = fgTel?.state === "active" ? (fgTel.baseFps ?? 0) : 0;
-  // Suppress stale GAMESCOPE_FPS_LIMIT X11 atom when live telemetry proves the game is running above it (VELA-TTCPQX)
-  const fgSteamCap = !!(ready && gs?.running && nx && nx.fg && gsLim > 0 && gsLim <= 60
-    && !(fgTelShown > gsLim + 5) && !(fgTelBase > (gsLim / fgMultNow) + 5));
-  let srPillText = t("ui.pill.srOff");
-  let srPillTone: PillTone = "muted";
-  if (ready && gs) {
-    if (supported && model !== "off") {
-      const mName = MODEL_NAME[model] ?? model;
-      const npuSt = s3?.log?.npu?.state;
-      const isF4 = model === "fsr4" || model === "fsr4fast" || model === "anf";
-      const onNpu = !!(gs.running && s3?.log?.sgsr3 && (status?.text?.includes(t("st.onNpu")) || (isF4 && npuSt === "on" && status?.dot !== YELLOW)));
-      const onGpu = !!(gs.running && s3?.log?.sgsr3 && !onNpu && (status?.text?.includes(t("st.onGpu")) || npuSt === "fallback"));
-      const tag = kitNeedsRestart ? " ↻" : onNpu ? " · NPU" : onGpu ? " · GPU" : "";
-      srPillText = `${mName}${tag}`;
-      srPillTone = kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? "amber" : "green";
-    } else if (nx && srModel !== "off") {
-      const srTitle = srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "cunny" ? "CuNNy" : "QuickSRNet";
-      const srShort = srModel === "cunny_hq" ? "CuNNy HQ" : srModel === "cunny" ? "CuNNy" : "QSR";
-      const activeGraphShort = (srTel?.graph?.startsWith("cunny_8x32_") || srTel?.graph?.startsWith("cunny8x32_")) ? "CuNNy HQ"
-        : (srTel?.graph?.startsWith("cunny_") || srTel?.graph?.startsWith("cunny4x32_")) ? "CuNNy"
-        : srTel?.graph?.startsWith("qsr_") ? "QSR"
-        : srTel?.graph?.startsWith("sesr_") ? "SESR" : srShort;
-      if (srNeedsRestart) {
-        srPillText = `${srTitle} ↻`;
+    const srTel = nx?.sr_telemetry ?? null;
+    const fgTel = nx?.fg_telemetry ?? null;
+    const launchWarnings = (ready && gs ? gs.launch_warnings : null) ?? [];
+    const allConflicts = nx?.conflicts ?? [];
+    const srConflicts = allConflicts.filter((c) => c.scope === "sr" || c.scope === "both");
+    const fgConflicts = allConflicts.filter((c) => c.scope === "fg" || c.scope === "both");
+    const hasConflict = allConflicts.length > 0 || launchWarnings.length > 0;
+    const srModel: SrModelId = nx?.sr === "cunny_hq" ? "cunny_hq"
+      : nx?.sr === "cunny" || nx?.sr === "sesr" || nx?.sr === "ultra" ? "cunny"
+      : nx?.sr && nx.sr !== "off" ? "qsr" : "off";
+    const srRes: SrResId = (nx?.sr_res && nx.sr_res !== ("auto" as any)) ? nx.sr_res : "game";
+    const srSurfCap = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "surf_cap");
+    const srNpuErr = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "npu_err");
+    const srIdleRes = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && !srSurfCap && !srNpuErr && srTel.state === "idle_res");
+    const gsLim = nx?.gs_fps_limit ?? 0;
+    const fgMultNow = (nx?.fg_mult ?? 2) >= 4 ? 4 : (nx?.fg_mult ?? 2) >= 3 ? 3 : 2;
+    const fgTelShown = fgTel?.state === "active" ? (fgTel.shownFps ?? 0) : 0;
+    const fgTelBase = fgTel?.state === "active" ? (fgTel.baseFps ?? 0) : 0;
+    // Suppress stale GAMESCOPE_FPS_LIMIT X11 atom when live telemetry proves the game is running above it (VELA-TTCPQX)
+    const fgSteamCap = !!(ready && gs?.running && nx && nx.fg && gsLim > 0 && gsLim <= 60
+      && !(fgTelShown > gsLim + 5) && !(fgTelBase > (gsLim / fgMultNow) + 5));
+    let srPillText = t("ui.pill.srOff");
+    let srPillTone: PillTone = "muted";
+    if (ready && gs) {
+      if (supported && model !== "off") {
+        const mName = MODEL_NAME[model] ?? model;
+        const npuSt = s3?.log?.npu?.state;
+        const isF4 = model === "fsr4" || model === "fsr4fast" || model === "anf";
+        const onNpu = !!(gs.running && s3?.log?.sgsr3 && (status?.text?.includes(t("st.onNpu")) || (isF4 && npuSt === "on" && status?.dot !== YELLOW)));
+        const onGpu = !!(gs.running && s3?.log?.sgsr3 && !onNpu && (status?.text?.includes(t("st.onGpu")) || npuSt === "fallback"));
+        const tag = kitNeedsRestart ? " ↻" : onNpu ? " · NPU" : onGpu ? " · GPU" : "";
+        srPillText = `${mName}${tag}`;
+        srPillTone = kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? "amber" : "green";
+      } else if (nx && srModel !== "off") {
+        const srTitle = srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "cunny" ? "CuNNy" : "QuickSRNet";
+        const srShort = srModel === "cunny_hq" ? "CuNNy HQ" : srModel === "cunny" ? "CuNNy" : "QSR";
+        const activeGraphShort = (srTel?.graph?.startsWith("cunny_8x32_") || srTel?.graph?.startsWith("cunny8x32_")) ? "CuNNy HQ"
+          : (srTel?.graph?.startsWith("cunny_") || srTel?.graph?.startsWith("cunny4x32_")) ? "CuNNy"
+          : srTel?.graph?.startsWith("qsr_") ? "QSR"
+          : srTel?.graph?.startsWith("sesr_") ? "SESR" : srShort;
+        if (srNeedsRestart) {
+          srPillText = `${srTitle} ↻`;
+          srPillTone = "amber";
+        } else if (srConflicts.length > 0) {
+          srPillText = `${srShort} · ${t("ui.pill.conflict")}`;
+          srPillTone = "amber";
+        } else if (srSurfCap) {
+          srPillText = `${srShort} · ${t("ui.pill.surfCap")}`;
+          srPillTone = "amber";
+        } else if (srNpuErr) {
+          srPillText = `${srShort} · ${t("ui.pill.npuErr")}`;
+          srPillTone = "amber";
+        } else if (srIdleRes && srTel) {
+          srPillText = `${srShort} · ${srTel.inH}p`;
+          srPillTone = "amber";
+        } else if (gs.running && srTel?.state === "active") {
+          srPillText = `${activeGraphShort} · ${srTel.inH}→${srTel.outH}p`;
+          srPillTone = "green";
+        } else {
+          srPillText = srRes === "game" ? srTitle : `${srShort} · ${srRes}`;
+          srPillTone = "green";
+        }
+      } else if (srNeedsRestart) {
+        srPillText = t("ui.pill.srOffRestart");
         srPillTone = "amber";
-      } else if (srConflicts.length > 0) {
-        srPillText = `${srShort} · ${t("ui.pill.conflict")}`;
-        srPillTone = "amber";
-      } else if (srSurfCap) {
-        srPillText = `${srShort} · ${t("ui.pill.surfCap")}`;
-        srPillTone = "amber";
-      } else if (srNpuErr) {
-        srPillText = `${srShort} · ${t("ui.pill.npuErr")}`;
-        srPillTone = "amber";
-      } else if (srIdleRes && srTel) {
-        srPillText = `${srShort} · ${srTel.inH}p`;
-        srPillTone = "amber";
-      } else if (gs.running && srTel?.state === "active") {
-        srPillText = `${activeGraphShort} · ${srTel.inH}→${srTel.outH}p`;
-        srPillTone = "green";
-      } else {
-        srPillText = srRes === "game" ? srTitle : `${srShort} · ${srRes}`;
-        srPillTone = "green";
       }
-    } else if (srNeedsRestart) {
-      srPillText = t("ui.pill.srOffRestart");
-      srPillTone = "amber";
     }
-  }
 
-  let fgPillText = t("ui.pill.fgOff");
-  let fgPillTone: PillTone = "muted";
-  if (ready && gs && nx) {
-    if (nx.fg) {
-      const mult = (nx.fg_mult ?? 2) >= 4 ? 4 : (nx.fg_mult ?? 2) >= 3 ? 3 : 2;
-      if (fgNeedsRestart) {
-        fgPillText = `FG ${mult}× ↻`;
+    let fgPillText = t("ui.pill.fgOff");
+    let fgPillTone: PillTone = "muted";
+    if (ready && gs && nx) {
+      if (nx.fg) {
+        const mult = (nx.fg_mult ?? 2) >= 4 ? 4 : (nx.fg_mult ?? 2) >= 3 ? 3 : 2;
+        if (fgNeedsRestart) {
+          fgPillText = `FG ${mult}× ↻`;
+          fgPillTone = "amber";
+        } else if (fgConflicts.length > 0) {
+          fgPillText = `FG · ${t("ui.pill.conflict")}`;
+          fgPillTone = "amber";
+        } else if (gs.running && fgTel?.state === "low_fps") {
+          fgPillText = `FG · ${t("ui.pill.lowFps")}`;
+          fgPillTone = "amber";
+        } else if (gs.running && fgTel?.state === "active" && fgTel.shownFps > 0) {
+          fgPillText = `FG ${mult}× · ${Math.round(fgTel.shownFps)} FPS`;
+          fgPillTone = "blue";
+        } else {
+          fgPillText = `FG ${mult}×`;
+          fgPillTone = "blue";
+        }
+      } else if (fgNeedsRestart) {
+        fgPillText = t("ui.pill.fgOffRestart");
         fgPillTone = "amber";
-      } else if (fgConflicts.length > 0) {
-        fgPillText = `FG · ${t("ui.pill.conflict")}`;
-        fgPillTone = "amber";
-      } else if (gs.running && fgTel?.state === "low_fps") {
-        fgPillText = `FG · ${t("ui.pill.lowFps")}`;
-        fgPillTone = "amber";
-      } else if (gs.running && fgTel?.state === "active" && fgTel.shownFps > 0) {
-        fgPillText = `FG ${mult}× · ${Math.round(fgTel.shownFps)} FPS`;
-        fgPillTone = "blue";
-      } else {
-        fgPillText = `FG ${mult}×`;
-        fgPillTone = "blue";
       }
-    } else if (fgNeedsRestart) {
-      fgPillText = t("ui.pill.fgOffRestart");
-      fgPillTone = "amber";
     }
-  }
 
-  // Tab indicator dots
-  const srTabOn = !!(ready && gs && (supported ? model !== "off" : (nx && nx.sr !== "off") || srNeedsRestart));
-  const fgTabOn = !!(ready && gs && nx && (nx.fg || fgNeedsRestart));
+    const srTabOn = !!(ready && gs && (supported ? model !== "off" : (nx && nx.sr !== "off") || srNeedsRestart));
+    const fgTabOn = !!(ready && gs && nx && (nx.fg || fgNeedsRestart));
+
+    let headerDot = DOT_MUTED;
+    let headerStatus = t("ui.status.ready");
+    if (ready && gs) {
+      const anyActive = (supported && model !== "off") || !!(nx && (nx.sr !== "off" || nx.fg));
+      if (needRestart) {
+        headerDot = DOT_AMBER;
+        headerStatus = t("ui.status.restart");
+      } else if (status?.dot === RED) {
+        headerDot = DOT_RED;
+        headerStatus = t("ui.status.checkFiles");
+      } else if (hasConflict) {
+        headerDot = DOT_AMBER;
+        headerStatus = t("ui.status.conflict");
+      } else if ((supported && on && status?.dot === YELLOW) || srSurfCap || srNpuErr) {
+        headerDot = DOT_AMBER;
+        headerStatus = t("ui.status.attention");
+      } else if (gs.running) {
+        headerDot = anyActive ? DOT_GREEN : DOT_MUTED;
+        headerStatus = anyActive ? t("ui.status.active") : t("ui.status.running");
+      } else {
+        headerDot = anyActive ? DOT_GREEN : DOT_MUTED;
+        headerStatus = t("ui.status.ready");
+      }
+    }
+
+    return {
+      s3, cdspMissing, on, supported, model, status, nx, blocked, fsr1, offered, why,
+      kitNeedsRestart, srNeedsRestart, fgNeedsRestart, needRestart,
+      srTel, fgTel, launchWarnings, srConflicts, fgConflicts, srModel, srRes,
+      srSurfCap, srNpuErr, srIdleRes, fgSteamCap,
+      srPillText, srPillTone, fgPillText, fgPillTone, srTabOn, fgTabOn, headerDot, headerStatus,
+    };
+  }, [ready, gs, lang]);
+
+  const {
+    s3, cdspMissing, on, supported, model, status, nx, blocked, fsr1, offered, why,
+    kitNeedsRestart, srNeedsRestart, fgNeedsRestart, needRestart,
+    srTel, fgTel, launchWarnings, srConflicts, fgConflicts, srModel, srRes,
+    srSurfCap, srNpuErr, srIdleRes, fgSteamCap,
+    srPillText, srPillTone, fgPillText, fgPillTone, srTabOn, fgTabOn, headerDot, headerStatus,
+  } = derived;
   const sysBadge = !!(up.st?.available || (ready && gs?.report?.pending));
-
-  // Header status indicator
-  let headerDot = DOT_MUTED;
-  let headerStatus = t("ui.status.ready");
-  if (ready && gs) {
-    const anyActive = (supported && model !== "off") || !!(nx && (nx.sr !== "off" || nx.fg));
-    if (needRestart) {
-      headerDot = DOT_AMBER;
-      headerStatus = t("ui.status.restart");
-    } else if (status?.dot === RED) {
-      headerDot = DOT_RED;
-      headerStatus = t("ui.status.checkFiles");
-    } else if (hasConflict) {
-      headerDot = DOT_AMBER;
-      headerStatus = t("ui.status.conflict");
-    } else if ((supported && on && status?.dot === YELLOW) || srSurfCap || srNpuErr) {
-      headerDot = DOT_AMBER;
-      headerStatus = t("ui.status.attention");
-    } else if (gs.running) {
-      headerDot = anyActive ? DOT_GREEN : DOT_MUTED;
-      headerStatus = anyActive ? t("ui.status.active") : t("ui.status.running");
-    } else {
-      headerDot = anyActive ? DOT_GREEN : DOT_MUTED;
-      headerStatus = t("ui.status.ready");
-    }
-  }
 
   const renderConflicts = (list: NpuConflict[]): ReactNode => {
     if (!list.length) return null;
@@ -1559,6 +1576,7 @@ function Content() {
             );
           })()}
           {foot}
+          {renderConflicts(launchWarnings)}
           {model === "off" && nx && !blocked && (nx.sr_layer || nx.sr !== "off") && renderUniversalSr(true)}
           {model !== "off" && nx && nx.sr !== "off" && (
             <VelaBtn busy={busy} onClick={() => pickNpuSr("off")}>
@@ -1574,25 +1592,60 @@ function Content() {
       return <div style={AMBER_PILL}>{status?.text}{status?.sub ? ` — ${status.sub}` : ""}</div>;
     }
 
+    const noBuiltinInputs = !blocked && (gs.check.reason === "no_inputs" || (gs.scan?.inputs?.length ?? 0) === 0);
+    const bestUniversalModel: SrModelId = nx?.sr_cunny_ready ? "cunny" : "qsr";
+    const bestUniversalLabel = bestUniversalModel === "cunny" ? "CuNNy" : "QuickSRNet";
+
     if (!nx || blocked || (!nx.sr_layer && nx.sr === "off")) {
       return (
         <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
-          <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 4 }}>
-            <div style={{ fontSize: 12.5, fontWeight: 600, color: "#fff" }}>{status?.text ?? t("not_supported")}</div>
-            {status?.sub && <div style={SMALL}>{status.sub}</div>}
+          <div style={{ ...CARD, display: "flex", flexDirection: "column", gap: 6 }}>
+            <div style={{ fontSize: 12.5, fontWeight: 600, color: "#fff" }}>
+              {noBuiltinInputs ? t("ui.noBuiltinTitle") : (status?.text ?? t("not_supported"))}
+            </div>
+            <div style={SMALL}>
+              {noBuiltinInputs ? t("ui.noBuiltinDesc") : status?.sub}
+            </div>
+            {noBuiltinInputs && !blocked && (
+              <VelaBtn variant="primary" onClick={() => setTab("system")}>
+                {t("ui.openNpuSetup")}
+              </VelaBtn>
+            )}
             {fsr1 && !nx?.sr_ready && !nx?.fg_ready && (
               <div style={SMALL}>{t("ui.steamFsr1Short")}</div>
             )}
           </div>
+          {renderConflicts(launchWarnings)}
           {renderTargetOverride()}
         </Focusable>
       );
     }
 
-    // Any-Game Universal NPU Upscaler (2x2 grid)
+    // Any-Game Universal NPU Upscaler: show a friendly 1-click CTA when the game has no built-in upscaler DLLs (VELA-7DYZXK)
     return (
       <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+        {noBuiltinInputs && srModel === "off" && (
+          <Focusable style={{ ...CARD, display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+            <div style={{ fontSize: 12.5, fontWeight: 700, color: "#fff" }}>{t("ui.noBuiltinTitle")}</div>
+            <div style={SMALL}>{t("ui.noBuiltinDesc")}</div>
+            {nx.sr_ready ? (
+              <VelaBtn
+                variant="primary"
+                busy={busy}
+                preferredFocus={true}
+                onClick={() => pickNpuSr(bestUniversalModel, "game")}
+              >
+                {t("ui.enableUniversalCta", { model: bestUniversalLabel })}
+              </VelaBtn>
+            ) : (
+              <VelaBtn variant="primary" onClick={() => setTab("system")}>
+                {t("ui.openNpuSetup")}
+              </VelaBtn>
+            )}
+          </Focusable>
+        )}
         {renderUniversalSr(false)}
+        {renderConflicts(launchWarnings)}
         {renderTargetOverride()}
       </Focusable>
     );

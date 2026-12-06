@@ -79,5 +79,16 @@ inline int npu_cpu_list(const char* s, int* out, int max, int limit) {
 inline double npu_e1_wake(const NpuPollCfg& c, double tSubmit, double e1Low, bool async) {
   return e1Low > 1.0 ? tSubmit + e1Low * (async ? c.asyncShare : NpuPollCfg::kExactShare) - 0.25 : 0.0;
 }
+// Update low envelope of submit->E1: fast down, slow up. If the worker slept and E1 was already set on the very first
+// post-sleep poll (`overslept`), the measured `e1` is masked by the sleep itself (OS overshoot or lighter scene): cut
+// `e1Low` aggressively (* 0.65) so it converges in ~3 frames instead of self-masking for ~38 frames.
+inline double npu_e1_low_next(double low, double e1, bool overslept = false) {
+  if (low <= 0.0) return e1;
+  if (overslept) {
+    const double cut = low * 0.65;
+    return e1 < cut ? e1 : cut;
+  }
+  return e1 < low ? 0.5 * low + 0.5 * e1 : 0.97 * low + 0.03 * e1;
+}
 inline int npu_tight_polls(const NpuPollCfg& c, bool async) { return async ? c.asyncTight : NpuPollCfg::kExactTight; }
 inline long npu_step_ns(const NpuPollCfg& c, bool async) { return async ? c.asyncStepNs : NpuPollCfg::kExactStepNs; }

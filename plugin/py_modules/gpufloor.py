@@ -343,18 +343,30 @@ class GpuFloor:
 
     def reconcile(self, running):
         running = {str(a) for a in running}
-        node = self.gpu()
-        if not node:
-            return
-        mf = os.path.join(node, "min_freq")
         applied = self.data["applied"]
         want = self.want_hz(running)
         if not want and not applied:   # fgtest7: idle, remember the system's own floor for the next "prev"
+            needs_repair = bool(self.data.get("wrote")) or (
+                self.data.get("floor_v", 0) < FLOOR_V and bool(self.data.get("games"))
+            )
+            if not self.data.get("opt_in") and not needs_repair:
+                return
+            node = self.gpu()
+            if not node:
+                return
+            mf = os.path.join(node, "min_freq")
+            # Avoid repeated 0.2s sleeps on rapid QAM polls when idle floor was already sampled recently
+            if self._idle and not needs_repair and (self._clock() - self._idle[1]) < 8.0:
+                return
             v = self._min_read(mf, n=IDLE_READS, span=IDLE_SPAN_S)
             if v:
                 self._idle = (v, self._clock())
             self._repair(node, mf, v)
             return
+        node = self.gpu()
+        if not node:
+            return
+        mf = os.path.join(node, "min_freq")
         # boost-free floor estimate (one read can show the driver's boost); when floored, stop at the first low read
         cur = self._min_read(mf, stop_below=at_least(self.freqs(node), want) if want else None) if (want or applied) else 0
         gov = _read(os.path.join(node, "governor"))

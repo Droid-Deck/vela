@@ -90,6 +90,7 @@ public:
 
     // Inputs: sampled in input_layout; output: GENERAL storage. Returns true for a network frame.
     std::uint32_t npu_mode() const { return npu; }
+    bool will_delay_1frame() const { return npu == 2 && pending; }
     const LiteNpuStats& npu_stats() const { return nstats; }
     // State lines for OptiScaler.log; the provider forwards them via fpMessage.
     std::vector<std::string> take_npu_lines() { std::vector<std::string> r; r.swap(lines); return r; }

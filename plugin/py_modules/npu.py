@@ -183,13 +183,43 @@ def cdsp_present(nodes=CDSP_NODES):
     return any(os.path.exists(p) for p in nodes)
 
 
-def socket_listening(proc_net_unix="/proc/net/unix", name=K1H_SOCKET):
-    """The daemon's abstract socket is bound: read from /proc, nothing connects to the daemon."""
+UNIX_CACHE_TTL = 5.0
+_UNIX_SOCKETS_CACHE = {}  # path -> (key, frozenset[str])
+
+
+def listening_sockets(proc_net_unix="/proc/net/unix", ttl=UNIX_CACHE_TTL):
+    """Cached set of bound abstract AF_UNIX socket names (without leading '@') from /proc/net/unix."""
+    now = time.monotonic()
+    hit = _UNIX_SOCKETS_CACHE.get(proc_net_unix)
+    if proc_net_unix == "/proc/net/unix":
+        if hit and (now - hit[0]) < ttl:
+            return hit[1]
+        key = now
+    else:
+        try:
+            st = os.stat(proc_net_unix)
+            key = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return frozenset()
+        if hit and hit[0] == key:
+            return hit[1]
+    socks = set()
     try:
         with open(proc_net_unix, encoding="utf-8", errors="replace") as f:
-            return any(line.split()[-1] == "@" + name for line in f if line.strip() and len(line.split()) >= 8)
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 8 and parts[-1].startswith("@"):
+                    socks.add(parts[-1][1:])
     except OSError:
-        return False
+        return frozenset()
+    res = frozenset(socks)
+    _UNIX_SOCKETS_CACHE[proc_net_unix] = (key, res)
+    return res
+
+
+def socket_listening(proc_net_unix="/proc/net/unix", name=K1H_SOCKET):
+    """The daemon's abstract socket is bound: read from /proc (cached), nothing connects to the daemon."""
+    return name in listening_sockets(proc_net_unix)
 
 
 # why the last unit_active() gave no state (for the plugin log, Npu._unit_state)
@@ -238,7 +268,8 @@ class Npu:
         if self._svc is None or fresh or now - self._svc_at > CACHE_S:
             # 0.8.15: the full FSR 4 graphs only. running = a socket of them listens; installed = one does, or a graph file of
             # the full network is on the system. A unit file says nothing: vela-npu.service alone is the old Lite daemon.
-            running = any(socket_listening(self._proc, s) for s in FULL_SOCKETS)
+            socks = listening_sockets(self._proc, ttl=0.0 if fresh else UNIX_CACHE_TTL)
+            running = any(s in socks for s in FULL_SOCKETS)
             graphs = any(os.path.isfile(os.path.join(self._graph_dir, g)) for g in FULL_GRAPHS)
             installed = running or graphs
             # 0.8.21: a graph file of package 14 tells whose unit names apply
@@ -252,20 +283,20 @@ class Npu:
             self._svc = {"installed": installed, "running": running, "unit_state": state,
                          "cdsp_missing": cdsp_missing, "reason": reason,
                          "qnn": running or os.path.isfile(os.path.join(self._graph_dir, QNN_LIB)),
-                         "full_running": socket_listening(self._proc, FULL_SOCKET) or socket_listening(self._proc, K1H_SOCKET),
-                         "k1h_running": socket_listening(self._proc, K1H_SOCKET),
-                         "k1h360_running": socket_listening(self._proc, K1H360_SOCKET),
-                         "k1h450_running": socket_listening(self._proc, K1H450_SOCKET),
+                         "full_running": (FULL_SOCKET in socks) or (K1H_SOCKET in socks),
+                         "k1h_running": K1H_SOCKET in socks,
+                         "k1h360_running": K1H360_SOCKET in socks,
+                         "k1h450_running": K1H450_SOCKET in socks,
                          "k1h450_graph": os.path.isfile(os.path.join(self._graph_dir, K1H450_GRAPH)),
                          "up_graph": os.path.isfile(os.path.join(self._graph_dir, UP_GRAPH)),
-                         "up_running": {o: socket_listening(self._proc, s) for o, s in UP_SOCKETS.items()},
+                         "up_running": {o: (s in socks) for o, s in UP_SOCKETS.items()},
                          "anf_graphs": [f for f in ANF_FAMILIES if os.path.isfile(os.path.join(self._graph_dir, f + ".bin"))],
-                         "anf_running": [f for f in ANF_FAMILIES if socket_listening(self._proc, "fsr4npud_" + f)],
+                         "anf_running": [f for f in ANF_FAMILIES if ("fsr4npud_" + f) in socks],
                          "anf_check": read_anf_check(self.home),
                          **units, "sizes_graph": pkg14,
-                         "size_running": {o: socket_listening(self._proc, s) for o, s in SIZE_SOCKETS.items()},
+                         "size_running": {o: (s in socks) for o, s in SIZE_SOCKETS.items()},
                          "hires_graph": any(os.path.isfile(os.path.join(self._graph_dir, g)) for g in HIRES_GRAPHS),
-                         "hires_running": {o: socket_listening(self._proc, s) for o, s in HIRES_SOCKETS.items()}}
+                         "hires_running": {o: (s in socks) for o, s in HIRES_SOCKETS.items()}}
             self._svc_at = now
         return dict(self._svc)
 
@@ -365,12 +396,30 @@ class Npu:
             return []
         return [a for a in names if (self.read(a) or {}).get("on")]
 
-    def layer_log(self, appid):
+    def _canonical_layer_log(self, appid):
         return os.path.join(self.dir, f"layer-{appid}.log")
+
+    def layer_log(self, appid):
+        """Path to the game's NPU layer log, falling back to legacy settings/upscale/npu paths if needed."""
+        primary = self._canonical_layer_log(appid)
+        if os.path.isfile(primary):
+            return primary
+        settings_dir = os.path.dirname(self.dir)
+        parent_dir = os.path.dirname(settings_dir)
+        candidates = [os.path.join(self.dir, f"{appid}.log")]
+        for old in ("upscale", "Upscale"):
+            old_dir = os.path.join(parent_dir, old, "npu")
+            if os.path.normcase(os.path.abspath(old_dir)) != os.path.normcase(os.path.abspath(self.dir)):
+                candidates.append(os.path.join(old_dir, f"layer-{appid}.log"))
+                candidates.append(os.path.join(old_dir, f"{appid}.log"))
+        for cand in candidates:
+            if os.path.isfile(cand):
+                return cand
+        return primary
 
     def tokens(self, appid, vk=False):
         """The layer's tokens; vk (a native Vulkan game with a DLSS-path model picked) adds the GPU-spoof pair."""
-        out = [f"{ENABLE_ENV[0]}={ENABLE_ENV[1]}", f"VELA_NPU_LOG_FILE={self.layer_log(appid)}"]
+        out = [f"{ENABLE_ENV[0]}={ENABLE_ENV[1]}", f"VELA_NPU_LOG_FILE={self._canonical_layer_log(appid)}"]
         return out + list(VK_TOKENS) if vk else out
 
     @staticmethod

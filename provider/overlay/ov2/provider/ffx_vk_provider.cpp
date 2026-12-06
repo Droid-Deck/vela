@@ -123,7 +123,7 @@ static void emitFgMotionMeta(ProviderContext& p, VkCommandBuffer cb,
                              const fsr4core::Image& motion, const fsr4core::Image& depth,
                              uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh,
                              float mvScaleX, float mvScaleY, float jitterX, float jitterY,
-                             bool reset,
+                             bool reset, bool delayed1Frame,
                              uint32_t mvState, uint32_t depthState) noexcept {
     if (!cb || !motion.image || !depth.image || !rw || !rh) return;
     // Skip 1-frame throw-away prewarm dispatches (e.g. Fsr4Warm 426x240) so they never poison npufg's ring!
@@ -146,7 +146,10 @@ static void emitFgMotionMeta(ProviderContext& p, VkCommandBuffer cb,
         cmd.ver         = VELA_FG_ABI_VER;
         cmd.op          = VELA_FG_OP_MOTION;
         cmd.flags       = VELA_FG_F_DEPTH_INVERTED | VELA_FG_F_MV_NORM_UV |
-                          (reset ? VELA_FG_F_RESET : 0u);
+                          ((p.flags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) ? VELA_FG_F_DISPLAY_RES_MV : 0u) |
+                          ((p.flags & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) ? VELA_FG_F_JITTERED_MV : 0u) |
+                          (reset ? VELA_FG_F_RESET : 0u) |
+                          (delayed1Frame ? VELA_FG_F_DELAYED_1FRAME : 0u);
         cmd.seq         = g_vela_fg_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
         cmd.mvImage     = reinterpret_cast<uint64_t>(motion.image);
         cmd.depthImage  = reinterpret_cast<uint64_t>(depth.image);
@@ -760,8 +763,7 @@ static ffxReturnCode_t dispatchImpl(
     if (!d.commandList) return reject("null command list");
     if(const auto* problem=dispatchScalarProblem(d)) return reject(problem);
     if (d.enableSharpening && !provider->sharpening_ignored_logged) {
-        provider_message(*provider, FFX_API_MESSAGE_TYPE_WARNING,
-                         "FSR4 Vulkan internal sharpening is unavailable; use host RCAS if desired");
+        diagnostic(*provider, "sharpening enabled: sharpness=" + std::to_string(std::clamp(d.sharpness, 0.0f, 1.0f)));
         provider->sharpening_ignored_logged = true;
     }
     if (d.flags & ~(FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB | FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ))
@@ -892,9 +894,12 @@ static ffxReturnCode_t dispatchImpl(
             c.width=ow; c.height=oh; c.width_lr=rw; c.height_lr=rh;
             c.reset=d.reset || provider->last_output_width!=ow || provider->last_output_height!=oh;
             c.pre_exposure=fsr4::sanitize_pre_exposure(d.preExposure);
+            c.rcas_enabled=d.enableSharpening ? 1u : 0u;
+            c.rcas_sharpness=d.enableSharpening ? std::clamp(d.sharpness, 0.0f, 1.0f) : 0.0f;
+            const bool lite_delayed = provider->lite->will_delay_1frame() && !c.reset;
             emitFgMotionMeta(*provider, static_cast<VkCommandBuffer>(d.commandList), motion, depth,
                              rw, rh, gow, goh, c.mv_scale[0], c.mv_scale[1], c.jitter[0], c.jitter[1],
-                             c.reset != 0, d.motionVectors.state, d.depth.state);
+                             c.reset != 0, lite_delayed, d.motionVectors.state, d.depth.state);
             provider->lite->record(static_cast<VkCommandBuffer>(d.commandList),color,depth,motion,output,c);
             for(const auto& line : provider->lite->take_npu_lines())   // "Vela NPU: ..." lines for the panel
                 provider_message(*provider,FFX_API_MESSAGE_TYPE_WARNING,line);
@@ -1016,12 +1021,15 @@ static ffxReturnCode_t dispatchImpl(
         c.width=padded_w; c.height=padded_h; c.width_lr=rw; c.height_lr=rh;
         c.reset=d.reset || force_reset;
         c.pre_exposure=fsr4::sanitize_pre_exposure(d.preExposure);
+        c.rcas_enabled=d.enableSharpening ? 1u : 0u;
+        c.rcas_sharpness=d.enableSharpening ? std::clamp(d.sharpness, 0.0f, 1.0f) : 0.0f;
         if (c.pre_exposure!=d.preExposure && provider->first_dispatch)
             provider_message(*provider,FFX_API_MESSAGE_TYPE_WARNING,
                              "FSR4 Vulkan replaced invalid pre-exposure with 1.0");
+        const bool exact_delayed = core->will_delay_1frame() && !c.reset;
         emitFgMotionMeta(*provider, static_cast<VkCommandBuffer>(d.commandList), motion, depth,
                          rw, rh, gow, goh, c.mv_scale[0], c.mv_scale[1], c.jitter[0], c.jitter[1],
-                         c.reset != 0, d.motionVectors.state, d.depth.state);
+                         c.reset != 0, exact_delayed, d.motionVectors.state, d.depth.state);
         core->record(static_cast<VkCommandBuffer>(d.commandList),color,depth,motion,exposure,output,c);
         for(const auto& line : fv::take_lines())   // "Vela NPU: ..." lines of the full network
             provider_message(*provider,FFX_API_MESSAGE_TYPE_WARNING,line);

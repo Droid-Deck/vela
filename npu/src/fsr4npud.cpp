@@ -83,6 +83,8 @@ extern "C" {
 #include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -273,6 +275,8 @@ struct Gov {
   double upProbeAt = 0, upBackoffMs = 4000;                   // after an up probe that found no stall
   int probe = 0; double pP = 0, pPm = 0, pH = 0, pG = 0, pGlo = 0;               // -1 / +1: the last step is checked in the next window against these
   int mcDownCnt = 0, spikeCnt = 0; double mcLastT = 0;                          // multi-client Auto-Eco & instant spike guard
+  double mcLastDownT = -1e18, mcHoldMs = 4000.0;                                // hysteresis backoff against turbo <-> nom_plus oscillation
+  bool sleepForcedOff = false; double sleepHoldUntil = 0.0;                     // hysteresis for HTP sleep=0/1 policy
   int emFloor = 0; double emFloorUntil = 0;                                     // avoid re-entering a corner that triggered >14.5 ms spike
   unsigned nStep = 0, nWin = 0; };
 static Gov gGov;
@@ -292,20 +296,26 @@ static void govReset() {   // new settings, a new ON vote, a new client: top cor
   gGov.hi = govIdx(top); if (gGov.hi < 0) return;   // the top is below svs_plus: nothing to steer
   gGov.lo = govIdx(gPS.govMin); if (gGov.lo < 0) gGov.lo = 0; if (gGov.lo > gGov.hi) gGov.lo = gGov.hi;
   gGov.active = true; gGov.k = gGov.hi; }
-// The vote actually sent: the control-file settings, with the core corner (rails both: and a higher bus corner) replaced by the governor's.
+// The vote actually sent: the control-file settings, with the core corner (rails both: and a smoothed bus corner) replaced by the governor's.
 static PowerSet psEff() {
   PowerSet e = gPS; if (!gGov.active) return e;
   e.core = e.coreMin = kGovLadder[gGov.k];
-  if (gPS.govRails && e.bus != DCVS_VOLTAGE_CORNER_DISABLE && e.bus > e.core) { e.bus = e.core; if (e.busMin > e.bus) e.busMin = e.bus; }
-  if (e.bus != DCVS_VOLTAGE_CORNER_DISABLE && e.bus < e.core) { e.bus = e.busMin = e.core; }
-  // At top turbo+ corner, keep bus=max & sleep=0 (-0.36..-0.41 ms NPU latency without raising core voltage);
-  // eco/lower corners keep bus=core & sleep=1 for minimal battery draw.
-  // When multiple clients are active concurrently (SR + FG interleaving), force sleep=0 to eliminate wake jitter.
-  if (e.core >= DCVS_VOLTAGE_VCORNER_TURBO && e.bus != DCVS_VOLTAGE_CORNER_DISABLE) {
-    e.bus = e.busMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
-    e.sleep = 0;
+  if (e.bus != DCVS_VOLTAGE_CORNER_DISABLE) {
+    if (gPS.govRails) {
+      // Smooth 1-step bus ladder (eliminates the old 3-step MAX -> NOM_PLUS cliff across turbo <-> nom_plus that caused 5s oscillation).
+      const bool eco = gPS.govDown <= 350;
+      uint32_t wantBus = e.core;
+      if (e.core >= DCVS_VOLTAGE_VCORNER_TURBO_PLUS) wantBus = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER;
+      else if (e.core == DCVS_VOLTAGE_VCORNER_TURBO) wantBus = eco ? DCVS_VOLTAGE_VCORNER_TURBO : DCVS_VOLTAGE_VCORNER_TURBO_PLUS;
+      else if (e.core == DCVS_VOLTAGE_VCORNER_NOM_PLUS) wantBus = eco ? DCVS_VOLTAGE_VCORNER_NOM_PLUS : DCVS_VOLTAGE_VCORNER_TURBO;
+      else if (e.core == DCVS_VOLTAGE_VCORNER_NOM) wantBus = eco ? DCVS_VOLTAGE_VCORNER_NOM : DCVS_VOLTAGE_VCORNER_NOM_PLUS;
+      e.bus = e.busMin = wantBus;
+    } else if (e.bus < e.core) {
+      e.bus = e.busMin = e.core;
+    }
   }
-  if (gLastActiveClients >= 2) {
+  // Allow HTP sleep=1 at 30/40 FPS in Auto/Eco modes (saves 0.4-0.8 W); only force sleep=0 under sustained high occupancy/boost.
+  if (gGov.sleepForcedOff) {
     e.sleep = 0;
   }
   return e; }
@@ -356,12 +366,14 @@ struct Graph {
   int ng = 1; Qnn_GraphHandle_t GP[64] = {}; Qnn_Tensor_t TP[64][2];
 };
 static vector<Graph*> graphs; static bool isQnn = false;
-static bool optLoadConc = false;   // experiment: contexts load without gQnnMu
+static bool optLoadConc = true;    // concurrent context load/free without blocking gQnnMu (FSR4NPUD_LOAD_CONCURRENT=0 disables)
 
 // ---------------- QNN state
-// The QNN documents do not say that QnnContext_createFromBinary or QnnContext_free may run beside QnnGraph_execute (only QnnBackend_create is called
-// thread-safe), so every call into the backend holds gQnnMu. A frame that meets a load waits for it and goes to the GPU network by the slow-execute rule.
-static QNN_INTERFACE_VER_TYPE Q{}; static QNN_SYSTEM_INTERFACE_VER_TYPE S{}; static Qnn_BackendHandle_t BE = nullptr; static Qnn_DeviceHandle_t DV = nullptr; static std::mutex gQnnMu;
+// gQnnMu serializes per-frame execute / memRegister / memDeRegister / power votes on the main thread;
+// gCtxLifeMu serializes background contextCreateFromBinary / contextFree on the loader thread so 100-650 ms
+// lazy graph loads (e.g. mlfi_s3_320, anf*s32) never stall active SR+FG frames.
+static QNN_INTERFACE_VER_TYPE Q{}; static QNN_SYSTEM_INTERFACE_VER_TYPE S{}; static Qnn_BackendHandle_t BE = nullptr; static Qnn_DeviceHandle_t DV = nullptr;
+static std::mutex gQnnMu, gCtxLifeMu;
 typedef void (*RInit)(); typedef void (*RDeinit)(); typedef void* (*RAlloc)(int, uint32_t, int); typedef int (*RFd)(void*); typedef void (*RFree)(void*);
 typedef int (*RegDma)(int, uint32_t);
 static RAlloc rAlloc = nullptr; static RFd rToFd = nullptr; static RFree rFree = nullptr; static RDeinit rDeinit = nullptr; static RegDma rRegDma = nullptr;
@@ -395,7 +407,7 @@ static int detectHtpArchSysfs() {
       const char* s = buf + i;
       if (!strcmp(s, "qcom,sm8550") || !strcmp(s, "qcom,qcs8550")) return 73;
       if (!strcmp(s, "qcom,sm8650") || !strcmp(s, "qcom,qcs8650") || !strcmp(s, "qcom,sm8650p")) return 75;
-      if (!strcmp(s, "qcom,sm8750")) return 79;
+      if (!strcmp(s, "qcom,sm8750") || !strcmp(s, "qcom,sun") || !strcmp(s, "qcom,sunp")) return 79;
       if (!strcmp(s, "qcom,sm8850") || !strcmp(s, "qcom,kaanapali") || !strcmp(s, "qcom,canoe") || !strcmp(s, "qcom,canoep")) return 81;
       i += strlen(s) + 1;
     }
@@ -522,11 +534,59 @@ static bool parseGraph(const Graph* g, Parsed& o) {
 static void parsedFree(Parsed& o) { if (o.sc) S.systemContextFree(o.sc); o.sc = nullptr; vector<uint8_t>().swap(o.bin); }
 
 // Optional low-latency FastRPC / HMX timeout power configs applied after DCVS_V3.
-// Each option is probed independently and cached on failure so unsupported options never break v73 DCVS_V3. Caller holds gQnnMu.
+// First call probes each option individually so unsupported options never break v73 DCVS_V3; subsequent updates batch
+// all supported changed extras into a single FastRPC setPowerConfig call. Caller holds gQnnMu.
+static bool gExtrasProbed = false;
 static void powerSendExtras(bool active, const PowerSet& E) {
-  const bool turboPlus = active && !E.dcvs && E.core != DCVS_VOLTAGE_CORNER_DISABLE && E.core >= DCVS_VOLTAGE_VCORNER_TURBO;
+  // Only enable busy RPC polling when HTP sleep is disabled (busy polling defeats Eco/Balanced sleep savings).
+  const bool turboPlus = active && !E.dcvs && !E.sleep && E.core != DCVS_VOLTAGE_CORNER_DISABLE && E.core >= DCVS_VOLTAGE_VCORNER_TURBO;
   const uint32_t wantRpcLat = turboPlus ? 100u : 0u;
-  if (gOptRpcLatOk && wantRpcLat != gLastRpcLat) {
+  const uint32_t wantAdapt = turboPlus ? 500u : 0u;
+  const bool wantHmxTmo = active && E.sleep && gOptHmxTmoOk && gLastHmxTmo != 50000u;
+  const bool doRpcLat = gOptRpcLatOk && wantRpcLat != gLastRpcLat;
+  const bool doAdapt = gOptAdaptPollOk && wantAdapt != gLastAdaptPoll;
+  if (!doRpcLat && !doAdapt && !wantHmxTmo) return;
+
+  if (gExtrasProbed) {
+    QnnHtpPerfInfrastructure_PowerConfig_t cfgs[4];
+    const QnnHtpPerfInfrastructure_PowerConfig_t* arr[5];
+    int n = 0;
+    if (doRpcLat) {
+      memset(&cfgs[n], 0, sizeof cfgs[n]);
+      cfgs[n].option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
+      cfgs[n].rpcControlLatencyConfig = wantRpcLat;
+      arr[n] = &cfgs[n]; n++;
+    }
+    if (doAdapt) {
+      if (gOptAdaptNeedsRpcPoll) {
+        memset(&cfgs[n], 0, sizeof cfgs[n]);
+        cfgs[n].option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_POLLING_TIME;
+        cfgs[n].rpcPollingTimeConfig = wantAdapt;
+        arr[n] = &cfgs[n]; n++;
+      }
+      memset(&cfgs[n], 0, sizeof cfgs[n]);
+      cfgs[n].option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_ADAPTIVE_POLLING_TIME;
+      cfgs[n].adaptivePollingTimeConfig = wantAdapt;
+      arr[n] = &cfgs[n]; n++;
+    }
+    if (wantHmxTmo) {
+      memset(&cfgs[n], 0, sizeof cfgs[n]);
+      cfgs[n].option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_HMX_TIMEOUT_INTERVAL_US;
+      cfgs[n].hmxTimeoutIntervalUsConfig = 50000u;
+      arr[n] = &cfgs[n]; n++;
+    }
+    if (n > 0) {
+      arr[n] = nullptr;
+      if (gPerf->setPowerConfig(gPcid, arr) == QNN_SUCCESS) {
+        if (doRpcLat) gLastRpcLat = wantRpcLat;
+        if (doAdapt) gLastAdaptPoll = wantAdapt;
+        if (wantHmxTmo) gLastHmxTmo = 50000u;
+        return;
+      }
+    }
+  }
+
+  if (doRpcLat) {
     QnnHtpPerfInfrastructure_PowerConfig_t c; memset(&c, 0, sizeof c);
     c.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_RPC_CONTROL_LATENCY;
     c.rpcControlLatencyConfig = wantRpcLat;
@@ -535,8 +595,7 @@ static void powerSendExtras(bool active, const PowerSet& E) {
     if (re == QNN_SUCCESS) gLastRpcLat = wantRpcLat;
     else { logf("power: RPC_CONTROL_LATENCY (%u us) unsupported rc 0x%lx -> disabled (DCVS_V3 unaffected)", wantRpcLat, (unsigned long)re); gOptRpcLatOk = false; }
   }
-  const uint32_t wantAdapt = turboPlus ? 500u : 0u;
-  if (gOptAdaptPollOk && wantAdapt != gLastAdaptPoll) {
+  if (doAdapt) {
     QnnHtpPerfInfrastructure_PowerConfig_t ap; memset(&ap, 0, sizeof ap);
     ap.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_ADAPTIVE_POLLING_TIME;
     ap.adaptivePollingTimeConfig = wantAdapt;
@@ -560,7 +619,7 @@ static void powerSendExtras(bool active, const PowerSet& E) {
     if (re == QNN_SUCCESS) gLastAdaptPoll = wantAdapt;
     else { logf("power: ADAPTIVE_POLLING_TIME (%u us) unsupported rc 0x%lx -> disabled (DCVS_V3 unaffected)", wantAdapt, (unsigned long)re); gOptAdaptPollOk = false; }
   }
-  if (active && E.sleep && gOptHmxTmoOk && gLastHmxTmo != 50000u) {
+  if (wantHmxTmo) {
     QnnHtpPerfInfrastructure_PowerConfig_t ht; memset(&ht, 0, sizeof ht);
     ht.option = QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_HMX_TIMEOUT_INTERVAL_US;
     ht.hmxTimeoutIntervalUsConfig = 50000u;
@@ -569,6 +628,7 @@ static void powerSendExtras(bool active, const PowerSet& E) {
     if (re == QNN_SUCCESS) gLastHmxTmo = 50000u;
     else { logf("power: HMX_TIMEOUT_INTERVAL_US (50000 us) unsupported rc 0x%lx -> disabled (DCVS_V3 unaffected)", (unsigned long)re); gOptHmxTmoOk = false; }
   }
+  gExtrasProbed = true;
 }
 
 // The ON vote from gPS (NPUPWR). DCVS_V3 is sent first (guaranteed fallback); low-latency FastRPC/HMX extras follow safely.
@@ -772,18 +832,27 @@ static void govJob(int clientId, int activeClients, double tKick, double tDone, 
   if (exMs <= 14.5 && !(dtEma > 4.0 && exMs > 0.62 * dtEma)) g.spikeCnt = 0;
 
   // 2. Multi-client Auto-Eco & Boost (e.g. Upscaler + ML FrameGen running together!)
-  // Uses true 250 ms sliding-window cDSP occupancy (totalDuty) so sub-4ms 3x/4x RIFE bursts are never under-counted.
+  // Uses true 250 ms sliding-window cDSP occupancy (totalDuty) with hysteresis so turbo <-> nom_plus never oscillates.
   if (activeClients >= 2) {
     g.client = -1; govClearWin(); g.probe = 0;
     const int kBoostMax = GOV_NL - 1; // max (0xA0)
-    if (totalDuty > 0.62 && g.k < kBoostMax) {
-      g.mcDownCnt = 0; g.holdUntil = tDone + 5000;
+    // Hysteretic sleep policy: allow HTP sleep=1 at 30/40 FPS when occupancy < 34% (saves 0.4-0.8 W);
+    // force sleep=0 only when occupancy > 45% or in contention boost above g.hi.
+    if (!g.sleepForcedOff && (totalDuty > 0.45 || g.k > g.hi)) {
+      g.sleepForcedOff = true; g.sleepHoldUntil = tDone + 2000.0;
+    } else if (g.sleepForcedOff && totalDuty < 0.34 && g.k <= g.hi && tDone >= g.sleepHoldUntil) {
+      g.sleepForcedOff = false; g.sleepHoldUntil = tDone + 2000.0;
+    }
+    if (totalDuty > 0.65 && g.k < kBoostMax) {
+      g.mcDownCnt = 0; g.holdUntil = tDone + 5000; g.sleepForcedOff = true; g.sleepHoldUntil = tDone + 2000.0;
       char why[160]; snprintf(why, sizeof why, "multi-client contention boost (%d clients, occ %.0f%%, crit %.2f ms)", activeClients, totalDuty * 100.0, critMs);
       govApply(min(g.k + 1, kBoostMax), why); return;
     }
-    if (totalDuty > 0.32 && g.k < g.hi) {
-      g.mcDownCnt = 0; g.holdUntil = tDone + 4000;
-      char why[160]; snprintf(why, sizeof why, "multi-client pressure (%d clients, occ %.0f%%, crit %.2f ms): top corner", activeClients, totalDuty * 100.0, critMs);
+    if (totalDuty > 0.38 && g.k < g.hi) {
+      g.mcDownCnt = 0;
+      g.mcHoldMs = (tDone - g.mcLastDownT < 20000.0) ? min(g.mcHoldMs * 2.0, 30000.0) : 4000.0;
+      g.holdUntil = tDone + g.mcHoldMs;
+      char why[160]; snprintf(why, sizeof why, "multi-client pressure (%d clients, occ %.0f%%, crit %.2f ms, hold %.0fs): top corner", activeClients, totalDuty * 100.0, critMs, g.mcHoldMs / 1000.0);
       govApply(g.hi, why); return;
     }
     const int wantSleep = psEff().sleep ? 1 : 0;
@@ -791,7 +860,7 @@ static void govJob(int clientId, int activeClients, double tKick, double tDone, 
       char why[160]; snprintf(why, sizeof why, "multi-client sleep=%d sync (%d clients, occ %.0f%%, crit %.2f ms)", wantSleep, activeClients, totalDuty * 100.0, critMs);
       govApply(g.k, why); return;
     }
-    if (g.k > g.hi && tDone >= g.holdUntil && totalDuty < 0.50) {
+    if (g.k > g.hi && tDone >= g.holdUntil && totalDuty < 0.48) {
       if (++g.mcDownCnt >= 40 && tDone - g.mcLastT >= 1000.0) {
         g.mcDownCnt = 0; g.mcLastT = tDone;
         char why[160]; snprintf(why, sizeof why, "multi-client relax (%d clients, occ %.0f%%, crit %.2f ms)", activeClients, totalDuty * 100.0, critMs);
@@ -800,10 +869,10 @@ static void govJob(int clientId, int activeClients, double tKick, double tDone, 
       return;
     }
     const int mcLo = max((tDone < g.emFloorUntil) ? max(g.lo, g.emFloor) : g.lo, critMs > 3.5 ? 3 : 0);
-    if (g.k > mcLo && tDone >= g.holdUntil && totalDuty > 0.01 && totalDuty < 0.25 &&
-        totalDuty * kGovRatio[g.k] <= 0.32 && critMs * kGovRatio[g.k] <= 11.5) {
+    if (g.k > mcLo && tDone >= g.holdUntil && totalDuty > 0.01 && totalDuty < 0.24 &&
+        totalDuty * kGovRatio[g.k] <= 0.30 && critMs * kGovRatio[g.k] <= 11.5) {
       if (++g.mcDownCnt >= 40 && tDone - g.mcLastT >= 1000.0) {
-        g.mcDownCnt = 0; g.mcLastT = tDone;
+        g.mcDownCnt = 0; g.mcLastT = tDone; g.mcLastDownT = tDone;
         char why[160]; snprintf(why, sizeof why, "multi-client eco (%d clients, occ %.0f%% -> %.0f%%, crit %.2f ms)",
                                 activeClients, totalDuty * 100.0, totalDuty * kGovRatio[g.k] * 100.0, critMs);
         govApply(g.k - 1, why); return;
@@ -812,6 +881,12 @@ static void govJob(int clientId, int activeClients, double tKick, double tDone, 
       g.mcDownCnt = 0; g.mcLastT = tDone;
     }
     return;
+  }
+  // Single active client: hysteretic sleep policy (allow sleep=1 at 30/40 FPS and low-duty 60 FPS; force sleep=0 only under >55% duty).
+  if (!g.sleepForcedOff && (totalDuty > 0.55 || g.k > g.hi)) {
+    g.sleepForcedOff = true; g.sleepHoldUntil = tDone + 2000.0;
+  } else if (g.sleepForcedOff && totalDuty < 0.40 && g.k <= g.hi && tDone >= g.sleepHoldUntil) {
+    g.sleepForcedOff = false; g.sleepHoldUntil = tDone + 2000.0;
   }
   // Single active client: return from multi-client burst above g.hi cleanly back to g.hi
   if (g.k > g.hi) { govApply(g.hi, "back to single active client: restore top corner"); return; }
@@ -822,6 +897,10 @@ static void govJob(int clientId, int activeClients, double tKick, double tDone, 
     else if (gGovLastSleep >= 0 && (psEff().sleep ? 1 : 0) != gGovLastSleep && tDone >= gGovSleepRetryAt)
       govApply(g.k, "single active client: restore sleep policy");
     return; }
+  { const int wantSleep = psEff().sleep ? 1 : 0;
+    if (gGovLastSleep >= 0 && wantSleep != gGovLastSleep && tDone >= gGovSleepRetryAt) {
+      char why[160]; snprintf(why, sizeof why, "single-client sleep=%d sync (occ %.0f%%, dt %.1f ms)", wantSleep, totalDuty * 100.0, dtEma);
+      govApply(g.k, why); } }
   const double P = tKick - g.lastKick, G = tKick - g.lastDone; g.lastKick = tKick; g.lastDone = tDone;
   if (P > 2000) { govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0; if (g.k != g.hi) govApply(g.hi, "first job after a pause > 2 s: top corner"); return; }
   if (P > 100) { govClearWin(); g.probe = 0; return; }   // a menu or a hitch: not a frame cadence
@@ -1108,41 +1187,114 @@ static void civacRange(const uint8_t* p, uint64_t n) {
     asm volatile("dc civac, %0" ::"r"(x) : "memory");
   asm volatile("dsb sy" ::: "memory");
 }
-// Persistent 1-helper worker on the daemon's 2-core affinity mask (CPU 4-5): cuts 1080p 8.3 MB civac 0.59 -> 0.17 ms.
+// Dynamic 64 KB chunked work-stealing CivacPool: eliminates 0.5-5.2 ms tail spikes when a helper is preempted
+// (main thread steals remaining chunks; only waits ~4 us for any single 64 KB chunk already in flight).
 struct CivacPool {
-  std::mutex mu; std::condition_variable cv, doneCv;
-  std::thread th; bool started = false, busy = false, quit = false;
-  const uint8_t* ptr = nullptr; uint64_t len = 0;
-  void start() {
-    if (started) return; started = true;
-    th = std::thread([this]() {
-      for (;;) {
-        const uint8_t* p; uint64_t l;
-        { std::unique_lock<std::mutex> lk(mu); cv.wait(lk, [&] { return busy || quit; }); if (quit) return; p = ptr; l = len; }
-        civacRange(p, l);
-        { std::lock_guard<std::mutex> lk(mu); busy = false; }
-        doneCv.notify_one();
-      }
-    });
-    th.detach();
+  static constexpr uintptr_t kChunk = 65536;
+  static constexpr int kMaxHelpers = 3;
+  std::mutex mu;
+  std::condition_variable cv;
+  std::thread helpers[kMaxHelpers];
+  int numHelpers = 0;
+  bool started = false, quit = false;
+  // gate layout: bit 0 = OPEN, bits 1..7 = INFLIGHT helper count, bits 8..63 = monotonic epoch
+  std::atomic<uint64_t> gate{0};
+  std::atomic<uintptr_t> workNext{0};
+  uintptr_t workEnd = 0;
+
+  static void drainChunks(std::atomic<uintptr_t>& next, uintptr_t end) {
+    bool did = false;
+    for (;;) {
+      uintptr_t a = next.fetch_add(kChunk, std::memory_order_relaxed);
+      if (a >= end) break;
+      uintptr_t e = (end - a > kChunk) ? (a + kChunk) : end;
+      for (uintptr_t x = a; x < e; x += 64)
+        asm volatile("dc civac, %0" ::"r"(x) : "memory");
+      did = true;
+    }
+    if (did) asm volatile("dsb sy" ::: "memory");
   }
-  void run(const uint8_t* p, uint64_t n) {
-    start();
-    const uint64_t half = (n / 2) & ~63ull;
-    { std::lock_guard<std::mutex> lk(mu); ptr = p + half; len = n - half; busy = true; }
-    cv.notify_one();
-    civacRange(p, half);
-    std::unique_lock<std::mutex> lk(mu);
-    doneCv.wait(lk, [&] { return !busy; });
+
+  void start(int wantThreads) {
+    if (started) return;
+    started = true;
+    // Discover available CPUs (respecting systemd CPUAffinity) and avoid IRQ core 3 when possible.
+    cpu_set_t avail; CPU_ZERO(&avail);
+    vector<int> cpus, nonIrq;
+    if (sched_getaffinity(0, sizeof avail, &avail) == 0) {
+      for (int c = 0; c < CPU_SETSIZE; c++) {
+        if (CPU_ISSET(c, &avail)) {
+          cpus.push_back(c);
+          if (c != 3) nonIrq.push_back(c);
+        }
+      }
+    }
+    const vector<int>& pick = !nonIrq.empty() ? nonIrq : cpus;
+    int maxUseful = pick.size() > 1 ? (int)pick.size() - 1 : 1;
+    numHelpers = max(1, min({kMaxHelpers, wantThreads - 1, maxUseful}));
+    for (int hi = 0; hi < numHelpers; hi++) {
+      int pinCpu = pick.size() > 1 ? pick[(size_t)(hi + 1) % pick.size()] : -1;
+      helpers[hi] = std::thread([this, pinCpu]() {
+        if (pinCpu >= 0) {
+          cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(pinCpu, &cs);
+          pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+        }
+        uint64_t lastEp = 0;
+        for (;;) {
+          uint64_t g = gate.load(std::memory_order_acquire);
+          uint64_t ep = g >> 8;
+          if (ep == lastEp || !(g & 1ull)) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] {
+              if (quit) return true;
+              uint64_t cg = gate.load(std::memory_order_acquire);
+              return (cg & 1ull) && (cg >> 8) != lastEp;
+            });
+            if (quit) return;
+            continue;
+          }
+          if (!gate.compare_exchange_weak(g, g + 2ull, std::memory_order_acq_rel, std::memory_order_acquire))
+            continue;
+          lastEp = ep;
+          drainChunks(workNext, workEnd);
+          gate.fetch_sub(2ull, std::memory_order_release);
+        }
+      });
+    }
+  }
+
+  ~CivacPool() {
+    if (!started) return;
+    { std::lock_guard<std::mutex> lk(mu); quit = true; }
+    cv.notify_all();
+    for (int i = 0; i < numHelpers; i++) if (helpers[i].joinable()) helpers[i].join();
+  }
+
+  void run(const uint8_t* p, uint64_t n, int wantThreads) {
+    start(wantThreads);
+    const uintptr_t base = (uintptr_t)p & ~63ul;
+    const uintptr_t end = (uintptr_t)p + n;
+    workNext.store(base, std::memory_order_relaxed);
+    workEnd = end;
+    const uint64_t nextEp = (gate.load(std::memory_order_relaxed) >> 8) + 1;
+    gate.store((nextEp << 8) | 1ull, std::memory_order_release);
+    { std::lock_guard<std::mutex> lk(mu); }
+    cv.notify_all();
+    drainChunks(workNext, end);
+    gate.fetch_and(~1ull, std::memory_order_acq_rel);   // close gate: late-waking helpers skip cleanly
+    for (int spin = 0; (gate.load(std::memory_order_acquire) & 0xFEull) != 0; spin++) {
+      if (spin < 64) asm volatile("yield" ::: "memory");
+      else sched_yield();
+    }
   }
 };
 static CivacPool gCivacPool;
 static void civac(const uint8_t* p, uint64_t n) {
   if (gCivacThreads < 0) {
     const char* e = getenv("FSR4NPUD_CIVAC_THREADS");
-    gCivacThreads = e ? max(1, min(2, atoi(e))) : 2;
+    gCivacThreads = e ? max(1, min(4, atoi(e))) : 2;
   }
-  if (gCivacThreads >= 2 && n >= 262144) gCivacPool.run(p, n);
+  if (gCivacThreads >= 2 && n >= 1048576) gCivacPool.run(p, n, gCivacThreads);
   else civacRange(p, n);
 }
 static long gPhaseBad = 0;
@@ -1239,7 +1391,14 @@ static void onRun(Client* c, const fsr4npu_msg& m, int* fds, int nfd, double tRe
   if (!c->ready) { for (int i = 0; i < nfd; i++) close(fds[i]); sendErr(c, E_STATE, m.seq, "RUN before SETUP/ALLOC"); return; }
   if (!c->registered && c->g->ng > 1) { for (int i = 0; i < nfd; i++) close(fds[i]); sendErr(c, E_BUSY, m.seq, "family still loading"); return; }
   if ((m.flags & F_SYNCFD) && nfd >= 1) {
-    double f0 = now_ms(); pollfd p{fds[0], POLLIN, 0}; int pr = poll(&p, 1, 1000); fenceMs = now_ms() - f0;
+    double f0 = now_ms(), dl = f0 + 1000.0; pollfd p{fds[0], POLLIN, 0}; int pr = 0;
+    for (;;) {
+      int rem = (int)max(0.0, dl - now_ms());
+      pr = poll(&p, 1, rem);
+      if (pr >= 0 || errno != EINTR) break;
+      if (now_ms() >= dl) { pr = 0; break; }
+    }
+    fenceMs = now_ms() - f0;
     for (int i = 0; i < nfd; i++) close(fds[i]);
     if (pr != 1) { sendErr(c, E_FENCE, m.seq, pr == 0 ? "sync_file not signalled within 1000 ms" : "sync_file poll error"); return; }
   } else for (int i = 0; i < nfd; i++) close(fds[i]);
@@ -1317,7 +1476,12 @@ static void handleMsg(Client* c) {
     c->setupFlags = 0; const bool now = c->g->st == Graph::LOADED;   // not loaded yet: registered when the load ends; the client has its buffer now
     int st = now ? registerTensors(c, 0) : S_OK; if (st) { unreg(c); sendErr(c, st, 0, "register failed"); break; }
     c->registered = now;
-    if (isQnn) { void* m = mmap(nullptr, tot, PROT_READ, MAP_SHARED, c->fds[0], 0); if (m != MAP_FAILED) { c->stMap = m; c->stLen = tot; } else logf("client %d: mmap of the input view failed: %s (no input invalidation)", c->id, strerror(errno)); }
+    if (isQnn) {
+      void* m = mmap(nullptr, tot, PROT_READ, MAP_SHARED | MAP_POPULATE, c->fds[0], 0);
+      if (m == MAP_FAILED) m = mmap(nullptr, tot, PROT_READ, MAP_SHARED, c->fds[0], 0);
+      if (m != MAP_FAILED) { c->stMap = m; c->stLen = tot; }
+      else logf("client %d: mmap of the input view failed: %s (no input invalidation)", c->id, strerror(errno));
+    }
     c->ready = true; fsr4npu_msg r; msgInit(r, M_SETUP_OK); r.ntensors = c->nt; r.total = tot; for (uint32_t k = 0; k < c->nt; k++) r.t[k] = c->t[k]; r.v[4] = c->alt ? c->tAlt.off : 0; r.v[5] = c->altOut ? c->offOut1 : 0;
     int sfd[1] = {c->fds[0]}; sendMsg(c, r, sfd, 1);
     logf("client %d ALLOC ok: %s buffer %llu bytes, %u tensors, eventfd %s%s", c->id, base ? "rpcmem" : gMemfd ? "memfd" : "vk", (unsigned long long)tot, c->nt, kick >= 0 ? "yes" : "no", now ? "" : ", context still loading"); break; }
@@ -1379,6 +1543,7 @@ static Qnn_ErrorHandle_t createCtxWithShareRes(const void* bin, size_t sz, Qnn_C
 static bool contextLoad(Result* r) {
   Graph* g = r->g; if (!parseGraph(g, r->p)) return false;
   if (!isQnn) { if (r->p.stubLoadMs > 0) usleep(r->p.stubLoadMs * 1000); return true; }
+  std::lock_guard<std::mutex> cl(gCtxLifeMu);
   std::unique_lock<std::mutex> ql(gQnnMu, std::defer_lock); if (!optLoadConc) ql.lock(); gLoadStart = now_ms();   // the hung-load clock starts with the call into the DSP
   Qnn_ErrorHandle_t e = createCtxWithShareRes(r->p.bin.data(), r->p.bin.size(), &r->ctx, g->sock.c_str());
   if (e != QNN_SUCCESS) { logf("graph %s: contextCreateFromBinary rc 0x%lx", g->sock.c_str(), (unsigned long)e); gLoadStart = 0; r->ctx = nullptr; r->ctxFail = true; return false; }
@@ -1394,7 +1559,7 @@ static void loaderMain() {
     Result* r = new Result(); r->type = j.type; r->g = j.g; double t0 = now_ms();
     if (j.type == J_INFO) { r->ok = parseGraph(j.g, r->p); if (isQnn) parsedFree(r->p); }
     else if (j.type == J_LOAD) { r->ok = contextLoad(r); if (!r->ok && isQnn) parsedFree(r->p); }
-    else { if (isQnn) { { std::lock_guard<std::mutex> ql(gQnnMu); gLoadStart = now_ms(); Qnn_ErrorHandle_t e = Q.contextFree(j.g->CTX, nullptr); gLoadStart = 0; if (e != QNN_SUCCESS) logf("graph %s: contextFree rc 0x%lx", j.g->sock.c_str(), (unsigned long)e); }
+    else { if (isQnn) { { std::lock_guard<std::mutex> cl(gCtxLifeMu); std::unique_lock<std::mutex> ql(gQnnMu, std::defer_lock); if (!optLoadConc) ql.lock(); gLoadStart = now_ms(); Qnn_ErrorHandle_t e = Q.contextFree(j.g->CTX, nullptr); gLoadStart = 0; if (e != QNN_SUCCESS) logf("graph %s: contextFree rc 0x%lx", j.g->sock.c_str(), (unsigned long)e); }
         if (j.g->sc) S.systemContextFree(j.g->sc); j.g->sc = nullptr; vector<uint8_t>().swap(j.g->bin); } r->ok = true; }
     r->ms = now_ms() - t0; { std::lock_guard<std::mutex> l(gJobMu); gResults.push_back(r); } uint64_t v = 1; if (write(gWakeFd, &v, 8) != 8) {} } }
 
@@ -1543,7 +1708,18 @@ static int selfCheckRun(const string& path, uint64_t want, bool toleranceMode, u
   parsedFree(o); return res; }
 // Returns 0 to go on, or the exit code. Sets the graphs' paths and gSetTxt.
 static int graphSetChoose() {
-  const string low = optGraphDir + "/" + kLowDir; auto useLow = [&]() { for (Graph* g : graphs) g->path = low + "/" + g->name + ".bin"; };
+  const string low = optGraphDir + "/" + kLowDir;
+  auto useLow = [&]() {
+    int keptBase = 0;
+    for (Graph* g : graphs) {
+      // ANF graph families (anf*s32) are not built into low4/; also never rewrite any graph whose low4/ variant is absent.
+      if (strncmp(g->name.c_str(), "anf", 3) == 0) { keptBase++; continue; }
+      const string lp = low + "/" + g->name + ".bin";
+      if (access(lp.c_str(), R_OK) == 0) g->path = lp;
+      else { keptBase++; logf("graph set: low4 variant missing for %s (%s), keeping base %s", g->name.c_str(), lp.c_str(), g->path.c_str()); }
+    }
+    if (keptBase > 0) logf("graph set: low4 active (%d graph(s) kept on base dir)", keptBase);
+  };
   if (optGraphSet == "released" || optSelfCheck == "off") { gSetTxt = "released (no self-check)"; logf("graph set: released, no self-check (%s)", optSelfCheck == "off" ? "FSR4NPUD_SELFCHECK=off" : "--graph-set released"); return 0; }
   if (optGraphSet == "low") { useLow(); gSetTxt = "low4 (forced)"; logf("graph set: LOW, the 4 MB-plan graphs of %s for every graph, no self-check (--graph-set low)", low.c_str()); return 0; }
   const bool warnOnly = (optSelfCheck == "warn");
@@ -1614,13 +1790,14 @@ int main(int argc, char** argv) {
   if (const char* ps = getenv("FSR4NPUD_POWER_STATS_JOBS")) optPowerStatsJobs = atoi(ps);
   if (const char* gs = getenv("FSR4NPUD_GRAPH_SET")) optGraphSet = gs;
   if (const char* sc = getenv("FSR4NPUD_SELFCHECK")) optSelfCheck = sc;
+  if (const char* lc = getenv("FSR4NPUD_LOAD_CONCURRENT")) optLoadConc = atoi(lc) != 0;
   { const string ge = govEnv(); if (!ge.empty()) { fprintf(stderr, "%s\n", ge.c_str()); return 2; } }   // R4 governor
   if (const char* pc = getenv("FSR4NPUD_POWER_CORNER")) if (*pc && !powerCornerParse(pc)) { fprintf(stderr, "FSR4NPUD_POWER_CORNER must be max, turbo_plus, turbo, nom_plus, nom, svs_plus, svs, svs2 or dcvs\n"); return 2; }
   string optPowerPreset;
   for (int i = 1; i < argc; i++) { string a = argv[i]; auto nx = [&]() -> const char* { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(2); } return argv[++i]; };
     if (a == "--name") optName = nx(); else if (a == "--backend") optBackend = nx(); else if (a == "--ctx") optCtx = nx();
     else if (a == "--stub-bytes") optStubBytes = strtoull(nx(), 0, 10); else if (a == "--stub-nout") optStubNout = atoi(nx()); else if (a == "--stub-delay-us") optStubDelayUs = atoi(nx()); else if (a == "--stub-load-ms") optStubLoadMs = atoi(nx());
-    else if (a == "--graphs") optGraphs = nx(); else if (a == "--graph-dir") optGraphDir = nx(); else if (a == "--socket-prefix") optSocketPrefix = nx(); else if (a == "--max-loaded") optMaxLoaded = atoi(nx()); else if (a == "--max-loaded-graphs") optMaxGraphs = atoi(nx()); else if (a == "--load-concurrent") optLoadConc = true;
+    else if (a == "--graphs") optGraphs = nx(); else if (a == "--graph-dir") optGraphDir = nx(); else if (a == "--socket-prefix") optSocketPrefix = nx(); else if (a == "--max-loaded") optMaxLoaded = atoi(nx()); else if (a == "--max-loaded-graphs") optMaxGraphs = atoi(nx()); else if (a == "--load-concurrent") optLoadConc = true; else if (a == "--load-serialized") optLoadConc = false;
     else if (a == "--graph-idle-ms") optGraphIdleMs = atoi(nx()); else if (a == "--graph-retry-ms") optGraphRetryMs = atoi(nx()); else if (a == "--load-hard-timeout-ms") optLoadHardMs = atoi(nx());
     else if (a == "--max-clients") optMaxClients = atoi(nx()); else if (a == "--allow-uid") allowUid.push_back((uid_t)atoi(nx())); else if (a == "--allow-gid") allowGid.push_back((gid_t)atoi(nx())); else if (a == "--exec-timeout-ms") optExecTimeoutMs = atoi(nx());
     else if (a == "--exit-after-clients") optExitAfter = atoi(nx()); else if (a == "--max-seconds") optMaxSec = atoi(nx()); else if (a == "--qnn-log") optQnnLog = atoi(nx()); else if (a == "--alloc") optAlloc = nx();

@@ -37,6 +37,7 @@ layout(push_constant) uniform Pc {
     float scaley;
     int flip;
     int pad;
+    ivec2 mvsz;   // active MV extent (displayW x displayH when VELA_FG_F_DISPLAY_RES_MV, else rsz)
 } pc;
 
 const uint NOMV = 0x7BFF7BFFu;
@@ -45,14 +46,23 @@ int idx(ivec2 q) { return q.y * pc.sz.x + q.x; }
 
 vec2 mvUvAtRaw(ivec2 rRaw) {
     ivec2 r = clamp(rRaw, ivec2(0), pc.rsz - 1);
-    vec2 m = texelFetch(texMv, r, 0).rg;
+    ivec2 mp;
+    if (pc.mvsz.x > 0 && pc.mvsz.y > 0 && (pc.mvsz.x != pc.rsz.x || pc.mvsz.y != pc.rsz.y)) {
+        mp = clamp(ivec2((vec2(r) + 0.5) * vec2(pc.mvsz) / vec2(pc.rsz)), ivec2(0), pc.mvsz - 1);
+    } else {
+        mp = r;
+    }
+    vec2 m = texelFetch(texMv, mp, 0).rg;
     return vec2(m.x * pc.scalex, m.y * pc.scaley);
 }
 
 uint keyBits(float dep) {
-    float dd = abs(max(dep, 1e-37));
-    if (pc.rev != 0) dd = 1.0 - dd;
-    return max(floatBitsToUint(1.0 - dd), 1u);
+    float d = (isnan(dep) || isinf(dep)) ? 0.0 : max(dep, 0.0);
+    uint bits = floatBitsToUint(d);
+    if (pc.rev != 0) {
+        return max(bits, 1u);
+    }
+    return max(0x7F800000u - min(bits, 0x7F7FFFFFu), 1u);
 }
 
 vec2 sanitizeMv(vec2 v, out bool ok) {

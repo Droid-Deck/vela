@@ -22,6 +22,7 @@ enum VelaFgFlags {
   VELA_FG_F_HDR_PQ         = 1u << 5,
   VELA_FG_F_HDR_SCRGB      = 1u << 6,
   VELA_FG_F_MV_NORM_UV     = 1u << 7, /* mvScale converts raw MV directly to UV delta (prev - curr) */
+  VELA_FG_F_DELAYED_1FRAME = 1u << 8, /* color output is 1 frame delayed (FSR 4 Exact / ANF Late) */
 };
 
 typedef struct VelaFgMetaCmd {

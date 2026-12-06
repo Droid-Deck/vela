@@ -1,10 +1,10 @@
 #version 450
-// T-NPUSR v2: Extract L0 luma image (<= 480x300, R8_UNORM) from virtual render image via 4-tap bilinear box.
-// Runs in cbPack right after pack_s2d4 while vImg is hot in Adreno L2 (~0.02 ms).
-layout(local_size_x = 8, local_size_y = 8) in;
+// T-NPUSR v2: Extract L0 luma image (<= 480x300, R16F) from virtual render image via 4-tap bilinear box.
+// Fallback for non-s2d4 graphs (s2d4 fast path fuses L0 extraction directly into pack_s2d4_fast.comp).
+layout(local_size_x = 16, local_size_y = 8) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uSrc;
-layout(set = 0, binding = 1, r8) writeonly uniform image2D uDstLuma;
+layout(set = 0, binding = 1, r16f) writeonly uniform image2D uDstLuma;
 
 layout(push_constant) uniform PC {
     int dstW;

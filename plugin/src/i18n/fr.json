@@ -335,5 +335,9 @@
   "npu_upd.stage.dsp": "Lecture des fichiers DSP de l'appareil…",
   "npu_upd.stage.installing": "Installation de l'extension système…",
   "npu_upd.stage.starting": "Démarrage du service NPU…",
-  "npu_upd.stage.checking": "Vérification des graphes NPU…"
+  "npu_upd.stage.checking": "Vérification des graphes NPU…",
+  "ui.noBuiltinTitle": "Aucun DLSS / FSR / XeSS intégré",
+  "ui.noBuiltinDesc": "Ce jeu ne dispose pas de mise à l'échelle intégrée. Activez la mise à l'échelle NPU universelle :",
+  "ui.enableUniversalCta": "Activer la mise à l'échelle NPU ({model})",
+  "ui.openNpuSetup": "Ouvrir l'onglet Système pour configurer le NPU"
 }

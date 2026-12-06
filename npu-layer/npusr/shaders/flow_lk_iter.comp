@@ -1,10 +1,10 @@
 #version 450
-// T-NPUSR v2: Symmetric-gradient Lucas-Kanade + adaptive Tikhonov + cornerness-weighted Jacobi HS pass.
-// Adreno 740/750/830 optimized:
-// - FP16 LDS (sCur/sWrp/sIt/sMv = 1,816 B vs 4,896 B, 2.7x smaller LM!)
-// - In-place separable H+V [1,2,1]/4 Gaussian smoothing (eliminates sCurS/sWrpS completely)
-// - Precomputed symmetric (Ix, Iy, It) in LDS (3.3x fewer LDS reads & 0 gradient recomputation in 5x5/7x7 loop)
-// - FP32 structure-tensor accumulation preserves exact 1e-10 numerical stability.
+// T-NPUSR v2: Symmetric-gradient Lucas-Kanade + adaptive Tikhonov + cornerness-weighted Jacobi HS + fused median5.
+// Adreno 740/750/830 Wave128 (16x8 = 128 threads):
+// - FP16 LM (sCur/sWrp/sIt/sMv = 2,872 B): exact 3 loads/thread for 16x24 tile!
+// - In-place separable H+V [1,2,1]/4 Gaussian smoothing
+// - Precomputed symmetric (Ix, Iy, It) in LM
+// - Optional fused 5-tap cross median (pc.flags bit 2) eliminates separate flow_med dispatches & barriers!
 #if defined(GL_AMD_gpu_shader_half_float)
 #extension GL_AMD_gpu_shader_half_float : require
 #elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
@@ -13,7 +13,7 @@
 #error No FP16 extension
 #endif
 
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = 16, local_size_y = 8) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uCurLuma;
 layout(set = 0, binding = 1) uniform sampler2D uPrevLuma;
@@ -24,35 +24,45 @@ layout(push_constant) uniform PC {
     int w;
     int h;
     int winRad;  // 3 for L4/L3, 2 for L2/L1/L0
-    int flags;   // bit 0: initZero (L4 iter 0), bit 1: doGauss (L1/L0)
+    int flags;   // bit 0: initZero, bit 1: doGauss (L1/L0), bit 2: doMedian (fused 5-tap cross median)
     float invW;
     float invH;
 } pc;
 
-shared float16_t sCur[16][16]; // holds cur luma, then precomputed Ix
-shared float16_t sWrp[16][16]; // holds wrp luma, then precomputed Iy
-shared float16_t sIt[14][14];  // holds precomputed It for [1..14]x[1..14]
-shared f16vec2   sMv[10][10];  // matches rg16f flow storage precision
+shared float16_t sCur[16][24]; // 16x8 + 4px halo = 16x24 (768 B); holds cur luma, then precomputed Ix
+shared float16_t sWrp[16][24]; // 768 B; holds wrp luma, then precomputed Iy
+shared float16_t sIt[14][22];  // 616 B; holds precomputed It for [1..14]x[1..22]
+shared f16vec2   sMv[10][18];  // 720 B; 16x8 + 1px halo (matches rg16f flow storage precision)
+
+float median5(float a, float b, float c, float d, float e) {
+    float t;
+    t = min(a, b); b = max(a, b); a = t;
+    t = min(c, d); d = max(c, d); c = t;
+    a = max(a, c);
+    d = min(b, d);
+    return max(min(a, d), min(max(a, d), e));
+}
 
 void main() {
-    ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 wgOrigin = ivec2(gl_WorkGroupID.x * 16u, gl_WorkGroupID.y * 8u);
     ivec2 maxCoord = ivec2(pc.w - 1, pc.h - 1);
     vec2 invSize = vec2(pc.invW, pc.invH);
     bool initZero = ((pc.flags & 1) != 0);
     bool doGauss  = ((pc.flags & 2) != 0);
+    bool doMedian = ((pc.flags & 4) != 0);
 
-    // 1) Cooperative 16x16 load (256 px / 64 threads = exact 4 loads/thread, uniform control flow)
+    // 1) Cooperative 16x24 load (384 px / 128 threads = exact 3 loads/thread, uniform control flow)
     uint tid = gl_LocalInvocationIndex;
-    for (uint k = 0u; k < 4u; k++) {
-        uint idx = tid + k * 64u;
-        int ty = int(idx >> 4u);
-        int tx = int(idx & 15u);
+    for (uint k = 0u; k < 3u; k++) {
+        uint idx = tid + k * 128u;
+        int ty = int(idx / 24u);
+        int tx = int(idx - uint(ty) * 24u);
         ivec2 p = clamp(wgOrigin + ivec2(tx - 4, ty - 4), ivec2(0), maxCoord);
         vec2 uv = (vec2(p) + 0.5) * invSize;
         sCur[ty][tx] = float16_t(textureLod(uCurLuma, uv, 0.0).r);
         vec2 mvP = initZero ? vec2(0.0) : textureLod(uFlowIn, uv, 0.0).rg;
         sWrp[ty][tx] = float16_t(textureLod(uPrevLuma, uv + mvP, 0.0).r);
-        if (tx >= 3 && tx <= 12 && ty >= 3 && ty <= 12) {
+        if (tx >= 3 && tx <= 20 && ty >= 3 && ty <= 12) {
             sMv[ty - 3][tx - 3] = f16vec2(mvP);
         }
     }
@@ -60,42 +70,42 @@ void main() {
 
     // 2) Optional 3x3 [1,2,1]/4 in-place separable Gaussian smoothing in FP16 LM (levels L1, L0)
     if (doGauss) {
-        float16_t cTmp[4], wTmp[4];
-        for (uint k = 0u; k < 4u; k++) {
-            uint idx = tid + k * 64u;
-            int ty = int(idx >> 4u);
-            int tx = int(idx & 15u);
-            if (tx >= 1 && tx <= 14) {
+        float16_t cTmp[3], wTmp[3];
+        for (uint k = 0u; k < 3u; k++) {
+            uint idx = tid + k * 128u;
+            int ty = int(idx / 24u);
+            int tx = int(idx - uint(ty) * 24u);
+            if (tx >= 1 && tx <= 22) {
                 cTmp[k] = (sCur[ty][tx - 1] + float16_t(2.0) * sCur[ty][tx] + sCur[ty][tx + 1]) * float16_t(0.25);
                 wTmp[k] = (sWrp[ty][tx - 1] + float16_t(2.0) * sWrp[ty][tx] + sWrp[ty][tx + 1]) * float16_t(0.25);
             }
         }
         barrier();
-        for (uint k = 0u; k < 4u; k++) {
-            uint idx = tid + k * 64u;
-            int ty = int(idx >> 4u);
-            int tx = int(idx & 15u);
-            if (tx >= 1 && tx <= 14) {
+        for (uint k = 0u; k < 3u; k++) {
+            uint idx = tid + k * 128u;
+            int ty = int(idx / 24u);
+            int tx = int(idx - uint(ty) * 24u);
+            if (tx >= 1 && tx <= 22) {
                 sCur[ty][tx] = cTmp[k];
                 sWrp[ty][tx] = wTmp[k];
             }
         }
         barrier();
-        for (uint k = 0u; k < 4u; k++) {
-            uint idx = tid + k * 64u;
-            int ty = int(idx >> 4u);
-            int tx = int(idx & 15u);
-            if (tx >= 1 && tx <= 14 && ty >= 1 && ty <= 14) {
+        for (uint k = 0u; k < 3u; k++) {
+            uint idx = tid + k * 128u;
+            int ty = int(idx / 24u);
+            int tx = int(idx - uint(ty) * 24u);
+            if (tx >= 1 && tx <= 22 && ty >= 1 && ty <= 14) {
                 cTmp[k] = (sCur[ty - 1][tx] + float16_t(2.0) * sCur[ty][tx] + sCur[ty + 1][tx]) * float16_t(0.25);
                 wTmp[k] = (sWrp[ty - 1][tx] + float16_t(2.0) * sWrp[ty][tx] + sWrp[ty + 1][tx]) * float16_t(0.25);
             }
         }
         barrier();
-        for (uint k = 0u; k < 4u; k++) {
-            uint idx = tid + k * 64u;
-            int ty = int(idx >> 4u);
-            int tx = int(idx & 15u);
-            if (tx >= 1 && tx <= 14 && ty >= 1 && ty <= 14) {
+        for (uint k = 0u; k < 3u; k++) {
+            uint idx = tid + k * 128u;
+            int ty = int(idx / 24u);
+            int tx = int(idx - uint(ty) * 24u);
+            if (tx >= 1 && tx <= 22 && ty >= 1 && ty <= 14) {
                 sCur[ty][tx] = cTmp[k];
                 sWrp[ty][tx] = wTmp[k];
             }
@@ -103,13 +113,13 @@ void main() {
         barrier();
     }
 
-    // 3) Precompute symmetric gradients (Ix, Iy, It) once per pixel in [1..14]x[1..14] and reuse sCur/sWrp
-    float16_t gIx[4], gIy[4], gIt[4];
-    for (uint k = 0u; k < 4u; k++) {
-        uint idx = tid + k * 64u;
-        int ty = int(idx >> 4u);
-        int tx = int(idx & 15u);
-        if (tx >= 1 && tx <= 14 && ty >= 1 && ty <= 14) {
+    // 3) Precompute symmetric gradients (Ix, Iy, It) once per pixel in [1..14]x[1..22] and reuse sCur/sWrp
+    float16_t gIx[3], gIy[3], gIt[3];
+    for (uint k = 0u; k < 3u; k++) {
+        uint idx = tid + k * 128u;
+        int ty = int(idx / 24u);
+        int tx = int(idx - uint(ty) * 24u);
+        if (tx >= 1 && tx <= 22 && ty >= 1 && ty <= 14) {
             float16_t ixC = sCur[ty][tx + 1] - sCur[ty][tx - 1];
             float16_t iyC = sCur[ty + 1][tx] - sCur[ty - 1][tx];
             float16_t ixP = sWrp[ty][tx + 1] - sWrp[ty][tx - 1];
@@ -120,11 +130,11 @@ void main() {
         }
     }
     barrier();
-    for (uint k = 0u; k < 4u; k++) {
-        uint idx = tid + k * 64u;
-        int ty = int(idx >> 4u);
-        int tx = int(idx & 15u);
-        if (tx >= 1 && tx <= 14 && ty >= 1 && ty <= 14) {
+    for (uint k = 0u; k < 3u; k++) {
+        uint idx = tid + k * 128u;
+        int ty = int(idx / 24u);
+        int tx = int(idx - uint(ty) * 24u);
+        if (tx >= 1 && tx <= 22 && ty >= 1 && ty <= 14) {
             sCur[ty][tx] = gIx[k];
             sWrp[ty][tx] = gIy[k];
             sIt[ty - 1][tx - 1] = gIt[k];
@@ -185,6 +195,22 @@ void main() {
         vec2(sMv[ly + 2][lx    ]) + vec2(sMv[ly + 2][lx + 1]) + vec2(sMv[ly + 2][lx + 2])
     ) * (1.0 / 9.0);
     vec2 mvOut = clamp(mix(mvNew, mvAvg, smoothW), vec2(-0.5), vec2(0.5));
+
+    // 6) Optional fused 5-tap cross median filter in LM (eliminates separate flow_med dispatch & barriers!)
+    if (doMedian) {
+        barrier();
+        sMv[ly + 1][lx + 1] = f16vec2(mvOut);
+        barrier();
+        vec2 c  = vec2(sMv[ly + 1][lx + 1]);
+        vec2 l  = vec2(sMv[ly + 1][lx    ]);
+        vec2 rg = vec2(sMv[ly + 1][lx + 2]);
+        vec2 u  = vec2(sMv[ly    ][lx + 1]);
+        vec2 d  = vec2(sMv[ly + 2][lx + 1]);
+        mvOut = clamp(vec2(
+            median5(c.x, l.x, rg.x, u.x, d.x),
+            median5(c.y, l.y, rg.y, u.y, d.y)
+        ), vec2(-0.5), vec2(0.5));
+    }
 
     ivec2 gid = wgOrigin + ivec2(lx, ly);
     if (gid.x < pc.w && gid.y < pc.h) {

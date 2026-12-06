@@ -1,9 +1,10 @@
 #version 450
-// Packs histImg[prev] + histImg[cur] into 320x192x7 NHWC UFIXED_POINT_8 DMA-buf (430,080 B)
-// for MIT Practical-RIFE v4.25-lite (rife425_lite_320_pyr_gs16):
-//   - 2x2 bilinear box-downsample -> 7 bytes/px: [R0, G0, B0, R1, G1, B1, uint8(round(pc.t * 255.0))]
+// Packs histImg[prev] + histImg[cur] into inW x inH x 7 NHWC UFIXED_POINT_8 DMA-buf
+// for MIT Practical-RIFE v4.25-lite (rife425_lite_*_pyr_gs16):
+//   - 5-tap quincunx downsample + 2x2 max-gradient thin-feature preservation (keeps 1px crosshairs/reticles sharp!)
 //   - 4 horizontal pixels = 28 bytes = 7 coalesced uint writes per thread via packUnorm4x8
-//   - Simultaneously accumulates mean_dy via subgroupAdd reduction into cutBuf SSBO (zero-latency scene-cut!)
+//   - Simultaneously accumulates 4-metric adaptive scene-cut stats (sumDy, sumWeber, sumLuma, highDiffCnt)
+//     working reliably across bright SDR, dark scenes, scRGB FP16, and HDR10 PQ (ST.2084)!
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -14,47 +15,86 @@ layout(set = 0, binding = 2, std430) writeonly buffer RifeInBuf {
     uint data[];
 } uOut;
 layout(set = 0, binding = 3, std430) buffer CutBuf {
-    uint sumDy;
+    uint sumDy;       // word 0: sum(dyEff * 255)
+    uint sumWeber;    // word 1: sum(weber * 255) — dark-scene adaptive contrast
+    uint sumLuma;     // word 2: sum(max(y0, y1) * 255) — scene brightness for adaptive threshold
+    uint highDiffCnt; // word 3: count of strongly changed cells
 } uCut;
 
 layout(push_constant) uniform PC {
-    int isHdrFloat;
+    int isHdrFloat; // 0: SDR, 1: linear scRGB FP16, 2: HDR10 PQ ST.2084
     int inW;
     int inH;
     float t;
 } pc;
 
-shared uint sWgSum;
+shared uint sWgSum[4];
 
 vec3 mapPerceptual(vec3 c) {
-    if (pc.isHdrFloat != 0) {
+    if (pc.isHdrFloat == 1) {
         vec3 p = max(c, vec3(0.0));
         return sqrt(p / (vec3(1.0) + p));
     }
     return clamp(c, 0.0, 1.0);
 }
 
-vec3 sampleBox2x2(sampler2D tex, vec2 uv, vec2 q) {
-    vec3 s = mapPerceptual(texture(tex, uv + vec2(-q.x, -q.y)).rgb)
-           + mapPerceptual(texture(tex, uv + vec2( q.x, -q.y)).rgb)
-           + mapPerceptual(texture(tex, uv + vec2(-q.x,  q.y)).rgb)
-           + mapPerceptual(texture(tex, uv + vec2( q.x,  q.y)).rgb);
-    return s * 0.25;
+vec3 samplePreserveThin(sampler2D tex, vec2 uv, vec2 q, vec3 lw) {
+    vec3 c00 = mapPerceptual(texture(tex, uv + vec2(-q.x, -q.y)).rgb);
+    vec3 c10 = mapPerceptual(texture(tex, uv + vec2( q.x, -q.y)).rgb);
+    vec3 c01 = mapPerceptual(texture(tex, uv + vec2(-q.x,  q.y)).rgb);
+    vec3 c11 = mapPerceptual(texture(tex, uv + vec2( q.x,  q.y)).rgb);
+    vec3 cC  = mapPerceptual(texture(tex, uv).rgb);
+    vec3 avg = (c00 + c10 + c01 + c11 + cC) * 0.20;
+
+    // 2x2 max gradient across taps preserves thin 1px crosshairs, reticles & high-contrast edges
+    float y00 = dot(c00, lw), y10 = dot(c10, lw), y01 = dot(c01, lw), y11 = dot(c11, lw), yC = dot(cC, lw);
+    float yAvg = dot(avg, lw);
+    float gMax = max(max(abs(y00 - y11), abs(y10 - y01)),
+                     max(max(abs(y00 - y10), abs(y01 - y11)), max(abs(y00 - y01), abs(y10 - y11))));
+
+    // Pick the highest-deviation tap only when strong thin-feature gradient is present
+    vec3 peak = cC;
+    float dPeak = abs(yC - yAvg);
+    float d00 = abs(y00 - yAvg); if (d00 > dPeak) { dPeak = d00; peak = c00; }
+    float d10 = abs(y10 - yAvg); if (d10 > dPeak) { dPeak = d10; peak = c10; }
+    float d01 = abs(y01 - yAvg); if (d01 > dPeak) { dPeak = d01; peak = c01; }
+    float d11 = abs(y11 - yAvg); if (d11 > dPeak) { dPeak = d11; peak = c11; }
+
+    float preserve = smoothstep(0.18, 0.45, max(gMax, dPeak * 1.5)) * 0.42;
+    return mix(avg, peak, preserve);
+}
+
+uvec4 accumCut(vec3 c0, vec3 c1, vec3 lw, float pqGain) {
+    float y0 = dot(c0, lw);
+    float y1 = dot(c1, lw);
+    vec3 cd = abs(c0 - c1);
+    float chMax = max(cd.r, max(cd.g, cd.b));
+    float dy = min(max(abs(y0 - y1), 0.5 * chMax) * pqGain, 1.0);
+    float ymax = max(y0, y1);
+    float weber = min(dy / (ymax + 0.045), 1.0);
+    uint hi = (dy > 0.14 || (weber > 0.55 && dy > 0.035)) ? 1u : 0u;
+    return uvec4(
+        uint(dy * 255.0 + 0.5),
+        uint(weber * 255.0 + 0.5),
+        uint(min(ymax, 1.0) * 255.0 + 0.5),
+        hi
+    );
 }
 
 void main() {
-    if (gl_LocalInvocationIndex == 0u) sWgSum = 0u;
+    if (gl_LocalInvocationIndex < 4u) sWgSum[gl_LocalInvocationIndex] = 0u;
     barrier();
 
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     int quadW = pc.inW >> 2;
-    uint localDy = 0u;
+    uvec4 localStats = uvec4(0u);
 
     if (gid.x < quadW && gid.y < pc.inH) {
         vec2 dims = vec2(float(pc.inW), float(pc.inH));
         vec2 q = 0.25 / dims;
         float tNorm = clamp(pc.t, 0.0, 1.0);
-        const vec3 lw = vec3(0.299, 0.587, 0.114);
+        vec3 lw = (pc.isHdrFloat == 2) ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.299, 0.587, 0.114);
+        float pqGain = (pc.isHdrFloat == 2) ? 1.45 : 1.0;
 
         int x0 = gid.x * 4;
         vec2 uv0 = (vec2(float(x0 + 0), float(gid.y)) + 0.5) / dims;
@@ -62,14 +102,14 @@ void main() {
         vec2 uv2 = (vec2(float(x0 + 2), float(gid.y)) + 0.5) / dims;
         vec2 uv3 = (vec2(float(x0 + 3), float(gid.y)) + 0.5) / dims;
 
-        vec3 c0a = sampleBox2x2(uImg0, uv0, q);
-        vec3 c1a = sampleBox2x2(uImg1, uv0, q);
-        vec3 c0b = sampleBox2x2(uImg0, uv1, q);
-        vec3 c1b = sampleBox2x2(uImg1, uv1, q);
-        vec3 c0c = sampleBox2x2(uImg0, uv2, q);
-        vec3 c1c = sampleBox2x2(uImg1, uv2, q);
-        vec3 c0d = sampleBox2x2(uImg0, uv3, q);
-        vec3 c1d = sampleBox2x2(uImg1, uv3, q);
+        vec3 c0a = samplePreserveThin(uImg0, uv0, q, lw);
+        vec3 c1a = samplePreserveThin(uImg1, uv0, q, lw);
+        vec3 c0b = samplePreserveThin(uImg0, uv1, q, lw);
+        vec3 c1b = samplePreserveThin(uImg1, uv1, q, lw);
+        vec3 c0c = samplePreserveThin(uImg0, uv2, q, lw);
+        vec3 c1c = samplePreserveThin(uImg1, uv2, q, lw);
+        vec3 c0d = samplePreserveThin(uImg0, uv3, q, lw);
+        vec3 c1d = samplePreserveThin(uImg1, uv3, q, lw);
 
         uint base = (uint(gid.y) * uint(quadW) + uint(gid.x)) * 7u;
         uOut.data[base + 0u] = packUnorm4x8(vec4(c0a.r, c0a.g, c0a.b, c1a.r));
@@ -80,14 +120,24 @@ void main() {
         uOut.data[base + 5u] = packUnorm4x8(vec4(tNorm, c0d.r, c0d.g, c0d.b));
         uOut.data[base + 6u] = packUnorm4x8(vec4(c1d.r, c1d.g, c1d.b, tNorm));
 
-        localDy = uint(abs(dot(c0a - c1a, lw)) * 255.0 + 0.5)
-                + uint(abs(dot(c0b - c1b, lw)) * 255.0 + 0.5)
-                + uint(abs(dot(c0c - c1c, lw)) * 255.0 + 0.5)
-                + uint(abs(dot(c0d - c1d, lw)) * 255.0 + 0.5);
+        localStats = accumCut(c0a, c1a, lw, pqGain)
+                   + accumCut(c0b, c1b, lw, pqGain)
+                   + accumCut(c0c, c1c, lw, pqGain)
+                   + accumCut(c0d, c1d, lw, pqGain);
     }
 
-    uint sgSum = subgroupAdd(localDy);
-    if (subgroupElect() && sgSum != 0u) atomicAdd(sWgSum, sgSum);
+    uvec4 sgSum = subgroupAdd(localStats);
+    if (subgroupElect()) {
+        if (sgSum.x != 0u) atomicAdd(sWgSum[0], sgSum.x);
+        if (sgSum.y != 0u) atomicAdd(sWgSum[1], sgSum.y);
+        if (sgSum.z != 0u) atomicAdd(sWgSum[2], sgSum.z);
+        if (sgSum.w != 0u) atomicAdd(sWgSum[3], sgSum.w);
+    }
     barrier();
-    if (gl_LocalInvocationIndex == 0u && sWgSum != 0u) atomicAdd(uCut.sumDy, sWgSum);
+    if (gl_LocalInvocationIndex == 0u) {
+        if (sWgSum[0] != 0u) atomicAdd(uCut.sumDy, sWgSum[0]);
+        if (sWgSum[1] != 0u) atomicAdd(uCut.sumWeber, sWgSum[1]);
+        if (sWgSum[2] != 0u) atomicAdd(uCut.sumLuma, sWgSum[2]);
+        if (sWgSum[3] != 0u) atomicAdd(uCut.highDiffCnt, sWgSum[3]);
+    }
 }

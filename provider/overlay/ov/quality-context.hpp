@@ -421,7 +421,7 @@ class QualityContext {
         } catch(...) { /* Optional measurement never changes upscaler success. */ }
     }
     void release() {
-        fv::shutdown();
+        fv::shutdown(this);
         if (profile_queries) {
             // No waits here. Caller must complete GPU work before destruction.
             std::array<Frame*,8> ordered{};
@@ -1000,6 +1000,12 @@ public:
       } catch (...) { release(); throw; }
     }
     ~QualityContext() { release(); }
+    // True when the upcoming record() call will output 1-frame-delayed color (FSR 4 Exact pipeline mode).
+    bool will_delay_1frame() const {
+        if (!fsr411) return false;
+        auto b = fv::peek_for(this);
+        return b && b->mode && b->exact_set && b->active && (b->tail_pend || b->dup_pend);
+    }
     // External views must outlive GPU completion. Sampled inputs are READ_ONLY,
     // output is GENERAL. Input dimensions are selected by each dispatch.
     void record(VkCommandBuffer command_buffer, Image color, Image depth,
@@ -1080,8 +1086,9 @@ public:
         auto& recurrent = images[2];
         auto& scratch = buffers[3];
         auto& initializer = buffers[4];
-        // Exact NPU mode case of this frame (fv_npu.hpp plan())
-        fv::Bridge* const fv_bridge=fsr411 ? fv::get(physical_device,device) : nullptr;
+        // Exact NPU mode case of this frame (fv_npu.hpp plan()) - per-context owned Bridge
+        auto fv_bridge_ref = fsr411 ? fv::get_for(this, physical_device, device) : nullptr;
+        fv::Bridge* const fv_bridge = fv_bridge_ref.get();
         if(fv_bridge) fv_bridge->pre_fused=x_pre_fused && pipelines[0]==x_pre_fused;
         if(fv_bridge) fv_bridge->fp_pre=x_pre_fpx && pipelines[0]==x_pre_fpx;   // X0-flag prepass
         if(fv_bridge) fv_bridge->k1h_want=x_k1h_ok && x_split && x_k2 && pipelines[26]==x_k1;   // Colour variants / other presets: network graph
@@ -1212,11 +1219,16 @@ public:
                 uint32_t pad0, pad1;
             };
             static_assert(sizeof(VelaExtraConstants) == 32);
+            const char* u15_rcas_env = std::getenv("VELA_U15_RCAS");
+            const float u15_rcas = (u15_rcas_env && *u15_rcas_env)
+                ? fv::u15_rcas_setting()
+                : (main_constants.rcas_enabled ? std::clamp(main_constants.rcas_sharpness, 0.0f, 1.0f)
+                                               : fv::u15_rcas_setting());
             const VelaExtraConstants vx{
                 hdr_lift ? 0.75f : 1.0f,
                 hdr_lift ? (4.0f / 3.0f) : 1.0f,
                 (use_direct_log && u15_game.image) ? 1u : 0u,
-                fv::u15_rcas_setting(),
+                u15_rcas,
                 u15_pre_exp,
                 hist_prev ? 1u : 0u,
                 0u, 0u

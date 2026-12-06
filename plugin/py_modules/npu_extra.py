@@ -211,9 +211,9 @@ def _env_matches_appid(env, appid):
     return bool(compat and os.path.basename(compat) == aid)
 
 
-def running_layer_state(appid, proc="/proc"):
-    """Inspect /proc/<pid>/environ and /proc/<pid>/maps of running processes for `appid` to see whether the FG / SR Vulkan layers are attached."""
-    out = {"fg_loaded": False, "fg_live": False, "sr_mode": "off", "sr_live": False, "sr_standby": False}
+def running_layer_state(appid, proc="/proc", check_maps=True):
+    """Inspect /proc/<pid>/environ (and optionally /proc/<pid>/maps) of running processes for `appid` to see whether the FG / SR Vulkan layers are attached."""
+    out = {"fg_loaded": False, "fg_live": False, "sr_mode": "off", "sr_live": False, "sr_standby": False, "pid": None}
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
@@ -238,6 +238,8 @@ def running_layer_state(appid, proc="/proc"):
                     env[ks] = v.decode("utf-8", "ignore")
         if not _env_matches_appid(env, appid):
             continue
+        if out["pid"] is None:
+            out["pid"] = pid
         if env.get("VELA_NPUFG") == "1" and env.get("DISABLE_VELA_NPUFG") != "1":
             out["fg_loaded"] = True
             if env.get("VELA_NPUFG_LIVE_FILE"):
@@ -252,7 +254,7 @@ def running_layer_state(appid, proc="/proc"):
                     out["sr_mode"] = "qsr"
                 if env.get("VELA_NPUSR_LIVE_FILE"):
                     out["sr_live"] = True
-            elif not out["sr_standby"]:
+            elif check_maps and not out["sr_standby"]:
                 try:
                     with open(os.path.join(proc, pid, "maps"), "r", encoding="utf-8", errors="ignore") as mf:
                         if SR_LIB in mf.read():
@@ -413,6 +415,30 @@ class NpuExtra:
         self._live_dir = live_dir
         self._proc_root = proc_root
         self._service_ok = service_ok
+        self._rt_cache = {}  # appid -> (ts, pid, rt_dict) for real /proc mid-game zero-overhead caching
+
+    def _socks(self):
+        return npu.listening_sockets(self._proc)
+
+    def _running_state(self, appid, running):
+        if not running:
+            self._rt_cache.pop(appid, None)
+            return {"fg_loaded": False, "fg_live": False, "sr_mode": "off", "sr_live": False, "sr_standby": False}
+        if self._proc_root != "/proc":
+            return running_layer_state(appid, self._proc_root)
+        hit = self._rt_cache.get(appid)
+        now = time.monotonic()
+        if hit is not None:
+            ts, pid, rt = hit
+            if pid and os.path.isdir(os.path.join(self._proc_root, str(pid))):
+                # Process environ is immutable; never re-scan /proc or acquire mmap_lock on /proc/<pid>/maps mid-game.
+                if rt.get("fg_loaded") or rt.get("sr_mode") != "off" or rt.get("sr_standby") or (now - ts) < 15.0:
+                    return rt
+            elif (now - ts) < 10.0:
+                return rt
+        rt = running_layer_state(appid, self._proc_root, check_maps=False)
+        self._rt_cache[appid] = (now, rt.get("pid"), rt)
+        return rt
 
     def _graph_dirs(self):
         dirs = [self._graph_dir]
@@ -441,16 +467,18 @@ class NpuExtra:
             return False
 
     def sr_installed(self):
-        if any(npu.socket_listening(self._proc, s) for s in SR_SOCKETS):
+        socks = self._socks()
+        if any(s in socks for s in SR_SOCKETS):
             return True
         return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_GRAPHS)
 
     def fg_installed(self):
-        if any(npu.socket_listening(self._proc, s) for s in FG_FUSED_SOCKETS):
+        socks = self._socks()
+        if any(s in socks for s in FG_FUSED_SOCKETS):
             return True
-        if all(npu.socket_listening(self._proc, s) for s in FG_SOCKETS):
+        if all(s in socks for s in FG_SOCKETS):
             return True
-        if all(npu.socket_listening(self._proc, s) for s in FG_FAST_SOCKETS):
+        if all(s in socks for s in FG_FAST_SOCKETS):
             return True
         if any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in FG_FUSED_GRAPHS):
             return True
@@ -459,17 +487,20 @@ class NpuExtra:
         return any(all(os.path.isfile(os.path.join(d, g)) for g in FG_FAST_GRAPHS) for d in self._graph_dirs())
 
     def sr_cunny_installed(self):
-        if any(npu.socket_listening(self._proc, s) for s in SR_CUNNY_SOCKETS):
+        socks = self._socks()
+        if any(s in socks for s in SR_CUNNY_SOCKETS):
             return True
         return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_CUNNY_GRAPHS)
 
     def sr_cunny_hq_installed(self):
-        if any(npu.socket_listening(self._proc, s) for s in SR_CUNNY_HQ_SOCKETS):
+        socks = self._socks()
+        if any(s in socks for s in SR_CUNNY_HQ_SOCKETS):
             return True
         return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_CUNNY_HQ_GRAPHS)
 
     def sr_ultra_installed(self):
-        if any(npu.socket_listening(self._proc, s) for s in SR_ULTRA_SOCKETS):
+        socks = self._socks()
+        if any(s in socks for s in SR_ULTRA_SOCKETS):
             return True
         return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_ULTRA_GRAPHS)
 
@@ -499,11 +530,12 @@ class NpuExtra:
         return self._chip_ok() and self._svc_ok() and self.fg_layer_found() and self.fg_installed()
 
     def fg_rife_ready(self):
+        socks = self._socks()
         return (
             self._chip_ok()
             and self._svc_ok()
             and self.fg_layer_found()
-            and any(npu.socket_listening(self._proc, s) for s in FG_RIFE_SOCKETS)
+            and any(s in socks for s in FG_RIFE_SOCKETS)
         )
 
     # -- live ON/OFF control files & 1Hz telemetry (/tmp/vela-live/npufg-<appid>.ini, npusr-<appid>.ini)
@@ -640,11 +672,11 @@ class NpuExtra:
 
     def sync_manifests(self):
         games = self._all_states()
-        # Keep SR implicit manifest installed in zero-restart standby (no enable_environment required; 0ms NOP for non-Steam apps & sr=off)
+        # Gate SR and FG implicit manifests behind explicit enable_environment vars so Vulkan NEVER loads them into
+        # Vela-off or anti-cheat processes.
         want_sr = self.sr_layer_found() and (self.sr_ready() or any(st.get("sr", "off") != "off" for st in games.values()))
-        # Keep FG implicit manifest installed whenever FG is ready so vela-launch can attach 0ms standby live FG to any game.
         want_fg = self.fg_layer_found() and (self.fg_ready() or any(bool(st.get("fg")) for st in games.values()))
-        sr_ok = self._sync_one(want_sr, SR_MANIFEST, SR_INSTALLED_MANIFEST, SR_LAYER, SR_LIB, None, ("DISABLE_VELA_NPUSR", "1"))
+        sr_ok = self._sync_one(want_sr, SR_MANIFEST, SR_INSTALLED_MANIFEST, SR_LAYER, SR_LIB, ("VELA_NPUSR", "1"), ("DISABLE_VELA_NPUSR", "1"))
         fg_ok = self._sync_one(want_fg, FG_MANIFEST, FG_INSTALLED_MANIFEST, FG_LAYER, FG_LIB, ("VELA_NPUFG", "1"), ("DISABLE_VELA_NPUFG", "1"))
         return {"sr": sr_ok, "fg": fg_ok}
 
@@ -736,6 +768,28 @@ class NpuExtra:
             return {"env": list(st["tokens"]), "args": [], "cmd": False}
         return launchopts.empty_record()
 
+    @staticmethod
+    def clean_orphaned_sr(launch_options):
+        """Strip orphaned VELA_NPUSR* (+ accompanying WSI bypass) tokens left in Steam launch options after state removal (VELA-2WACV2)."""
+        if not isinstance(launch_options, str) or "VELA_NPUSR" not in launch_options:
+            return launch_options
+        before = _before_cmd_words(launch_options)
+        has_npusr = any((launchopts.env_name(tok) or "").startswith("VELA_NPUSR") for tok in before)
+        if not has_npusr:
+            return launch_options
+        drop = []
+        for tok in before:
+            name = launchopts.env_name(tok)
+            if name and (name == "VELA_NPUSR" or name.startswith("VELA_NPUSR_")
+                         or tok in ("ENABLE_GAMESCOPE_WSI=1", "GAMESCOPE_WSI_FORCE_BYPASS=1")):
+                drop.append(tok)
+        if not drop:
+            return launch_options
+        cleaned = launchopts.remove(launch_options, {"env": drop, "args": [], "cmd": False})
+        if cleaned.strip() == launchopts.CMD:
+            return ""
+        return cleaned
+
     def apply(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None,
               sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None):
         """Update per-game Universal NPU Upscaler (sr, sr_res, sr_temporal, sr_sharp=0..3) and/or NPU FrameGen (fg, fg_mult=2|3|4, fg_cap=0|30|36|40|45|60, fg_quality=quality|fast)."""
@@ -784,11 +838,12 @@ class NpuExtra:
         had = bool(st.get("tokens"))
         if not tokens:
             if not had:
-                return launch_options
+                return self.clean_orphaned_sr(launch_options) if new_sr == "off" else launch_options
             if launch_options is None or launch_options == st.get("launch_set"):
                 restored = st.get("launch_prev") or ""
             else:
                 restored = launchopts.remove(launch_options, self.record(st))
+            restored = self.clean_orphaned_sr(restored)
             try:
                 os.remove(self._state_path(appid))
             except OSError:
@@ -861,7 +916,7 @@ class NpuExtra:
         fg = bool(st.get("fg"))
         fg_mult = normalize_fg_mult(st.get("fg_mult"))
         fg_cap = normalize_fg_cap(st.get("fg_cap"))
-        rt = running_layer_state(appid, self._proc_root) if running else {"fg_loaded": False, "fg_live": False, "sr_mode": "off", "sr_live": False}
+        rt = self._running_state(appid, running)
         fg_live = bool(rt["fg_live"])
         fg_loaded = bool(rt["fg_loaded"])
         fg_running = bool(running and ((fg_live and fg) or (fg_loaded and not fg_live)))

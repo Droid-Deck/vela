@@ -335,5 +335,9 @@
   "npu_upd.stage.dsp": "正在讀取裝置 DSP 檔案…",
   "npu_upd.stage.installing": "正在安裝系統擴充…",
   "npu_upd.stage.starting": "正在啟動 NPU 服務…",
-  "npu_upd.stage.checking": "正在檢查 NPU 圖…"
+  "npu_upd.stage.checking": "正在檢查 NPU 圖…",
+  "ui.noBuiltinTitle": "無內建 DLSS / FSR / XeSS",
+  "ui.noBuiltinDesc": "此遊戲沒有內建超解析度功能，可改用通用 NPU 超分：",
+  "ui.enableUniversalCta": "啟用通用 NPU 超分（{model}）",
+  "ui.openNpuSetup": "前往系統分頁設定 NPU"
 }

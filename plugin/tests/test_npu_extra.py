@@ -63,24 +63,28 @@ with tempfile.TemporaryDirectory() as tmp:
                                 chip={"npu": True, "graph_dir": v81_dir}, live_dir=live_dir, proc_root=proc_root)
     assert nx_v81.sr_ready() and nx_v81.fg_ready()
 
-    # sync_manifests installs both FG and zero-restart SR manifests when ready
+    # sync_manifests installs both FG and SR manifests gated behind explicit enable_environment (zero footprint for Vela-off / Anti-Cheat)
     nx.sync_manifests()
     fg_man_path = os.path.join(home, ".local", "share", "vulkan", "implicit_layer.d", npu_extra.FG_INSTALLED_MANIFEST)
     sr_man_path = os.path.join(home, ".local", "share", "vulkan", "implicit_layer.d", npu_extra.SR_INSTALLED_MANIFEST)
     assert npu_extra.SR_INSTALLED_MANIFEST < npu_extra.FG_INSTALLED_MANIFEST
     assert os.path.isfile(fg_man_path) and os.path.isfile(sr_man_path)
     m_sr0 = json.load(open(sr_man_path))
-    assert "enable_environment" not in m_sr0["layer"]
+    assert m_sr0["layer"]["enable_environment"] == {"VELA_NPUSR": "1"}
     assert m_sr0["layer"]["disable_environment"] == {"DISABLE_VELA_NPUSR": "1"}
 
-    # vela_launch.inject_npufg_standby attaches standby env when FG manifest is present (without forcing latency=1)
+    # vela_launch.inject_npufg_standby attaches standby env ONLY when Vela is active (never for Vela-off or anti-cheat games)
     env_in = {"HOME": home, "SteamAppId": "1091500"}
-    env_out = vela_launch.inject_npufg_standby(env_in, home=home, live_dir=live_dir)
+    env_off = vela_launch.inject_npufg_standby(env_in, home=home, live_dir=live_dir, kits=os.path.join(settings, "kits"))
+    assert "VELA_NPUFG" not in env_off, "Vela-off game must not receive standby VELA_NPUFG=1"
+    env_ac = vela_launch.inject_npufg_standby({"HOME": home, "SteamAppId": "1172470"}, home=home, live_dir=live_dir, vela_active=True)
+    assert "VELA_NPUFG" not in env_ac, "Anti-cheat game must not receive standby VELA_NPUFG=1"
+    env_out = vela_launch.inject_npufg_standby(env_in, home=home, live_dir=live_dir, vela_active=True)
     assert env_out["VELA_NPUFG"] == "1" and env_out["VELA_NPUFG_ASYNC"] == "1"
     assert "VKD3D_SWAPCHAIN_LATENCY_FRAMES" not in env_out and "DXVK_MAX_FRAME_LATENCY" not in env_out
     assert env_out["VELA_NPUFG_LIVE_FILE"] == os.path.join(live_dir, "npufg-1091500.ini")
     # Respects DISABLE_VELA_NPUFG=1
-    env_dis = vela_launch.inject_npufg_standby({**env_in, "DISABLE_VELA_NPUFG": "1"}, home=home, live_dir=live_dir)
+    env_dis = vela_launch.inject_npufg_standby({**env_in, "DISABLE_VELA_NPUFG": "1"}, home=home, live_dir=live_dir, vela_active=True)
     assert "VELA_NPUFG" not in env_dis
 
     # Enable Quality 1.5x on a game with existing player options (unified VELA_NPUSR=1 + LIVE_FILE + WSI bypass + LOG_FILE)

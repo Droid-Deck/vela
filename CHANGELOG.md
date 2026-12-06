@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- **Much lighter `3×` and `4×` Frame Generation:** reduced NPU work in `4×` mode by two-thirds so high refresh rate screens (`120 Hz` and `144 Hz`) stay smooth and cool with less battery drain.
+- **Lower input lag and higher FPS:** fixed Frame Generation pacing for snappier controls (`8 to 15 ms` lower latency), removed extra screen-copy overhead in DirectX 12 games for both Frame Generation and Universal NPU Upscaling, freed ~55 MB of unused video memory when FSR 4 or ANF is active, and fixed a bug that halved FPS in some DirectX 11 and DirectX 12 games.
+- **Smoother frametimes and better battery life:** eliminated occasional micro-stutters during NPU waits and on-the-fly model loading, smoothed NPU power scaling so handhelds save more battery at `30` and `40 FPS`, and removed background system polling while games are running.
+- **Cleaner image, sharper HUD, HDR10, and `16:10` support:**
+  - Tiny bright details (stars, sparks, and crosshair dots) are now preserved in Universal NPU Upscaling, subtle grid seams and pure-white artifacts are gone, and FSR 4 now has cleaner edges and a working sharpness slider.
+  - Frame Generation keeps thin crosshairs intact, removes dark halos around white subtitles, stops semi-transparent menus from jittering, and reduces smearing around characters during fast third-person camera turns.
+  - Added proper HDR10 brightness handling and distortion-free `16:10` (`1280×800` / `1920×1200`) display support.
+- **Game compatibility and bug fixes from player reports:**
+  - Fixed a crash when turning on FSR in *Resident Evil Requiem* and startup crashes in *Red Dead Redemption 2*.
+  - Fixed screen flickering in *Into the Dead: Our Darkest Days* and similar Unity games.
+  - Game launchers (such as Rockstar Games Launcher and EA App) are now skipped automatically instead of tying up upscaling or frame generation slots.
+  - Fixed switching between Universal NPU Upscaling and FSR 4 (or turning Vela off) leaving old launch flags behind in Steam, and ensured anti-cheat games and games with Vela turned off are left completely untouched.
+  - Stopped OptiScaler from checking GitHub for updates on every game launch, fixed stuttering when the NPU service restarts, and made games stored on SD cards work cleanly.
+  - Improved the 1-click NPU installer with download integrity checks, disk-backed extraction, compatibility with future OS updates, full install logs inside problem reports, a 1-click Universal NPU Upscaling button for games without built-in upscalers, and more reliable report uploads.
+
 ## 0.18.0 (2026-12-04, with NPU Package 33)
 
 - **4× Frame Generation (`30 → 120 FPS`):** added a `4×` mode alongside `2×` and `3×` in the FrameGen tab (switchable live) for 120 Hz and 144 Hz screens, with no extra VRAM usage.

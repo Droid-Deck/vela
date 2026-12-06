@@ -106,8 +106,7 @@ fsr4npud: GPL-3.0-or-later with an additional permission (GPL-3.0 section 7) to 
 NOT in this image: the DSP-side shell and C++ runtime (fastrpc_shell_unsigned_3, libc++.so.1, libc++abi.so.1).
 R
 cat > $T/usr/lib/extension-release.d/extension-release.armada-vela-npu <<R
-ID=armada
-VERSION_ID=44
+ID=_any
 ARCHITECTURE=arm64
 # Not used by systemd-sysext: what is inside.
 X_VELA_NPU_PACKAGE=$VER

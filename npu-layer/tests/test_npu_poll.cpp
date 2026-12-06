@@ -50,6 +50,13 @@ int main() {
   check("5b cpu list 3-6 -> 4 CPUs; 0-2,7 -> 4 CPUs ending with 7", npu_cpu_list("3-6", cl, 8, 64) == 4 && npu_cpu_list("0-2,7", cl, 8, 64) == 4 && cl[3] == 7);
   check("5c all / empty / text -> 0 (every CPU); numbers past the limit are left out", npu_cpu_list("all", cl, 8, 64) == 0 && npu_cpu_list("", cl, 8, 64) == 0 &&
         npu_cpu_list("x", cl, 8, 64) == 0 && npu_cpu_list("0,99", cl, 8, 8) == 1);
+  // 6. e1Low sleep-overshoot self-masking fix
+  check("6a initial e1Low initializes directly", near(npu_e1_low_next(0.0, 15.0, false), 15.0));
+  check("6b normal fast down / slow up", near(npu_e1_low_next(15.0, 10.0, false), 12.5) && near(npu_e1_low_next(10.0, 20.0, false), 10.3));
+  check("6c overslept cuts e1Low by 0.65 instead of self-masking", near(npu_e1_low_next(15.0, 14.2, true), 15.0 * 0.65));
+  { double low = 15.0;
+    for (int f = 0; f < 4; f++) { double wake = npu_e1_wake(d, 0.0, low, true); bool over = wake > 4.0; low = npu_e1_low_next(low, over ? wake : 4.0, over); }
+    check("6d converges from 15 ms to <= 4.5 ms within 4 frames after scene becomes lighter", low <= 4.5); }
   std::printf("test_npu_poll %s\n", fails ? "FAIL" : "OK");
   return fails ? 1 : 0;
 }

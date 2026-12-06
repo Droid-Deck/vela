@@ -1,8 +1,9 @@
 #version 460
-// One step of the bounded GPU wait of the NPU layer. The layer records KSTEP=4 indirect dispatch steps whose x
-// (1 = keep waiting, 0 = done) the command processor reads from the slot's CPU-written coherent line; inside a
+// One step of the bounded GPU wait of the NPU layer. The layer records KSTEP=10 indirect dispatch steps whose x
+// (1 = keep waiting, 0 = done) the command processor reads from the slot's CPU-written coherent line, preceded by a
+// HOST_WRITE -> SHADER_READ memory barrier per step so Adreno UCHE L2 observes CPU updates; inside a
 // step that runs, the shader paces via a dependent ALU backoff chain + half-rate atomicAdd on a DEVICE_LOCAL
-// scratch word (cuts Adreno 740 L2 atomic contention while preserving ~53 ms calibrated bound) and polls the
+// scratch word (cuts Adreno 740 L2 atomic contention while preserving ~55 ms calibrated bound) and polls the
 // coherent done word every 64 iterations (<20 us overshoot) with memoryBarrierBuffer() for immediate early exit.
 // No descriptor sets or push constants: both scratch and slot done-word addresses come in specialization constants.
 #extension GL_EXT_buffer_reference : require

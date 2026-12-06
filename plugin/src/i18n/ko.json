@@ -335,5 +335,9 @@
   "npu_upd.stage.dsp": "기기 DSP 파일 읽는 중…",
   "npu_upd.stage.installing": "시스템 확장 설치 중…",
   "npu_upd.stage.starting": "NPU 데몬 시작 중…",
-  "npu_upd.stage.checking": "NPU 그래프 확인 중…"
+  "npu_upd.stage.checking": "NPU 그래프 확인 중…",
+  "ui.noBuiltinTitle": "내장 DLSS / FSR / XeSS 없음",
+  "ui.noBuiltinDesc": "이 게임에는 내장 업스케일러가 없습니다. 대신 범용 NPU 업스케일링을 사용할 수 있습니다:",
+  "ui.enableUniversalCta": "범용 NPU 업스케일링 켜기 ({model})",
+  "ui.openNpuSetup": "시스템 탭에서 NPU 설정"
 }

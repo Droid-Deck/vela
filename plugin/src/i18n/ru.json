@@ -335,5 +335,9 @@
   "npu_upd.stage.dsp": "Чтение DSP-файлов устройства…",
   "npu_upd.stage.installing": "Установка системного расширения…",
   "npu_upd.stage.starting": "Запуск службы NPU…",
-  "npu_upd.stage.checking": "Проверка графов NPU…"
+  "npu_upd.stage.checking": "Проверка графов NPU…",
+  "ui.noBuiltinTitle": "Нет встроенного DLSS / FSR / XeSS",
+  "ui.noBuiltinDesc": "В этой игре нет встроенного апскейлера. Включите универсальный NPU-апскейлинг:",
+  "ui.enableUniversalCta": "Включить универсальный NPU-апскейлинг ({model})",
+  "ui.openNpuSetup": "Открыть вкладку Система для настройки NPU"
 }

@@ -58,8 +58,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "vela_npu_abi.h"
 #include "vela_npu_ext.h"
@@ -503,25 +506,78 @@ struct Bridge {
         tail_pend = true; tail_seq = seq; tail_oslot = po_slot; pf_used = false; pend = false;
     }
 };
-inline Bridge* g_bridge = nullptr;
-inline bool g_failed = false;
+// Per-context mutex-protected NPU bridge registry (eliminates cross-context clobber and use-after-free
+// when games like Into the Dead / Manor Lords hold 2 upscaler contexts simultaneously).
+inline std::mutex g_mu;
+inline std::unordered_map<const void*, std::shared_ptr<Bridge>> g_bridges;
+inline std::unordered_map<const void*, bool> g_failed_map;
 inline std::vector<std::string> g_lines;
-inline void shutdown() { delete g_bridge; g_bridge = nullptr; }
-inline Bridge* get(VkPhysicalDevice pd, VkDevice d) {
+
+inline void shutdown(const void* owner = nullptr) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (owner) {
+        if (auto it = g_bridges.find(owner); it != g_bridges.end()) {
+            for (auto& l : it->second->lines) g_lines.push_back(std::move(l));
+            it->second->lines.clear();
+            g_bridges.erase(it);
+        }
+        g_failed_map.erase(owner);
+    } else {
+        for (auto& kv : g_bridges) {
+            for (auto& l : kv.second->lines) g_lines.push_back(std::move(l));
+            kv.second->lines.clear();
+        }
+        g_bridges.clear();
+        g_failed_map.clear();
+    }
+}
+
+inline std::shared_ptr<Bridge> peek_for(const void* owner) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (auto it = g_bridges.find(owner); it != g_bridges.end())
+        return it->second;
+    return nullptr;
+}
+
+inline std::shared_ptr<Bridge> get_for(const void* owner, VkPhysicalDevice pd, VkDevice d) {
     const int m = (g_request.load() || env_i("FV_NPU", 0)) ? 2 : 0;
     const bool dl = env_i("FV_DELAY", 0) != 0;
-    if (g_bridge && (g_bridge->dev != d || g_bridge->mode != m)) shutdown();
-    if (!m && !dl && !(std::getenv("FV_DUMP") && *std::getenv("FV_DUMP"))) return nullptr;   // + debug dump
-    if (!g_bridge && !g_failed) {
-        try { g_bridge = new Bridge(pd, d, m); }
-        catch (const std::exception& e) { g_failed = true; g_bridge = nullptr; g_lines.emplace_back("Vela NPU: fallback error, GPU path");
-            std::fprintf(stderr, "%s\n", e.what()); }
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto it = g_bridges.find(owner);
+    if (it != g_bridges.end() && (it->second->dev != d || it->second->mode != m)) {
+        for (auto& l : it->second->lines) g_lines.push_back(std::move(l));
+        it->second->lines.clear();
+        g_bridges.erase(it);
+        it = g_bridges.end();
     }
-    return g_bridge;
+    if (!m && !dl && !(std::getenv("FV_DUMP") && *std::getenv("FV_DUMP"))) return nullptr;   // + debug dump
+    if (it != g_bridges.end()) return it->second;
+    if (!g_failed_map[owner]) {
+        try {
+            auto sp = std::make_shared<Bridge>(pd, d, m);
+            g_bridges.emplace(owner, sp);
+            return sp;
+        } catch (const std::exception& e) {
+            g_failed_map[owner] = true;
+            g_lines.emplace_back("Vela NPU: fallback error, GPU path");
+            std::fprintf(stderr, "%s\n", e.what());
+        }
+    }
+    return nullptr;
 }
+
+inline Bridge* get(VkPhysicalDevice pd, VkDevice d) {
+    return get_for(nullptr, pd, d).get();
+}
+
 inline std::vector<std::string> take_lines() {
-    std::vector<std::string> v; v.swap(g_lines);
-    if (g_bridge) { for (auto& l : g_bridge->lines) v.push_back(l); g_bridge->lines.clear(); }
+    std::lock_guard<std::mutex> lk(g_mu);
+    std::vector<std::string> v;
+    v.swap(g_lines);
+    for (auto& kv : g_bridges) {
+        for (auto& l : kv.second->lines) v.push_back(std::move(l));
+        kv.second->lines.clear();
+    }
     return v;
 }
 }

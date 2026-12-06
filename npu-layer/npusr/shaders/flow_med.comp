@@ -1,6 +1,6 @@
 #version 450
-// T-NPUSR v2: Branchless 5-tap cross median filter on RG16F optical flow (10x10 shared LM tile).
-layout(local_size_x = 8, local_size_y = 8) in;
+// T-NPUSR v2: Branchless 5-tap cross median filter on RG16F optical flow (Adreno Wave128 16x8, 18x10 shared LM tile).
+layout(local_size_x = 16, local_size_y = 8) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uFlowIn;
 layout(set = 0, binding = 1, rg16f) writeonly uniform image2D uFlowOut;
@@ -12,7 +12,7 @@ layout(push_constant) uniform PC {
     float invH;
 } pc;
 
-shared vec2 sF[10][10];
+shared vec2 sF[10][18];
 
 float median5(float a, float b, float c, float d, float e) {
     float t;
@@ -24,14 +24,14 @@ float median5(float a, float b, float c, float d, float e) {
 }
 
 void main() {
-    ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+    ivec2 wgOrigin = ivec2(gl_WorkGroupID.x * 16u, gl_WorkGroupID.y * 8u) - ivec2(1);
     ivec2 maxCoord = ivec2(pc.w - 1, pc.h - 1);
     vec2 invSize = vec2(pc.invW, pc.invH);
 
     uint tid = gl_LocalInvocationIndex;
-    for (uint idx = tid; idx < 100u; idx += 64u) {
-        int ty = int(idx / 10u);
-        int tx = int(idx - uint(ty) * 10u);
+    for (uint idx = tid; idx < 180u; idx += 128u) {
+        int ty = int(idx / 18u);
+        int tx = int(idx - uint(ty) * 18u);
         ivec2 p = clamp(wgOrigin + ivec2(tx, ty), ivec2(0), maxCoord);
         sF[ty][tx] = textureLod(uFlowIn, (vec2(p) + 0.5) * invSize, 0.0).rg;
     }
