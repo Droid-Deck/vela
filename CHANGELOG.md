@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.19.0 (2026-12-06, with NPU Package 34)
 
 - **Much lighter `3×` and `4×` Frame Generation:** reduced NPU work in `4×` mode by two-thirds so high refresh rate screens (`120 Hz` and `144 Hz`) stay smooth and cool with less battery drain.
 - **Lower input lag and higher FPS:** fixed Frame Generation pacing for snappier controls (`8 to 15 ms` lower latency), removed extra screen-copy overhead in DirectX 12 games for both Frame Generation and Universal NPU Upscaling, freed ~55 MB of unused video memory when FSR 4 or ANF is active, and fixed a bug that halved FPS in some DirectX 11 and DirectX 12 games.

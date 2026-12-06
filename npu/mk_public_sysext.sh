@@ -1,15 +1,13 @@
 #!/bin/sh
-# Builds the Vela NPU system part, package 33: the systemd system extension vela-npu-sysext-33.raw.
-# Changes vs package 32:
-#   - Wave 2 Universal NPU SR: adds 3 RP6-verified 0-spill (v73/v79/v81) CuNNy 1.5x SSAA graphs across v73/low4/v79/v81:
-#       cunny4x32_m15x_720_d2s3 (720p->1080p 4x32 Area, unstriped P=6),
-#       cunny8x32_m15x_720_d2s3 (720p->1080p 8x32 Area, s15_h1 P=6),
-#       cunny_m15x_960_1712_d2s3 (1712x960->2568x1440 Crouton-8 aligned deterministic 1440p 1.5x).
-#   - Daemon: updated fsr4npud with Wave 2 SR+FG co-scheduling fixes (rife* prio=1 preemption, 250 ms sliding-window cDSP occupancy governor, prio=0 SR govApply deferral, immediate dual-client sleep=0 sync) + --max-loaded 6 --max-loaded-graphs 48, preserving SM8750/SM8850 tolerance self-check.
+# Builds the Vela NPU system part, package 34: the systemd system extension vela-npu-sysext-34.raw.
+# Changes vs package 33:
+#   - Extension metadata: ID=_any in extension-release.armada-vela-npu (fixes systemd-sysext merge on Odin 2 Portal / non-armadaOS distros).
+#   - Daemon: updated fsr4npud (64-client cap, recv_all/SO_RCVTIMEO hardening, smooth exponential governor step-down, clean shutdown) & fsr4npu-check.
+#   - Units: updated vela-npu.service / drop-ins.
 # Reproducible: fixed SOURCE_DATE_EPOCH, all-root, no xattrs, 1 thread (two builds give the same sha256).
 set -e
 umask 022
-VER=33
+VER=34
 EPOCH=1761955200   # 2025-11-01 00:00 UTC
 SYSLIB=/usr/lib64/vela-npu
 dnf -y -q install squashfs-tools patchelf binutils >/dev/null 2>&1 || true
