@@ -173,7 +173,13 @@ class Fsr4 : public Upscaler
             if (SUCCEEDED(_interop->GetDeviceExtensions(&n, ext.data())))
                 for (auto* e : ext) descBuf |= e && !strcmp(e, "VK_EXT_descriptor_buffer");
         }
-        if (!descBuf) return Fail("vkd3d-proton's device has no VK_EXT_descriptor_buffer, the provider cannot run");
+        if (!descBuf)
+        {
+            const bool hasDescBufProc = vkGetDeviceProcAddr(_vk, "vkCmdBindDescriptorBuffersEXT") != nullptr;
+            if (!hasDescBufProc)
+                return Fail("vkd3d-proton's device has no VK_EXT_descriptor_buffer, the provider cannot run");
+            LOGI("vela: FSR 4 VK: VK_EXT_descriptor_buffer detected via vkGetDeviceProcAddr (layer-injected)");
+        }
         HMODULE dll = LoadNextToUs(L"amd_fidelityfx_upscaler_vk.dll");
         if (!dll) return Fail("amd_fidelityfx_upscaler_vk.dll not found next to the DLL");
         _create = (PfnCreate) GetProcAddress(dll, "ffxCreateContext");
@@ -270,6 +276,22 @@ class Fsr4 : public Upscaler
             hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
             if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&_dummyHeap[k]))))
                 return Fail("dummy descriptor heaps failed");
+        }
+        {
+            using PfnSerializeRS = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION,
+                                                    ID3DBlob**, ID3DBlob**);
+            HMODULE d3d12Mod = GetModuleHandleA("d3d12.dll");
+            if (!d3d12Mod) d3d12Mod = LoadLibraryA("d3d12.dll");
+            auto pfnSerialize = d3d12Mod ? (PfnSerializeRS) GetProcAddress(d3d12Mod, "D3D12SerializeRootSignature") : nullptr;
+            D3D12_ROOT_SIGNATURE_DESC rsd{};
+            ID3DBlob* blob = nullptr;
+            ID3DBlob* err = nullptr;
+            if (pfnSerialize && SUCCEEDED(pfnSerialize(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) && blob)
+            {
+                device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&_dummyRs));
+            }
+            if (err) err->Release();
+            if (blob) blob->Release();
         }
         {
             const char* e = getenv("VELA_FSR4_NOREBIND"); // negative control only: the previous behaviour
@@ -401,6 +423,7 @@ class Fsr4 : public Upscaler
             if (b) { b->Release(); b = nullptr; }
         for (auto*& h : _dummyHeap)
             if (h) { h->Release(); h = nullptr; }
+        if (_dummyRs) { _dummyRs->Release(); _dummyRs = nullptr; }
         if (_interop) { _interop->Release(); _interop = nullptr; }
     }
     ~Fsr4() override { Release(); }
@@ -439,9 +462,21 @@ class Fsr4 : public Upscaler
         ID3D12DescriptorHeap* dummy[2] = {};
         for (UINT k = 0; k < n; k++)
             dummy[k] = _dummyHeap[game[k]->GetDesc().Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? 1 : 0];
-        cl->SetDescriptorHeaps(n, dummy);
-        cl->SetDescriptorHeaps(n, game);
-        if (_heapRebinds++ == 0) LOGI("vela: FSR 4 VK: game descriptor heaps re-bound after the provider (%u heaps)", n);
+        {
+            OwnScope own;
+            cl->SetDescriptorHeaps(n, dummy);
+            if (_dummyRs)
+            {
+                cl->SetComputeRootSignature(_dummyRs);
+                cl->SetGraphicsRootSignature(_dummyRs);
+            }
+        }
+        if (RestoreGameState(cl) == 0)
+        {
+            OwnScope own;
+            cl->SetDescriptorHeaps(n, game);
+        }
+        if (_heapRebinds++ == 0) LOGI("vela: FSR 4 VK: game descriptor heaps + root signature re-bound after the provider (%u heaps)", n);
     }
 
   private:
@@ -522,6 +557,7 @@ class Fsr4 : public Upscaler
     ffxContext _ctx = nullptr;
     ID3D12Resource* _flush[2] = {};
     ID3D12DescriptorHeap* _dummyHeap[2] = {};
+    ID3D12RootSignature* _dummyRs = nullptr;
     static constexpr uint32_t kTsRing = 8;
     VkQueryPool _qp = VK_NULL_HANDLE;
     double _tsNs = 1.0;

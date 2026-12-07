@@ -100,12 +100,14 @@ def test_report_npu_daemon_boot_fallback():
     rep = object.__new__(report.Reporter)
     rep._cmd = fake_cmd
     lines = rep.npu_daemon_lines(1000, 2000)
-    assert len(calls) == 2 and any("-b" in c for c in calls), calls
+    jcalls = [c for c in calls if c[0] == "journalctl"]
+    assert len(jcalls) == 2 and any("-b" in c for c in jcalls), calls
+    assert any(c[0] == "systemctl" and "show" in c for c in calls), calls
     assert any("FAIL graph set: NONE" in l for l in lines), lines
 
     # When window HAS lines, should NOT query -b fallback
     calls.clear()
-    rep._cmd = lambda argv: "2026-12-03T09:50:00+08:00 host fsr4npud[123]: READY\n"
+    rep._cmd = lambda argv: "2026-12-03T09:50:00+08:00 host fsr4npud[123]: READY\n" if argv[0] == "journalctl" else ""
     lines2 = rep.npu_daemon_lines(1000, 2000)
     assert len(calls) == 0 and lines2 == ["2026-12-03T09:50:00+08:00 host fsr4npud[123]: READY"], lines2
 

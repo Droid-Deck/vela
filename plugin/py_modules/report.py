@@ -129,9 +129,22 @@ class Anon:
         for n in sorted({x for x in names if x and len(x) >= 3}, key=len, reverse=True):
             self.rules.append((_word(n, re.I), "<steam-name>"))
         if user and len(user) >= 3:
-            self.rules.append((_word(user), "<user>"))
+            if user.lower() == "armada":
+                # Preserve system/OS identifiers (armada-proton, armada-game-launch, armada-vela-npu, fc44.armada, armadaOS)
+                self.rules.append((
+                    re.compile(r"(?<![A-Za-z0-9_.\-])" + re.escape(user) + r"(?![A-Za-z0-9_]|(?:-(?:proton|game-launch|vela-npu|mod-launch|os|fastrpc|store)\b))"),
+                    "<user>",
+                ))
+            else:
+                self.rules.append((_word(user), "<user>"))
         for h in sorted({x for x in hosts if x and len(x) >= 3 and x not in ("localhost",)}, key=len, reverse=True):
-            self.rules.append((_word(h), "<host>"))
+            if h.lower() == "armada":
+                self.rules.append((
+                    re.compile(r"(?<![A-Za-z0-9_.\-])" + re.escape(h) + r"(?![A-Za-z0-9_]|(?:-(?:proton|game-launch|vela-npu|mod-launch|os|fastrpc|store)\b))"),
+                    "<host>",
+                ))
+            else:
+                self.rules.append((_word(h), "<host>"))
         self.rules += [(_EMAIL, "<email>"), (_MAC, "<mac>"), (_IP6_FULL, "<ip6>"), (_IP6_ZIP, self._ip6),
                        (_IP4, self._ip4)]
 
@@ -564,9 +577,14 @@ def ssl_context():
     return ssl.create_default_context()
 
 
-def _clean_env():
+def _clean_env(user_systemd=False):
     env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH")}
     env.setdefault("LANG", "C")
+    if user_systemd:
+        if not env.get("XDG_RUNTIME_DIR") and hasattr(os, "getuid"):
+            env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+        if not env.get("DBUS_SESSION_BUS_ADDRESS") and env.get("XDG_RUNTIME_DIR"):
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={env['XDG_RUNTIME_DIR']}/bus"
     return env
 
 
@@ -590,7 +608,7 @@ class Reporter:
     def __init__(self, settings_dir, home, plugin_dir, s3=None, npu=None, live=None, log=print, runner=subprocess.run,
                  now=time.time, urlopen=urllib.request.urlopen, plugin_log_dir=None, anon=None, live_tmp="/tmp/vela-live",
                  os_release_path="/etc/os-release", proc_osrelease="/proc/sys/kernel/osrelease", proc="/proc",
-                 proc_meminfo="/proc/meminfo", sleep=time.sleep, advisor=None):
+                 proc_meminfo="/proc/meminfo", sleep=time.sleep, advisor=None, diag_dirs=None):
         self.dir = os.path.join(settings_dir, "reports")
         self.proc_osrelease = proc_osrelease
         self.proc_meminfo = proc_meminfo
@@ -614,15 +632,27 @@ class Reporter:
         self._ended = {}     # appid -> seconds the last run lasted (None: unknown)
         self._primed = False
         self.proc = proc     # RPT5: where launch_command() reads the running game's launch
+        self._diag_dirs = diag_dirs
+        self.journal_restricted = False
+        self.kernel_source = "journal"
 
     def observe(self, running):
         """Called with gameutil.running_appids() (reconcile loop, panel): the run length the bad-run check needs."""
         t = self.now()
         for a in running:
             if a not in self._runs:
-                self._runs[a] = t if self._primed else None
                 if self._primed:
+                    self._runs[a] = t
                     self._run_started(a, t)
+                else:
+                    # Seed start time on Decky reload mid-game if /proc has it
+                    seeded = None
+                    try:
+                        import gameutil
+                        seeded = gameutil.run_started(a, self.proc)
+                    except Exception:
+                        seeded = None
+                    self._runs[a] = seeded
             elif a in self._needs_cmd:
                 start = self._runs.get(a)
                 if start is not None:
@@ -885,20 +915,37 @@ class Reporter:
         log_path = getattr(self.s3, "_log_path", None)
         return log_path(d, self.s3.kit(appid)) if log_path else os.path.join(d, self.s3.kit(appid)["log"])
 
-    def _cmd(self, args, timeout=10):
+    def _cmd_full(self, args, timeout=10, user_systemd=False):
         try:
-            r = self._run(args, capture_output=True, text=True, timeout=timeout, env=_clean_env(),
-                          stdin=subprocess.DEVNULL)
-            return r.stdout if r.returncode == 0 else None
+            r = self._run(args, capture_output=True, text=True, timeout=timeout,
+                          env=_clean_env(user_systemd=user_systemd), stdin=subprocess.DEVNULL)
+            err = getattr(r, "stderr", "") or ""
+            err_lo = err.lower()
+            if "not seeing messages from other users and the system" in err_lo or "insufficient permissions" in err_lo:
+                self.journal_restricted = True
+            return r.returncode, (r.stdout or ""), err
         except (OSError, subprocess.SubprocessError, ValueError):
-            return None
+            return None, None, ""
+
+    def _cmd(self, args, timeout=10, user_systemd=False):
+        rc, out, _err = self._cmd_full(args, timeout=timeout, user_systemd=user_systemd)
+        return out if rc == 0 else None
 
     def kernel_lines(self, start, end):
+        self.journal_restricted = False
+        self.kernel_source = "journal"
         out = self._cmd(["journalctl", "_TRANSPORT=kernel", "-q", "--no-pager", "-o", "short-iso", f"--since=@{start}", f"--until=@{end}"])
         if out is None:
             return None
         # V21: no kernel line at all in the window usually means no access (the plugin process has no supplementary groups),
-        # not a quiet kernel: build() notes it, so "no GPU hang found" is not read as "the kernel log was checked"
+        # not a quiet kernel: fall back to dmesg -T if readable, else mark empty/restricted honestly.
+        if not out.strip():
+            dm = self._cmd(["dmesg", "-T"], timeout=5)
+            if dm and dm.strip():
+                self.kernel_source = "dmesg"
+                self.kernel_empty = False
+                self.kernel_total = len([x for x in dm.splitlines() if x.strip()])
+                return [line for line in dm.splitlines() if GPU_RX.search(line)][-KERNEL_LINES:]
         self.kernel_empty = not out.strip()
         self.kernel_total = len([x for x in out.splitlines() if x.strip()])  # RPT6: how many kernel lines the window had at all
         return [line for line in out.splitlines() if GPU_RX.search(line)][-KERNEL_LINES:]
@@ -919,14 +966,60 @@ class Reporter:
         except Exception:
             return False
 
+    def _npu_diag_blocks(self):
+        """Read rootless fsr4npud diagnostic ring (/run/vela-npu/diag or $XDG_RUNTIME_DIR/vela-npu/diag)."""
+        diag_override = getattr(self, "_diag_dirs", None)
+        if diag_override is not None:
+            dirs = list(diag_override)
+        else:
+            dirs = []
+            xdg = os.environ.get("XDG_RUNTIME_DIR") or (f"/run/user/{os.getuid()}" if hasattr(os, "getuid") else None)
+            if self._is_user_npu():
+                if xdg:
+                    dirs.append(os.path.join(xdg, "vela-npu", "diag"))
+                dirs.append("/run/vela-npu/diag")
+            else:
+                dirs.append("/run/vela-npu/diag")
+                if xdg:
+                    dirs.append(os.path.join(xdg, "vela-npu", "diag"))
+        out = []
+        for d in dirs:
+            if not d or not os.path.isdir(d):
+                continue
+            st_txt = read_text(os.path.join(d, "status.json"), 0, 16 << 10)
+            lg_txt = read_text(os.path.join(d, "daemon.log"), 0, 64 << 10)
+            if st_txt and st_txt.strip():
+                out.append(f"# === fsr4npud status ({d}/status.json) ===")
+                out.extend(st_txt.strip().splitlines()[:60])
+            if lg_txt and lg_txt.strip():
+                out.append(f"# === fsr4npud diag log ({d}/daemon.log) ===")
+                out.extend(lg_txt.strip().splitlines()[-256:])
+            if out:
+                break
+        return out
+
+    def _unit_show_lines(self, user=False):
+        units = ("vela-npu.service",) if user else ("vela-npu.service", "vela-npu-listener.service", "vela-npu-setup.service", "cdsprpcd.service")
+        props = "Id,ActiveState,SubState,Result,ExecMainStatus,NRestarts,ActiveEnterTimestamp"
+        cmd = (["systemctl", "--user"] if user else ["systemctl"]) + ["show", "-p", props, *units]
+        out = self._cmd(cmd, user_systemd=True) if user else self._cmd(cmd)
+        if not out or not out.strip():
+            return []
+        return ["# === systemd unit states ==="] + [ln for ln in out.strip().splitlines() if ln.strip()][:60]
+
     def npu_daemon_lines(self, start, end):
-        if self._is_user_npu():
+        is_user = self._is_user_npu()
+        header = self._unit_show_lines(user=is_user)
+        if is_user:
+            header += self._unit_show_lines(user=False)[:10]
+        diag = self._npu_diag_blocks()
+        if is_user:
             out = self._cmd(["journalctl", "--user", "-u", "vela-npu", "-q", "--no-pager", "-o", "short-iso",
-                             f"--since=@{start}", f"--until=@{end}"])
+                             f"--since=@{start}", f"--until=@{end}"], user_systemd=True)
             lines = out.splitlines()[-JOURNAL_LINES:] if out else []
             if not lines:
                 boot = self._cmd(["journalctl", "--user", "-b", "-u", "vela-npu",
-                                  "-q", "--no-pager", "-o", "short-iso", "-n", "40"])
+                                  "-q", "--no-pager", "-o", "short-iso", "-n", "40"], user_systemd=True)
                 if boot and boot.strip():
                     lines = ["# (no lines in run window; current boot tail of user vela-npu)"] + boot.splitlines()[-40:]
             cdsp_st = self._cmd(["systemctl", "is-active", "cdsprpcd.service"], timeout=5)
@@ -937,23 +1030,23 @@ class Reporter:
             if cdsp_log and cdsp_log.strip():
                 extra.append("# === cdsprpcd (boot tail) ===")
                 extra.extend(cdsp_log.splitlines()[-20:])
-            if out is None and not lines and not extra:
+            combined = header + diag + lines + extra
+            if out is None and not combined:
                 return None
-            return lines + extra
+            return combined
         out = self._cmd(["journalctl", "-u", "vela-npu", "-q", "--no-pager", "-o", "short-iso",
                          f"--since=@{start}", f"--until=@{end}"])
-        if out is None:
+        if out is None and not header and not diag:
             return None
-        lines = out.splitlines()
-        if lines:
-            return lines[-JOURNAL_LINES:]
-        # If no lines fell in the run window (e.g. vela-npu.service failed at boot before the game ran,
-        # like self-check exit 4 or missing cDSP), include the current boot's tail so the failure is visible.
-        boot = self._cmd(["journalctl", "-b", "-u", "vela-npu", "-u", "vela-npu-setup",
-                          "-q", "--no-pager", "-o", "short-iso", "-n", "40"])
-        if boot and boot.strip():
-            return ["# (no lines in run window; current boot tail of vela-npu / vela-npu-setup)"] + boot.splitlines()[-40:]
-        return []
+        lines = out.splitlines()[-JOURNAL_LINES:] if out else []
+        if not lines:
+            # If no lines fell in the run window (e.g. vela-npu.service failed at boot before the game ran,
+            # like self-check exit 4 or missing cDSP), include the current boot's tail so the failure is visible.
+            boot = self._cmd(["journalctl", "-b", "-u", "vela-npu", "-u", "vela-npu-setup",
+                              "-q", "--no-pager", "-o", "short-iso", "-n", "40"])
+            if boot and boot.strip():
+                lines = ["# (no lines in run window; current boot tail of vela-npu / vela-npu-setup)"] + boot.splitlines()[-40:]
+        return header + diag + lines
 
     def plugin_log_lines(self, appid):
         d = self.plugin_log_dir
@@ -1032,6 +1125,9 @@ class Reporter:
             if out:
                 s["mesa"] = out.strip().splitlines()
                 break
+        ap = self._cmd(["rpm", "-q", "armada-proton"], timeout=5)
+        if ap and ap.strip():
+            s["armada_proton_rpm"] = ap.strip().splitlines()[0][:120]
         sysext = self._cmd(["systemd-sysext", "status"], timeout=5)
         if sysext:
             s["sysext"] = [ln.strip() for ln in sysext.strip().splitlines() if ln.strip()][:20]
@@ -1049,23 +1145,63 @@ class Reporter:
             s["meminfo"] = mem
         return s
 
+    @staticmethod
+    def _classify_proton_flavor(tool_str):
+        lo = str(tool_str or "").lower()
+        if not lo:
+            return None
+        if "armada-proton" in lo or "armada_proton" in lo:
+            return "armada-proton"
+        if "cachyos" in lo:
+            return "proton-cachyos"
+        if "experimental" in lo:
+            return "proton-experimental"
+        if "ge-proton" in lo or "proton-ge" in lo:
+            return "ge-proton"
+        if "proton" in lo:
+            return "other"
+        return None
+
     def proton(self, appid):
-        """The game's Wine prefix: its Proton version file and the first line of config_info."""
+        """The game's Wine prefix: Proton version, config_info tool line, compat_tools mapping, and proton_flavor."""
         if not self.s3:
             return None
         try:
-            inst = self.s3.scan(appid).get("install_dir") or ""
+            sc = self.s3.scan(appid)
+            inst = sc.get("install_dir") or ""
         except Exception:
             return None
+        cd = None
         m = re.match(r"^(.*[/\\]steamapps)[/\\]common[/\\]", inst)
-        if not m:
-            return None
-        cd = os.path.join(m.group(1), "compatdata", str(appid))
+        if m:
+            cd = os.path.join(m.group(1), "compatdata", str(appid))
+        elif sc.get("prefix"):
+            pfx = sc["prefix"].rstrip("/\\")
+            cd = os.path.dirname(pfx) if os.path.basename(pfx).lower() == "pfx" else pfx
         out = {}
-        for n in ("version", "config_info"):
-            t = read_text(os.path.join(cd, n))
-            if t:
-                out[n] = t.strip().splitlines()[0][:200]
+        if cd:
+            v_txt = read_text(os.path.join(cd, "version"))
+            if v_txt:
+                out["version"] = v_txt.strip().splitlines()[0][:200]
+            ci_txt = read_text(os.path.join(cd, "config_info"))
+            if ci_txt:
+                ci_lines = [ln.strip() for ln in ci_txt.splitlines() if ln.strip()]
+                if ci_lines:
+                    out["config_info"] = ci_lines[0][:200]
+                if len(ci_lines) >= 2:
+                    out["proton_tool"] = ci_lines[1][:240]
+        try:
+            import sgsr3
+            if hasattr(sgsr3, "compat_tools") and self.home:
+                ct = sgsr3.compat_tools(self.home) or {}
+                mapped = ct.get(str(appid)) or ct.get("0")
+                if mapped and not out.get("proton_tool"):
+                    out["proton_tool"] = str(mapped)[:240]
+        except Exception:
+            pass
+        flavor = self._classify_proton_flavor(out.get("proton_tool") or out.get("version") or out.get("config_info"))
+        if flavor:
+            out["proton_flavor"] = flavor
         return out or None
 
     def live_values(self, appid):
@@ -1121,9 +1257,12 @@ class Reporter:
                 start, end = int(rec["at"] - WINDOW_BEFORE), int((rec.get("end") or self.now()) + WINDOW_AFTER)
         kit_lines = self.kit_launch_lines(appid, (rec["at"] - 30) if rec else start, end)
         vela_run = rec.get("vela") if rec else None
-        if vela_run is None and kit_lines:
+        if kit_lines:
             last = kit_lines[-1]
-            vela_run = True if "kit on" in last else False if "left out" in last else None
+            if "kit on" in last:
+                vela_run = True  # authoritative even when SteamLinuxRuntime wrapper hides vela-launch from cmdline
+            elif vela_run is None and "left out" in last:
+                vela_run = False
         kernel = self.kernel_lines(start, end)
         if kernel is None:
             errors.append("kernel journal not readable")
@@ -1168,12 +1307,30 @@ class Reporter:
         vers = self.versions(appid)
         t = self.now()
         local_id = f"{appid}-{time.strftime('%Y%m%d-%H%M%S', time.localtime(t))}"
+        soc = ((game_state or {}).get("device") or {}).get("soc")
+        if not soc:
+            try:
+                import device
+                soc = (device.detect() or {}).get("soc")
+            except Exception:
+                soc = None
+        npu_pkg = None
+        try:
+            import npu_updater
+            npu_pkg = npu_updater.installed_npu_info(home=self.home).get("pkg")
+        except Exception:
+            npu_pkg = None
+        proton_info = sysinfo.get("proton") or {}
+        proton_flavor = proton_info.get("proton_flavor")
+        if not proton_flavor and sysinfo.get("armada_proton_rpm") and not proton_info.get("proton_tool"):
+            proton_flavor = "armada-proton"
         meta = {
             "schema": SCHEMA, "local_id": local_id, "created": int(t), "trigger": trigger,
             "appid": appid, "game": A(str(game_name or ""))[:120], "reason": reason, "text": A(str(text or "")[:TEXT_MAX]),
             "plugin": vers.get("plugin"), "optiscaler": vers.get("optiscaler"),
             "os": (sysinfo.get("os") or {}).get("PRETTY_NAME"), "mesa": (sysinfo.get("mesa") or [None])[0],
-            "proton": (sysinfo.get("proton") or {}).get("version"),
+            "proton": proton_info.get("version"), "proton_flavor": proton_flavor,
+            "soc": soc, "npu_pkg": npu_pkg,
             "log": label, "window": [start, end],
             "run_start": rec["at"] if rec else None, "vela_in_run": vela_run,
             "flags": {k: v for k, v in fl.items() if k not in ("why",)}, "why": fl.get("why", []),
@@ -1244,21 +1401,34 @@ class Reporter:
         files["versions.json"] = json.dumps({"versions": vers, "system": A.obj(sysinfo)}, ensure_ascii=False, indent=1)
         if kernel is not None:
             # RPT6 (2026-11-11): kernel_gpu.txt was 1 byte in all 7 player reports: no way to tell "no access", "wrong window" and
-            # "the kernel said nothing about the GPU". The first line now says which: the window and how many kernel lines it held
+            # "the kernel said nothing about the GPU". Never falsely print "(none: no GPU hang...)" when 0 kernel lines were read!
             tf = lambda x: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(x))  # noqa: E731
-            head = (f"# kernel journal {tf(start)} .. {tf(end)}: {getattr(self, 'kernel_total', 0)} kernel lines in the run window, "
-                    f"{len(kernel)} about the GPU / display" + ("" if kernel else " (none: no GPU hang, fault or reset was logged)"))
+            ktot = getattr(self, "kernel_total", 0)
+            ksrc = getattr(self, "kernel_source", "journal")
+            if kernel:
+                suffix = ""
+            elif ktot > 0:
+                suffix = " (none: no GPU hang, fault or reset was logged)"
+            elif getattr(self, "journal_restricted", False):
+                suffix = " (kernel journal restricted: no systemd-journal group, and dmesg unavailable)"
+            else:
+                suffix = " (kernel journal empty or restricted; dmesg unavailable)"
+            src_tag = "dmesg" if ksrc == "dmesg" else "kernel journal"
+            head = (f"# {src_tag} {tf(start)} .. {tf(end)}: {ktot} kernel lines in the run window, "
+                    f"{len(kernel)} about the GPU / display{suffix}")
             files["kernel_gpu.txt"] = head + "\n" + (A("\n".join(kernel)) + "\n" if kernel else "")
-            meta["kernel_lines"] = getattr(self, "kernel_total", 0)
+            meta["kernel_lines"] = ktot
         else:
             files["kernel_gpu.txt"] = "# kernel journal not readable (journalctl failed)\n"
         gsc_parts = []
         if gsc is not None:
             gsc_parts.append(A("\n".join(gsc)))
+        layer_log_parts = []
         for tag, fname in (("vela-npufg log", f"npufg-{appid}.log"), ("vela-npusr log", f"npusr-{appid}.log")):
             lt = read_text(os.path.join(self.live_tmp, fname), 0, 64 << 10)
             if lt and lt.strip():
-                gsc_parts.append(f"# === {tag} ({fname}) ===\n" + A(lt).rstrip("\n"))
+                layer_log_parts.append(f"# === {tag} ({fname}) ===\n" + A(lt).rstrip("\n"))
+        gsc_parts.extend(layer_log_parts)
         if se_block is not None:
             # Kept inside gamescope.txt (relay allowlist rejects unknown filenames like game_stderr.txt with 422)
             gsc_parts.append(se_block)
@@ -1287,7 +1457,7 @@ class Reporter:
             data = self._zip(files)
         if len(data) > MAX_ZIP and se_block is not None:
             trim_se = A(read_text(se_path, 64 << 10, 512 << 10) or "")
-            parts = ([A("\n".join(gsc))] if gsc is not None else []) + [trim_se]
+            parts = ([A("\n".join(gsc))] if gsc is not None else []) + layer_log_parts + [trim_se]
             files["gamescope.txt"] = "\n\n".join(parts).rstrip("\n") + "\n"
             data = self._zip(files)
         if len(data) > MAX_ZIP:
@@ -1407,11 +1577,17 @@ class Reporter:
                 last_err = None
                 break
             except urllib.error.HTTPError as e:
-                self._write("sent.json", self.sent_times() + [self.now()])   # the relay answered with an error: its limit counts
                 try:
                     ans = json.loads(e.read(4096).decode("utf-8", "replace") or "{}")
                 except ValueError:
                     ans = {}
+                if e.code in (502, 503, 504) and attempt < len(SEND_RETRY_BACKOFFS):
+                    delay = SEND_RETRY_BACKOFFS[attempt]
+                    self.log(f"report: send {local_id} attempt {attempt + 1} got HTTP {e.code}, retrying in {delay}s")
+                    self._sleep(delay)
+                    continue
+                if e.code < 500:
+                    self._write("sent.json", self.sent_times() + [self.now()])   # count 4xx relay answers, never transient 5xx
                 raise RuntimeError(f"relay:{e.code}:{str(ans.get('error') or '')[:80]}")
             except (urllib.error.URLError, OSError, ValueError) as e:
                 last_err = e

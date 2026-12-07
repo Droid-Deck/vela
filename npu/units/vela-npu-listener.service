@@ -6,7 +6,8 @@
 Description=Vela NPU: cDSP guest-OS listener (cdsprpcd) for fsr4npud
 # vela-npu-setup.service waits for the device node (a ConditionPathExists on it raced its creation at boot).
 Requires=vela-npu-setup.service
-After=vela-npu-setup.service
+Conflicts=cdsprpcd.service
+After=vela-npu-setup.service cdsprpcd.service
 StopWhenUnneeded=yes
 
 [Service]

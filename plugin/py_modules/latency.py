@@ -21,12 +21,13 @@ import shutil
 import time
 
 import gameutil
+import launchers
 import sgsr3
 
 SECTION = "SystemSettings"
 KEY = "r.OneFrameThreadLag"
 VALUE = "0"
-CONFIG_DIRS = ("WindowsNoEditor", "Windows", "WinGDK")
+CONFIG_DIRS = ("WindowsNoEditor", "Windows", "WinGDK", "WindowsClient")
 
 
 def _md5_bytes(b):
@@ -46,9 +47,15 @@ def find_engine_ini(home, appid, scan):
     if not project:
         return None, False
     roots = []
+    pfxs = []
+    if scan.get("prefix"):
+        pfxs.append(scan["prefix"])
     pfx = gameutil.prefix_dir(home, appid)
-    if pfx:
-        roots.append(os.path.join(pfx, "drive_c", "users", "steamuser", "AppData", "Local", project, "Saved", "Config"))
+    if pfx and pfx not in pfxs:
+        pfxs.append(pfx)
+    for p in pfxs:
+        user_dir = launchers.prefix_user(p)
+        roots.append(os.path.join(user_dir, "AppData", "Local", project, "Saved", "Config"))
     if scan.get("install_dir"):
         roots.append(os.path.join(scan["install_dir"], project, "Saved", "Config"))
     dirs = [os.path.join(r, d) for r in roots for d in CONFIG_DIRS if os.path.isdir(os.path.join(r, d))]

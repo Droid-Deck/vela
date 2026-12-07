@@ -1,12 +1,12 @@
 #!/bin/sh
-# Builds the rootless Vela NPU user bundle, package 36: vela-npu-user-36.tar.zst (Vela v0.21.0).
+# Builds the rootless Vela NPU user bundle, package 37: vela-npu-user-37.tar.zst (Vela v0.22.0).
 # Extracts atomically into ~/.local/share/vela/npu/ for rootless Armada Store (armadaOS PR #1035+).
-# Excludes OS-provided cdsprpcd, libcdsp_default_listener.so*, fastrpc_shell_unsigned_3, libc++.so.1, libc++abi.so.1.
+# Excludes OS-provided cdsprpcd, libcdsprpc.so*, libcdsp_default_listener.so*, fastrpc_shell_unsigned_3, libc++.so.1, libc++abi.so.1.
 # Reproducible: fixed SOURCE_DATE_EPOCH, owner=0/group=0, sorted tar, single-threaded zstd -19.
 set -e
 umask 022
 export LC_ALL=C
-VER=36
+VER=37
 EPOCH=1761955200   # 2025-11-01 00:00 UTC
 export SOURCE_DATE_EPOCH=$EPOCH
 dnf -y -q install tar zstd patchelf binutils >/dev/null 2>&1 || true
@@ -53,10 +53,8 @@ install -m 0755 "$NB/fsr4npud.stripped" "$T/bin/fsr4npud"
 install -m 0755 "$NB/fsr4npu-check" "$T/bin/fsr4npu-check"
 patchelf --force-rpath --set-rpath '$ORIGIN/../lib' "$T/bin/fsr4npud"
 
-# FastRPC client library only (cdsprpcd & libcdsp_default_listener are OS-provided in PR #1035)
-install -m 0755 "$FR/lib/libcdsprpc.so.1.0.0" "$T/lib/"
-ln -s libcdsprpc.so.1.0.0 "$T/lib/libcdsprpc.so.1"
-ln -s libcdsprpc.so.1 "$T/lib/libcdsprpc.so"
+# FastRPC client & listener libraries (libcdsprpc.so*, libcdsp_default_listener.so*, cdsprpcd) are OS-provided
+# in Armada's fastrpc RPM (built with libyaml for /usr/share/hexagon-dsp/conf.d/armada.yaml); do NOT shadow them!
 
 # QNN host libraries + 12 HTP skels (verified unmodified by SHA256)
 echo "$QNN_HOST_FILES" | while read -r sha dst src; do
@@ -72,9 +70,37 @@ done
 
 # Graphs across v73, low4, v79, v81 + ANF (v73)
 GRAPH_LIST="nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf4_exact nf4_k1h_452 nf4up_k1h_452 nf4_k1h_405 nf4up_k1h_405 nf4_k1h_400 nf4up_k1h_400 nf4_k1h_324 nf4up_k1h_324 nf4_k1h_270 nf4up_k1h_270 nf4_k1h_720_1440p"
-SR_LIST="cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny4x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast"
-FG_LIST="mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16 rife425_lite_256x160_pyr_gs16 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_288x160_pyr_gs16"
+SR_LIST="cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny4x32_m2x_600_d2s2 cunny8x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny8x32_m15x_800_d2s3 cunny4x32_m2x_720_d2s2 cunny8x32_m2x_720_d2s2 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 cunny8x32_m15x_960_1712_d2s3 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast"
+SR_V79_OPT=""
+FG_LIST="mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_288x160_pyr_gs16_b23 rife415_lite_256x160_pyr_gs16_b23 rife415_lite_224x128_pyr_gs16_b23"
 ANF_LIST="anf360s32 anf480s32 anf540s32 anf648s32 anf720s32"
+
+install_graph() {
+  src="$1"; dst="$2"
+  if [ -L "$src" ]; then
+    ln -sf "$(readlink "$src")" "$dst"
+  elif [ -f "$src" ]; then
+    install -m 0644 "$src" "$dst"
+  fi
+}
+apply_symlinks_txt() {
+  sf="$1"; dstdir="$2"; tree="${3:-}"
+  [ -f "$sf" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ""|\#*) continue;; esac
+    clean=$(printf '%s' "$line" | sed 's/->/ /g')
+    set -- $clean
+    if [ $# -ge 3 ]; then
+      [ -n "$tree" ] && [ "$1" != "$tree" ] && continue
+      lnk="$2"; tgt="$3"
+    elif [ $# -ge 2 ]; then
+      lnk="$1"; tgt="$2"
+    else
+      continue
+    fi
+    [ -e "$dstdir/$tgt" ] && ln -sf "$tgt" "$dstdir/$lnk"
+  done < "$sf"
+}
 
 for u in $GRAPH_LIST; do
   install -m 0644 "$G/$u.bin" "$T/graphs/$u.bin"
@@ -87,16 +113,28 @@ for u in $ANF_LIST; do
   install -m 0644 "$GANF/$u.bin" "$T/graphs/$u.bin"
 done
 for u in $SR_LIST; do
-  install -m 0644 "$GSR/ctx_v73/$u.bin" "$T/graphs/$u.bin"
-  install -m 0644 "$GSR/ctx_low4/$u.bin" "$T/graphs/low4/$u.bin"
-  install -m 0644 "$GSR/ctx_v79/$u.bin" "$T/graphs/v79/$u.bin"
-  [ -n "$G81" ] && install -m 0644 "$GSR/ctx_v81/$u.bin" "$T/graphs/v81/$u.bin"
+  install_graph "$GSR/ctx_v73/$u.bin" "$T/graphs/$u.bin"
+  install_graph "$GSR/ctx_low4/$u.bin" "$T/graphs/low4/$u.bin"
+  install_graph "$GSR/ctx_v79/$u.bin" "$T/graphs/v79/$u.bin"
+  [ -n "$G81" ] && install_graph "$GSR/ctx_v81/$u.bin" "$T/graphs/v81/$u.bin"
+done
+for u in $SR_V79_OPT; do
+  [ -e "$GSR/ctx_v73/$u.bin" ] && install_graph "$GSR/ctx_v73/$u.bin" "$T/graphs/$u.bin"
+  [ -e "$GSR/ctx_v79/$u.bin" ] && install_graph "$GSR/ctx_v79/$u.bin" "$T/graphs/v79/$u.bin"
+  [ -n "$G81" ] && [ -e "$GSR/ctx_v81/$u.bin" ] && install_graph "$GSR/ctx_v81/$u.bin" "$T/graphs/v81/$u.bin"
 done
 for u in $FG_LIST; do
-  install -m 0644 "$GFG/v73/$u.bin" "$T/graphs/$u.bin"
-  install -m 0644 "$GFG/low4/$u.bin" "$T/graphs/low4/$u.bin"
-  install -m 0644 "$GFG/v79/$u.bin" "$T/graphs/v79/$u.bin"
-  [ -n "$G81" ] && install -m 0644 "$GFG/v81/$u.bin" "$T/graphs/v81/$u.bin"
+  install_graph "$GFG/v73/$u.bin" "$T/graphs/$u.bin"
+  install_graph "$GFG/low4/$u.bin" "$T/graphs/low4/$u.bin"
+  install_graph "$GFG/v79/$u.bin" "$T/graphs/v79/$u.bin"
+  [ -n "$G81" ] && install_graph "$GFG/v81/$u.bin" "$T/graphs/v81/$u.bin"
+done
+for sf in "${SYMLINKS_FILE:-}" "$GFG/symlinks.txt" "$GSR/symlinks.txt"; do
+  [ -n "$sf" ] && [ -f "$sf" ] || continue
+  apply_symlinks_txt "$sf" "$T/graphs" v73
+  apply_symlinks_txt "$sf" "$T/graphs/low4" low4
+  apply_symlinks_txt "$sf" "$T/graphs/v79" v79
+  [ -n "$G81" ] && apply_symlinks_txt "$sf" "$T/graphs/v81" v81
 done
 
 # Licenses
@@ -110,14 +148,13 @@ echo "$QLIC_FILES" | while read -r sha src dst; do
 done
 
 cat > "$T/licenses/README.txt" <<R
-Vela NPU rootless user bundle, package $VER (Vela v0.21.0).
+Vela NPU rootless user bundle, package $VER (Vela v0.22.0).
 Installed into ~/.local/share/vela/npu/ with a systemd user service (~/.config/systemd/user/vela-npu.service).
-Uses OS-provided cdsprpcd.service and DSP shell (/usr/lib/rfsa/adsp/fastrpc_shell_unsigned_3, libc++.so.1, libc++abi.so.1).
+Uses OS-provided cdsprpcd.service, libcdsprpc.so.1, and DSP shell (/usr/share/hexagon-dsp/..., fastrpc_shell_unsigned_3, libc++.so.1, libc++abi.so.1).
 Qualcomm AI Engine Direct SDK runtime $QAIRT_VER, redistributed unmodified (18 files: 6 host libs + 12 HTP skels for V73/V75/V79/V81).
 Licence: Qualcomm AI Stack License (Qualcomm-AI-Stack-LICENSE.pdf) and QNN_NOTICE.txt, unchanged. Distributed only as part of Vela.
-quic/fastrpc (BSD-3-Clause, fastrpc-BSD-3-Clause.txt): libcdsprpc built from source.
 fsr4npud: GPL-3.0-or-later with an additional permission (GPL-3.0 section 7) to link with and load the Qualcomm AI Engine Direct runtime.
-NOT in this bundle: cdsprpcd, libcdsp_default_listener.so*, fastrpc_shell_unsigned_3, libc++.so.1, libc++abi.so.1.
+NOT in this bundle: cdsprpcd, libcdsprpc.so*, libcdsp_default_listener.so*, fastrpc_shell_unsigned_3, libc++.so.1, libc++abi.so.1.
 R
 
 cat > "$T/release.env" <<R
@@ -134,7 +171,7 @@ cd "$T"
 fail=0
 
 # 1. Excluded OS-provided files must NEVER be bundled
-for q in cdsprpcd libcdsp_default_listener.so libcdsp_default_listener.so.1 libcdsp_default_listener.so.1.0.0 fastrpc_shell_unsigned_3 libc++.so.1 libc++abi.so.1; do
+for q in cdsprpcd libcdsprpc.so libcdsprpc.so.1 libcdsprpc.so.1.0.0 libcdsp_default_listener.so libcdsp_default_listener.so.1 libcdsp_default_listener.so.1.0.0 fastrpc_shell_unsigned_3 libc++.so.1 libc++abi.so.1; do
   if [ -n "$(find . -name "$q")" ]; then
     echo "FORBIDDEN OS FILE IN USER BUNDLE: $q"
     fail=1

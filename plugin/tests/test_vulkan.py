@@ -41,7 +41,7 @@ assert 'self._models(v["kind"], s3, bool(v.get("vulkan")), appid)' in src, "_mod
 
 # ---- 4. the ini: VulkanUpscaler follows the live model (fsr4 -> sgsr3); Vulkan spoofing stays "auto" unless explicitly asked
 VK = ("Upscalers", "VulkanUpscaler")
-for model, up in (("fsr3", "ffx"), ("dittosr", "ffx"), ("sgsr2", "sgsr2"), ("fsr4", "sgsr3"), ("fsr4fast", "sgsr2"), ("anf", "sgsr2"),
+for model, up in (("fsr3", "ffx"), ("dittosr", "ffx"), ("sgsr2", "sgsr2"), ("fsr4", "sgsr3"), ("fsr4fast", "sgsr3"), ("anf", "sgsr2"),
                   ("fsr4lite", "sgsr3"), (None, "sgsr2")):
     assert sgsr3.ini_values({"live_model": model})[VK] == up, (model, up)
 assert set(sgsr3.VULKAN_UPSCALER) == set(presets.MODELS), "every panel model has a Vulkan upscaler"

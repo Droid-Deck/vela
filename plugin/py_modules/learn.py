@@ -28,7 +28,9 @@ RX_WIN_EXE = re.compile(r"^(?:\\\\\?\\)?[A-Za-z]:[\\/].*\.exe$", re.I)
 RX_WINDOWS_DIR = re.compile(r"[\\/]windows[\\/]", re.I)
 # programs that come with a game or a launcher and are never the game
 RX_HELPER = re.compile(r"(crash|handler|report|webcore|webhelper|helper|launcher|^upc|xalia|^umu|setup|redist|unins|overlay|"
-                       r"service|updater|bootstrap|easyanticheat|battleye|cefprocess|subprocess)[^\\/]*\.exe$", re.I)
+                       r"service|updater|bootstrap|easyanticheat|battleye|cefprocess|subprocess|"
+                       r"redprelauncher|redlauncher|larilauncher|dowser|eadesktop|link2ea|socialclub|"
+                       r"qtwebengine|iscriptevaluator)[^\\/]*\.exe$", re.I)
 ENV_KEYS = (b"SteamAppId", b"SteamGameId", b"STEAM_COMPAT_APP_ID", b"WINEPREFIX", b"STEAM_COMPAT_DATA_PATH")
 MAX_DEPTH = 6
 MAX_ENTRIES = 40000

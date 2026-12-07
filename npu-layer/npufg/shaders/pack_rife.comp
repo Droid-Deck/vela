@@ -8,7 +8,8 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 layout(local_size_x = 16, local_size_y = 8) in;
-layout(constant_id = 0) const uint SPEC_HDR_MODE = 3u; // 0: SDR, 1: scRGB, 2: PQ, 3: dynamic pc.isHdrFloat
+layout(constant_id = 0) const uint SPEC_HDR_MODE = 3u;       // 0: SDR, 1: scRGB, 2: PQ, 3: dynamic pc.isHdrFloat
+layout(constant_id = 1) const uint SPEC_USE_SMALL_PREV = 0u; // 1: read histSmall[prev] via texelFetch (-50% 1080p BW, restores THREAD128!)
 
 layout(set = 0, binding = 0) uniform mediump sampler2D uImg0;
 layout(set = 0, binding = 1) uniform mediump sampler2D uImg1;
@@ -21,15 +22,16 @@ layout(set = 0, binding = 3, std430) buffer CutBuf {
     uint sumLuma;     // word 2: sum(max(y0, y1) * 255) -- scene brightness for adaptive threshold
     uint highDiffCnt; // word 3: count of strongly changed cells
 } uCut;
+layout(set = 0, binding = 4) uniform mediump sampler2D uSmallPrev;
+layout(set = 0, binding = 5, rgba8) writeonly uniform image2D uSmallCur;
 
 layout(push_constant) uniform PC {
     int isHdrFloat; // 0: SDR, 1: linear scRGB FP16, 2: HDR10 PQ ST.2084
     int inW;
     int inH;
     float t;
+    int flags;      // bit0: writeSmallCur (store c1 into uSmallCur for next frame's histSmall[prev])
 } pc;
-
-shared uint sWgSum[4];
 
 float16_t smoothsteph(float16_t e0, float16_t e1, float16_t x) {
     float16_t u = clamp((x - e0) / (e1 - e0), float16_t(0.0), float16_t(1.0));
@@ -111,33 +113,44 @@ void main() {
         float16_t pqGain = (hdrMode == 2) ? float16_t(1.45) : float16_t(1.0);
 
         uint base = (uint(gid.y) * uint(quadW) + uint(gid.x)) * 7u;
-        vec2 uv = vec2((float(gid.x * 4) + 0.5) * invDims.x, (float(gid.y) + 0.5) * invDims.y);
+        int x0 = gid.x * 4;
+        vec2 uv = vec2((float(x0) + 0.5) * invDims.x, (float(gid.y) + 0.5) * invDims.y);
+        bool writeSmall = ((pc.flags & 1) != 0);
 
         // Stream 1 pixel pair at a time -> minimal live registers (<=12r = 8 waves/SP on Adreno 740 THREAD128!)
-        f16vec3 c0 = samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
+        // When SPEC_USE_SMALL_PREV != 0u, uImg0 is read from L2-resident histSmall[prev] (-50% 1080p BW & ALU!)
+        f16vec3 c0 = (SPEC_USE_SMALL_PREV != 0u) ? f16vec3(texelFetch(uSmallPrev, ivec2(x0 + 0, gid.y), 0).rgb)
+                                                 : samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
         f16vec3 c1 = samplePreserveThin(uImg1, uv, invDims, lw, hdrMode);
+        if (writeSmall) imageStore(uSmallCur, ivec2(x0 + 0, gid.y), vec4(vec3(c1), 1.0));
         uOut.data[base + 0u] = packUnorm4x8(vec4(float(c0.r), float(c0.g), float(c0.b), float(c1.r)));
         f16vec2 carryA = c1.gb;
         packedStats += accumCutPacked(c0, c1, lw, pqGain);
 
         uv.x += invDims.x;
-        c0 = samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
+        c0 = (SPEC_USE_SMALL_PREV != 0u) ? f16vec3(texelFetch(uSmallPrev, ivec2(x0 + 1, gid.y), 0).rgb)
+                                         : samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
         c1 = samplePreserveThin(uImg1, uv, invDims, lw, hdrMode);
+        if (writeSmall) imageStore(uSmallCur, ivec2(x0 + 1, gid.y), vec4(vec3(c1), 1.0));
         uOut.data[base + 1u] = packUnorm4x8(vec4(float(carryA.x), float(carryA.y), tNorm, float(c0.r)));
         uOut.data[base + 2u] = packUnorm4x8(vec4(float(c0.g), float(c0.b), float(c1.r), float(c1.g)));
         float16_t carryB = c1.b;
         packedStats += accumCutPacked(c0, c1, lw, pqGain);
 
         uv.x += invDims.x;
-        c0 = samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
+        c0 = (SPEC_USE_SMALL_PREV != 0u) ? f16vec3(texelFetch(uSmallPrev, ivec2(x0 + 2, gid.y), 0).rgb)
+                                         : samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
         c1 = samplePreserveThin(uImg1, uv, invDims, lw, hdrMode);
+        if (writeSmall) imageStore(uSmallCur, ivec2(x0 + 2, gid.y), vec4(vec3(c1), 1.0));
         uOut.data[base + 3u] = packUnorm4x8(vec4(float(carryB), tNorm, float(c0.r), float(c0.g)));
         uOut.data[base + 4u] = packUnorm4x8(vec4(float(c0.b), float(c1.r), float(c1.g), float(c1.b)));
         packedStats += accumCutPacked(c0, c1, lw, pqGain);
 
         uv.x += invDims.x;
-        c0 = samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
+        c0 = (SPEC_USE_SMALL_PREV != 0u) ? f16vec3(texelFetch(uSmallPrev, ivec2(x0 + 3, gid.y), 0).rgb)
+                                         : samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
         c1 = samplePreserveThin(uImg1, uv, invDims, lw, hdrMode);
+        if (writeSmall) imageStore(uSmallCur, ivec2(x0 + 3, gid.y), vec4(vec3(c1), 1.0));
         uOut.data[base + 5u] = packUnorm4x8(vec4(tNorm, float(c0.r), float(c0.g), float(c0.b)));
         uOut.data[base + 6u] = packUnorm4x8(vec4(float(c1.r), float(c1.g), float(c1.b), tNorm));
         packedStats += accumCutPacked(c0, c1, lw, pqGain);
@@ -146,28 +159,11 @@ void main() {
     uvec4 localStats = uvec4(packedStats.x & 0xFFFFu, packedStats.x >> 16u,
                              packedStats.y & 0xFFFFu, packedStats.y >> 16u);
     uvec4 sgSum = subgroupAdd(localStats);
-    if (gl_NumSubgroups == 1u) {
-        if (subgroupElect()) {
-            if (sgSum.x != 0u) atomicAdd(uCut.sumDy, sgSum.x);
-            if (sgSum.y != 0u) atomicAdd(uCut.sumWeber, sgSum.y);
-            if (sgSum.z != 0u) atomicAdd(uCut.sumLuma, sgSum.z);
-            if (sgSum.w != 0u) atomicAdd(uCut.highDiffCnt, sgSum.w);
-        }
-    } else {
-        if (gl_LocalInvocationIndex < 4u) sWgSum[gl_LocalInvocationIndex] = 0u;
-        barrier();
-        if (subgroupElect()) {
-            if (sgSum.x != 0u) atomicAdd(sWgSum[0], sgSum.x);
-            if (sgSum.y != 0u) atomicAdd(sWgSum[1], sgSum.y);
-            if (sgSum.z != 0u) atomicAdd(sWgSum[2], sgSum.z);
-            if (sgSum.w != 0u) atomicAdd(sWgSum[3], sgSum.w);
-        }
-        barrier();
-        if (gl_LocalInvocationIndex == 0u) {
-            if (sWgSum[0] != 0u) atomicAdd(uCut.sumDy, sWgSum[0]);
-            if (sWgSum[1] != 0u) atomicAdd(uCut.sumWeber, sWgSum[1]);
-            if (sWgSum[2] != 0u) atomicAdd(uCut.sumLuma, sWgSum[2]);
-            if (sWgSum[3] != 0u) atomicAdd(uCut.highDiffCnt, sWgSum[3]);
-        }
+    // Zero-LM, zero-barrier direct subgroup leader atomicAdd (removes 2x barrier() Wave64 trap on Adreno 830/840!)
+    if (subgroupElect()) {
+        if (sgSum.x != 0u) atomicAdd(uCut.sumDy, sgSum.x);
+        if (sgSum.y != 0u) atomicAdd(uCut.sumWeber, sgSum.y);
+        if (sgSum.z != 0u) atomicAdd(uCut.sumLuma, sgSum.z);
+        if (sgSum.w != 0u) atomicAdd(uCut.highDiffCnt, sgSum.w);
     }
 }

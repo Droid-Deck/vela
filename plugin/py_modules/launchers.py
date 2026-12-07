@@ -34,6 +34,8 @@ LUTRIS_FLATPAK = "net.lutris.lutris"
 BOTTLES_FLATPAK = "com.usebottles.bottles"
 # Windows store clients a shortcut may start through Proton (NonSteamLaunchers and the like): the game is elsewhere
 WINDOWS_LAUNCHERS = {"epicgameslauncher.exe", "upc.exe", "ubisoftconnect.exe", "galaxyclient.exe", "eadesktop.exe",
+                     "ealauncher.exe", "link2ea.exe", "launcher.exe", "riotclientservices.exe", "hoyoplay.exe",
+                     "launcher_epic.exe", "prismlauncher.exe", "heroic.exe",
                      "origin.exe", "battle.net.exe", "battle.net launcher.exe", "amazon games.exe", "itch.exe",
                      "rockstar games launcher.exe", "playnite.desktopapp.exe",
                      "playnite.fullscreenapp.exe", "legacygames.exe", "humble app.exe"}

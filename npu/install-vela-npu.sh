@@ -1,25 +1,25 @@
 #!/bin/sh
-# Vela NPU system part, package 36: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR (CuNNy-4x24/4x32/8x32 2x & 1.5x SSAA incl. 1080p/1200p/1440p/1600p, QuickSRNet) & ML FrameGen 2.3 on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
+# Vela NPU system part, package 37: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR (CuNNy-4x24/4x32/8x32 2x & 1.5x SSAA incl. 1080p/1200p/1440p/1600p, QuickSRNet) & ML FrameGen 2.4 on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
 # Snapdragon 8 Gen 3, SM8650; Snapdragon 8 Elite, SM8750, experimental; Snapdragon 8 Elite Gen 5, SM8850, experimental).
 # Needs sudo ONCE (it adds a system extension, a udev rule and system services). Run in Desktop mode -> Konsole, game closed:
 #   curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh | sudo sh
 # What it does:
-#   1. downloads vela-npu-sysext-36.raw (hardened NPU daemon with SR+FG co-scheduling, adaptive power scaling & --auto-chip-dir, distro-agnostic ID=_any extension metadata, 18 zero-spill One-View v3 FSR 4 graphs incl. 1440p, 19 zero-spill Universal NPU SR graphs incl. CuNNy-4x32/8x32-NVL 1080p/1200p/1440p 2x & 1.5x SSAA, CuNNy-4x24-NVL 2x/1.5x/1440p/1600p & SESR-M11, 7 zero-spill ML FrameGen graphs incl. MIT Practical-RIFE v4.25-lite/v4.15-lite 288x160/256x160, O=2 mlfi_fused_320_w8a8 & U8 FG 2.0 across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
+#   1. downloads vela-npu-sysext-37.raw (hardened NPU daemon with RT scheduling, SSR auto-recovery, rootless diag ring, Auto/Eco/Perf power modes, 18 zero-spill One-View v3 FSR 4 graphs incl. 1440p, 24 zero-spill Universal NPU SR graphs incl. 16:10/1440p CuNNy 4x32/8x32, and deduplicated ML FrameGen 2.4 graphs incl. MIT Practical-RIFE v4.15-lite 288/256/224 b23 & v4.25-lite b34_split across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
 #      Qualcomm AI Engine Direct (QNN) runtime 2.47.0.260601, unmodified) and checks its sha256;
 #   2. reads the DSP shell and C++ runtime (3 files) read-only from your device's own dsp partition;
-#   3. installs both as systemd system extensions in /var/lib/extensions (nothing in armadaOS is overwritten), enables the
+#   3. installs both as systemd system extensions in /var/lib/extensions (with atomic rollback on failure), enables the
 #      NPU daemon, and checks each graph with a fixed input. Prints "Vela NPU: OK" or "Vela NPU: FAILED" + the reason.
-# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-36.raw>, --force.
+# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-37.raw>, --force.
 # The image carries the QNN runtime (no SDK download); library search paths: /usr/lib64/vela-npu only; root:root, umask 022.
 set -u
 umask 022
 export LC_ALL=C
-VER=36
-# TAG: the release that carries vela-npu-sysext-36.raw (Vela 0.21.0; the image is attached to that release as an asset)
-TAG=v0.21.0
+VER=37
+# TAG: the release that carries vela-npu-sysext-37.raw (Vela 0.22.0; the image is attached to that release as an asset)
+TAG=v0.22.0
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
-IMAGE_SHA256=5fc8cfcc77559bba3632ea3306e121e4c2c2ea25886f73938d11f10ade641f74
+IMAGE_SHA256=ea53d07b08cdb04f4c38b68b40c9a5a4af0c4d7900f20507c1c75fc556eb49c3
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.
@@ -82,8 +82,38 @@ fsr4npud_anf540s32 2077348c1927bdf2
 fsr4npud_anf648s32 6d7313cc7eb723af
 fsr4npud_anf720s32 92c727792706acad"
 
+BACKUP_DIR=/var/lib/vela-npu/.backup
+HAVE_BACKUP=0
 say() { printf '%s\n' "$*"; }
-fail() { say ""; say "Vela NPU: FAILED - $*"; say "Vela keeps running FSR 4 on the GPU."; exit 1; }
+dump_diag() {
+  say "  --- service status ---"
+  systemctl status "$UNIT" vela-npu-listener.service --no-pager -l 2>/dev/null | head -n 40 | sed 's/^/  /' || true
+  say "  --- device nodes ---"
+  ls -la /dev/fastrpc* /dev/dma_heap* 2>/dev/null | sed 's/^/  /' || true
+  say "  --- service journal (last 25 lines) ---"
+  journalctl -b -u vela-npu-listener.service -u "$UNIT" --no-pager -n 25 2>/dev/null | sed 's/^/  /' || true
+}
+rollback_sysext() {
+  [ "$HAVE_BACKUP" = 1 ] || return 0
+  say "== rolling back to previous Vela NPU package"
+  systemctl stop "$UNIT" vela-npu-listener.service 2>/dev/null || true
+  if [ -f "$BACKUP_DIR/armada-vela-npu.raw" ]; then
+    cp -a --reflink=auto "$BACKUP_DIR/armada-vela-npu.raw" "$EXT/armada-vela-npu.raw.rb" && mv -f "$EXT/armada-vela-npu.raw.rb" "$EXT/armada-vela-npu.raw" || true
+  fi
+  if [ -d "$BACKUP_DIR/armada-vela-npu-qnn" ]; then
+    rm -rf "$QDIR" && cp -a --reflink=auto "$BACKUP_DIR/armada-vela-npu-qnn" "$QDIR" || true
+  fi
+  systemd-sysext refresh >/dev/null 2>&1 || true
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl restart "$UNIT" >/dev/null 2>&1 || true
+  rm -rf "$BACKUP_DIR" 2>/dev/null || true
+  HAVE_BACKUP=0
+  say "VELA_NPU_ROLLED_BACK"
+}
+fail() {
+  [ "$HAVE_BACKUP" = 1 ] && { dump_diag; rollback_sysext; }
+  say ""; say "Vela NPU: FAILED - $*"; say "Vela keeps running FSR 4 on the GPU."; exit 1
+}
 
 LOCAL_IMAGE=""; FORCE=0
 while [ $# -gt 0 ]; do case "$1" in
@@ -117,7 +147,9 @@ esac
 USER_NAME=${SUDO_USER:-armada}; USER_HOME=$(getent passwd "$USER_NAME" | cut -d: -f6); USER_UID=$(id -u "$USER_NAME" 2>/dev/null || echo 1000)
 [ "$USER_UID" = 1000 ] || say "WARNING: the NPU daemon accepts only uid 1000 (the default armadaOS user); $USER_NAME has uid $USER_UID"
 for t in sha256sum systemd-sysext systemctl udevadm debugfs runuser pgrep; do command -v $t >/dev/null 2>&1 || fail "missing tool: $t"; done
-W=$(mktemp -d /tmp/vela-npu-install.XXXXXX) || fail "cannot make a temp folder"
+STAGE=${VELA_NPU_STAGE_DIR:-${TMPDIR:-/tmp}}
+mkdir -p "$STAGE" 2>/dev/null || STAGE=/tmp
+W=$(mktemp -d "$STAGE/vela-npu-install.XXXXXX") || fail "cannot make a temp folder"
 trap 'rm -rf "$W"' EXIT
 
 say "== 1. our image ($IMAGE)"
@@ -156,6 +188,14 @@ systemctl disable $OLD_UNITS "vela-npu-slot@*.socket" $UNIT 2>/dev/null || true
 n=0; while pgrep -x fsr4npud >/dev/null 2>&1 && [ $n -lt 15 ]; do sleep 1; n=$((n + 1)); done
 pgrep -x fsr4npud >/dev/null 2>&1 && fail "an NPU daemon is still running (pgrep fsr4npud): close the game and run this again"
 mkdir -p "$EXT" "$QDIR/usr/lib/rfsa/adsp" "$QDIR/usr/lib/extension-release.d"
+# Snapshot existing extension outside /var/lib/extensions for atomic rollback if refresh/start/check fails
+if [ -f "$EXT/armada-vela-npu.raw" ]; then
+  rm -rf "$BACKUP_DIR"
+  if mkdir -p "$BACKUP_DIR" && cp -a --reflink=auto "$EXT/armada-vela-npu.raw" "$BACKUP_DIR/armada-vela-npu.raw"; then
+    [ -d "$QDIR" ] && cp -a --reflink=auto "$QDIR" "$BACKUP_DIR/armada-vela-npu-qnn" || true
+    HAVE_BACKUP=1
+  fi
+fi
 # The first installer put the QNN host libraries here too; the image carries them now: move the old copies out of the extension
 [ -d "$QDIR/usr/lib64" ] && { mv "$QDIR/usr/lib64" "$W/old-r1-lib64" || fail "cannot move the old $QDIR/usr/lib64 aside"; }
 cp "$W/img" "$EXT/armada-vela-npu.raw.new" && mv -f "$EXT/armada-vela-npu.raw.new" "$EXT/armada-vela-npu.raw" || fail "cannot write $EXT"
@@ -202,7 +242,9 @@ fi
 [ $# -eq 0 ] || { echo "usage: vela-npu-update.sh [--check]" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "must run as root" >&2; exit 1; }
 URL="https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh"
-TMP=$(mktemp /tmp/vela-npu-upd.XXXXXX) || exit 1
+STAGE=${VELA_NPU_STAGE_DIR:-${TMPDIR:-/tmp}}
+mkdir -p "$STAGE" 2>/dev/null || STAGE=/tmp
+TMP=$(mktemp "$STAGE/vela-npu-upd.XXXXXX") || exit 1
 trap 'rm -f "$TMP"' EXIT
 echo "== 0. downloading latest Vela NPU installer from GitHub"
 curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 -o "$TMP" "$URL" || { echo "Vela NPU: FAILED - download failed ($URL)"; exit 1; }
@@ -252,13 +294,19 @@ npu_off() {
 systemctl stop cdsprpcd.service 2>/dev/null || true
 n=0; while pgrep -x cdsprpcd >/dev/null 2>&1 && [ $n -lt 5 ]; do sleep 1; n=$((n + 1)); done
 if ! systemctl restart $UNIT 2>/dev/null; then
-  npu_exit4 && npu_off
-  say "  --- service journal (last 20 lines) ---"
-  journalctl -b -u vela-npu-listener.service -u $UNIT --no-pager -n 20 2>/dev/null | sed 's/^/  /' || true
-  fail "$UNIT did not start (journalctl -b -u $UNIT -u vela-npu-listener)"
+  npu_exit4 && { rm -rf "$BACKUP_DIR" 2>/dev/null || true; HAVE_BACKUP=0; npu_off; }
+  # Retry once if OS cdsprpcd.service respawned and caused AEE_EITEMBUSY
+  if journalctl -b -u vela-npu-listener.service -u $UNIT --no-pager -n 15 2>/dev/null | grep -qiE "eitembusy|exit.*32|cdsprpcd"; then
+    say "  retrying $UNIT after stopping cdsprpcd.service..."
+    systemctl stop cdsprpcd.service 2>/dev/null || true
+    sleep 1
+    systemctl restart $UNIT 2>/dev/null || { npu_exit4 && { rm -rf "$BACKUP_DIR" 2>/dev/null || true; HAVE_BACKUP=0; npu_off; }; fail "$UNIT did not start (journalctl -b -u $UNIT -u vela-npu-listener)"; }
+  else
+    fail "$UNIT did not start (journalctl -b -u $UNIT -u vela-npu-listener)"
+  fi
 fi
 sleep 3
-[ "$(systemctl is-active $UNIT)" = active ] || ! npu_exit4 || npu_off
+[ "$(systemctl is-active $UNIT)" = active ] || ! npu_exit4 || { rm -rf "$BACKUP_DIR" 2>/dev/null || true; HAVE_BACKUP=0; npu_off; }
 
 say "== 6. check every graph with a fixed input (each one is loaded in turn)"
 bad=0; nohash=0
@@ -296,7 +344,8 @@ $g FAILED ${h:-none}"; fi
   if mkdir -p "$(dirname "$ANF_FILE")" 2>/dev/null && printf '%s\n' "$ANF_TXT" > "$ANF_FILE" 2>/dev/null; then chown "$USER_NAME" "$(dirname "$ANF_FILE")" "$ANF_FILE" 2>/dev/null || true; fi
 else say "  ANF graphs are not checked on $CHIP (Adreno Neural Fusion runs on the Snapdragon 8 Gen 2 and 8 Gen 3 only for now)"; fi
 say "  Universal NPU Upscaler & AMD FSR 4.0.2 ML FrameGen graphs (on-demand QNN HTP)"
-for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny4x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16 rife425_lite_256x160_pyr_gs16 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_288x160_pyr_gs16; do s=fsr4npud_$g
+for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny4x32_m2x_600_d2s2 cunny8x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny8x32_m15x_800_d2s3 cunny4x32_m2x_720_d2s2 cunny8x32_m2x_720_d2s2 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_288x160_pyr_gs16_b23 rife415_lite_256x160_pyr_gs16_b23 rife415_lite_224x128_pyr_gs16_b23; do s=fsr4npud_$g
+  [ -e "/usr/lib64/vela-npu/$g.bin" ] || [ -e "/usr/lib64/vela-npu/v79/$g.bin" ] || [ -e "/usr/lib64/vela-npu/v81/$g.bin" ] || continue
   ok=0; tries=0; o=""
   while [ $tries -lt 3 ]; do tries=$((tries + 1))
     o=$(runuser -u "$USER_NAME" -- /usr/lib64/vela-npu/fsr4npu-check --name "$s" --runs 5 2>&1) || true
@@ -310,7 +359,7 @@ for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720
   else
     reason=$(echo "$o" | grep -m1 "^FAIL" || echo "$o" | tail -n 1)
     jlog=$(journalctl -b -u "$UNIT" --no-pager -n 15 2>/dev/null | grep -E "rc 0x|FAIL|failed|timeout|timed out" | tail -n 1 | sed 's/.*fsr4npud\[[0-9]*\]: *//')
-    if { [ "$g" = "mlfi_fused_320_w8a8" ] || [ "$g" = "mlfi_fg2_192_s160_3lvl_u8" ] || [ "$g" = "rife425_lite_288x160_pyr_gs16" ] || [ "$g" = "rife425_lite_256x160_pyr_gs16" ] || [ "$g" = "rife425_lite_288x160_pyr_gs16_b34" ] || [ "$g" = "rife415_lite_288x160_pyr_gs16" ]; } && { [ "$CHIP" = SM8750 ] || [ "$CHIP" = SM8850 ]; }; then
+    if { [ "$g" = "mlfi_fused_320_w8a8" ] || [ "$g" = "mlfi_fg2_192_s160_3lvl_u8" ] || [ "$g" = "rife425_lite_288x160_pyr_gs16_b34" ] || [ "$g" = "rife415_lite_288x160_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_256x160_pyr_gs16_b23" ] || [ "$g" = "rife415_lite_224x128_pyr_gs16_b23" ]; } && { [ "$CHIP" = SM8750 ] || [ "$CHIP" = SM8850 ]; }; then
       say "  WARN $g (optional optical-flow FG skipped on experimental $CHIP; service $up${reason:+: $reason})"
       [ -n "$jlog" ] && say "       daemon log: $jlog"
     else
@@ -322,10 +371,16 @@ for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720
 done
 [ $nohash = 0 ] || say "  $nohash graphs have no reference hash yet"
 if [ $bad = 0 ]; then
+  rm -rf "$BACKUP_DIR" 2>/dev/null || true
+  HAVE_BACKUP=0
   say ""; say "Vela NPU: OK - all NPU graphs checked work. Start your game again; the Vela panel shows \"on the NPU\"."
   [ "$CHIP" = SM8750 ] && say "Snapdragon 8 Elite (SM8750) is experimental: please report how it runs."
   [ "$CHIP" = SM8850 ] && say "Snapdragon 8 Elite Gen 5 (SM8850) is experimental on armadaOS: please report how it runs."
   exit 0
+fi
+if [ "$HAVE_BACKUP" = 1 ]; then
+  dump_diag
+  rollback_sysext
 fi
 say ""; say "Vela NPU: FAILED - $bad of the NPU graphs checked do not work. Logs: journalctl -b -u $UNIT -u vela-npu-listener"
 say "Reboot once and look at the Vela panel. To remove: uninstall-vela-npu.sh (with sudo)"

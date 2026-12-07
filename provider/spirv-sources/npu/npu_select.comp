@@ -1,13 +1,32 @@
 #version 450
-// GPU-timeline fallback. Reads the marker slot(s) the layer acked (or left as the CMD payload) and writes the
-// indirect dispatch arguments: ack OK + right seq -> GPU network passes 3..9 get 0 groups, unpack gets its groups;
-// anything else -> the GPU network runs, unpack gets 0 groups. So a frame never shows without a network result.
-layout(local_size_x = 1) in;
-layout(set = 0, binding = 4, std430) readonly buffer M { uint w[]; } mk;
+// Optimized npu_select for FSR 4.1.2 Lite: parallel local_size_x=64 + 16-byte aligned indirect triples (stride 4)
+// 11 triples (44 words) + status word 44:
+//   slots 0..6 (words  0..27): GPU network passes 3..9 (!n)
+//   slot  7    (words 28..31): NPU 2D unpack_zc (n)
+//   slot  8    (words 32..35): GPU K1 (!n)
+//   slot  9    (words 36..39): NPU fused K1 (n)
+//   slot 10    (words 40..43): NPU 1D unpack non-ZC fallback (n)
+//   word 44                  : n ? 1u : 0u
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 4, std430) readonly buffer M { uvec4 w[]; } mk;
 layout(set = 0, binding = 5, std430) readonly buffer F { uint a[]; } full;
 layout(set = 0, binding = 6, std430) writeonly buffer L { uint a[]; } live;
-layout(push_constant) uniform P { uint kick, wait, seqLo, seqHi; } pc;
-bool ok(uint b) { return mk.w[b] == 0x414C4556u && mk.w[b + 1u] == 0x314B4356u && mk.w[b + 3u] == 0u && mk.w[b + 4u] == pc.seqLo && mk.w[b + 5u] == pc.seqHi; }
-void main() { bool n = ok(pc.kick) && (pc.wait == 0xffffffffu || ok(pc.wait));
-  for (uint i = 0u; i < 24u; i++) live.a[i] = ((i < 21u) != n) ? full.a[i] : 0u;
-  live.a[24] = n ? 1u : 0u; }
+layout(push_constant) uniform P { uint kick4, wait4, seqLo, seqHi; } pc;
+bool ok(uint b4) {
+    uvec4 h0 = mk.w[b4];
+    uvec4 h1 = mk.w[b4 + 1u];
+    return h0.x == 0x414C4556u && h0.y == 0x314B4356u && h0.w == 0u && h1.x == pc.seqLo && h1.y == pc.seqHi;
+}
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    if (i >= 45u) return;
+    bool n = ok(pc.kick4) && (pc.wait4 == 0xffffffffu || ok(pc.wait4));
+    if (i == 44u) {
+        live.a[44u] = n ? 1u : 0u;
+        return;
+    }
+    uint slot = i >> 2u;
+    bool isNpuSlot = (slot == 7u || slot >= 9u);
+    uint z = ((i & 3u) == 2u) ? 1u : 0u;
+    live.a[i] = (isNpuSlot == n) ? full.a[i] : z;
+}

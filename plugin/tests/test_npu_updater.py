@@ -85,6 +85,10 @@ class TestNpuUpdater(unittest.TestCase):
             open(shell, "w").close()
             self.assertTrue(npu_updater.rootless_os_ready(cdsp, (dropin,), (shell,), check_rw=lambda _: True))
             self.assertFalse(npu_updater.rootless_os_ready(cdsp, (dropin,), (shell,), check_rw=lambda _: False))
+            # Armada 20261206+ real drop-in & hexagon-dsp YAML paths must be recognized
+            self.assertIn("/usr/lib/systemd/system/cdsprpcd.service.d/10-armada.conf", npu_updater.OS_DROPIN_PATHS)
+            self.assertIn("/usr/lib/udev/rules.d/61-armada-fastrpc.rules", npu_updater.OS_DROPIN_PATHS)
+            self.assertIn("/usr/share/hexagon-dsp/conf.d/armada.yaml", npu_updater.OS_DSP_SHELL_PATHS)
 
             ext_raw = os.path.join(td, "armada-vela-npu.raw")
             ext_rel = os.path.join(td, "ext-rel")

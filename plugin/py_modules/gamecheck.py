@@ -40,10 +40,10 @@ API_MARKERS = {
 }
 # symbols of temporal upscalers linked into the binary (no DLL of their own in the folder)
 INPUT_MARKERS = {
-    b"ffxfsr2contextcreate": "FSR 2", b"ffx_fsr2_": "FSR 2",
+    b"ffxfsr2contextcreate": "FSR 2", b"ffx_fsr2_": "FSR 2", b"ffxfsr2getinterfacedx11": "FSR 2",
     b"ffxfsr3upscalercontextcreate": "FSR 3", b"ffx_fsr3upscaler": "FSR 3",
     b"nvsdk_ngx_d3d12_init": "DLSS", b"nvsdk_ngx_d3d11_init": "DLSS",
-    b"xessd3d12createcontext": "XeSS",
+    b"xessd3d12createcontext": "XeSS", b"xessd3d11createcontext": "XeSS",
     # VK1: the Vulkan inputs (OptiScaler's NVNGX_DLSS_Vk.cpp: DLSS, and FSR 2 / FSR 3.1 / XeSS through its NGX create)
     b"nvsdk_ngx_vulkan_init": "DLSS", b"nvsdk_ngx_vulkan_createfeature": "DLSS",
     b"xessvkcreatecontext": "XeSS", b"ffxfsr2getinterfacevk": "FSR 2",
@@ -51,7 +51,7 @@ INPUT_MARKERS = {
 # files next to the exe that name an API by themselves (Agility SDK, DXVK / vkd3d shipped by the game)
 API_FILES = {"d3d12core.dll": "dx12", "d3d12sdklayers.dll": "dx12"}
 API_DIRS = {"d3d12": "dx12"}
-ENGINE_DLLS = ("unityplayer.dll",)
+ENGINE_DLLS = ("unityplayer.dll", "gameassembly.dll", "cryrenderd3d11.dll", "cryrenderd3d12.dll")
 
 
 def _utf16(m):

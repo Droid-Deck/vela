@@ -80,9 +80,10 @@ class Plugin:
         # copying into the game folder when bwrap's overlay does not work for a game (sgsr3.overlay_ok)
         try:
             velakit.install_launcher(home, self.s3.kits_dir)
-            back = self.s3.kits_reinstall()  # V08: kits an uninstall (or an update) switched off for the launcher
-            if back:
-                decky.logger.info(f"kits on again after a reinstall: {back}")
+            if not self.user_settings.get_paused_all():
+                back = self.s3.kits_reinstall()  # V08: kits an uninstall (or an update) switched off for the launcher
+                if back:
+                    decky.logger.info(f"kits on again after a reinstall: {back}")
             synced = self.s3.kits_sync_paths()
             if synced:
                 decky.logger.info(f"kits paths synced to current settings dir: {synced}")
@@ -147,7 +148,21 @@ class Plugin:
         # the update check: GitHub's latest Vela release, once a day at most (py_modules/updater.py)
         self.upd = updater.Updater(settings, os.path.dirname(os.path.abspath(__file__)), log=decky.logger.info,
                                    ssl_context=report.ssl_context)
-        self.npu_upd = npu_updater.NpuUpdater(settings, log=decky.logger.info, ssl_context=report.ssl_context, home=home)
+        self.npu_upd = npu_updater.NpuUpdater(
+            settings, log=decky.logger.info, ssl_context=report.ssl_context, home=home,
+            on_complete=self._on_npu_update_done,
+        )
+        try:
+            self.user_settings.apply_npu_power_mode()
+        except Exception:
+            decky.logger.exception("npu power mode init")
+        # Immediate startup reconcile so Decky reloads mid-game keep GPU floor & run duration
+        try:
+            init_running = gameutil.running_appids()
+            self.rep.observe(init_running)
+            self.floor.reconcile(init_running)
+        except Exception:
+            decky.logger.exception("startup reconcile")
         # 0.8.15: the panel lost the window pick, the stretch, the render pick, the NPU toggle, the NPU mode and the advanced
         # section; the clocks they left go back to Vela's defaults once (no control for them any more)
         self._win_restart = set()  # games whose Steam window the panel put back to 1920x1080 while they ran
@@ -192,6 +207,9 @@ class Plugin:
                 await self._step(self.live.ensure)
                 if getattr(self, "npu_extra", None) is not None:
                     await self._step(self.npu_extra.ensure_live)
+                us = getattr(self, "user_settings", None)
+                if us is not None and us.get_npu_power_mode() == "auto" and us.get_auto_eco_battery():
+                    await asyncio.to_thread(us.apply_npu_power_mode)
                 if self.up.reset_pending:  # Gamescope was not up at plugin start
                     await self._step(self.up.restore_steam_filter)
                 # V14 (audit 2026-11-09): the full check of a closed set-up game (the last run's log kept, every kit file
@@ -432,7 +450,9 @@ class Plugin:
                         self.npu_extra.sync_manifests()
                     except (OSError, ValueError) as e:
                         decky.logger.error(f"npu_extra: layer manifests: {e}")
-        running = gameutil.running_appids()
+        rs_cache = self.__dict__.setdefault("_run_started_cache", {})
+        need_start = (appid,) if (appid not in rs_cache) else ()
+        running, started_map = gameutil.proc_snapshot(want_started=need_start)
         self._learn(appid, running)  # 0.8.26: a launcher's shortcut that runs: where its game is (the scan below uses it)
         self._mirror_live(running)
         if getattr(self, "rep", None):
@@ -447,11 +467,12 @@ class Plugin:
             self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: launch}
         # V03 (audit 2026-11-09): a log older than this run's start is the previous run's: not shown as this run's state
         # Cache run_started per running session so 1.5s QAM polls do not re-scan /proc every time.
-        rs_cache = self.__dict__.setdefault("_run_started_cache", {})
         if appid in running:
             started = rs_cache.get(appid)
             if started is None:
-                started = gameutil.run_started(appid)
+                started = started_map.get(str(appid))
+                if started is None:
+                    started = gameutil.run_started(appid)
                 if started is not None:
                     rs_cache[appid] = started
         else:
@@ -495,7 +516,10 @@ class Plugin:
             if cfg:
                 self.cfg.ensure(appid, scan.get("install_dir"), cfg, appid in running)
                 s3["game_cfg"] = self.cfg.status(appid)
-        launch_warnings = sgsr3.detect_launch_warnings(launch_seen, dev=getattr(self, "dev", None), appid=appid)
+        launch_warnings = sgsr3.detect_launch_warnings(
+            launch_seen, dev=getattr(self, "dev", None), appid=appid,
+            home=getattr(self.s3, "home", None),
+        )
         out = {"appid": appid, "running": appid in running, "scan": scan, "sgsr3": s3, "anygame": ag,
                "latency": lat, "suggest": suggest(scan, s3, ag), "npu_extra": nx_st,
                "launch_warnings": launch_warnings,
@@ -503,7 +527,7 @@ class Plugin:
                "run_secs": max(0, int(time.time() - started)) if started else None}
         self._cur_running = running
         try:
-            out.update(self._model_state(appid, out, window))
+            out.update(self._model_state(appid, out, window, started=started))
         finally:
             self._cur_running = None
         try:
@@ -532,13 +556,27 @@ class Plugin:
                 out["advisor"] = None
         us = getattr(self, "user_settings", None)
         out["lang"] = us.get_lang() if us is not None else user_settings_mod.DEFAULT_LANG
+        out["npu_power_mode"] = us.get_npu_power_mode() if us is not None else user_settings_mod.DEFAULT_NPU_POWER_MODE
+        out["auto_eco_battery"] = us.get_auto_eco_battery() if us is not None else True
+        out["paused_all"] = us.get_paused_all() if us is not None else False
+        nu = getattr(self, "npu_upd", None)
+        if nu is not None:
+            try:
+                out["npu_has_update"] = bool(nu.cached_has_update())
+            except Exception:
+                out["npu_has_update"] = False
         return out
 
-    # ---- UI settings (language persistence, py_modules/settings.py) ----
+    # ---- UI settings (language, NPU power mode, global pause: py_modules/ui_settings.py) ----
 
     def _get_settings(self):
         us = getattr(self, "user_settings", None)
-        return us.get_all() if us is not None else {"lang": user_settings_mod.DEFAULT_LANG}
+        return us.get_all() if us is not None else {
+            "lang": user_settings_mod.DEFAULT_LANG,
+            "npu_power_mode": user_settings_mod.DEFAULT_NPU_POWER_MODE,
+            "auto_eco_battery": True,
+            "paused_all": False,
+        }
 
     def _set_lang(self, code):
         us = getattr(self, "user_settings", None)
@@ -546,11 +584,63 @@ class Plugin:
             return {"lang": user_settings_mod.normalize_lang(code)}
         return {"lang": us.set_lang(code)}
 
+    def _set_npu_power_mode(self, mode, auto_eco_battery=None):
+        us = getattr(self, "user_settings", None)
+        if us is None:
+            return {"npu_power_mode": user_settings_mod.normalize_npu_power_mode(mode), "auto_eco_battery": True}
+        return us.set_npu_power_mode(mode, auto_eco_battery=auto_eco_battery)
+
+    def _set_paused_all(self, paused):
+        paused = bool(paused)
+        us = getattr(self, "user_settings", None)
+        if us is not None:
+            us.set_paused_all(paused)
+        s3 = getattr(self, "s3", None)
+        if s3 is not None:
+            if paused:
+                s3.kits_uninstall()
+            else:
+                s3.kits_reinstall()
+        nx = getattr(self, "npu_extra", None)
+        if nx is not None:
+            for aid, st in nx._all_states().items():
+                if paused:
+                    if st.get("fg"):
+                        nx.write_live_fg(aid, False)
+                    if str(st.get("sr") or "off").lower() != "off":
+                        nx.write_live_sr(aid, "off")
+                else:
+                    if st.get("fg"):
+                        nx.write_live_fg(
+                            aid, True, st.get("fg_mult", 2), st.get("fg_cap", 0),
+                            npu_extra.normalize_fg_quality(st.get("fg_quality")),
+                            lowfps_guard=st.get("fg_lowfps_guard", True),
+                            target_fps=npu_extra.normalize_fg_target_fps(st.get("fg_target_fps")),
+                        )
+                    sr_m, sr_r = npu_extra.normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
+                    if sr_m != "off":
+                        nx.write_live_sr(
+                            aid, sr_m, sr_r, bool(st.get("sr_temporal")),
+                            npu_extra.normalize_sr_sharp(st.get("sr_sharp")),
+                            in_res=npu_extra.normalize_sr_in_res(st.get("sr_in_res")),
+                        )
+        return {"paused_all": paused}
+
     async def get_settings(self):
-        return await self._run(self._get_settings)
+        return await self._run(self._get_settings, lock=False)
 
     async def set_lang(self, code):
-        return await self._run(self._set_lang, str(code))
+        return await self._run(self._set_lang, str(code), lock=False)
+
+    async def set_npu_power_mode(self, mode, auto_eco_battery=None):
+        return await self._run(
+            self._set_npu_power_mode, str(mode),
+            None if auto_eco_battery is None else bool(auto_eco_battery),
+            lock=False,
+        )
+
+    async def set_paused_all(self, paused):
+        return await self._run(self._set_paused_all, bool(paused))
 
     # ---- 0.8.16: "Report a problem" (py_modules/report.py) ----
 
@@ -598,6 +688,18 @@ class Plugin:
             await self._run(nu.check_latest, True, lock=False)
         return res
 
+    def _on_npu_update_done(self, state):
+        """Immediately refresh cached NPU service state, chip policy, and manifests when an NPU install/update completes."""
+        try:
+            if getattr(self, "npu", None) is not None:
+                self.npu.service(fresh=True)
+            if getattr(self, "chip", None) is not None:
+                device.refresh(self, self.v79_dirs, self.v81_dirs, log=decky.logger.info)
+            if getattr(self, "npu_extra", None) is not None:
+                self.npu_extra.sync_manifests()
+        except Exception:
+            decky.logger.exception("npu_update_done refresh")
+
     async def npu_update_status(self, refresh=False):
         """Return installed/latest NPU package status, passwordless readiness, and live install job state."""
         nu = getattr(self, "npu_upd", None)
@@ -617,6 +719,25 @@ class Plugin:
             bool(gameutil.running_appids()),
             lock=False,
         )
+
+    async def npu_migrate_user(self, password=""):
+        """Migrate from legacy system extension to password-free rootless user NPU package."""
+        nu = getattr(self, "npu_upd", None)
+        if nu is None:
+            return {"ok": False, "error": "not_ready"}
+        return await self._run(
+            nu.migrate_to_user,
+            password if password else None,
+            bool(gameutil.running_appids()),
+            lock=False,
+        )
+
+    async def check_npu_update(self, ttl=3600):
+        """Non-blocking cached NPU package update check (used by Store users on System tab open)."""
+        nu = getattr(self, "npu_upd", None)
+        if nu is None:
+            return {"ok": True, "data": {"has_update": False}}
+        return await self._run(nu.check_npu_update, int(ttl), lock=False)
 
     async def uninstall_npu_user(self):
         """Uninstall rootless user-space NPU package (~/.local/share/vela/npu and user systemd unit)."""
@@ -696,7 +817,7 @@ class Plugin:
             model = next((m for m in ("fsr3", "sgsr2") if ok.get(m)), model)
         return model
 
-    def _model_state(self, appid, gs, window=None):
+    def _model_state(self, appid, gs, window=None, started=None):
         s3, ag = gs["sgsr3"], gs["anygame"]
         v = self._check(appid, gs["scan"], s3, ag, getattr(self, "_launch_seen", {}).get(appid))
         on = bool(s3.get("installed"))
@@ -715,7 +836,7 @@ class Plugin:
                "handoff": bool(getattr(self, "_handoff", {}).get(str(appid))),
                "layer_on": bool(ag.get("installed")),  # 0.8.12's any-game layer: the panel turns it off
                "launch_fix": self._launch_pending(appid, s3),
-               "not_in_launch": self._not_in_launch(appid, s3, bool(gs.get("running")))}
+               "not_in_launch": self._not_in_launch(appid, s3, bool(gs.get("running")), started=started)}
         if not gs["running"]:
             self._win_restart.discard(appid)
         # PANELWHY: a DirectX 11 game: whether its own Steam launch entries offer DX12 (the panel's hint)
@@ -756,7 +877,7 @@ class Plugin:
         model = presets.plan(kind, lv)["model"] if lv.get("model") in presets.MODELS else presets.legacy_model(kind == "static")
         if self._chip_off(model):  # a game set to FSR 4 before (or by an old setting) gets this chip's model
             model = self._default_model(kind, s3, npu_st)
-        want = presets.live_wanted(model, npu_st)
+        want = presets.live_wanted(model, npu_st, cur_live=lv)
         if any(lv.get(k) != v for k, v in want.items()):
             lv = self.live.set(appid, want)
         s3["live"] = lv
@@ -860,9 +981,12 @@ class Plugin:
         nf = getattr(self, "nofg", None)
         if nf is not None and nf.launch_pending(appid, runs):
             return True  # NOFG: an older build's lp0 layer (frame generation, FSR 4 for any game): launch_fix takes it out
+        seen = getattr(self, "_launch_seen", {}).get(appid)
+        nx = getattr(self, "npu_extra", None)
+        if nx is not None and nx.tokens_lost(appid, seen):
+            return True  # v0.22: auto-recover wiped VELA_NPUSR / VELA_NPUFG tokens after localconfig.vdf overwrite
         if not s3.get("installed"):
             return False
-        seen = getattr(self, "_launch_seen", {}).get(appid)
         if self.s3.migrate_pending(appid, seen) and appid not in runs:
             return True  # 0.8.20: a copy setup moves to the overlay
         if self.s3.stub_move_pending(appid) and appid not in runs:
@@ -879,7 +1003,7 @@ class Plugin:
         return any(sgsr3.LEGACY_ENV.search(t) for t in (st.get("launch_prev"), st.get("launch_set"),
                                                         self.s3.launch_set(appid)) if isinstance(t, str))
 
-    def _not_in_launch(self, appid, s3, running):
+    def _not_in_launch(self, appid, s3, running, started=None):
         """V03c (audit 2026-11-09): the game is set up but Vela is not in its launch, and launch_fix cannot mend it:
         "wrapped": an overlay setup in launcher mode whose Steam options wrap %command% in a shell command (no launcher can
         stand in front, V02); "left_out": vela-launch left the kit out of the run that is going on (its launch.log says why).
@@ -893,8 +1017,10 @@ class Plugin:
         if s3.get("kit_missing"):
             return "left_out"  # KIT1: vela-launch refuses an incomplete kit on every launch: the panel says so also while idle
         runs = running if isinstance(running, bool) else appid in running   # the game's own flag, or the set of running games
-        if runs and self.s3.left_out(appid, gameutil.run_started(appid)):
-            return "left_out"
+        if runs:
+            since = started if started is not None else gameutil.run_started(appid)
+            if self.s3.left_out(appid, since):
+                return "left_out"
         return None
 
     def _launch_lost(self, appid):
@@ -925,6 +1051,24 @@ class Plugin:
             if (nf.read(appid) or {}).get("on") and (self.npu.read(appid) or {}).get("on"):
                 launch_options = self.npu.disable(appid, launch_options)
             launch_options = nf.launch_fix(appid, launch_options)
+        if launch_options is not None:
+            nx = getattr(self, "npu_extra", None)
+            if nx is not None and nx.tokens_lost(appid, launch_options):
+                st_nx = nx.read(appid) or {}
+                launch_options = nx.apply(
+                    appid, launch_options,
+                    sr=st_nx.get("sr"),
+                    fg=bool(st_nx.get("fg")),
+                    fg_mult=st_nx.get("fg_mult"),
+                    fg_cap=st_nx.get("fg_cap"),
+                    sr_res=st_nx.get("sr_res"),
+                    sr_temporal=st_nx.get("sr_temporal"),
+                    sr_sharp=st_nx.get("sr_sharp"),
+                    fg_quality=st_nx.get("fg_quality"),
+                    sr_in_res=st_nx.get("sr_in_res"),
+                    fg_lowfps_guard=st_nx.get("fg_lowfps_guard"),
+                    fg_target_fps=st_nx.get("fg_target_fps"),
+                )
         if launch_options is None or not self.s3.status(appid)["installed"]:
             return {"launch_options": launch_options}  # Steam's options not read: nothing to rewrite
         if self.s3.migrate_pending(appid, launch_options) and appid not in gameutil.running_appids():
@@ -1111,7 +1255,8 @@ class Plugin:
             # the Vulkan GPU spoof: every native Vulkan game, only while a DLSS-path model is the pick (presets.VK_DLSS_MODELS)
             vk = bool(v.get("vulkan")) and model in presets.VK_DLSS_MODELS
             launch = self._launch_keep(appid, launch, vk)
-            self.live.set(appid, presets.live_wanted(model, self.npu.status(appid)))
+            cur_lv = self.live.get(appid) if hasattr(self.live, "get") else None
+            self.live.set(appid, presets.live_wanted(model, self.npu.status(appid), cur_live=cur_lv))
         except Exception:
             # V09 (audit 2026-11-09): a FIRST setup that fails here (for example /tmp full: the live file) had its files in
             # and its state written, but the panel writes no launch options after an error: the panel showed On and nothing
@@ -1128,6 +1273,9 @@ class Plugin:
             override = "Default"
             if appid in gameutil.running_appids():
                 self._win_restart.add(appid)
+        adv = getattr(self, "advisor", None)
+        if adv is not None:
+            adv.clear_streak(appid)
         out = {"launch_options": launch, "resolution": override, "model": model}
         if has_steam:
             out["steam_options"] = steam_out
@@ -1208,14 +1356,61 @@ class Plugin:
         if g not in live.FAST_GRID:
             raise ValueError(f"unknown fastgrid {grid!r}")
         lv = self.live.set(appid, {"fastgrid": g if g else None})
+        adv = getattr(self, "advisor", None)
+        if adv is not None:
+            adv.clear_streak(appid)
         return {"fastgrid": lv.get("fastgrid", 0), "live": lv}
 
     async def set_fast_grid(self, appid, grid):
         return await self._run(self._set_fast_grid, str(appid), grid)
 
+    def _set_npu_exact(self, appid, exact):
+        val = 1 if bool(exact) else 0
+        lv = self.live.set(appid, {"npuexact": val})
+        adv = getattr(self, "advisor", None)
+        if adv is not None:
+            adv.clear_streak(appid)
+        return {"npuexact": lv.get("npuexact", 1), "live": lv}
+
+    async def set_npu_exact(self, appid, exact):
+        return await self._run(self._set_npu_exact, str(appid), bool(exact))
+
+    def _reset_game(self, appid, launch_options):
+        """1-click Reset This Game: disables OptiScaler kit, Universal SR, FrameGen, live keys, target override, and latency."""
+        appid = str(appid)
+        if launch_options is None:
+            raise RuntimeError(sgsr3.NOT_READ)
+        cur_launch = launch_options
+        resolution = None
+        if self.s3.status(appid).get("installed") or self.ag.status(appid, self.s3.scan(appid)).get("installed"):
+            off_res = self._apply_model(appid, "off", cur_launch, None)
+            if isinstance(off_res.get("launch_options"), str):
+                cur_launch = off_res["launch_options"]
+            if off_res.get("resolution") is not None:
+                resolution = off_res["resolution"]
+        nx = getattr(self, "npu_extra", None)
+        if nx is not None:
+            cur_launch = nx.apply(appid, cur_launch, sr="off", fg=False)
+            if resolution is None:
+                resolution = "Default"
+        self.live.set(appid, {"fastgrid": None, "npuexact": None})
+        if self.s3.get_override(appid) != {"exe": None, "proxy_dll": None}:
+            self.s3.set_override(appid, exe=None, proxy_dll=None)
+        if self.lat.read(appid) is not None or self.lat.wanted(appid).get("on"):
+            self.lat.set(appid, False, "off", self.s3.scan(appid), appid in gameutil.running_appids())
+        if isinstance(cur_launch, str):
+            self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: cur_launch}
+        adv = getattr(self, "advisor", None)
+        if adv is not None:
+            adv.reset(appid)
+        return {"launch_options": cur_launch, "resolution": resolution}
+
+    async def reset_game(self, appid, launch_options):
+        return await self._run(self._reset_game, str(appid), launch_options)
+
     def _apply_npu_extra(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None,
                          sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None,
-                         sr_in_res=None, fg_lowfps_guard=None):
+                         sr_in_res=None, fg_lowfps_guard=None, fg_target_fps=None):
         if launch_options is None:
             raise RuntimeError(sgsr3.NOT_READ)
         nx = getattr(self, "npu_extra", None)
@@ -1234,7 +1429,7 @@ class Plugin:
             appid, launch_options, sr=sr, fg=fg, fg_mult=fg_mult, fg_cap=fg_cap,
             sr_res=sr_res, sr_temporal=sr_temporal, sr_sharp=sr_sharp, fg_quality=fg_quality,
             sr_in_res=sr_in_res, fg_lowfps_guard=fg_lowfps_guard,
-            npu_upscaler_active=npu_upscaler_active,
+            npu_upscaler_active=npu_upscaler_active, fg_target_fps=fg_target_fps,
         )
         if isinstance(new_launch, str):
             self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
@@ -1252,6 +1447,9 @@ class Plugin:
         if (sr is not None or sr_res is not None) and not s3_on:
             # Set Steam Gamescope virtual render resolution while VELA_NPUSR upscales straight to full screen.
             resolution = npu_extra.steam_resolution_for(st["sr"], st.get("sr_res", "auto"))
+        adv = getattr(self, "advisor", None)
+        if adv is not None:
+            adv.clear_streak(appid)
         return {"launch_options": new_launch, "npu_extra": st, "resolution": resolution}
 
     async def apply_npu_sr(self, appid, mode, launch_options, res=None, temporal=None, sharp=None, in_res=None):
@@ -1264,9 +1462,10 @@ class Plugin:
             None,
             None if in_res is None else str(in_res),
             None,
+            None,
         )
 
-    async def apply_npu_fg(self, appid, on, launch_options, mult=None, cap=None, quality=None, lowfps_guard=None):
+    async def apply_npu_fg(self, appid, on, launch_options, mult=None, cap=None, quality=None, lowfps_guard=None, target_fps=None):
         norm_mult = None if mult is None else npu_extra.normalize_fg_mult(mult)
         return await self._run(
             self._apply_npu_extra, str(appid), launch_options, None, bool(on),
@@ -1276,6 +1475,7 @@ class Plugin:
             None if quality is None else str(quality),
             None,
             None if lowfps_guard is None else bool(lowfps_guard),
+            None if target_fps is None else int(target_fps),
         )
 
     def _fix_conflict(self, appid, tokens, launch_options):

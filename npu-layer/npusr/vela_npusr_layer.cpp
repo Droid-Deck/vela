@@ -23,18 +23,21 @@
 #include "unpack_temporal_d2s2_spv.h"
 #include "unpack_temporal_d2s3_spv.h"
 #include "temporal_resolve_spv.h"
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <fcntl.h>
 #include <unistd.h>
 #include <time.h>
 #include <dirent.h>
@@ -42,6 +45,32 @@
 #include <sched.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include "../vela_excluded_procs.h"
+#include "../vela_vk_pipe_cache.h"
+
+static uint32_t computeNpusrPipeCacheBuildHash() {
+  uint32_t h = vela_pcache::fnv1a_str("vela-npusr-v0.22.0");
+  auto mixArr = [&](const void* ptr, size_t bytes) {
+    h = vela_pcache::fnv1a_step(h, &bytes, sizeof(bytes));
+    h = vela_pcache::fnv1a_step(h, ptr, bytes);
+  };
+  mixArr(pack_rgb8_spv, sizeof(pack_rgb8_spv));
+  mixArr(kPackS2d4Spv, sizeof(kPackS2d4Spv));
+  mixArr(kPackS2d4FastSpv, sizeof(kPackS2d4FastSpv));
+  mixArr(unpack_rgb8_spv, sizeof(unpack_rgb8_spv));
+  mixArr(unpack_rgba8_spv, sizeof(unpack_rgba8_spv));
+  mixArr(unpack_d2s2_spv, sizeof(unpack_d2s2_spv));
+  mixArr(unpack_d2s3_spv, sizeof(unpack_d2s3_spv));
+  mixArr(kPyrLuma0Spv, sizeof(kPyrLuma0Spv));
+  mixArr(kPyrDownSpv, sizeof(kPyrDownSpv));
+  mixArr(kFlowCoarseSpv, sizeof(kFlowCoarseSpv));
+  mixArr(kFlowCandSpv, sizeof(kFlowCandSpv));
+  mixArr(kFlowLkIterSpv, sizeof(kFlowLkIterSpv));
+  mixArr(kUnpackTemporalD2s2Spv, sizeof(kUnpackTemporalD2s2Spv));
+  mixArr(kUnpackTemporalD2s3Spv, sizeof(kUnpackTemporalD2s3Spv));
+  mixArr(kTemporalResolveSpv, sizeof(kTemporalResolveSpv));
+  return h;
+}
 
 static void pinWorkerOffPrimeCore() {
   static std::once_flag sOnce;
@@ -106,55 +135,7 @@ static bool isExcludedLauncherProcess() {
     sCached = 0;
     return false;
   }
-  auto matchToken = [](const std::string& raw) -> bool {
-    size_t pos = raw.find_last_of("/\\");
-    std::string base = (pos == std::string::npos) ? raw : raw.substr(pos + 1);
-    for (char& c : base) {
-      if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-    }
-    if (base.empty()) return false;
-    static const char* const kExact[] = {
-      "playrdr2.exe", "launcher.exe", "socialclubhelper.exe", "rockstarservice.exe",
-      "launcherpatcher.exe", "steamwebhelper", "steamwebhelper.exe",
-      "iscriptevaluator.exe", "battle.net", "battle.net.exe",
-      "eadesktop", "eadesktop.exe", "eabackgroundservice.exe",
-      "ubisoftconnect", "ubisoftconnect.exe", "upc.exe",
-      "epicgameslauncher.exe", "epicwebhelper.exe",
-    };
-    for (const char* ex : kExact) {
-      if (base == ex) return true;
-    }
-    if (base.rfind("crashreportclient", 0) == 0) return true;
-    if (base.rfind("crs-handler", 0) == 0) return true;
-    return false;
-  };
-  bool excluded = false;
-  if (FILE* f = fopen("/proc/self/cmdline", "rb")) {
-    char buf[4096];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = '\0';
-    size_t i = 0;
-    while (i < n) {
-      size_t len = strlen(buf + i);
-      if (len > 0 && matchToken(std::string(buf + i, len))) {
-        excluded = true;
-        break;
-      }
-      i += len + 1;
-    }
-  }
-  if (!excluded) {
-    if (FILE* f = fopen("/proc/self/comm", "r")) {
-      char buf[128] = {};
-      if (fgets(buf, sizeof(buf), f)) {
-        size_t len = strlen(buf);
-        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = '\0';
-        if (len > 0 && matchToken(std::string(buf, len))) excluded = true;
-      }
-      fclose(f);
-    }
-  }
+  bool excluded = vela_proc::is_excluded_process("VELA_NPUSR_FORCE_ENABLE");
   sCached = excluded ? 1 : 0;
   return excluded;
 }
@@ -327,7 +308,7 @@ static uint32_t parseInResHeight(const std::string& raw, bool* specified = nullp
     return (uint32_t)ph;
   }
   if (!v.empty() && v.back() == 'p') v.pop_back();
-  if (v == "360" || v == "480" || v == "540" || v == "600" || v == "720" || v == "800" || v == "900" || v == "960") {
+  if (v == "360" || v == "480" || v == "540" || v == "600" || v == "720" || v == "800" || v == "810" || v == "900" || v == "960") {
     if (specified) *specified = true;
     return (uint32_t)atoi(v.c_str());
   }
@@ -462,10 +443,13 @@ static LiveCfg readLiveCfg(const std::string& path) {
   return cfg;
 }
 
+struct DevData;
+
 struct InstData {
   VkInstance inst;
   PFN_vkGetInstanceProcAddr gipa;
   PFN_vkDestroyInstance destroyInstance;
+  PFN_vkGetPhysicalDeviceProperties getPhysProps;
   PFN_vkGetPhysicalDeviceMemoryProperties getPhysMemProps;
   PFN_vkGetPhysicalDeviceFeatures getPhysFeats;
   PFN_vkGetPhysicalDeviceFormatProperties getPhysFmtProps;
@@ -475,6 +459,9 @@ struct InstData {
 };
 
 struct SwapState {
+  DevData* ownerDev = nullptr;
+  std::mutex opMu;
+  bool tornDown = false;
   VkSwapchainKHR sc = VK_NULL_HANDLE;
   VkSurfaceKHR surface = VK_NULL_HANDLE;
   bool isGamescopeUpscaled = false;
@@ -510,6 +497,10 @@ struct SwapState {
   std::vector<VkImage> virtImgs;
   std::vector<VkDeviceMemory> virtMems;
   std::vector<VkImageView> virtViews;
+  std::mutex acqMu;
+  uint32_t virtCursor = 0;
+  std::vector<uint32_t> virtToReal;
+  std::vector<bool> virtBusy;
   VkImage outTmpImg[2] = {};
   VkDeviceMemory outTmpMem[2] = {};
   VkImageView outTmpView[2] = {};
@@ -594,8 +585,9 @@ struct SwapState {
   bool srHasOutput = false;
   bool srLastJobOk = true;
   int srLastRc = 0;
-  int srConsecFails = 0;
+  std::atomic<int> srConsecFails{0};
   bool npuDisconnected = false;
+  bool wroteBypassStatus = false;
   double lastNpuErrLogMs = -1e9;
   int srKickSlot = 0;
   VkFence srWaitUnpack = VK_NULL_HANDLE;
@@ -703,7 +695,16 @@ struct DevData {
   bool hasImageFmtList = false;
   bool hasWriteWithoutFmt = false;
   bool hasExtendedStorageFmts = false;
+  VkPhysicalDeviceProperties physProps{};
   VkPhysicalDeviceMemoryProperties mp{};
+  std::mutex pipeCacheMu;
+  vela_pcache::DiskCache pipeCache;
+  PFN_vkCreatePipelineCache createPipeCache = nullptr;
+  PFN_vkDestroyPipelineCache destroyPipeCache = nullptr;
+  PFN_vkGetPipelineCacheData getPipeCacheData = nullptr;
+  vela_pcache::Fns pipeCacheFns() const {
+    return {createPipeCache, destroyPipeCache, getPipeCacheData};
+  }
   PFN_vkGetDeviceProcAddr gdpa;
   PFN_vkDestroyDevice destroyDevice;
   PFN_vkCreateSwapchainKHR createSwapchain;
@@ -771,6 +772,7 @@ struct DevData {
 };
 
 struct PassSwap {
+  DevData* ownerDev = nullptr;
   uint32_t inW = 0, inH = 0;
   uint32_t outW = 0, outH = 0;
   uint32_t targetOutW = 0, targetOutH = 0;
@@ -793,8 +795,30 @@ struct PassSwap {
 static std::mutex gMu;
 static std::unordered_map<void*, InstData*> gInst;
 static std::unordered_map<void*, DevData*> gDev;
-static std::unordered_map<VkSwapchainKHR, SwapState*> gSwap;
-static std::unordered_map<VkSwapchainKHR, PassSwap*> gPassSwap;
+static std::unordered_map<VkSwapchainKHR, std::shared_ptr<SwapState>> gSwap;
+static std::unordered_map<VkSwapchainKHR, std::shared_ptr<PassSwap>> gPassSwap;
+
+static VkPipelineCache ensureDevPipeCache(DevData* d) {
+  if (!d) return VK_NULL_HANDLE;
+  std::lock_guard<std::mutex> lk(d->pipeCacheMu);
+  if (d->pipeCache.handle == VK_NULL_HANDLE && d->createPipeCache) {
+    static const uint32_t kBuildHash = computeNpusrPipeCacheBuildHash();
+    if (d->pipeCache.init(d->dev, d->pipeCacheFns(), "npusr", d->physProps, kBuildHash, 0)) {
+      if (d->pipeCache.loadedBytes > 0) {
+        LOGF("VelaVkPipeCache: loaded %zu B warm cache (%s)", d->pipeCache.loadedBytes, d->pipeCache.path.c_str());
+      }
+    }
+  }
+  return d->pipeCache.handle;
+}
+
+static void saveDevPipeCache(DevData* d) {
+  if (!d) return;
+  std::lock_guard<std::mutex> lk(d->pipeCacheMu);
+  if (d->pipeCache.handle != VK_NULL_HANDLE) {
+    d->pipeCache.save(d->dev, d->pipeCacheFns(), false);
+  }
+}
 
 static inline void* dispKey(const void* o) { return *(void* const*)o; }
 
@@ -913,9 +937,16 @@ static bool isFgLiveActive(SwapState* s) {
   s->fgLiveStamp = stamp;
   bool on = false;
   if (FILE* f = fopen(s->fgLivePath.c_str(), "r")) {
-    char buf[128];
+    char buf[256];
     while (fgets(buf, sizeof(buf), f)) {
-      if (strncmp(buf, "fg=", 3) == 0) { on = (atoi(buf + 3) != 0); break; }
+      const char* p = buf;
+      while (*p == ' ' || *p == '\t') ++p;
+      if (*p == '#' || *p == ';') continue;
+      const char* hit = strstr(p, "fg=");
+      if (hit && (hit == p || hit[-1] == ' ' || hit[-1] == '\t' || hit[-1] == ';' || hit[-1] == ',')) {
+        on = (atoi(hit + 3) != 0);
+        break;
+      }
     }
     fclose(f);
   }
@@ -975,10 +1006,10 @@ static void srWorkerLoop(DevData* d, SwapState* s) {
       s->srLastJobOk = jobOk;
       s->srLastRc = (wfRc != VK_SUCCESS) ? -99 : rc;
       if (jobOk) {
-        s->srConsecFails = 0;
+        s->srConsecFails.store(0, std::memory_order_relaxed);
         s->srHasOutput = true;
       } else {
-        s->srConsecFails++;
+        s->srConsecFails.fetch_add(1, std::memory_order_relaxed);
         s->srHasOutput = false;
       }
       s->srPending = false;
@@ -1234,8 +1265,9 @@ static bool createUbwcImg2D(DevData* d, uint32_t w, uint32_t h, VkFormat fmt, Vk
 
 static bool initTemporalResources(DevData* d, SwapState* s) {
   if (s->temporalInited) return true;
-  uint32_t nImg = (uint32_t)s->virtImgs.size();
-  if (nImg == 0 || s->netOutW == 0 || s->netOutH == 0) return false;
+  uint32_t nVirt = (uint32_t)s->virtImgs.size();
+  uint32_t nReal = (uint32_t)s->realImgs.size();
+  if (nVirt == 0 || nReal == 0 || s->netOutW == 0 || s->netOutH == 0) return false;
 
   /* 5-level R16F luma pyramid (<= 480x300): when isS2d4, match pack_s2d4_fast fused L0 exact block/quadrant grid! */
   uint32_t w0 = 0, h0 = 0;
@@ -1337,20 +1369,21 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
     s->flowInFlight[i] = false;
   }
 
-  uint32_t nPackFused = (s->packLumaMode != 0) ? (4u * nImg) : 0u;
-  uint32_t nUnpSets = (!s->canDirectUnpack ? 32u : 0u) + (s->canDirectUnpack ? (16u * nImg) : 0u);
-  uint32_t nLegSets = needLegacy ? ((!s->canDirectUnpack ? 16u : 0u) + (s->canDirectUnpack ? (8u * nImg) : 0u)) : 0u;
-  uint32_t maxSets  = nPackFused + 2u * nImg + 64u + nUnpSets + (needLegacy ? (2u + nLegSets) : 0u) + 16u;
+  uint32_t nPackFused = (s->packLumaMode != 0) ? (4u * nVirt) : 0u;
+  uint32_t nUnpSets = (!s->canDirectUnpack ? 32u : 0u) + (s->canDirectUnpack ? (16u * nReal) : 0u);
+  uint32_t nLegSets = needLegacy ? ((!s->canDirectUnpack ? 16u : 0u) + (s->canDirectUnpack ? (8u * nReal) : 0u)) : 0u;
+  uint32_t maxSets  = nPackFused + 2u * nVirt + 64u + nUnpSets + (needLegacy ? (2u + nLegSets) : 0u) + 16u;
   VkDescriptorPoolSize dps[] = {
-    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u * nPackFused + 2u * nImg + 180u + 3u * nUnpSets + 3u * nLegSets + 32u},
+    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u * nPackFused + 2u * nVirt + 180u + 3u * nUnpSets + 3u * nLegSets + 32u},
     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         nPackFused + nUnpSets + (needLegacy ? 2u : 0u) + 16u},
-    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          nPackFused + 2u * nImg + 64u + 2u * nUnpSets + (needLegacy ? (2u + 2u * nLegSets) : 0u) + 24u},
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          nPackFused + 2u * nVirt + 64u + 2u * nUnpSets + (needLegacy ? (2u + 2u * nLegSets) : 0u) + 24u},
   };
   VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, maxSets, 3, dps};
   if (d->createDescPool(d->dev, &dpci, nullptr, &s->tDpool) != VK_SUCCESS) {
     destroyTemporalResources(d, s); return false;
   }
 
+  VkPipelineCache pcache = ensureDevPipeCache(d);
   auto mkCompPipeSpec = [&](const uint32_t* spv, size_t sz, VkPipelineLayout pl, const VkSpecializationInfo* spec, VkPipeline* outP) -> bool {
     VkShaderModule sm = VK_NULL_HANDLE;
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sz, spv};
@@ -1358,7 +1391,7 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
     VkComputePipelineCreateInfo cp{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
                                    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", spec},
                                    pl, VK_NULL_HANDLE, -1};
-    VkResult rc = d->createCompPipes(d->dev, VK_NULL_HANDLE, 1, &cp, nullptr, outP);
+    VkResult rc = d->createCompPipes(d->dev, pcache, 1, &cp, nullptr, outP);
     d->destroyShaderModule(d->dev, sm, nullptr);
     return rc == VK_SUCCESS;
   };
@@ -1437,9 +1470,15 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
   for (int r = 0; r < 2; r++) {
     int utVals[2] = {s->isHdr10Pq ? 1 : 0, r};
     VkSpecializationInfo utSpec{2, utMaps, sizeof(utVals), utVals};
-    if (!mkCompPipeSpec(kUnpackTemporalD2s2Spv, sizeof(kUnpackTemporalD2s2Spv), s->plUnpackTemp, &utSpec, &s->pUnpackTempD2s2[r]) ||
-        !mkCompPipeSpec(kUnpackTemporalD2s3Spv, sizeof(kUnpackTemporalD2s3Spv), s->plUnpackTemp, &utSpec, &s->pUnpackTempD2s3[r])) {
-      destroyTemporalResources(d, s); return false;
+    if (s->isD2s2) {
+      if (!mkCompPipeSpec(kUnpackTemporalD2s2Spv, sizeof(kUnpackTemporalD2s2Spv), s->plUnpackTemp, &utSpec, &s->pUnpackTempD2s2[r])) {
+        destroyTemporalResources(d, s); return false;
+      }
+    }
+    if (s->isD2s3) {
+      if (!mkCompPipeSpec(kUnpackTemporalD2s3Spv, sizeof(kUnpackTemporalD2s3Spv), s->plUnpackTemp, &utSpec, &s->pUnpackTempD2s3[r])) {
+        destroyTemporalResources(d, s); return false;
+      }
     }
   }
 
@@ -1476,9 +1515,9 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
     for (int sl = 0; sl < 2; sl++) {
       VkDescriptorBufferInfo dbIn{s->npuBuf, s->inOff[sl], s->npuBytes[0]};
       for (int sp = 0; sp < 2; sp++) {
-        s->dsPackFastLuma[sl][sp].resize(nImg);
+        s->dsPackFastLuma[sl][sp].resize(nVirt);
         VkDescriptorImageInfo diL0{VK_NULL_HANDLE, s->lumaPyrView[sp][0], VK_IMAGE_LAYOUT_GENERAL};
-        for (uint32_t i = 0; i < nImg; i++) {
+        for (uint32_t i = 0; i < nVirt; i++) {
           VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->tDpool, 1, &s->dslPackFast};
           d->allocDs(d->dev, &da, &s->dsPackFastLuma[sl][sp][i]);
           VkDescriptorImageInfo diSrc{s->samp, s->virtViews[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -1497,8 +1536,8 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
   /* Bind collapsed SPD pyramid + coarse/fine LK-HS flow descriptor sets */
   for (int sp = 0; sp < 2; sp++) {
     int prevSp = sp ^ 1;
-    s->dsPyrLuma0[sp].resize(nImg);
-    for (uint32_t i = 0; i < nImg; i++) {
+    s->dsPyrLuma0[sp].resize(nVirt);
+    for (uint32_t i = 0; i < nVirt; i++) {
       mkPyrDs(s->virtViews[i], s->lumaPyrView[sp][0], &s->dsPyrLuma0[sp][i]);
     }
     /* Single-Pass Downsample: L0 -> L1, L2, L3, L4 in 1 dispatch */
@@ -1569,8 +1608,8 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
               d->updateDs(d->dev, 6, w, 0, nullptr);
             }
           } else {
-            s->dsUnpackTempDir[sl][tier][f][hCur].resize(nImg);
-            for (uint32_t i = 0; i < nImg; i++) {
+            s->dsUnpackTempDir[sl][tier][f][hCur].resize(nReal);
+            for (uint32_t i = 0; i < nReal; i++) {
               VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->tDpool, 1, &s->dslUnpackTemp};
               d->allocDs(d->dev, &da, &s->dsUnpackTempDir[sl][tier][f][hCur][i]);
               VkDescriptorImageInfo diOut{VK_NULL_HANDLE, s->realViews[i], VK_IMAGE_LAYOUT_GENERAL};
@@ -1642,8 +1681,8 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
               d->updateDs(d->dev, 5, w, 0, nullptr);
             }
           } else {
-            s->dsTempResDir[tier][f][hCur].resize(nImg);
-            for (uint32_t i = 0; i < nImg; i++) {
+            s->dsTempResDir[tier][f][hCur].resize(nReal);
+            for (uint32_t i = 0; i < nReal; i++) {
               VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->tDpool, 1, &s->dslTempRes};
               d->allocDs(d->dev, &da, &s->dsTempResDir[tier][f][hCur][i]);
               VkDescriptorImageInfo diOut{VK_NULL_HANDLE, s->realViews[i], VK_IMAGE_LAYOUT_GENERAL};
@@ -1664,14 +1703,19 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
 
   resetTemporalHistory(s);
   s->temporalInited = true;
-  LOGF("T-NPUSR v2: initialized (%ux%u RGB10A2 history, collapsed R16F 5-lvl SPD+LK-HS %ux%u/%ux%u->%ux%u packLuma=%d mode=%s fused=%d alpha=%.2f, 0ms NPU)",
+  saveDevPipeCache(d);
+  LOGF("T-NPUSR v4: initialized (%ux%u RGB10A2 history, collapsed R16F 5-lvl SPD+LK-HS %ux%u/%ux%u->%ux%u packLuma=%d mode=%s fused=%d alpha=%.2f, 0ms NPU)",
        s->netOutW, s->netOutH, s->pyrW[0], s->pyrH[0], s->pyrW[1], s->pyrH[1], s->pyrW[4], s->pyrH[4],
        s->packLumaMode, flowModeName(s->flowMode), (int)!needLegacy, s->temporalAlpha);
   return true;
 }
 
-static void destroySwapState(DevData* d, SwapState* s) {
+static void teardownSwapState(DevData* d, SwapState* s) {
   if (!s) return;
+  std::lock_guard<std::mutex> opLk(s->opMu);
+  if (s->tornDown) return;
+  s->tornDown = true;
+  s->active = false;
   if (s->srWorker.joinable()) {
     {
       std::lock_guard<std::mutex> lk(s->srMu);
@@ -1689,46 +1733,49 @@ static void destroySwapState(DevData* d, SwapState* s) {
   for (auto sem : s->semDone) if (sem) d->destroySem(d->dev, sem, nullptr);
   s->semDone.clear();
   for (int i = 0; i < 2; i++) {
-    if (s->semPackDone[i]) d->destroySem(d->dev, s->semPackDone[i], nullptr);
-    if (s->fencePack[i]) d->destroyFence(d->dev, s->fencePack[i], nullptr);
-    if (s->fenceUnpack[i]) d->destroyFence(d->dev, s->fenceUnpack[i], nullptr);
-    if (s->outTmpView[i]) d->destroyImageView(d->dev, s->outTmpView[i], nullptr);
-    if (s->outTmpImg[i]) d->destroyImage(d->dev, s->outTmpImg[i], nullptr);
-    if (s->outTmpMem[i]) d->freeMem(d->dev, s->outTmpMem[i], nullptr);
+    if (s->semPackDone[i]) { d->destroySem(d->dev, s->semPackDone[i], nullptr); s->semPackDone[i] = VK_NULL_HANDLE; }
+    if (s->fencePack[i]) { d->destroyFence(d->dev, s->fencePack[i], nullptr); s->fencePack[i] = VK_NULL_HANDLE; }
+    if (s->fenceUnpack[i]) { d->destroyFence(d->dev, s->fenceUnpack[i], nullptr); s->fenceUnpack[i] = VK_NULL_HANDLE; }
+    if (s->outTmpView[i]) { d->destroyImageView(d->dev, s->outTmpView[i], nullptr); s->outTmpView[i] = VK_NULL_HANDLE; }
+    if (s->outTmpImg[i]) { d->destroyImage(d->dev, s->outTmpImg[i], nullptr); s->outTmpImg[i] = VK_NULL_HANDLE; }
+    if (s->outTmpMem[i]) { d->freeMem(d->dev, s->outTmpMem[i], nullptr); s->outTmpMem[i] = VK_NULL_HANDLE; }
   }
-  if (s->dummyLumaView) d->destroyImageView(d->dev, s->dummyLumaView, nullptr);
-  if (s->dummyLumaImg)  d->destroyImage(d->dev, s->dummyLumaImg, nullptr);
-  if (s->dummyLumaMem)  d->freeMem(d->dev, s->dummyLumaMem, nullptr);
-  if (s->pqLutStageBuf) d->destroyBuffer(d->dev, s->pqLutStageBuf, nullptr);
-  if (s->pqLutStageMem) d->freeMem(d->dev, s->pqLutStageMem, nullptr);
-  if (s->pqLutView)     d->destroyImageView(d->dev, s->pqLutView, nullptr);
-  if (s->pqLutImg)      d->destroyImage(d->dev, s->pqLutImg, nullptr);
-  if (s->pqLutMem)      d->freeMem(d->dev, s->pqLutMem, nullptr);
+  if (s->dummyLumaView) { d->destroyImageView(d->dev, s->dummyLumaView, nullptr); s->dummyLumaView = VK_NULL_HANDLE; }
+  if (s->dummyLumaImg)  { d->destroyImage(d->dev, s->dummyLumaImg, nullptr); s->dummyLumaImg = VK_NULL_HANDLE; }
+  if (s->dummyLumaMem)  { d->freeMem(d->dev, s->dummyLumaMem, nullptr); s->dummyLumaMem = VK_NULL_HANDLE; }
+  if (s->pqLutStageBuf) { d->destroyBuffer(d->dev, s->pqLutStageBuf, nullptr); s->pqLutStageBuf = VK_NULL_HANDLE; }
+  if (s->pqLutStageMem) { d->freeMem(d->dev, s->pqLutStageMem, nullptr); s->pqLutStageMem = VK_NULL_HANDLE; }
+  if (s->pqLutView)     { d->destroyImageView(d->dev, s->pqLutView, nullptr); s->pqLutView = VK_NULL_HANDLE; }
+  if (s->pqLutImg)      { d->destroyImage(d->dev, s->pqLutImg, nullptr); s->pqLutImg = VK_NULL_HANDLE; }
+  if (s->pqLutMem)      { d->freeMem(d->dev, s->pqLutMem, nullptr); s->pqLutMem = VK_NULL_HANDLE; }
   for (auto v : s->realViews) if (v) d->destroyImageView(d->dev, v, nullptr);
-  if (s->cmdPool) d->destroyCmdPool(d->dev, s->cmdPool, nullptr);
-  if (s->pPack) d->destroyPipe(d->dev, s->pPack, nullptr);
+  s->realViews.clear();
+  if (s->cmdPool) { d->destroyCmdPool(d->dev, s->cmdPool, nullptr); s->cmdPool = VK_NULL_HANDLE; }
+  if (s->pPack) { d->destroyPipe(d->dev, s->pPack, nullptr); s->pPack = VK_NULL_HANDLE; }
   for (int m = 0; m < 4; m++) {
-    if (s->pPackFast[m]) d->destroyPipe(d->dev, s->pPackFast[m], nullptr);
+    if (s->pPackFast[m]) { d->destroyPipe(d->dev, s->pPackFast[m], nullptr); s->pPackFast[m] = VK_NULL_HANDLE; }
   }
   for (int r = 0; r < 2; r++) {
-    if (s->pUnpack[r]) d->destroyPipe(d->dev, s->pUnpack[r], nullptr);
+    if (s->pUnpack[r]) { d->destroyPipe(d->dev, s->pUnpack[r], nullptr); s->pUnpack[r] = VK_NULL_HANDLE; }
   }
-  if (s->plPack) d->destroyPl(d->dev, s->plPack, nullptr);
-  if (s->plPackFast) d->destroyPl(d->dev, s->plPackFast, nullptr);
-  if (s->plUnpack) d->destroyPl(d->dev, s->plUnpack, nullptr);
-  if (s->dslPack) d->destroyDsl(d->dev, s->dslPack, nullptr);
-  if (s->dslPackFast) d->destroyDsl(d->dev, s->dslPackFast, nullptr);
-  if (s->dslUnpack) d->destroyDsl(d->dev, s->dslUnpack, nullptr);
-  if (s->dpool) d->destroyDescPool(d->dev, s->dpool, nullptr);
-  if (s->samp) d->destroySampler(d->dev, s->samp, nullptr);
-  for (auto v : s->virtViews) d->destroyImageView(d->dev, v, nullptr);
-  for (auto im : s->virtImgs) d->destroyImage(d->dev, im, nullptr);
-  for (auto m : s->virtMems) d->freeMem(d->dev, m, nullptr);
-  if (s->npuBuf) d->destroyBuffer(d->dev, s->npuBuf, nullptr);
-  if (s->npuMem) d->freeMem(d->dev, s->npuMem, nullptr);
-  if (s->npu) fsr4npu_close(s->npu);
-  if (s->dmabufFd >= 0) close(s->dmabufFd);
-  delete s;
+  if (s->plPack) { d->destroyPl(d->dev, s->plPack, nullptr); s->plPack = VK_NULL_HANDLE; }
+  if (s->plPackFast) { d->destroyPl(d->dev, s->plPackFast, nullptr); s->plPackFast = VK_NULL_HANDLE; }
+  if (s->plUnpack) { d->destroyPl(d->dev, s->plUnpack, nullptr); s->plUnpack = VK_NULL_HANDLE; }
+  if (s->dslPack) { d->destroyDsl(d->dev, s->dslPack, nullptr); s->dslPack = VK_NULL_HANDLE; }
+  if (s->dslPackFast) { d->destroyDsl(d->dev, s->dslPackFast, nullptr); s->dslPackFast = VK_NULL_HANDLE; }
+  if (s->dslUnpack) { d->destroyDsl(d->dev, s->dslUnpack, nullptr); s->dslUnpack = VK_NULL_HANDLE; }
+  if (s->dpool) { d->destroyDescPool(d->dev, s->dpool, nullptr); s->dpool = VK_NULL_HANDLE; }
+  if (s->samp) { d->destroySampler(d->dev, s->samp, nullptr); s->samp = VK_NULL_HANDLE; }
+  for (auto v : s->virtViews) if (v) d->destroyImageView(d->dev, v, nullptr);
+  s->virtViews.clear();
+  for (auto im : s->virtImgs) if (im) d->destroyImage(d->dev, im, nullptr);
+  s->virtImgs.clear();
+  for (auto m : s->virtMems) if (m) d->freeMem(d->dev, m, nullptr);
+  s->virtMems.clear();
+  if (s->npuBuf) { d->destroyBuffer(d->dev, s->npuBuf, nullptr); s->npuBuf = VK_NULL_HANDLE; }
+  if (s->npuMem) { d->freeMem(d->dev, s->npuMem, nullptr); s->npuMem = VK_NULL_HANDLE; }
+  if (s->npu) { fsr4npu_close(s->npu); s->npu = nullptr; }
+  if (s->dmabufFd >= 0) { close(s->dmabufFd); s->dmabufFd = -1; }
 }
 
 static VkFormat toUnorm(VkFormat f) {
@@ -1749,14 +1796,21 @@ static bool rebuildPackPipeline(DevData* d, SwapState* s) {
       s->pPackFast[m] = VK_NULL_HANDLE;
     }
   }
+  VkPipelineCache pcache = ensureDevPipeCache(d);
   VkShaderModule sm1 = VK_NULL_HANDLE;
   VkShaderModuleCreateInfo smci1{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
                                  s->isS2d4 ? sizeof(kPackS2d4Spv) : sizeof(pack_rgb8_spv),
                                  s->isS2d4 ? kPackS2d4Spv : pack_rgb8_spv};
   if (d->createShaderModule(d->dev, &smci1, nullptr, &sm1) != VK_SUCCESS) return false;
+  VkSpecializationMapEntry packMaps[2] = {
+    {0, 0,           sizeof(int)},
+    {1, sizeof(int), sizeof(int)},
+  };
+  int packVals[2] = {s->isHdr10Pq ? 1 : 0, 1};
+  VkSpecializationInfo packSpec{2, packMaps, sizeof(packVals), packVals};
   VkComputePipelineCreateInfo cp1{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-                                  {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm1, "main", nullptr}, s->plPack, VK_NULL_HANDLE, -1};
-  VkResult r = d->createCompPipes(d->dev, VK_NULL_HANDLE, 1, &cp1, nullptr, &s->pPack);
+                                  {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm1, "main", s->isS2d4 ? &packSpec : nullptr}, s->plPack, VK_NULL_HANDLE, -1};
+  VkResult r = d->createCompPipes(d->dev, pcache, 1, &cp1, nullptr, &s->pPack);
   d->destroyShaderModule(d->dev, sm1, nullptr);
   if (r != VK_SUCCESS) return false;
   if (s->isS2d4 && s->plPackFast != VK_NULL_HANDLE) {
@@ -1773,7 +1827,7 @@ static bool rebuildPackPipeline(DevData* d, SwapState* s) {
         VkSpecializationInfo spec{2, maps, sizeof(vals), vals};
         VkComputePipelineCreateInfo cpF{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
                                         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, smFast, "main", &spec}, s->plPackFast, VK_NULL_HANDLE, -1};
-        if (d->createCompPipes(d->dev, VK_NULL_HANDLE, 1, &cpF, nullptr, &s->pPackFast[m]) != VK_SUCCESS) {
+        if (d->createCompPipes(d->dev, pcache, 1, &cpF, nullptr, &s->pPackFast[m]) != VK_SUCCESS) {
           s->pPackFast[m] = VK_NULL_HANDLE;
         }
       }
@@ -1790,6 +1844,7 @@ static bool rebuildUnpackPipeline(DevData* d, SwapState* s) {
       s->pUnpack[r] = VK_NULL_HANDLE;
     }
   }
+  VkPipelineCache pcache = ensureDevPipeCache(d);
   const uint32_t* spv = s->isD2s3 ? unpack_d2s3_spv : (s->isD2s2 ? unpack_d2s2_spv : (s->isRgba4 ? unpack_rgba8_spv : unpack_rgb8_spv));
   size_t spvSz = s->isD2s3 ? sizeof(unpack_d2s3_spv) : (s->isD2s2 ? sizeof(unpack_d2s2_spv) : (s->isRgba4 ? sizeof(unpack_rgba8_spv) : sizeof(unpack_rgb8_spv)));
   VkShaderModule sm2 = VK_NULL_HANDLE;
@@ -1806,13 +1861,17 @@ static bool rebuildUnpackPipeline(DevData* d, SwapState* s) {
       VkSpecializationInfo spec{2, maps, sizeof(vals), vals};
       VkComputePipelineCreateInfo cp2{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
                                       {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm2, "main", &spec}, s->plUnpack, VK_NULL_HANDLE, -1};
-      r = d->createCompPipes(d->dev, VK_NULL_HANDLE, 1, &cp2, nullptr, &s->pUnpack[rcasOn]);
+      r = d->createCompPipes(d->dev, pcache, 1, &cp2, nullptr, &s->pUnpack[rcasOn]);
       if (r != VK_SUCCESS) break;
     }
   } else {
+    VkSpecializationMapEntry rgbMap{0, 0, sizeof(int)};
+    int hdrVal = s->isHdr10Pq ? 1 : 0;
+    VkSpecializationInfo rgbSpec{1, &rgbMap, sizeof(hdrVal), &hdrVal};
+    const VkSpecializationInfo* specPtr = (!s->isRgba4) ? &rgbSpec : nullptr;
     VkComputePipelineCreateInfo cp2{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-                                    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm2, "main", nullptr}, s->plUnpack, VK_NULL_HANDLE, -1};
-    r = d->createCompPipes(d->dev, VK_NULL_HANDLE, 1, &cp2, nullptr, &s->pUnpack[0]);
+                                    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm2, "main", specPtr}, s->plUnpack, VK_NULL_HANDLE, -1};
+    r = d->createCompPipes(d->dev, pcache, 1, &cp2, nullptr, &s->pUnpack[0]);
   }
   d->destroyShaderModule(d->dev, sm2, nullptr);
   return r == VK_SUCCESS;
@@ -2030,12 +2089,18 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
     candidates.push_back({"fsr4npud_qsr_m15x_720",        1280, 720, 1920, 1080});
   };
   auto add600_1200 = [&]() {
-    if (wantCunny) {
+    if (wantCunnyHq) {
+      candidates.push_back({"fsr4npud_cunny8x32_m2x_600_d2s2", 960, 600, 1920, 1200});
+      candidates.push_back({"fsr4npud_cunny4x32_m2x_600_d2s2", 960, 600, 1920, 1200});
+    } else if (wantCunny) {
       candidates.push_back({"fsr4npud_cunny4x32_m2x_600_d2s2", 960, 600, 1920, 1200});
     }
   };
   auto add800_1200 = [&]() {
-    if (wantCunny) {
+    if (wantCunnyHq) {
+      candidates.push_back({"fsr4npud_cunny8x32_m15x_800_d2s3", 1280, 800, 1920, 1200});
+      candidates.push_back({"fsr4npud_cunny4x32_m15x_800_d2s3", 1280, 800, 1920, 1200});
+    } else if (wantCunny) {
       candidates.push_back({"fsr4npud_cunny4x32_m15x_800_d2s3", 1280, 800, 1920, 1200});
     }
   };
@@ -2051,8 +2116,13 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
     candidates.push_back({"fsr4npud_qsr_m2x_360_qat",       640, 360, 1280, 720});
   };
   auto add720_1440 = [&]() {
-    if (wantCunny) {
-      candidates.push_back({"fsr4npud_cunny_m2x_720_d2s2", 1280, 720, 2560, 1440});
+    if (wantCunnyHq) {
+      candidates.push_back({"fsr4npud_cunny8x32_m2x_720_d2s2", 1280, 720, 2560, 1440});
+      candidates.push_back({"fsr4npud_cunny4x32_m2x_720_d2s2", 1280, 720, 2560, 1440});
+      candidates.push_back({"fsr4npud_cunny_m2x_720_d2s2",     1280, 720, 2560, 1440});
+    } else if (wantCunny) {
+      candidates.push_back({"fsr4npud_cunny4x32_m2x_720_d2s2", 1280, 720, 2560, 1440});
+      candidates.push_back({"fsr4npud_cunny_m2x_720_d2s2",     1280, 720, 2560, 1440});
     }
   };
   auto add800_1600 = [&]() {
@@ -2061,7 +2131,12 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
     }
   };
   auto add960_1440 = [&]() {
-    if (wantCunny) {
+    if (wantCunnyHq) {
+      /* v79/v81 only: Pkg 37 stages cunny8x32_m15x_960_1712_d2s3 only on v79/v81; v73 falls back automatically to 4x24! */
+      candidates.push_back({"fsr4npud_cunny8x32_m15x_960_1712_d2s3", 1712, 960, 2560, 1440});
+      candidates.push_back({"fsr4npud_cunny_m15x_960_1712_d2s3",     1712, 960, 2560, 1440});
+      candidates.push_back({"fsr4npud_cunny_m15x_960_d2s3_area",     1708, 960, 2560, 1440});
+    } else if (wantCunny) {
       /* Wave 2 Crouton-8 width-aligned 1712x960 -> 2568x1440 (cropped cleanly to 2560x1440 in unpack_d2s3, 0 pending_dummy_ops, 25/25 bit-exact) */
       candidates.push_back({"fsr4npud_cunny_m15x_960_1712_d2s3", 1712, 960, 2560, 1440});
       candidates.push_back({"fsr4npud_cunny_m15x_960_d2s3_area", 1708, 960, 2560, 1440});
@@ -2079,6 +2154,10 @@ static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std:
 
   if (sockEnv && sockEnv[0]) {
     candidates.push_back({sockEnv, 0, 0, 0, 0});
+  } else if (effInW == 640 && effInH == 360) {
+    /* Exact 640x360: route through shipped 360p->720p 2x CuNNy + swapchain blit (+1.62/+1.66 dB vs GPU 3x!) */
+    add360();
+    add540();
   } else if (s->outW <= 1366 && s->outH <= 800) {
     add360();
     add540();
@@ -2222,7 +2301,8 @@ static bool connectSrNpuBuf(DevData* d, SwapState* s, const std::string& model, 
   fsr4npu* newNpu = nullptr;
   fsr4npu_info info{};
   SrGraphCand chosen{};
-  double deadline = now_ms() + (isLive ? 300.0 : 800.0);
+  /* Non-blocking single pass on live reconnect (zero 300 ms Present-thread usleep freeze!) */
+  double deadline = isLive ? 0.0 : (now_ms() + 800.0);
   for (;;) {
     for (size_t ci = 0; ci < candidates.size(); ci++) {
       if (fsr4npu_connect(candidates[ci].sock.c_str(), 0, &newNpu, &info) == 0) {
@@ -2234,6 +2314,10 @@ static bool connectSrNpuBuf(DevData* d, SwapState* s, const std::string& model, 
       }
     }
     if (newNpu) break;
+    if (isLive) {
+      LOGF("Live connect to @%s unavailable -> will retry on backoff", candidates[0].sock.c_str());
+      return false;
+    }
     double remMs = deadline - now_ms();
     if (remMs <= 0.0) {
       LOGF("Could not connect to @%s -> passthrough", candidates[0].sock.c_str());
@@ -2310,12 +2394,30 @@ static bool connectSrNpuBuf(DevData* d, SwapState* s, const std::string& model, 
     if (d->getMemFdProps(d->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, newFd, &fp) == VK_SUCCESS && fp.memoryTypeBits)
       bits &= fp.memoryTypeBits;
   }
-  int dupfd = dup(newFd);
+  int dupfd = fcntl(newFd, F_DUPFD_CLOEXEC, 3);
+  if (dupfd < 0) {
+    d->destroyBuffer(d->dev, newBuf, nullptr);
+    fsr4npu_close(newNpu);
+    close(newFd);
+    return false;
+  }
   VkMemoryDedicatedAllocateInfo dai{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, VK_NULL_HANDLE, newBuf};
   VkImportMemoryFdInfoKHR imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, &dai, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dupfd};
   VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, mr.size > newTot ? mr.size : newTot, findMem(d->mp, bits, 0)};
-  if (d->allocMem(d->dev, &mai, nullptr, &newMem) != VK_SUCCESS) { close(dupfd); d->destroyBuffer(d->dev, newBuf, nullptr); fsr4npu_close(newNpu); close(newFd); return false; }
-  d->bindBufMem(d->dev, newBuf, newMem, 0);
+  if (d->allocMem(d->dev, &mai, nullptr, &newMem) != VK_SUCCESS) {
+    close(dupfd);
+    d->destroyBuffer(d->dev, newBuf, nullptr);
+    fsr4npu_close(newNpu);
+    close(newFd);
+    return false;
+  }
+  if (d->bindBufMem(d->dev, newBuf, newMem, 0) != VK_SUCCESS) {
+    d->freeMem(d->dev, newMem, nullptr);
+    d->destroyBuffer(d->dev, newBuf, nullptr);
+    fsr4npu_close(newNpu);
+    close(newFd);
+    return false;
+  }
 
   if (s->npuBuf) d->destroyBuffer(d->dev, s->npuBuf, nullptr);
   if (s->npuMem) d->freeMem(d->dev, s->npuMem, nullptr);
@@ -2478,16 +2580,24 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
   if (preAaEnv && preAaEnv[0]) { s->preAA = (atoi(preAaEnv) != 0) ? 1 : 0; s->preAAExplicit = true; }
   if (livePreAA >= 0) { s->preAA = livePreAA; s->preAAExplicit = true; }
 
-  /* Create virtual render images (only MUTABLE_FORMAT when sRGB; pass VkImageFormatListCreateInfo so Turnip keeps ~2.2x UBWC!) */
-  uint32_t nImg = (uint32_t)s->realImgs.size();
+  /* Create virtual render images decoupled from FG's 8-image real swapchain (-9.9..17.6 MiB VRAM!).
+   * Only MUTABLE_FORMAT when sRGB; pass VkImageFormatListCreateInfo so Turnip keeps ~2.2x UBWC! */
+  uint32_t nReal = (uint32_t)s->realImgs.size();
+  uint32_t capVirt = s->fgEnvPresent ? 4u : 3u;
+  uint32_t wantVirt = std::max<uint32_t>(origCI->minImageCount, capVirt);
+  uint32_t nVirt = std::min<uint32_t>(nReal, wantVirt);
+  if (nVirt == 0) nVirt = nReal;
+  s->virtToReal.assign(nVirt, 0u);
+  s->virtBusy.assign(nVirt, false);
+  s->virtCursor = 0u;
   VkFormat sampFmt = toUnorm(s->fmt);
   VkImageCreateFlags vFlags = (sampFmt != s->fmt) ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
   VkFormat vViewFmts[2] = { s->fmt, sampFmt };
   VkImageFormatListCreateInfo vFmtList{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, 2, vViewFmts};
   const void* vNext = ((vFlags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && d->hasImageFmtList) ? (const void*)&vFmtList : nullptr;
   VkImageUsageFlags vUse = origCI->imageUsage | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-  s->virtImgs.resize(nImg); s->virtMems.resize(nImg); s->virtViews.resize(nImg);
-  for (uint32_t i = 0; i < nImg; i++) {
+  s->virtImgs.resize(nVirt, VK_NULL_HANDLE); s->virtMems.resize(nVirt, VK_NULL_HANDLE); s->virtViews.resize(nVirt, VK_NULL_HANDLE);
+  for (uint32_t i = 0; i < nVirt; i++) {
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, vNext, vFlags, VK_IMAGE_TYPE_2D, s->fmt,
                           {s->inW, s->inH, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
                           vUse, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
@@ -2522,8 +2632,8 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
       (!needMutForUnorm || (s->swapHasMutable && s->swapFmtListHasUnorm)) &&
       hasFormatFeature(d, unormFmt, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
     bool okDir = true;
-    s->realViews.resize(nImg, VK_NULL_HANDLE);
-    for (uint32_t i = 0; i < nImg; i++) {
+    s->realViews.resize(nReal, VK_NULL_HANDLE);
+    for (uint32_t i = 0; i < nReal; i++) {
       VkImageViewCreateInfo riv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, s->realImgs[i], VK_IMAGE_VIEW_TYPE_2D, unormFmt,
                                 {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
                                 {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
@@ -2588,12 +2698,13 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
   d->createSampler(d->dev, &sci, nullptr, &s->samp);
 
   /* Pipelines from embedded SPIR-V */
+  uint32_t nPool = std::max(nReal, nVirt);
   VkDescriptorPoolSize dps[] = {
-    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nImg * 8 + 16},
-    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         nImg * 6 + 16},
-    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          nImg * 4 + 12},
+    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nPool * 8 + 16},
+    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         nPool * 6 + 16},
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          nPool * 4 + 12},
   };
-  VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, nImg * 6 + 16, 3, dps};
+  VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, nPool * 6 + 16, 3, dps};
   d->createDescPool(d->dev, &dpci, nullptr, &s->dpool);
 
   VkDescriptorSetLayoutBinding b1[2] = {
@@ -2634,11 +2745,11 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
 
   VkDescriptorImageInfo diPqLut = makePqLutDescInfo(s);
   for (int sl = 0; sl < 2; sl++) {
-    s->dsPack[sl].resize(nImg);
-    s->dsPackFast[sl].resize(nImg, VK_NULL_HANDLE);
+    s->dsPack[sl].resize(nVirt);
+    s->dsPackFast[sl].resize(nVirt, VK_NULL_HANDLE);
     VkDescriptorBufferInfo dbIn{s->npuBuf, s->inOff[sl], s->npuBytes[0]};
     VkDescriptorImageInfo diDummy{VK_NULL_HANDLE, s->dummyLumaView, VK_IMAGE_LAYOUT_GENERAL};
-    for (uint32_t i = 0; i < nImg; i++) {
+    for (uint32_t i = 0; i < nVirt; i++) {
       VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslPack};
       d->allocDs(d->dev, &da, &s->dsPack[sl][i]);
       VkDescriptorImageInfo di{s->samp, s->virtViews[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -2674,8 +2785,8 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
         d->updateDs(d->dev, 3, w, 0, nullptr);
       }
     } else {
-      s->dsUnpackDir[sl].resize(nImg);
-      for (uint32_t i = 0; i < nImg; i++) {
+      s->dsUnpackDir[sl].resize(nReal);
+      for (uint32_t i = 0; i < nReal; i++) {
         VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslUnpack};
         d->allocDs(d->dev, &da, &s->dsUnpackDir[sl][i]);
         VkDescriptorImageInfo diOut{VK_NULL_HANDLE, s->realViews[i], VK_IMAGE_LAYOUT_GENERAL};
@@ -2704,9 +2815,9 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
     s->packInFlight[p] = false;
     s->unpackInFlight[p] = false;
   }
-  s->semDone.resize(nImg, VK_NULL_HANDLE);
-  s->imgLastParity.assign(nImg, -1);
-  for (uint32_t i = 0; i < nImg; i++) {
+  s->semDone.resize(nReal, VK_NULL_HANDLE);
+  s->imgLastParity.assign(nReal, -1);
+  for (uint32_t i = 0; i < nReal; i++) {
     d->createSem(d->dev, &smci, nullptr, &s->semDone[i]);
   }
 
@@ -2727,6 +2838,7 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
       s->temporalEnabled = false;
     }
   }
+  saveDevPipeCache(d);
   if (s->asyncSr) s->srWorker = std::thread(srWorkerLoop, d, s);
   s->active = true;
   if (!s->statusPath.empty()) {
@@ -2736,13 +2848,13 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
     writeSrStatus(s->statusPath, s->srEnabled ? "active" : "bypass", md, stW, stH, s->outW, s->outH, 0.0, sockName, stOv);
     s->lastStatusWrite = now_ms();
   }
-  LOGF("ACTIVE! Virtual %ux%u -> NPU(%ux%u->%ux%u) @%s (model=%s ovInH=%u sameExt=%d s2d4=%d d2s2=%d d2s3=%d preAA=%d rcas=%d hdrPq=%d temporal=%d flow=%s async=%d pp2=%d dir=%d copy=%d swapRB=%d rect=%d,%d..%d,%d) -> Real Swapchain %ux%u (%u images, zero-copy dma-buf)",
+  LOGF("ACTIVE! Virtual %ux%u -> NPU(%ux%u->%ux%u) @%s (model=%s ovInH=%u sameExt=%d s2d4=%d d2s2=%d d2s3=%d preAA=%d rcas=%d hdrPq=%d temporal=%d flow=%s async=%d pp2=%d dir=%d copy=%d swapRB=%d rect=%d,%d..%d,%d) -> Real Swapchain %ux%u (%u real / %u virt images, zero-copy dma-buf)",
        s->inW, s->inH, s->netInW, s->netInH, s->netOutW, s->netOutH, sockName.c_str(), s->srModel.c_str(),
        s->overrideInH, (int)s->sameExtentOverride,
        (int)s->isS2d4, (int)s->isD2s2, (int)s->isD2s3, s->temporalEnabled ? 0 : s->preAA, s->rcas,
        (int)s->isHdr10Pq, (int)s->temporalEnabled, flowModeName(s->flowMode), (int)s->asyncSr, (int)s->hasPp2,
        (int)s->canDirectUnpack, (int)s->canCopyOut, s->swapRB,
-       s->dstRect.x0, s->dstRect.y0, s->dstRect.x1, s->dstRect.y1, s->outW, s->outH, nImg);
+       s->dstRect.x0, s->dstRect.y0, s->dstRect.x1, s->dstRect.y1, s->outW, s->outH, nReal, nVirt);
   return true;
 }
 
@@ -2794,7 +2906,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_GetPhysSurfCaps2(VkPhysicalDevice pdev,
 
 static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkSwapchainCreateInfoKHR* pCI, const VkAllocationCallbacks* pA, VkSwapchainKHR* pSC) {
   DevData* d = nullptr;
-  { std::lock_guard<std::mutex> lk(gMu); d = gDev[dispKey(dev)]; }
+  std::shared_ptr<SwapState> oldSwapToTeardown;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    d = gDev[dispKey(dev)];
+    if (pCI && pCI->oldSwapchain != VK_NULL_HANDLE) {
+      auto oit = gSwap.find(pCI->oldSwapchain);
+      if (oit != gSwap.end()) {
+        oldSwapToTeardown = oit->second;
+        gSwap.erase(oit);
+      }
+      gPassSwap.erase(pCI->oldSwapchain);
+    }
+  }
+  /* Teardown oldSwapchain resources BEFORE creating new swapchain / initSwapNpu (-40..70 MiB resize spike & 0 daemon slot collision!) */
+  if (oldSwapToTeardown && d) {
+    teardownSwapState(d, oldSwapToTeardown.get());
+    oldSwapToTeardown.reset();
+  }
 
   std::string livePath;
   bool implicitStandby = false;
@@ -2823,9 +2952,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
   VkSwapchainCreateInfoKHR modCI = *pCI;
   bool wantUpscale = false;
   uint32_t inW = pCI->imageExtent.width, inH = pCI->imageExtent.height;
-  const char* sockOv = getenv("VELA_NPUSR_SOCK");
-  bool allow360Test = (inW == 640 && inH == 360 && sockOv && sockOv[0]);
-  if ((inW < 640 || inH < 400) && !allow360Test) {
+  /* Allow exact 640x360 to route through shipped cunny_m2x_360_d2s2 (->720p) + swapchain blit (+1.62/+1.66 dB!) */
+  bool allow360 = (inW == 640 && inH == 360);
+  if ((inW < 640 || inH < 400) && !allow360) {
     /* Pure zero-overhead passthrough for tiny splash/launcher/helper windows (< 640x400) */
     return d->createSwapchain(dev, pCI, pA, pSC);
   }
@@ -2951,6 +3080,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     } else if (inW < 1280 && inH < 800 && surfFits(1280, 800) && is800Disp) {
       targetOutW = 1280; targetOutH = 800;
     }
+    /* Stop mode=3 CR5 downscaling 1600x900 -> 720p on 1080p displays: bypass >=1520x855 directly to GPU/gamescope 1.2x (+2.18 dB Bic, 0 ms NPU!) */
+    bool bypassNearNative1080 = (targetOutW == 1920u && targetOutH == 1080u &&
+                                 inW >= 1520u && inH >= 855u && overrideInH == 0u);
+    if (bypassNearNative1080) {
+      if (!standbyOff) {
+        LOGF("Bypassing near-1080p %ux%u -> 1920x1080 (direct GPU 1.2x avoids CR5 downscale to 720p)", inW, inH);
+      }
+      targetOutW = inW;
+      targetOutH = inH;
+    }
     if (targetOutW > inW && targetOutH > inH) {
       isValidInput = true;
       if (surfFits(targetOutW, targetOutH)) {
@@ -2987,6 +3126,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
           useInResOverride = true;
         }
       }
+    }
+  }
+
+  /* Single-active-SR-swapchain-per-device guard: prevent secondary splash/overlay swapchains from stealing NPU slots or clobbering statusPath */
+  if (wantUpscale) {
+    bool anotherActive = false;
+    {
+      std::lock_guard<std::mutex> lk(gMu);
+      for (const auto& kv : gSwap) {
+        if (kv.second && kv.second->ownerDev == d && kv.second->active) {
+          anotherActive = true;
+          break;
+        }
+      }
+    }
+    if (anotherActive) {
+      LOGF("Single-active-SR guard: another SR swapchain is active on this device -> passthrough %ux%u", inW, inH);
+      wantUpscale = false;
+      modCI = *pCI;
     }
   }
 
@@ -3049,7 +3207,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     r = d->createSwapchain(dev, pCI, pA, pSC);
   }
   if (r == VK_SUCCESS && wantUpscale) {
-    SwapState* s = new SwapState();
+    auto s = std::make_shared<SwapState>();
+    s->ownerDev = d;
     s->sc = *pSC; s->surface = pCI->surface; s->isGamescopeUpscaled = isGamescope;
     s->fmt = pCI->imageFormat; s->colorSpace = pCI->imageColorSpace; s->isHdr10Pq = isHdr10Pq;
     s->inW = inW; s->inH = inH; s->outW = outW; s->outH = outH;
@@ -3060,8 +3219,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     s->swapFmtListHasUnorm = fmtListHasUnorm;
     uint32_t cnt = 0; d->getSwapchainImages(dev, *pSC, &cnt, nullptr);
     s->realImgs.resize(cnt); d->getSwapchainImages(dev, *pSC, &cnt, s->realImgs.data());
-    if (!initSwapNpu(d, s, pCI)) {
-      destroySwapState(d, s);
+    if (!initSwapNpu(d, s.get(), pCI)) {
+      teardownSwapState(d, s.get());
       d->destroySwapchain(dev, *pSC, pA);
       *pSC = VK_NULL_HANDLE;
       VkSwapchainCreateInfoKHR fallbackCI = *pCI;
@@ -3076,7 +3235,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
   }
   if (r == VK_SUCCESS && (!wantUpscale || npuInitFailed) && inW >= 320 && inH >= 180) {
     if (!livePath.empty()) {
-      auto* ps = new PassSwap();
+      auto ps = std::make_shared<PassSwap>();
+      ps->ownerDev = d;
       ps->inW = inW; ps->inH = inH;
       ps->targetOutW = targetOutW; ps->targetOutH = targetOutH;
       ps->fmt = pCI->imageFormat;
@@ -3127,7 +3287,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
 }
 
 static VKAPI_ATTR void VKAPI_CALL vl_DestroySwapchain(VkDevice dev, VkSwapchainKHR sc, const VkAllocationCallbacks* pA) {
-  DevData* d = nullptr; SwapState* s = nullptr; PassSwap* ps = nullptr; bool noMoreSwaps = false;
+  DevData* d = nullptr; std::shared_ptr<SwapState> s; std::shared_ptr<PassSwap> ps; bool noMoreSwaps = false;
   {
     std::lock_guard<std::mutex> lk(gMu);
     d = gDev[dispKey(dev)];
@@ -3139,25 +3299,27 @@ static VKAPI_ATTR void VKAPI_CALL vl_DestroySwapchain(VkDevice dev, VkSwapchainK
   }
   if (s) {
     if (noMoreSwaps && !s->statusPath.empty()) unlink(s->statusPath.c_str());
-    destroySwapState(d, s);
+    teardownSwapState(d, s.get());
   }
   if (ps) {
     if (noMoreSwaps && !ps->statusPath.empty()) unlink(ps->statusPath.c_str());
-    delete ps;
   }
-  d->destroySwapchain(dev, sc, pA);
+  if (d && d->destroySwapchain) d->destroySwapchain(dev, sc, pA);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL vl_GetSwapchainImages(VkDevice dev, VkSwapchainKHR sc, uint32_t* cnt, VkImage* imgs) {
-  DevData* d = nullptr; SwapState* s = nullptr;
+  DevData* d = nullptr; std::shared_ptr<SwapState> s;
   { std::lock_guard<std::mutex> lk(gMu); d = gDev[dispKey(dev)]; auto it = gSwap.find(sc); if (it != gSwap.end()) s = it->second; }
   if (s && s->active) {
-    uint32_t n = (uint32_t)s->virtImgs.size();
-    if (!imgs) { *cnt = n; return VK_SUCCESS; }
-    uint32_t w = *cnt < n ? *cnt : n;
-    for (uint32_t i = 0; i < w; i++) imgs[i] = s->virtImgs[i];
-    *cnt = w;
-    return w < n ? VK_INCOMPLETE : VK_SUCCESS;
+    std::lock_guard<std::mutex> opLk(s->opMu);
+    if (s->active) {
+      uint32_t n = (uint32_t)s->virtImgs.size();
+      if (!imgs) { *cnt = n; return VK_SUCCESS; }
+      uint32_t w = *cnt < n ? *cnt : n;
+      for (uint32_t i = 0; i < w; i++) imgs[i] = s->virtImgs[i];
+      *cnt = w;
+      return w < n ? VK_INCOMPLETE : VK_SUCCESS;
+    }
   }
   return d->getSwapchainImages(dev, sc, cnt, imgs);
 }
@@ -3208,8 +3370,26 @@ static VkResult handleAcquireResult(DevData* d, SwapState* s, VkResult r, uint32
   return r;
 }
 
+static void mapAcquiredIndexToVirt(SwapState* s, VkResult r, uint32_t* pIdx) {
+  if (!s || !s->active || !pIdx) return;
+  if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return;
+  std::lock_guard<std::mutex> alk(s->acqMu);
+  uint32_t nVirt = (uint32_t)s->virtToReal.size();
+  if (nVirt == 0 || nVirt >= s->realImgs.size()) return;
+  uint32_t realIdx = *pIdx;
+  uint32_t chosen = s->virtCursor % nVirt;
+  for (uint32_t k = 0; k < nVirt; k++) {
+    uint32_t cand = (s->virtCursor + k) % nVirt;
+    if (!s->virtBusy[cand]) { chosen = cand; break; }
+  }
+  s->virtBusy[chosen] = true;
+  s->virtToReal[chosen] = realIdx;
+  s->virtCursor = (chosen + 1u) % nVirt;
+  *pIdx = chosen;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL vl_AcquireNextImage(VkDevice dev, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* pIdx) {
-  DevData* d = nullptr; SwapState* s = nullptr;
+  DevData* d = nullptr; std::shared_ptr<SwapState> s;
   {
     std::lock_guard<std::mutex> lk(gMu);
     d = gDev[dispKey(dev)];
@@ -3217,11 +3397,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_AcquireNextImage(VkDevice dev, VkSwapch
     if (it != gSwap.end()) s = it->second;
   }
   VkResult r = d->acquireNextImage(dev, sc, timeout, sem, fence, pIdx);
-  return handleAcquireResult(d, s, r, pIdx, "acquireNextImage");
+  if (s) {
+    mapAcquiredIndexToVirt(s.get(), r, pIdx);
+    return handleAcquireResult(d, s.get(), r, pIdx, "acquireNextImage");
+  }
+  return r;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL vl_AcquireNextImage2(VkDevice dev, const VkAcquireNextImageInfoKHR* pInfo, uint32_t* pIdx) {
-  DevData* d = nullptr; SwapState* s = nullptr;
+  DevData* d = nullptr; std::shared_ptr<SwapState> s;
   {
     std::lock_guard<std::mutex> lk(gMu);
     d = gDev[dispKey(dev)];
@@ -3231,24 +3415,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_AcquireNextImage2(VkDevice dev, const V
     }
   }
   VkResult r = d->acquireNextImage2(dev, pInfo, pIdx);
-  return handleAcquireResult(d, s, r, pIdx, "acquireNextImage2");
+  if (s) {
+    mapAcquiredIndexToVirt(s.get(), r, pIdx);
+    return handleAcquireResult(d, s.get(), r, pIdx, "acquireNextImage2");
+  }
+  return r;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresentInfoKHR* pPI) {
-  DevData* d = nullptr; SwapState* s = nullptr; PassSwap* ps = nullptr; bool anyActive = false;
+  DevData* d = nullptr; std::shared_ptr<SwapState> sSp; std::shared_ptr<PassSwap> psSp; bool anyActive = false;
   {
     std::lock_guard<std::mutex> lk(gMu);
     d = gDev[dispKey(q)];
     anyActive = !gSwap.empty();
     if (pPI->swapchainCount >= 1) {
       auto it = gSwap.find(pPI->pSwapchains[0]);
-      if (it != gSwap.end()) s = it->second;
+      if (it != gSwap.end()) sSp = it->second;
       else {
         auto pit = gPassSwap.find(pPI->pSwapchains[0]);
-        if (pit != gPassSwap.end()) ps = pit->second;
+        if (pit != gPassSwap.end()) psSp = pit->second;
       }
     }
   }
+  std::unique_lock<std::mutex> opLk;
+  SwapState* s = nullptr;
+  if (sSp) {
+    opLk = std::unique_lock<std::mutex>(sSp->opMu);
+    if (sSp->active) s = sSp.get();
+    else opLk.unlock();
+  }
+  PassSwap* ps = psSp.get();
   if (!s || !s->active || pPI->swapchainCount != 1) {
     bool triggerOod = false;
     if (ps && !anyActive) {
@@ -3355,8 +3551,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     return pr;
   }
 
-  uint32_t idx = pPI->pImageIndices[0];
-  VkImage vImg = s->virtImgs[idx];
+  uint32_t vIdx = pPI->pImageIndices[0];
+  uint32_t idx = vIdx;
+  if (s->virtImgs.size() < s->realImgs.size()) {
+    std::lock_guard<std::mutex> alk(s->acqMu);
+    if (vIdx < s->virtToReal.size()) {
+      idx = s->virtToReal[vIdx];
+      s->virtBusy[vIdx] = false;
+    }
+  }
+  if (vIdx >= s->virtImgs.size() || idx >= s->realImgs.size()) {
+    return d->queuePresent(q, pPI);
+  }
+  VkImage vImg = s->virtImgs[vIdx];
   VkImage rImg = s->realImgs[idx];
 
   /* Poll live toggle file (ON/OFF bilinear bypass, or Performance<->Ultra hot-swap) */
@@ -3455,8 +3662,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
               s->npuSlot = 0;
               resetTemporalHistory(s);
               s->srEnabled = newEn;
-              LOGF("LIVE %s (%ux%u -> %ux%u %s)", newEn ? "ON" : "OFF", s->inW, s->inH, s->outW, s->outH,
-                   newEn ? ("@" + s->activeSock).c_str() : "bilinear bypass");
+              s->wroteBypassStatus = false;
+              if (!newEn) {
+                /* Disconnect s->npu on live sr=off so fsr4npud releases the slot & NPU power vote! */
+                if (d->devWaitIdle) d->devWaitIdle(d->dev);
+                s->packInFlight[0] = s->packInFlight[1] = false;
+                s->unpackInFlight[0] = s->unpackInFlight[1] = false;
+                s->flowInFlight[0] = s->flowInFlight[1] = false;
+                if (s->npu) {
+                  fsr4npu_close(s->npu);
+                  s->npu = nullptr;
+                }
+                s->npuDisconnected = true;
+                s->nextRetryMs = 0.0;
+                s->retryBackoffMs = 2000.0;
+                LOGF("LIVE OFF (%ux%u -> %ux%u bilinear bypass, NPU disconnected)", s->inW, s->inH, s->outW, s->outH);
+              } else {
+                if (!nm.empty()) s->srModel = nm;
+                s->nextRetryMs = 0.0;
+                s->retryBackoffMs = 2000.0;
+                LOGF("LIVE ON (%ux%u -> %ux%u %s)", s->inW, s->inH, s->outW, s->outH, ("@" + s->activeSock).c_str());
+              }
             }
             if (newEn && nm != s->srModel) {
               s->pendingSrModel = nm;
@@ -3506,10 +3732,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
           s->flowInFlight[0] = s->flowInFlight[1] = false;
           uint32_t oldNetInW = s->netInW;
           uint32_t oldNetInH = s->netInH;
+          bool oldD2s2 = s->isD2s2;
+          bool oldD2s3 = s->isD2s3;
           std::string ns;
           if (connectSrNpuBuf(d, s, targetModel, ns, true)) {
             s->pendingSrModel.clear();
             s->pendingGraphReload = false;
+            s->npuDisconnected = false;
+            s->srConsecFails.store(0, std::memory_order_relaxed);
             s->retryBackoffMs = 2000.0;
             s->nextRetryMs = 0.0;
             if (!s->preAAExplicit) {
@@ -3517,12 +3747,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
               bool isCunny = (s->srModel == "cunny" || s->srModel == "cunny_hq");
               s->preAA = (exact2x && !isCunny) ? 1 : 0;
             }
-            bool netInChanged = (oldNetInW != s->netInW || oldNetInH != s->netInH);
+            bool netInChanged = (oldNetInW != s->netInW || oldNetInH != s->netInH || oldD2s2 != s->isD2s2 || oldD2s3 != s->isD2s3);
             if (s->temporalInited && (netInChanged || (!s->isD2s2 && !s->isD2s3 && !s->hasLegacySrCur))) {
               destroyTemporalResources(d, s);
               if (!initTemporalResources(d, s)) s->temporalEnabled = false;
             }
             rebindSrDescriptors(d, s);
+            saveDevPipeCache(d);
             LOGF("LIVE SWITCH %ux%u -> NPU(%ux%u->%ux%u) @%s (model=%s ovInH=%u s2d4=%d preAA=%d pp2=%d)",
                  s->inW, s->inH, s->netInW, s->netInH, s->netOutW, s->netOutH, ns.c_str(),
                  s->srModel.c_str(), s->overrideInH, (int)s->isS2d4, s->temporalEnabled ? 0 : s->preAA, (int)s->hasPp2);
@@ -3634,11 +3865,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         s->unpackInFlight[0] = s->unpackInFlight[1] = false;
         s->flowInFlight[0] = s->flowInFlight[1] = false;
         resetTemporalHistory(s);
+        uint32_t oldNetInW = s->netInW;
+        uint32_t oldNetInH = s->netInH;
+        bool oldD2s2 = s->isD2s2;
+        bool oldD2s3 = s->isD2s3;
         std::string ns;
         if (connectSrNpuBuf(d, s, s->srModel, ns, true)) {
+          bool shapeChanged = (oldNetInW != s->netInW || oldNetInH != s->netInH || oldD2s2 != s->isD2s2 || oldD2s3 != s->isD2s3);
+          if (s->temporalInited && (shapeChanged || (!s->isD2s2 && !s->isD2s3 && !s->hasLegacySrCur))) {
+            destroyTemporalResources(d, s);
+            if (!initTemporalResources(d, s)) s->temporalEnabled = false;
+          }
           rebindSrDescriptors(d, s);
+          saveDevPipeCache(d);
           s->npuDisconnected = false;
-          s->srConsecFails = 0;
+          s->srConsecFails.store(0, std::memory_order_relaxed);
           s->srHasOutput = false;
           s->npuSlot = 0;
           s->retryBackoffMs = 2000.0;
@@ -3656,6 +3897,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       s->parity = p ^ 1;
       submitFallbackBlit(p, true);
       VkPresentInfoKHR pi = *pPI;
+      uint32_t realPresentIdx = idx;
+      pi.pImageIndices = &realPresentIdx;
       pi.waitSemaphoreCount = 1;
       pi.pWaitSemaphores = &s->semDone[idx];
       return maskPresentRes(d->queuePresent(q, &pi), &pi);
@@ -3669,14 +3912,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     submitFallbackBlit(p, true);
 
     VkPresentInfoKHR pi = *pPI;
+    uint32_t realPresentIdx = idx;
+    pi.pImageIndices = &realPresentIdx;
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &s->semDone[idx];
-    if (!s->statusPath.empty()) {
-      double nowB = now_ms();
-      if (nowB - s->lastStatusWrite >= 1000.0) {
-        s->lastStatusWrite = nowB;
-        writeSrStatus(s->statusPath, "bypass", "off", s->inW, s->inH, s->outW, s->outH, 0.0, s->activeSock, false);
-      }
+    if (!s->statusPath.empty() && !s->wroteBypassStatus) {
+      s->wroteBypassStatus = true;
+      s->lastStatusWrite = now_ms();
+      writeSrStatus(s->statusPath, "bypass", "off", s->inW, s->inH, s->outW, s->outH, 0.0, s->activeSock, false);
     }
     VkResult pr = maskPresentRes(d->queuePresent(q, &pi), &pi);
     if (s->wantRecreateToPass && !s->sentRecreateOod && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
@@ -3719,8 +3962,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
 
     bool wantTempLuma = (s->temporalEnabled && s->temporalInited && s->flowMode != 3);
     int effPreAA = (s->temporalEnabled && s->temporalInited) ? 0 : s->preAA;
-    bool useFast = (s->isS2d4 && effPreAA == 0 && s->pPackFast[0] != VK_NULL_HANDLE && idx < s->dsPackFast[sl].size());
-    bool fusedLuma = (useFast && wantTempLuma && s->packLumaMode != 0 && idx < s->dsPackFastLuma[sl][0].size());
+    bool useFast = (s->isS2d4 && effPreAA == 0 && s->pPackFast[0] != VK_NULL_HANDLE && vIdx < s->dsPackFast[sl].size());
+    bool fusedLuma = (useFast && wantTempLuma && s->packLumaMode != 0 && vIdx < s->dsPackFastLuma[sl][0].size());
 
     s->packHadPrev[sl] = false;
     int curSp = 0;
@@ -3738,29 +3981,32 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       int pc1[3] = {(int)(s->netInW / 4), (int)(s->netInH / 4), packFlags};
       if (useFast) {
         int resampleMode = 3;
-        if (s->inH == s->netInH && s->inW <= s->netInW && (s->netInW - s->inW) <= 8) {
+        bool ovMatch = (!s->sameExtentOverride || s->overrideInH == 0u ||
+                        abs((int)s->overrideInH - (int)s->netInH) <= 4);
+        bool exact15H = (s->inH * 2u == s->netInH * 3u);
+        if (s->inH == s->netInH && s->inW <= s->netInW && (s->netInW - s->inW) <= 8u) {
           resampleMode = 0;
-        } else if (s->inW * 2 == s->netInW * 3 && s->inH * 2 == s->netInH * 3) {
+        } else if (exact15H && s->netInW * 3u >= s->inW * 2u && (s->netInW * 3u - s->inW * 2u) <= 24u && ovMatch) {
           resampleMode = 1;
-        } else if (s->inW == s->netInW * 2 && s->inH == s->netInH * 2) {
+        } else if (s->inW == s->netInW * 2u && s->inH == s->netInH * 2u && ovMatch) {
           resampleMode = 2;
         }
         VkPipeline packFastPipe = (s->pPackFast[resampleMode] != VK_NULL_HANDLE) ? s->pPackFast[resampleMode] : s->pPackFast[0];
-        VkDescriptorSet pDs = fusedLuma ? s->dsPackFastLuma[sl][curSp][idx] : s->dsPackFast[sl][idx];
+        VkDescriptorSet pDs = fusedLuma ? s->dsPackFastLuma[sl][curSp][vIdx] : s->dsPackFast[sl][vIdx];
         d->cmdBindPipe(s->cbPack[sl], VK_PIPELINE_BIND_POINT_COMPUTE, packFastPipe);
         d->cmdBindDs(s->cbPack[sl], VK_PIPELINE_BIND_POINT_COMPUTE, s->plPackFast, 0, 1, &pDs, 0, nullptr);
         d->cmdPushConst(s->cbPack[sl], s->plPackFast, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc1);
         d->cmdDispatch(s->cbPack[sl], (s->netInW / 4 + 15) / 16, (s->netInH / 4 + 7) / 8, 1);
       } else {
         d->cmdBindPipe(s->cbPack[sl], VK_PIPELINE_BIND_POINT_COMPUTE, s->pPack);
-        d->cmdBindDs(s->cbPack[sl], VK_PIPELINE_BIND_POINT_COMPUTE, s->plPack, 0, 1, &s->dsPack[sl][idx], 0, nullptr);
+        d->cmdBindDs(s->cbPack[sl], VK_PIPELINE_BIND_POINT_COMPUTE, s->plPack, 0, 1, &s->dsPack[sl][vIdx], 0, nullptr);
         d->cmdPushConst(s->cbPack[sl], s->plPack, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc1);
         d->cmdDispatch(s->cbPack[sl], (s->netInW / 4 + 7) / 8, (s->netInH / 4 + 7) / 8, 1);
       }
     } else {
       int pc1[3] = {(int)s->netInW, (int)s->netInH, (effPreAA ? 1 : 0) | hdrPqPackBit};
       d->cmdBindPipe(s->cbPack[sl], VK_PIPELINE_BIND_POINT_COMPUTE, s->pPack);
-      d->cmdBindDs(s->cbPack[sl], VK_PIPELINE_BIND_POINT_COMPUTE, s->plPack, 0, 1, &s->dsPack[sl][idx], 0, nullptr);
+      d->cmdBindDs(s->cbPack[sl], VK_PIPELINE_BIND_POINT_COMPUTE, s->plPack, 0, 1, &s->dsPack[sl][vIdx], 0, nullptr);
       d->cmdPushConst(s->cbPack[sl], s->plPack, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc1);
       d->cmdDispatch(s->cbPack[sl], (s->netInW / 4 + 7) / 8, (s->netInH + 7) / 8, 1);
     }
@@ -3771,12 +4017,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       s->packHadPrev[sl] = hadPrev;
       s->lumaPyrValid = true;
       s->lumaPyrParity = curSp;
-    } else if (wantTempLuma && s->pPyrLuma0 && idx < s->dsPyrLuma0[0].size()) {
+    } else if (wantTempLuma && s->pPyrLuma0 && vIdx < s->dsPyrLuma0[0].size()) {
       hadPrev = s->lumaPyrValid;
       curSp = hadPrev ? (s->lumaPyrParity ^ 1) : 0;
       barToWrite(d, s->cbPack[sl], s->lumaPyrImg[curSp][0], s->lumaPyrInited[curSp][0]);
       d->cmdBindPipe(s->cbPack[sl], VK_PIPELINE_BIND_POINT_COMPUTE, s->pPyrLuma0);
-      d->cmdBindDs(s->cbPack[sl], VK_PIPELINE_BIND_POINT_COMPUTE, s->plPyr, 0, 1, &s->dsPyrLuma0[curSp][idx], 0, nullptr);
+      d->cmdBindDs(s->cbPack[sl], VK_PIPELINE_BIND_POINT_COMPUTE, s->plPyr, 0, 1, &s->dsPyrLuma0[curSp][vIdx], 0, nullptr);
       struct { int w, h; float invW, invH; } pcL0 = {
         (int)s->pyrW[0], (int)s->pyrH[0], 1.0f / (float)s->pyrW[0], 1.0f / (float)s->pyrH[0]
       };
@@ -4132,15 +4378,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
 
   auto noteNpuFailure = [&](int rc) {
     resetTemporalHistory(s);
+    int fails = s->srConsecFails.load(std::memory_order_relaxed);
+    /* Close & reconnect immediately on E_TIMEOUT / E_DISCONNECTED / E_PROTO to eliminate 1-frame eventfd desync & stale FD leaks! */
+    bool fatalConn = (rc == E_DISCONNECTED || rc == E_TIMEOUT || rc == E_PROTO);
     double nowE = now_ms();
-    if (nowE - s->lastNpuErrLogMs >= 5000.0) {
+    if (fatalConn || nowE - s->lastNpuErrLogMs >= 5000.0) {
       s->lastNpuErrLogMs = nowE;
-      LOGF("NPU job failed (rc=%d, consec=%d) -> showing fresh GPU frame instead of stale NPU buffer", rc, s->srConsecFails);
+      LOGF("NPU job failed (rc=%d, consec=%d%s) -> showing fresh GPU frame instead of stale NPU buffer",
+           rc, fails, fatalConn ? ", closing stale conn" : "");
     }
-    if (s->srConsecFails >= 3) {
+    if (fatalConn || fails >= 3) {
+      waitSrAsync(s);
+      if (s->npu) {
+        fsr4npu_close(s->npu);
+        s->npu = nullptr;
+      }
+      s->srHasOutput = false;
       s->npuDisconnected = true;
       s->retryBackoffMs = 2000.0;
-      s->nextRetryMs = nowE + 2000.0;
+      s->nextRetryMs = nowE + (fatalConn ? 500.0 : 2000.0);
     }
   };
 
@@ -4173,13 +4429,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         }
       }
       if (wfRc == VK_SUCCESS && rc == 0) {
-        s->srConsecFails = 0;
+        s->srConsecFails.store(0, std::memory_order_relaxed);
         s->srHasOutput = true;
         s->npuSlot = s->hasPp2 ? 1 : 0;
         submitUnpack(0, p, VK_NULL_HANDLE);
         frameUsedNpu = true;
       } else {
-        s->srConsecFails++;
+        s->srConsecFails.fetch_add(1, std::memory_order_relaxed);
         s->srHasOutput = false;
         noteNpuFailure(wfRc != VK_SUCCESS ? -99 : rc);
         /* submitPack already consumed pPI->pWaitSemaphores and fencePack[0] completed -> blit fresh vImg! */
@@ -4263,11 +4519,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     double t2 = now_ms();
     npuMs = (nst.exec_ns > 0) ? (nst.exec_ns / 1e6) : (t2 - t1);
     if (wfRc == VK_SUCCESS && rc == 0) {
-      s->srConsecFails = 0;
+      s->srConsecFails.store(0, std::memory_order_relaxed);
       submitUnpack(0, p, VK_NULL_HANDLE);
       frameUsedNpu = true;
     } else {
-      s->srConsecFails++;
+      s->srConsecFails.fetch_add(1, std::memory_order_relaxed);
       noteNpuFailure(wfRc != VK_SUCCESS ? -99 : rc);
       submitFallbackBlit(p, false);
     }
@@ -4293,20 +4549,28 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
          (int)s->temporalEnabled, s->sumPack / s->frames, s->sumNpu / s->frames, s->sumUnpack / s->frames);
   }
 
-  /* Overlap NPU SR with Gamescope VBlank wait whenever FrameGen is NOT actively running! */
-  if (deferKickSl >= 0 && !isFgLiveActive(s)) {
-    kickSrAsync(s, deferKickSl, deferKickFence);
-    deferKickSl = -1;
-  }
-  /* Submit GPU-Only Pyramid SPD + LK-HS cbFlow after kickSrAsync so it overlaps 100% with CuNNy NPU! */
-  if (deferFlowSl >= 0) {
-    submitFlow(deferFlowSl);
+  /* Overlap NPU SR + GPU flow with Gamescope VBlank wait whenever FrameGen is NOT actively running!
+   * When FrameGen IS active, defer BOTH kickSrAsync and submitFlow AFTER queuePresent so FG's
+   * cbPack -> RIFE NPU -> cbWarp critical path isn't stalled by ~0.45 ms of cbFlow! */
+  bool fgLive = isFgLiveActive(s);
+  if (!fgLive) {
+    if (deferKickSl >= 0) {
+      kickSrAsync(s, deferKickSl, deferKickFence);
+      deferKickSl = -1;
+    }
+    if (deferFlowSl >= 0) {
+      submitFlow(deferFlowSl);
+      deferFlowSl = -1;
+    }
   }
   VkPresentInfoKHR pi = *pPI;
+  uint32_t realPresentIdx = idx;
+  pi.pImageIndices = &realPresentIdx;
   pi.waitSemaphoreCount = 1;
   pi.pWaitSemaphores = &s->semDone[idx];
   VkResult pr = maskPresentRes(d->queuePresent(q, &pi), &pi);
   if (deferKickSl >= 0) kickSrAsync(s, deferKickSl, deferKickFence);
+  if (deferFlowSl >= 0) submitFlow(deferFlowSl);
   return pr;
 }
 
@@ -4323,6 +4587,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateInstance(const VkInstanceCreateIn
   auto* id = new InstData{};
   id->inst = *pI; id->gipa = gipa;
   id->destroyInstance = (PFN_vkDestroyInstance)gipa(*pI, "vkDestroyInstance");
+  id->getPhysProps = (PFN_vkGetPhysicalDeviceProperties)gipa(*pI, "vkGetPhysicalDeviceProperties");
   id->getPhysMemProps = (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(*pI, "vkGetPhysicalDeviceMemoryProperties");
   id->getPhysFeats = (PFN_vkGetPhysicalDeviceFeatures)gipa(*pI, "vkGetPhysicalDeviceFeatures");
   id->getPhysFmtProps = (PFN_vkGetPhysicalDeviceFormatProperties)gipa(*pI, "vkGetPhysicalDeviceFormatProperties");
@@ -4477,6 +4742,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateDevice(VkPhysicalDevice pdev, con
   d->hasExtendedStorageFmts = (!usedOrigCI && wantExtFmt);
   d->hasWriteWithoutFmt = (!usedOrigCI && wantWriteNoFmt);
   { std::lock_guard<std::mutex> lk(gMu); d->id = gInst[dispKey(pdev)]; }
+  if (d->id->getPhysProps) d->id->getPhysProps(pdev, &d->physProps);
   d->id->getPhysMemProps(pdev, &d->mp);
   d->qf = pCI->queueCreateInfoCount ? pCI->pQueueCreateInfos[0].queueFamilyIndex : 0;
 
@@ -4503,6 +4769,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateDevice(VkPhysicalDevice pdev, con
   LD(createDsl, "vkCreateDescriptorSetLayout"); LD(destroyDsl, "vkDestroyDescriptorSetLayout");
   LD(allocDs, "vkAllocateDescriptorSets"); LD(updateDs, "vkUpdateDescriptorSets");
   LD(createPl, "vkCreatePipelineLayout"); LD(destroyPl, "vkDestroyPipelineLayout");
+  LD(createPipeCache, "vkCreatePipelineCache"); LD(destroyPipeCache, "vkDestroyPipelineCache");
+  LD(getPipeCacheData, "vkGetPipelineCacheData");
   LD(createCompPipes, "vkCreateComputePipelines"); LD(destroyPipe, "vkDestroyPipeline");
   LD(createCmdPool, "vkCreateCommandPool"); LD(destroyCmdPool, "vkDestroyCommandPool");
   LD(allocCb, "vkAllocateCommandBuffers"); LD(freeCb, "vkFreeCommandBuffers"); LD(beginCb, "vkBeginCommandBuffer");
@@ -4544,8 +4812,49 @@ static VKAPI_ATTR void VKAPI_CALL vl_GetDeviceQueue2(VkDevice dev, const VkDevic
 
 static VKAPI_ATTR void VKAPI_CALL vl_DestroyDevice(VkDevice dev, const VkAllocationCallbacks* pA) {
   DevData* d = nullptr;
-  { std::lock_guard<std::mutex> lk(gMu); auto it = gDev.find(dispKey(dev)); if (it != gDev.end()) { d = it->second; gDev.erase(it); } }
-  if (d) { d->destroyDevice(dev, pA); delete d; }
+  std::vector<std::shared_ptr<SwapState>> liveSwaps;
+  std::vector<std::shared_ptr<PassSwap>> livePass;
+  bool noMoreSwaps = false;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    auto it = gDev.find(dispKey(dev));
+    if (it != gDev.end()) d = it->second;
+    if (d) {
+      /* Erase device entry AND all dangling VkQueue entries belonging to d! */
+      for (auto dit = gDev.begin(); dit != gDev.end(); ) {
+        if (dit->second == d) dit = gDev.erase(dit);
+        else ++dit;
+      }
+      for (auto sit = gSwap.begin(); sit != gSwap.end(); ) {
+        if (sit->second && sit->second->ownerDev == d) {
+          liveSwaps.push_back(sit->second);
+          sit = gSwap.erase(sit);
+        } else ++sit;
+      }
+      for (auto pit = gPassSwap.begin(); pit != gPassSwap.end(); ) {
+        if (pit->second && pit->second->ownerDev == d) {
+          livePass.push_back(pit->second);
+          pit = gPassSwap.erase(pit);
+        } else ++pit;
+      }
+      noMoreSwaps = gSwap.empty() && gPassSwap.empty();
+    }
+  }
+  if (d) {
+    for (auto& s : liveSwaps) {
+      if (noMoreSwaps && !s->statusPath.empty()) unlink(s->statusPath.c_str());
+      teardownSwapState(d, s.get());
+    }
+    for (auto& ps : livePass) {
+      if (noMoreSwaps && !ps->statusPath.empty()) unlink(ps->statusPath.c_str());
+    }
+    {
+      std::lock_guard<std::mutex> clk(d->pipeCacheMu);
+      d->pipeCache.destroy(d->dev, d->pipeCacheFns(), true);
+    }
+    d->destroyDevice(dev, pA);
+    delete d;
+  }
 }
 
 extern "C" {

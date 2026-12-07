@@ -27,6 +27,16 @@ import tempfile
 EXPECTED_ARCH = {"v73": 73, "low4": 73, "v79": 79, "v81": 81}
 MAX_VTCM_MB = {"v73": 8, "low4": 4, "v79": 8, "v81": 8}
 
+# Non-ANF graphs must compile at optimizationLevel == [3] across all chip trees,
+# except explicitly whitelisted graphs intentionally compiled at O=2 (e.g. mlfi_fused -54% DDR).
+ALLOWED_OPT_LEVELS = {
+    "mlfi_fused_320_w8a8.bin": {2, 3},
+}
+
+# Note: NEVER compare x86 qnn-net-run CYCLES across v73 vs v79 vs v81 (proven host HVX-threadpool
+# contention artifact). Gate on optimizationLevel, 0 B 8MB VTCM spill, DDR tensor metadata,
+# and cross-SoC numerical output parity instead.
+
 
 def find_key_recursive(obj, target_key):
     out = []
@@ -89,6 +99,12 @@ def inspect_one(util_bin, env, chip, bin_path, tmp_dir):
     sdk_vers = set(find_key_recursive(data, "buildId"))
     opt_levels = set(find_key_recursive(data, "optimizationLevel"))
     dlbc = set(find_key_recursive(data, "dlbc"))
+    ddr_sizes = find_key_recursive(data, "ddrTensorSize")
+    max_ddr_tensor = max(ddr_sizes) if ddr_sizes else 0
+    op_data_sizes = find_key_recursive(data, "opDataSize")
+    max_op_data = max(op_data_sizes) if op_data_sizes else 0
+    const_sizes = find_key_recursive(data, "constSize")
+    max_const = max(const_sizes) if const_sizes else 0
     # Capture any unusual graphBlobInfo keys/values
     blob_infos = find_key_recursive(data, "graphBlobInfo")
     extra_flags = {}
@@ -115,6 +131,9 @@ def inspect_one(util_bin, env, chip, bin_path, tmp_dir):
         "vtcms": sorted(vtcms),
         "hvxs": sorted(hvxs),
         "max_spill": max_spill,
+        "max_ddr_tensor": max_ddr_tensor,
+        "max_op_data": max_op_data,
+        "max_const": max_const,
         "sdk_vers": sorted(str(x) for x in sdk_vers),
         "opt_levels": sorted(opt_levels),
         "dlbc": sorted(dlbc),
@@ -131,8 +150,13 @@ def main():
     ap.add_argument("--sdk", required=True, help="Path to QNN SDK root (e.g. /sdk)")
     ap.add_argument("--installer", help="Optional path to install-vela-npu.sh for parity check")
     ap.add_argument("--sim-graphs", default="", help="Comma-separated graph names to execute on x86 HTP simulator across v73,low4,v79,v81")
+    ap.add_argument("--allow-o2", default="", help="Comma-separated extra .bin names allowed at optimizationLevel=2")
+    ap.add_argument("--allow-spill", default="", help="Comma-separated chip/name.bin or name.bin allowed non-zero 8MB VTCM spill")
     ap.add_argument("--dump-sample", action="store_true", help="Print full JSON for mlfi_fused_320_w8a8 v79")
     args = ap.parse_args()
+
+    extra_o2 = {x.strip() for x in args.allow_o2.split(",") if x.strip()}
+    allow_spill = {x.strip() for x in args.allow_spill.split(",") if x.strip()}
 
     util_bin = os.path.join(args.sdk, "bin", "x86_64-linux-clang", "qnn-context-binary-utility")
     lib_dir = os.path.join(args.sdk, "lib", "x86_64-linux-clang")
@@ -254,8 +278,25 @@ def main():
                 hvx_nonzero.append(msg)
                 errors.append(msg)
 
+            if not name.startswith("anf") and r["opt_levels"]:
+                allowed_opts = set(ALLOWED_OPT_LEVELS.get(name, {3}))
+                if name in extra_o2 or name.removesuffix(".bin") in extra_o2:
+                    allowed_opts.add(2)
+                if any(o not in allowed_opts for o in r["opt_levels"]):
+                    errors.append(
+                        f"[{chip}/{name}] BAD optimizationLevel={r['opt_levels']} "
+                        f"(expected subset of {sorted(allowed_opts)})"
+                    )
+
             if r["max_spill"] > 0:
                 spill_list.append((chip, name, r["max_spill"]))
+                if chip != "low4":
+                    if f"{chip}/{name}" not in allow_spill and name not in allow_spill:
+                        errors.append(
+                            f"[{chip}/{name}] 8MB VTCM SPILL: spillFillBufferSize={r['max_spill']:,d} B (must be 0 B)"
+                        )
+                    else:
+                        warnings.append(f"8MB spill allowlisted on {chip}/{name}: {r['max_spill']:,d} B")
 
             for sv in r["sdk_vers"]:
                 sdk_summary.setdefault(sv, 0)
@@ -287,30 +328,31 @@ def main():
         print(f"  low4 spills: {len(spill_list) - len(non_low4_spills)} binaries (expected on 4 MB VTCM)")
         if non_low4_spills:
             for c, n, s in non_low4_spills:
-                print(f"  WARN 8MB spill: [{c}/{n}] spill={s:,d} B")
-                warnings.append(f"8MB spill on {c}/{n}: {s} B")
+                tag = "WARN (allowlisted)" if (f"{c}/{n}" in allow_spill or n in allow_spill) else "FAIL"
+                print(f"  {tag} 8MB spill: [{c}/{n}] spill={s:,d} B")
         else:
             print("  v73/v79/v81 spills: 0 binaries (ALL ZERO SPILL!)")
 
         # Per-chip table for Universal NPU SR & MLFI graphs
         print("\n=== Spotlight: Universal SR & MLFI Graphs Across All 4 SoCs ===")
-        print(f"{'Graph':30s} {'Chip':5s} {'Arch':5s} {'SoC':5s} {'VTCM':5s} {'HVX':4s} {'Spill':10s} {'Size':10s} {'SDK'}")
+        print(f"{'Graph':36s} {'Chip':5s} {'Arch':5s} {'Opt':4s} {'VTCM':5s} {'HVX':4s} {'Spill':10s} {'DDR_T':9s} {'Size':10s} {'SDK'}")
         for name in sorted(by_name):
-            if any(name.startswith(p) for p in ("cunny_", "qsr_", "sesr_", "mlfi_", "rife")):
+            if any(name.startswith(p) for p in ("cunny", "qsr_", "sesr_", "mlfi_", "rife")):
                 for chip in ("v73", "low4", "v79", "v81"):
                     r = by_name[name].get(chip)
                     if not r:
-                        print(f"{name:30s} {chip:5s} MISSING")
+                        print(f"{name:36s} {chip:5s} MISSING")
                         continue
                     if r["error"]:
-                        print(f"{name:30s} {chip:5s} ERROR: {r['error']}")
+                        print(f"{name:36s} {chip:5s} ERROR: {r['error']}")
                         continue
+                    opt_s = ",".join(str(x) for x in r["opt_levels"]) if r["opt_levels"] else "?"
                     print(
-                        f"{name:30s} {chip:5s} {str(r['archs'][0] if r['archs'] else '?'):5s} "
-                        f"{str(r['socs'][0] if r['socs'] else '?'):5s} "
+                        f"{name:36s} {chip:5s} {str(r['archs'][0] if r['archs'] else '?'):5s} "
+                        f"{opt_s:4s} "
                         f"{str(r['vtcms'][0] if r['vtcms'] else '?'):5s} "
                         f"{str(r['hvxs'][0] if r['hvxs'] else '?'):4s} "
-                        f"{r['max_spill']:>10,d} {r['size']:>10,d} {','.join(r['sdk_vers'])}"
+                        f"{r['max_spill']:>10,d} {r['max_ddr_tensor']:>9,d} {r['size']:>10,d} {','.join(r['sdk_vers'])}"
                     )
 
         if args.sim_graphs:

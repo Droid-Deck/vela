@@ -29,8 +29,6 @@ layout(push_constant) uniform PC {
     int s3HPad;
 } pc;
 
-shared uint sWgSum[4];
-
 f16vec3 samplePerceptual(mediump sampler2D img, vec2 uv, vec2 halfTexel) {
     vec2 cUv = clamp(uv, halfTexel, vec2(1.0) - halfTexel);
     f16vec3 c = f16vec3(texture(img, cUv).rgb);
@@ -48,12 +46,6 @@ uint pack2h(float16_t a, float16_t b) {
 }
 
 void main() {
-    bool multiSg = (gl_NumSubgroups > 1u);
-    if (multiSg) {
-        if (gl_LocalInvocationIndex < 4u) sWgSum[gl_LocalInvocationIndex] = 0u;
-        barrier();
-    }
-
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     uvec4 localStats = uvec4(0u);
 
@@ -121,26 +113,11 @@ void main() {
     }
 
     uvec4 sgSum = subgroupAdd(localStats);
-    if (!multiSg) {
-        if (subgroupElect()) {
-            if (sgSum.x != 0u) atomicAdd(uCut.sumDy, sgSum.x);
-            if (sgSum.y != 0u) atomicAdd(uCut.sumWarpErr, sgSum.y);
-            if (sgSum.z != 0u) atomicAdd(uCut.sumWeber, sgSum.z);
-            if (sgSum.w != 0u) atomicAdd(uCut.brokenCnt, sgSum.w);
-        }
-    } else {
-        if (subgroupElect()) {
-            if (sgSum.x != 0u) atomicAdd(sWgSum[0], sgSum.x);
-            if (sgSum.y != 0u) atomicAdd(sWgSum[1], sgSum.y);
-            if (sgSum.z != 0u) atomicAdd(sWgSum[2], sgSum.z);
-            if (sgSum.w != 0u) atomicAdd(sWgSum[3], sgSum.w);
-        }
-        barrier();
-        if (gl_LocalInvocationIndex == 0u) {
-            if (sWgSum[0] != 0u) atomicAdd(uCut.sumDy, sWgSum[0]);
-            if (sWgSum[1] != 0u) atomicAdd(uCut.sumWarpErr, sWgSum[1]);
-            if (sWgSum[2] != 0u) atomicAdd(uCut.sumWeber, sWgSum[2]);
-            if (sWgSum[3] != 0u) atomicAdd(uCut.brokenCnt, sWgSum[3]);
-        }
+    // Zero-LM, zero-barrier direct subgroup leader atomicAdd (removes 2x barrier() Wave64 trap on Adreno 830/840!)
+    if (subgroupElect()) {
+        if (sgSum.x != 0u) atomicAdd(uCut.sumDy, sgSum.x);
+        if (sgSum.y != 0u) atomicAdd(uCut.sumWarpErr, sgSum.y);
+        if (sgSum.z != 0u) atomicAdd(uCut.sumWeber, sgSum.z);
+        if (sgSum.w != 0u) atomicAdd(uCut.brokenCnt, sgSum.w);
     }
 }

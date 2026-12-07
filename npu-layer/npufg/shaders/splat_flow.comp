@@ -7,6 +7,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
 layout(local_size_x = 16, local_size_y = 16) in;
+layout(constant_id = 0) const uint SPEC_SKIP_OCC = 0u; // 1: RIFE OOB-only occ (skip sampleFlowAndZ0/1 + uSplatOccOut store)
 
 layout(set = 0, binding = 0) uniform sampler2D uFlowIn;
 layout(set = 0, binding = 1) uniform mediump sampler2D uImg0; // 480x270 R8 perceptual luma pyramid (L2-resident!)
@@ -21,8 +22,8 @@ layout(set = 0, binding = 5, std430) buffer SplatWorkBuf {
 } uWork;
 
 layout(push_constant) uniform PC {
-    int mode;
-    int isHdrFloat;
+    int mode;      // 0=clear all, 1=splat s0/s1, 2=splat st at pc.t, 3=resolve 480x270, 4=clear st only (SplatAtT multi-t)
+    int flags;     // bit0: skipOcc (RIFE OOB-only), bit1: reusePackedS01 (mode 2 subsequent SplatAtT passes)
     int outW;
     int outH;
     float t;
@@ -324,6 +325,13 @@ void main() {
         return;
     }
 
+    if (pc.mode == 4) {
+        if (gid.x >= W2 || gid.y >= H2) return;
+        uint idx2 = uint(gid.y * W2 + gid.x);
+        uWork.st[idx2] = uvec4(0u);
+        return;
+    }
+
     if (pc.mode == 1) {
         // Uniform-control-flow estimation of dominant background camera velocity (fixes 3rd-person orbit zPrio inversion!)
         if (gl_LocalInvocationIndex == 0u) sBgVel = estimateBgVel240();
@@ -364,19 +372,31 @@ void main() {
         if (gid.x >= W2 || gid.y >= H2) return;
         uint idx2 = uint(gid.y * W2 + gid.x);
 
-        uvec4 a0 = uWork.s0[idx2];
-        uint d0 = a0.x;
+        uint d0 = uWork.s0[idx2].x;
         float den0 = float(d0) * (1.0 / S_W);
-        vec2 f01 = (d0 > 0u) ? clamp(vec2(float(int(a0.y)), float(int(a0.z))) * ((S_W / S_V) / float(d0)), vec2(-80.0), vec2(80.0)) : vec2(0.0);
+        vec2 f01 = vec2(0.0);
+        if (d0 > 0u) {
+            if ((pc.flags & 2) != 0) {
+                f01 = unpackHalf2x16(uWork.s0[idx2].y);
+            } else {
+                uvec4 a0 = uWork.s0[idx2];
+                f01 = clamp(vec2(float(int(a0.y)), float(int(a0.z))) * ((S_W / S_V) / float(d0)), vec2(-80.0), vec2(80.0));
+                uWork.s0[idx2].y = packHalf2x16(f01);
+            }
+        }
 
-        uvec4 a1 = uWork.s1[idx2];
-        uint d1 = a1.x;
+        uint d1 = uWork.s1[idx2].x;
         float den1 = float(d1) * (1.0 / S_W);
-        vec2 f10 = (d1 > 0u) ? clamp(vec2(float(int(a1.y)), float(int(a1.z))) * ((S_W / S_V) / float(d1)), vec2(-80.0), vec2(80.0)) : vec2(0.0);
-
-        // Safe local overwrite (Pass 2 only reads its own idx2 in s0/s1; .w zmax stays intact)
-        uWork.s0[idx2].y = packHalf2x16(f01);
-        uWork.s1[idx2].y = packHalf2x16(f10);
+        vec2 f10 = vec2(0.0);
+        if (d1 > 0u) {
+            if ((pc.flags & 2) != 0) {
+                f10 = unpackHalf2x16(uWork.s1[idx2].y);
+            } else {
+                uvec4 a1 = uWork.s1[idx2];
+                f10 = clamp(vec2(float(int(a1.y)), float(int(a1.z))) * ((S_W / S_V) / float(d1)), vec2(-80.0), vec2(80.0));
+                uWork.s1[idx2].y = packHalf2x16(f10);
+            }
+        }
 
         vec2 bgV = vec2(sBgVel);
         vec2 rel0 = f01 - bgV;
@@ -441,23 +461,27 @@ void main() {
     float16_t zPrio = meta.x;
     float16_t photoErr = meta.y;
 
-    vec2 u0 = clamp(uv + fl.xy, vec2(0.0), vec2(1.0));
-    vec2 u1 = clamp(uv + fl.zw, vec2(0.0), vec2(1.0));
     f16vec2 vp = f16vec2(clamp((fl.zw - fl.xy) * vec2(float(W2), float(H2)), vec2(-80.0), vec2(80.0)));
 
-    f16vec2 f01AtP0, f10AtP1;
-    float16_t zmax0AtP0, zmax1AtP1;
-    sampleFlowAndZ0(u0, f01AtP0, zmax0AtP0);
-    sampleFlowAndZ1(u1, f10AtP1, zmax1AtP1);
+    float16_t occ0Zb = float16_t(0.0);
+    float16_t occ1Zb = float16_t(0.0);
+    if (SPEC_SKIP_OCC == 0u) {
+        vec2 u0 = clamp(uv + fl.xy, vec2(0.0), vec2(1.0));
+        vec2 u1 = clamp(uv + fl.zw, vec2(0.0), vec2(1.0));
+        f16vec2 f01AtP0, f10AtP1;
+        float16_t zmax0AtP0, zmax1AtP1;
+        sampleFlowAndZ0(u0, f01AtP0, zmax0AtP0);
+        sampleFlowAndZ1(u1, f10AtP1, zmax1AtP1);
 
-    f16vec2 df0 = f01AtP0 - vp;
-    f16vec2 df1 = (-f10AtP1) - vp;
-    float16_t fdiff0 = float16_t(2.0 * sqrt(dot(vec2(df0), vec2(df0)) + 1e-8));
-    float16_t fdiff1 = float16_t(2.0 * sqrt(dot(vec2(df1), vec2(df1)) + 1e-8));
-    float16_t zGap0 = max(zmax0AtP0 - zPrio, float16_t(0.0));
-    float16_t zGap1 = max(zmax1AtP1 - zPrio, float16_t(0.0));
-    float16_t occ0Zb = smoothsteph(float16_t(0.6), float16_t(2.2), zGap0) * smoothsteph(float16_t(1.2), float16_t(4.0), fdiff0);
-    float16_t occ1Zb = smoothsteph(float16_t(0.6), float16_t(2.2), zGap1) * smoothsteph(float16_t(1.2), float16_t(4.0), fdiff1);
+        f16vec2 df0 = f01AtP0 - vp;
+        f16vec2 df1 = (-f10AtP1) - vp;
+        float16_t fdiff0 = float16_t(2.0 * sqrt(dot(vec2(df0), vec2(df0)) + 1e-8));
+        float16_t fdiff1 = float16_t(2.0 * sqrt(dot(vec2(df1), vec2(df1)) + 1e-8));
+        float16_t zGap0 = max(zmax0AtP0 - zPrio, float16_t(0.0));
+        float16_t zGap1 = max(zmax1AtP1 - zPrio, float16_t(0.0));
+        occ0Zb = smoothsteph(float16_t(0.6), float16_t(2.2), zGap0) * smoothsteph(float16_t(1.2), float16_t(4.0), fdiff0);
+        occ1Zb = smoothsteph(float16_t(0.6), float16_t(2.2), zGap1) * smoothsteph(float16_t(1.2), float16_t(4.0), fdiff1);
+    }
 
     uvec2 st00 = sSt[ly0][lx0];
     uvec2 st10 = sSt[ly0][lx1];
@@ -477,13 +501,16 @@ void main() {
     float16_t hole0 = hBil.x;
     float16_t hole1 = hBil.y;
 
-    float16_t occ0Tot = max(occ0Zb, hole0 * (float16_t(1.0) - hole1));
-    float16_t occ1Tot = max(occ1Zb, hole1 * (float16_t(1.0) - hole0));
-    float16_t occSplat = clamp(abs(occ0Tot - occ1Tot), float16_t(0.0), float16_t(1.0));
-    float16_t pick0Splat = (occ1Tot > occ0Tot) ? float16_t(1.0) : float16_t(0.0);
-    imageStore(uSplatOccOut, gid, vec4(float(occSplat), float(pick0Splat), 0.0, 1.0));
+    if (SPEC_SKIP_OCC == 0u) {
+        float16_t occ0Tot = max(occ0Zb, hole0 * (float16_t(1.0) - hole1));
+        float16_t occ1Tot = max(occ1Zb, hole1 * (float16_t(1.0) - hole0));
+        float16_t occSplat = clamp(abs(occ0Tot - occ1Tot), float16_t(0.0), float16_t(1.0));
+        float16_t pick0Splat = (occ1Tot > occ0Tot) ? float16_t(1.0) : float16_t(0.0);
+        imageStore(uSplatOccOut, gid, vec4(float(occSplat), float(pick0Splat), 0.0, 1.0));
+    }
 
     vec4 flowOut = fl;
+    bool replaced = false;
     float16_t wTot = wCov.x + wCov.y;
     if (wTot > float16_t(0.25)) {
         f16vec2 nv00 = uint16BitsToFloat16(unpack16(st00.y));
@@ -506,8 +533,13 @@ void main() {
             bool restoresBg = oneSidedHole && (dot(dSplBg, dSplBg) < dot(dRawBg, dRawBg) * 0.49);
             if (restoresBg || (splErr < photoErr * float16_t(0.80) && (photoErr - splErr) > float16_t(0.008))) {
                 flowOut = splUv;
+                replaced = true;
             }
         }
+    }
+    if (!replaced && abs(tFrac - 0.5) > 0.01) {
+        vec2 vLin = flowOut.zw - flowOut.xy;
+        flowOut = vec4(-tFrac * vLin, (1.0 - tFrac) * vLin);
     }
     imageStore(uFlowOut, gid, flowOut);
 }

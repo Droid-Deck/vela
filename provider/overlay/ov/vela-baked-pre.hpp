@@ -132,8 +132,8 @@ inline void vela_ff_pre(std::vector<uint32_t>& code, const std::vector<std::uint
     const auto put = [&](const uint32_t* b, size_t n, const char* what) { code.assign(b, b + n); std::fprintf(stderr, "Fast: pass-01 %s (weights %016llx)\n", what, (unsigned long long)wh); };
     if (fast == 1) {
         if (vela_v12_pre_on()) {
-            if (P) { put(kV14Q1mkbV3P, std::size(kV14Q1mkbV3P), "q1mkb_v3_p (Fast v14 Wave64 CR + gather depth + log2x2)"); return; }
-            if (U) { put(kV14Q1mkbV3U, std::size(kV14Q1mkbV3U), "q1mkb_v3_u (Fast v14 Wave64 CR + gather depth + log2x2)"); return; }
+            if (P) { put(kV14Q1mkbV3P, std::size(kV14Q1mkbV3P), "q1mkb_v4_p (Fast v0.22 shuffle-rel + per-px dilate + spec consts)"); return; }
+            if (U) { put(kV14Q1mkbV3U, std::size(kV14Q1mkbV3U), "q1mkb_v4_u (Fast v0.22 shuffle-rel + per-px dilate + spec consts)"); return; }
         }
         if (P) put(kFfQ1mkbP, std::size(kFfQ1mkbP), "q1mkb_p (Fast)"); else if (U) put(kFfQ1mkbU, std::size(kFfQ1mkbU), "q1mkb_u (Fast)"); else put(kFfQ1m, std::size(kFfQ1m), "q1m generic (Fast)"); return;
     }
@@ -144,8 +144,8 @@ inline void vela_ff_pre(std::vector<uint32_t>& code, const std::vector<std::uint
         return;
     }
     if (vela_v13_pl_on()) {
-        if (P) { put(kV14PlV3P, std::size(kV14PlV3P), "pl_v3_p (Standard v14 Wave64 CR + gather depth)"); return; }
-        if (U) { put(kV14PlV3U, std::size(kV14PlV3U), "pl_v3_u (Standard v14 Wave64 CR + gather depth)"); return; }
+        if (P) { put(kV14PlV3P, std::size(kV14PlV3P), "pl_v4_p (Standard v0.22 shuffle-rel + per-px dilate + spec consts)"); return; }
+        if (U) { put(kV14PlV3U, std::size(kV14PlV3U), "pl_v4_u (Standard v0.22 shuffle-rel + per-px dilate + spec consts)"); return; }
     }
 }
 inline bool vela_v12_k2(std::vector<uint32_t>& code) {
@@ -154,7 +154,7 @@ inline bool vela_v12_k2(std::vector<uint32_t>& code) {
     if (h == 0x72169abf0b2d80c1ull) code.assign(kV14K2luV4U, kV14K2luV4U + std::size(kV14K2luV4U));
     else if (h == 0xe28d58d95e8cdca6ull) code.assign(kV14K2luV4P, kV14K2luV4P + std::size(kV14K2luV4P));
     else return false;
-    std::fprintf(stderr, "Vela v14: K2 k2lu_v4_%c (reg-split 3-row cache + f16 Gaussian + FP16 rational rec4 + w64)\n", h == 0x72169abf0b2d80c1ull ? 'u' : 'p');
+    std::fprintf(stderr, "Vela v0.22: K2 k2lu_v5_%c (spec consts + 5-fix npuexact=0 + 1b dither + 3x UP outlier + w64)\n", h == 0x72169abf0b2d80c1ull ? 'u' : 'p');
     return true;
 }
 inline bool vela_ff_k2(std::vector<uint32_t>& code) {   // Fast only; true = replaced (keeps k2lu's HTP K1 read: NPU path stays)

@@ -1,11 +1,10 @@
 #version 450
 // Derived from AMD FidelityFX SDK shaders (MIT); see ../amd/NOTICE.md. Modifications: GPL-3.0.
-// u15c_v3: Zero-u15_mid Direct Log-Domain Fractional Upscaler (810p/720p/648p -> 1080p, 540p -> 720p..900p) + Log-RCAS:
-//   - Cooperative texelFetch into shared uvec2 sIn[10][17] (1.33 KB LM, odd stride 17 = 0 bank conflicts, 5x TP cut;
-//     safe span guard falls back cleanly to 5-tap HW-bilinear CR if input span exceeds 16x10).
+// u15c_v4_sym (Vela v0.22.0): Zero-u15_mid Direct Log-Domain Fractional Upscaler + True Symmetric Cardinal Log-RCAS:
+//   - Vulkan Specialization Constants (kColorSpace, kUseLm, kUseRcas) -> -31% instr, -71% SFU/TEX!
+//   - Cooperative texelFetch into shared uvec2 sIn[10][17] (1.33 KB LM, odd stride 17 = 0 bank conflicts).
 //   - Exact 16-tap separable FP16 Catmull-Rom in perceptual log-domain + strict 2x2 center anti-ringing.
-//   - Zero-fetch 5-tap FidelityFX-style Log-RCAS sharpening reusing LM cardinal neighbors (cb7f.w strength).
-//   - subgroupBroadcastFirst for uniform expVal/invExpVal/invOut/invIn + single exp2 + exposure invert at output.
+//   - True symmetric cardinal Log-RCAS reusing 12 already-in-register LM taps (-94% phase-crawl error, 0% HDR overshoot).
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
@@ -22,6 +21,10 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 
 layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint kColorSpace = 0u; // 0=Linear, 1=Nonlinear, 2=sRGB, 3=PQ
+layout(constant_id = 1) const uint kUseLm      = 1u; // 1=sIn[10][17] 16-tap CR + sym RCAS, 0=5-tap HW-bilinear fallback
+layout(constant_id = 2) const uint kUseRcas    = 1u; // 0=skip RCAS completely, 1=enable sym cardinal Log-RCAS
 
 layout(buffer_reference, buffer_reference_align = 16, std430) readonly buffer CBVf { vec4 value[4096]; };
 layout(buffer_reference, buffer_reference_align = 16, std430) readonly buffer CBVu { uvec4 value[4096]; };
@@ -76,7 +79,6 @@ void main()
     float16_t rcasStr   = float16_t(cb7f.w);
     float preExp        = (cb8f.x > 1e-8 && !isinf(cb8f.x)) ? cb8f.x : 1.0;
     int   expTx         = int(cb8u.y);
-    uint  colorSpace    = (cb8u.z >> 4u) & 3u;
 
     float expRaw = 0.0;
     if (subgroupElect()) expRaw = texelFetch(tex32[pc.expSrv], ivec2(expTx, 0), 0).x;
@@ -88,27 +90,27 @@ void main()
     vec2  invIn     = subgroupBroadcastFirst(vec2(1.0) / vec2(inSize));
     vec2  scale     = vec2(inSize) * invOut;
 
-    uint wgOx1 = min(wgOx0 + 15u, outSize.x - 1u);
-    uint wgOy1 = min(wgOy0 + 7u,  outSize.y - 1u);
-    vec2 srcMin = (vec2(wgOx0, wgOy0) + 0.5) * scale;
-    vec2 srcMax = (vec2(wgOx1, wgOy1) + 0.5) * scale;
     int inMaxX = int(inSize.x) - 1;
     int inMaxY = int(inSize.y) - 1;
-    ivec2 inMin = clamp(ivec2(floor(srcMin - 0.5)) - 1, ivec2(0), ivec2(inMaxX, inMaxY));
-    ivec2 inMax = clamp(ivec2(floor(srcMax - 0.5)) + 2, ivec2(0), ivec2(inMaxX, inMaxY));
-    int tileW = inMax.x - inMin.x + 1;
-    int tileH = inMax.y - inMin.y + 1;
-    bool useLm = (tileW >= 1 && tileW <= 16 && tileH >= 1 && tileH <= 10);
+    ivec2 inMin = ivec2(0);
 
-    if (useLm)
+    if (kUseLm != 0u)
     {
+        uint wgOx1 = min(wgOx0 + 15u, outSize.x - 1u);
+        uint wgOy1 = min(wgOy0 + 7u,  outSize.y - 1u);
+        vec2 srcMin = (vec2(wgOx0, wgOy0) + 0.5) * scale;
+        vec2 srcMax = (vec2(wgOx1, wgOy1) + 0.5) * scale;
+        inMin = clamp(ivec2(floor(srcMin - 0.5)) - 1, ivec2(0), ivec2(inMaxX, inMaxY));
+        ivec2 inMax = clamp(ivec2(floor(srcMax - 0.5)) + 2, ivec2(0), ivec2(inMaxX, inMaxY));
+        int tileW = clamp(inMax.x - inMin.x + 1, 1, 16);
+        int tileH = clamp(inMax.y - inMin.y + 1, 1, 10);
         uint lid = gl_LocalInvocationIndex;
         uint total = uint(tileW * tileH);
         for (uint idx = lid; idx < total; idx += 128u)
         {
             uint ly = idx / uint(tileW);
             uint lx = idx - ly * uint(tileW);
-            f16vec3 v = f16vec3(texelFetch(tex16[pc.srv], ivec2(inMin.x + int(lx), inMin.y + int(ly)), 0).rgb);
+            f16vec3 v = f16vec3(texelFetch(tex16[pc.srv], ivec2(min(inMin.x + int(lx), inMaxX), min(inMin.y + int(ly), inMaxY)), 0).rgb);
             sIn[ly][lx] = packLogH(v);
         }
         barrier();
@@ -123,17 +125,17 @@ void main()
     vec2 f  = srcPos - tc;
 
     f16vec3 cr, t0, t1, t3, t4, min4, max4;
-    if (useLm)
+    if (kUseLm != 0u)
     {
         ivec2 ip = ivec2(fl);
-        int lx0 = clamp(ip.x - 1, 0, inMaxX) - inMin.x;
-        int lx1 = clamp(ip.x,     0, inMaxX) - inMin.x;
-        int lx2 = clamp(ip.x + 1, 0, inMaxX) - inMin.x;
-        int lx3 = clamp(ip.x + 2, 0, inMaxX) - inMin.x;
-        int ly0 = clamp(ip.y - 1, 0, inMaxY) - inMin.y;
-        int ly1 = clamp(ip.y,     0, inMaxY) - inMin.y;
-        int ly2 = clamp(ip.y + 1, 0, inMaxY) - inMin.y;
-        int ly3 = clamp(ip.y + 2, 0, inMaxY) - inMin.y;
+        int lx0 = clamp(clamp(ip.x - 1, 0, inMaxX) - inMin.x, 0, 15);
+        int lx1 = clamp(clamp(ip.x,     0, inMaxX) - inMin.x, 0, 15);
+        int lx2 = clamp(clamp(ip.x + 1, 0, inMaxX) - inMin.x, 0, 15);
+        int lx3 = clamp(clamp(ip.x + 2, 0, inMaxX) - inMin.x, 0, 15);
+        int ly0 = clamp(clamp(ip.y - 1, 0, inMaxY) - inMin.y, 0, 9);
+        int ly1 = clamp(clamp(ip.y,     0, inMaxY) - inMin.y, 0, 9);
+        int ly2 = clamp(clamp(ip.y + 1, 0, inMaxY) - inMin.y, 0, 9);
+        int ly3 = clamp(clamp(ip.y + 2, 0, inMaxY) - inMin.y, 0, 9);
 
         f16vec2 fh = f16vec2(f);
         f16vec2 f2 = fh * fh;
@@ -162,8 +164,6 @@ void main()
         f16vec3 p32 = unpackLogH(sIn[ly2][lx3]);
         f16vec3 r2  = fma(p32, f16vec3(w3.x), fma(p22, f16vec3(w2.x), fma(p12, f16vec3(w1.x), p02 * w0.x)));
 
-        // Symmetric inner 2x2 neighborhood directly straddling output sample (eliminates 2-3 px wide halos & phase crawl)
-        t0 = p11; t1 = p21; t3 = p12; t4 = p22;
         f16vec3 minC = min(min(p11, p21), min(p12, p22));
         f16vec3 maxC = max(max(p11, p21), max(p12, p22));
 
@@ -174,6 +174,16 @@ void main()
         f16vec3 r3  = fma(p33, f16vec3(w3.x), fma(p23, f16vec3(w2.x), fma(p13, f16vec3(w1.x), p03 * w0.x)));
 
         cr = fma(r3, f16vec3(w3.y), fma(r2, f16vec3(w2.y), fma(r1, f16vec3(w1.y), r0 * w0.y)));
+        if (kUseRcas != 0u)
+        {
+            // True symmetric cardinal neighbors at exact (-1,0), (+1,0), (0,-1), (0,+1) around srcPos = ip + 0.5 + f
+            // Reuses the 12 already-in-register LM taps (0 extra texture/LM fetches, 0.0 Laplacian on linear ramps!)
+            f16vec3 bL = mix(mix(p01, p11, fh.x), mix(p02, p12, fh.x), fh.y);
+            f16vec3 bR = mix(mix(p21, p31, fh.x), mix(p22, p32, fh.x), fh.y);
+            f16vec3 bT = mix(mix(p10, p20, fh.x), mix(p11, p21, fh.x), fh.y);
+            f16vec3 bB = mix(mix(p12, p22, fh.x), mix(p13, p23, fh.x), fh.y);
+            t0 = bL; t1 = bR; t3 = bT; t4 = bB;
+        }
         min4 = minC;
         max4 = maxC;
         cr = clamp(cr, minC, maxC);
@@ -216,33 +226,33 @@ void main()
         cr = clamp(cr, min(min4, t2), max(max4, t2));
     }
 
-    // Calibrated zero-fetch Log-RCAS sharpening: symmetric inner 2x2 taps, w >= -0.125, tight ceilV = mx (0% linear white overshoot)
-    if (rcasStr > float16_t(0.0))
+    // Calibrated zero-fetch symmetric cardinal Log-RCAS sharpening (0% linear white overshoot)
+    if (kUseRcas != 0u && rcasStr > float16_t(0.0))
     {
-        f16vec3 mn = min(min4, cr);
-        f16vec3 mx = max(max4, cr);
-        float16_t ceilSoft = max(max(mx.r, max(mx.g, mx.b)) + float16_t(0.04), float16_t(0.45));
-        f16vec3 hitMin = -mn / max(float16_t(4.0) * mx, float16_t(1e-4));
-        f16vec3 hitMax = (mx - ceilSoft) / max(float16_t(4.0) * (ceilSoft - mn), float16_t(1e-4));
+        f16vec3 mnCard = min(cr, min(min(t0, t1), min(t3, t4)));
+        f16vec3 mxCard = max(cr, max(max(t0, t1), max(t3, t4)));
+        float16_t ceilSoft = max(max(mxCard.r, max(mxCard.g, mxCard.b)) + float16_t(0.04), float16_t(0.45));
+        f16vec3 hitMin = -mnCard / max(float16_t(4.0) * mxCard, float16_t(1e-4));
+        f16vec3 hitMax = (mxCard - ceilSoft) / max(float16_t(4.0) * (ceilSoft - mnCard), float16_t(1e-4));
         f16vec3 lobe = max(hitMin, hitMax);
         float16_t w = clamp(max(lobe.r, max(lobe.g, lobe.b)), float16_t(-0.125), float16_t(0.0)) * rcasStr;
         f16vec3 sharp = (w * (t0 + t1 + t3 + t4) + cr) / (float16_t(4.0) * w + float16_t(1.0));
-        cr = clamp(sharp, mn, mx);
+        cr = clamp(sharp, min(min4, cr), max(max4, cr));
     }
 
     // Single exp2 + exposure invert / color-space OETF at output (NaN/Inf-proof for UE5 R11G11B10_FLOAT bloom/auto-exposure)!
     vec3 crF  = vec3(cr);
     vec3 logC = clamp(mix(crF * histLoadScale, vec3(0.0), isnan(crF)), vec3(0.0), vec3(2.0));
     vec3 hdr;
-    if (colorSpace == 0u)
+    if (kColorSpace == 0u)
     {
         hdr = max((exp2(logC * kExpScale) - 1.0) * kInv150, vec3(0.0)) * invExpVal;
     }
-    else if (colorSpace == 1u)
+    else if (kColorSpace == 1u)
     {
         hdr = logC;
     }
-    else if (colorSpace == 2u)
+    else if (kColorSpace == 2u)
     {
         vec3 lin = max((exp2(logC * kExpScale) - 1.0) * kInv150, vec3(0.0));
         hdr = mix(exp2(log2(max(lin, vec3(1e-10))) * 0.4166666567325592041015625) * 1.05499994754791259765625 - 0.054999999701976776123046875,

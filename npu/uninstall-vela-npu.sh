@@ -26,9 +26,10 @@ cd /
 systemd-sysext refresh
 systemctl daemon-reload
 udevadm control --reload
-udevadm trigger --action=change --settle --subsystem-match=misc --sysname-match=fastrpc-cdsp 2>/dev/null || true
-udevadm trigger --action=change --settle --subsystem-match=dma_heap --sysname-match=system 2>/dev/null || true
+udevadm trigger --action=add --settle --subsystem-match=misc --sysname-match=fastrpc-cdsp 2>/dev/null || true
+udevadm trigger --action=add --settle --subsystem-match=dma_heap --sysname-match=system 2>/dev/null || true
 if systemctl cat cdsprpcd.service >/dev/null 2>&1; then
+  systemctl reset-failed cdsprpcd.service 2>/dev/null || true
   systemctl start cdsprpcd.service 2>/dev/null || true
 fi
 if [ -e /var/lib/extensions/armada-vela-npu.raw ] || [ -e /var/lib/extensions/armada-vela-npu-qnn ] || systemd-sysext status | grep -q armada-vela-npu; then

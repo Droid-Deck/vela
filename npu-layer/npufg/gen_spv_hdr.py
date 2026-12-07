@@ -24,6 +24,7 @@ SPECS = [
     ("warp_mlfi_10bit", "warp_mlfi_10bit_spv"),
     ("fg10_mv",         "fg10_mv_spv"),
     ("fg10_mv64",       "fg10_mv64_spv"),
+    ("fg10_mv64_jfa",   "fg10_mv64_jfa_spv"),
 ]
 
 for name, sym in SPECS:

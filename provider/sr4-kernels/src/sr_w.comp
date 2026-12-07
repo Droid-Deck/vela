@@ -98,9 +98,7 @@ void main()
         uint _2641 = ScratchBuffer._m0[_wb + 3u];
         float _2647 = texelFetch(r_auto_exposure_texture, ivec2(uvec2(0u)), int(0u)).x / MLSR_Optimized_Constants.preExposure;
         bool _2650 = MLSR_Optimized_Constants.rcas_enabled == 0u;
-        vec4 _1186[4];
-        vec3 _1187[4];
-        vec3 _1188[4];
+        // Streamed directly to rw_recurrent_0 / rw_history_color / rw_mlsr_output_color per pixel (no 40-reg live arrays!)
         {
             {
                 {
@@ -165,7 +163,7 @@ void main()
                         }
                     }
                 }
-                _1186[0] = vec4(1.0) / (vec4(1.0) + exp(-(vec4(_2765) * 0.0009765625)));
+                imageStore(rw_recurrent_0, ivec2(_2662), vec4(1.0) / (vec4(1.0) + exp(-(vec4(_2765) * 0.0009765625))));
                 ivec4 _2803;
                 uint _2806;
                 _2803 = ivec4(119, -300, -154, -92);
@@ -271,7 +269,7 @@ void main()
                 vec3 _3224 = ((((_3124 + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_3045, _2965)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3131)) + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_2976, _3148)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3160)) + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_2975, _3148)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3183)) + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_3045, _3148)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3206)) / vec3((((((((_2993 + _3028) + _3057) + _3085) + _3108) + _3131) + _3160) + _3183) + _3206);
                 float _3229 = 1.0 / (1.0 + exp(-_2927.w));
                 vec3 _3236 = sr_blend(_2662, _3224, _3229);
-                _1187[0] = _3236;
+                imageStore(rw_history_color, ivec2(_2662), _3236.xyzz);
                 vec3 _3247;
                 if (_2650)
                 {
@@ -281,7 +279,7 @@ void main()
                 {
                     _3247 = _3236;
                 }
-                _1188[0] = clamp(_3247, vec3(0.0), vec3(64000.0));
+                imageStore(rw_mlsr_output_color, ivec2(_2662), clamp(_3247, vec3(0.0), vec3(64000.0)).xyzz);
                 }
             }
             {
@@ -347,7 +345,7 @@ void main()
                         }
                     }
                 }
-                _1186[1] = vec4(1.0) / (vec4(1.0) + exp(-(vec4(_2765) * 0.0009765625)));
+                imageStore(rw_recurrent_0, ivec2(_2662), vec4(1.0) / (vec4(1.0) + exp(-(vec4(_2765) * 0.0009765625))));
                 ivec4 _2803;
                 uint _2806;
                 _2803 = ivec4(119, -300, -154, -92);
@@ -453,7 +451,7 @@ void main()
                 vec3 _3224 = ((((_3124 + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_3045, _2965)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3131)) + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_2976, _3148)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3160)) + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_2975, _3148)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3183)) + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_3045, _3148)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3206)) / vec3((((((((_2993 + _3028) + _3057) + _3085) + _3108) + _3131) + _3160) + _3183) + _3206);
                 float _3229 = 1.0 / (1.0 + exp(-_2927.w));
                 vec3 _3236 = sr_blend(_2662, _3224, _3229);
-                _1187[1] = _3236;
+                imageStore(rw_history_color, ivec2(_2662), _3236.xyzz);
                 vec3 _3247;
                 if (_2650)
                 {
@@ -463,7 +461,7 @@ void main()
                 {
                     _3247 = _3236;
                 }
-                _1188[1] = clamp(_3247, vec3(0.0), vec3(64000.0));
+                imageStore(rw_mlsr_output_color, ivec2(_2662), clamp(_3247, vec3(0.0), vec3(64000.0)).xyzz);
                 }
             }
             {
@@ -529,7 +527,7 @@ void main()
                         }
                     }
                 }
-                _1186[2] = vec4(1.0) / (vec4(1.0) + exp(-(vec4(_2765) * 0.0009765625)));
+                imageStore(rw_recurrent_0, ivec2(_2662), vec4(1.0) / (vec4(1.0) + exp(-(vec4(_2765) * 0.0009765625))));
                 ivec4 _2803;
                 uint _2806;
                 _2803 = ivec4(119, -300, -154, -92);
@@ -635,7 +633,7 @@ void main()
                 vec3 _3224 = ((((_3124 + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_3045, _2965)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3131)) + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_2976, _3148)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3160)) + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_2975, _3148)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3183)) + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_3045, _3148)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3206)) / vec3((((((((_2993 + _3028) + _3057) + _3085) + _3108) + _3131) + _3160) + _3183) + _3206);
                 float _3229 = 1.0 / (1.0 + exp(-_2927.w));
                 vec3 _3236 = sr_blend(_2662, _3224, _3229);
-                _1187[2] = _3236;
+                imageStore(rw_history_color, ivec2(_2662), _3236.xyzz);
                 vec3 _3247;
                 if (_2650)
                 {
@@ -645,7 +643,7 @@ void main()
                 {
                     _3247 = _3236;
                 }
-                _1188[2] = clamp(_3247, vec3(0.0), vec3(64000.0));
+                imageStore(rw_mlsr_output_color, ivec2(_2662), clamp(_3247, vec3(0.0), vec3(64000.0)).xyzz);
                 }
             }
             {
@@ -711,7 +709,7 @@ void main()
                         }
                     }
                 }
-                _1186[3] = vec4(1.0) / (vec4(1.0) + exp(-(vec4(_2765) * 0.0009765625)));
+                imageStore(rw_recurrent_0, ivec2(_2662), vec4(1.0) / (vec4(1.0) + exp(-(vec4(_2765) * 0.0009765625))));
                 ivec4 _2803;
                 uint _2806;
                 _2803 = ivec4(119, -300, -154, -92);
@@ -817,7 +815,7 @@ void main()
                 vec3 _3224 = ((((_3124 + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_3045, _2965)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3131)) + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_2976, _3148)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3160)) + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_2975, _3148)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3183)) + (spvNMax(log(vec3(1.0) + ((texelFetch(r_input_color, ivec2(uvec2(clamp(ivec2(uvec2(_3045, _3148)), ivec2(0), _3004))), int(0u)).xyz * _2647) * 150.0)) * 0.117399998009204864501953125, vec3(0.0)) * _3206)) / vec3((((((((_2993 + _3028) + _3057) + _3085) + _3108) + _3131) + _3160) + _3183) + _3206);
                 float _3229 = 1.0 / (1.0 + exp(-_2927.w));
                 vec3 _3236 = sr_blend(_2662, _3224, _3229);
-                _1187[3] = _3236;
+                imageStore(rw_history_color, ivec2(_2662), _3236.xyzz);
                 vec3 _3247;
                 if (_2650)
                 {
@@ -827,23 +825,10 @@ void main()
                 {
                     _3247 = _3236;
                 }
-                _1188[3] = clamp(_3247, vec3(0.0), vec3(64000.0));
+                imageStore(rw_mlsr_output_color, ivec2(_2662), clamp(_3247, vec3(0.0), vec3(64000.0)).xyzz);
                 }
             }
         }
-        uvec2 _3250 = _1216 * uvec2(2u);
-        imageStore(rw_recurrent_0, ivec2(_3250 + uvec2(_1095[0])), _1186[0]);
-        imageStore(rw_recurrent_0, ivec2(_3250 + uvec2(_1095[1])), _1186[1]);
-        imageStore(rw_recurrent_0, ivec2(_3250 + uvec2(_1095[2])), _1186[2]);
-        imageStore(rw_recurrent_0, ivec2(_3250 + uvec2(_1095[3])), _1186[3]);
-        imageStore(rw_history_color, ivec2(_3250 + uvec2(_1095[0])), _1187[0].xyzz);
-        imageStore(rw_history_color, ivec2(_3250 + uvec2(_1095[1])), _1187[1].xyzz);
-        imageStore(rw_history_color, ivec2(_3250 + uvec2(_1095[2])), _1187[2].xyzz);
-        imageStore(rw_history_color, ivec2(_3250 + uvec2(_1095[3])), _1187[3].xyzz);
-        imageStore(rw_mlsr_output_color, ivec2(_3250 + uvec2(_1095[0])), _1188[0].xyzz);
-        imageStore(rw_mlsr_output_color, ivec2(_3250 + uvec2(_1095[1])), _1188[1].xyzz);
-        imageStore(rw_mlsr_output_color, ivec2(_3250 + uvec2(_1095[2])), _1188[2].xyzz);
-        imageStore(rw_mlsr_output_color, ivec2(_3250 + uvec2(_1095[3])), _1188[3].xyzz);
         break;
     } while(false);
 }

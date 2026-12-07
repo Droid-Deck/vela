@@ -487,7 +487,7 @@ def has_dx12_entry(args):
 
 
 # a standalone API flag in launch options (Steam puts the options' tokens after %command% on the game's command line)
-_RX_API_TOKEN = re.compile(r"(?<!\S)-(dx12|d3d12|dx11|d3d11)(?!\S)", re.I)
+_RX_API_TOKEN = re.compile(r"(?<!\S)(?:-(?:dx12|d3d12|dx11|d3d11|vulkan|force-vulkan|opengl|gl)|--vulkan)(?!\S)", re.I)
 
 
 def has_api_flag(options):
@@ -508,24 +508,32 @@ OTHER_OPTISCALER = ".optiscaler.json"
 # the game's own temporal upscalers OptiScaler can take over (file name in the game folder -> label)
 INPUT_LIBS = {
     "nvngx_dlss.dll": "DLSS", "sl.dlss.dll": "DLSS", "nvunityplugin.dll": "DLSS",
-    "libxess.dll": "XeSS",
-    "ffx_fsr2_api_x64.dll": "FSR 2", "ffx_fsr2_api_dx12_x64.dll": "FSR 2",
+    "libxess.dll": "XeSS", "libxess_dx11.dll": "XeSS", "xess_dx11.dll": "XeSS",
+    "ffx_fsr2_api_x64.dll": "FSR 2", "ffx_fsr2_api_dx12_x64.dll": "FSR 2", "ffx_fsr2_api_dx11_x64.dll": "FSR 2",
     "ffx_fsr3upscaler_x64.dll": "FSR 3", "ffx_fsr3_x64.dll": "FSR 3",
-    "amd_fidelityfx_dx12.dll": "FSR 3.1", "amd_fidelityfx_upscaler_dx12.dll": "FSR 3.1",
+    "amd_fidelityfx_dx12.dll": "FSR 3.1", "amd_fidelityfx_upscaler_dx12.dll": "FSR 3.1", "amd_fidelityfx_dx11.dll": "FSR 3.1",
     # VK1: the Vulkan builds of the same inputs
     "amd_fidelityfx_vk.dll": "FSR 3.1", "ffx_fsr2_api_vk_x64.dll": "FSR 2",
 }
 # name fragment of a file or folder -> anti-cheat
 ANTICHEAT_MARKERS = {"easyanticheat": "EasyAntiCheat", "start_protected_game": "EasyAntiCheat",
                      "eac_launcher": "EasyAntiCheat", "battleye": "BattlEye", "beservice": "BattlEye",
-                     "xigncode": "XIGNCODE", "nprotect": "nProtect", "vanguard": "Vanguard", "equ8": "EQU8",
+                     "xigncode": "XIGNCODE", "nprotect": "nProtect", "gameguard": "nProtect GameGuard",
+                     "gamemon": "nProtect GameGuard", "randgrid": "RICOCHET",
+                     "denuvo-anti-cheat": "Denuvo Anti-Cheat", "denuvo_anti_cheat": "Denuvo Anti-Cheat",
+                     "mhyprot": "HoYoKProtect", "hoyokprotect": "HoYoKProtect",
+                     "blackcipher": "BlackCipher", "ngclient": "Nexon Game Security",
+                     "javelin": "EA Javelin", "pbsvc": "PunkBuster", "pbcl": "PunkBuster", "pbag": "PunkBuster",
+                     "vanguard": "Vanguard", "equ8": "EQU8",
                      "anticheatexpert": "ACE", "ace-base": "ACE",
                      # EA AntiCheat: EAAntiCheat.GameServiceLauncher.exe / EAAntiCheat.Installer.exe (in Apex Legends'
                      # Steam launch entries)
                      "eaanticheat": "EA AntiCheat"}
 # online games whose anti-cheat is not visible in the install folder (or only after an update)
 ANTICHEAT_APPIDS = {"393380": "Squad", "578080": "PUBG", "1172470": "Apex Legends", "252490": "Rust",
-                    "359550": "Rainbow Six Siege", "230410": "Warframe", "1665460": "eFootball"}
+                    "359550": "Rainbow Six Siege", "230410": "Warframe", "1665460": "eFootball",
+                    "553850": "Helldivers 2", "1938090": "Call of Duty", "2073850": "THE FINALS",
+                    "2767030": "Marvel Rivals", "1085660": "Destiny 2", "1599340": "Lost Ark"}
 SKIP_DIRS = {"_commonredist", "commonredist", "redist", "directx", "dotnet", "vcredist", "__installer",
              "installer", "crashreportclient", "_backup", "backup", "saves", STATE_DIR}
 SKIP_EXE = re.compile(r"(unins|setup|vcredist|dxsetup|dotnet|redist|crash|report|easyanticheat|battleye|beservice"
@@ -1034,7 +1042,7 @@ DX11_UPSCALER = {"fsr4": "sgsr3_12", "fsr4fast": "sgsr3_12", "anf": "sgsr3_12", 
 # provider via SGSR 3 bridge; ffx = FSR 3.1 from amd_fidelityfx_vk.dll (FFXVK_DLL), DittoSR on the same backend
 # through its own module; sgsr2 = SGSR 2 (Vulkan). The fork follows the live file at run time; the ini decides the
 # first upscaler. No model known: sgsr2
-VULKAN_UPSCALER = {"fsr4": "sgsr3", "fsr4fast": "sgsr2", "anf": "sgsr2", "fsr3": "ffx", "dittosr": "ffx", "sgsr2": "sgsr2"}
+VULKAN_UPSCALER = {"fsr4": "sgsr3", "fsr4fast": "sgsr3", "anf": "sgsr2", "fsr3": "ffx", "dittosr": "ffx", "sgsr2": "sgsr2"}
 
 
 def dx11_upscaler(model):
@@ -1130,6 +1138,8 @@ def ini_values(opts):
     vals.update(profiles.ini_overrides(opts.get("appid", "")))
     if opts.get("log_file"):  # overlay setups: the log goes to the kit's folder, not into the game folder
         vals[("Log", "LogFileName")] = opts["log_file"]
+    if opts.get("vela_live_path"):  # Heroic / copy-mode: pin live ini path so SteamAppId=0 never races on 0.ini
+        vals[("Vela", "VelaLivePath")] = opts["vela_live_path"]
     return vals
 
 
@@ -1282,53 +1292,116 @@ def drop_kit_env(options, kit_options):
     drop = [t for t, _, _ in (st[:si] if si is not None else st) if launchopts.env_name(t) and norm(t) in kit_env]
     return launchopts.remove(options, {"env": drop, "args": [], "cmd": False}) if drop else options
 
-def detect_launch_warnings(launch_options, dev=None, appid=None):
-    """Detect conflicting manual launch flags (e.g. VKD3D_FEATURE_LEVEL=12_2 on Adreno 740 / SM8550,
-    or manual VKD3D_SWAPCHAIN_LATENCY_FRAMES=1 / DXVK_MAX_FRAME_LATENCY=1). Never warns on tu_enable_ssbo_emulation."""
-    if not isinstance(launch_options, str) or not launch_options.strip():
+_GAME_TWEAKS_CACHE = {}  # path -> ((mtime_ns, size), parsed_dict)
+
+
+def _read_armada_game_tweaks(home):
+    if not home:
+        return None
+    path = os.path.join(home, ".config", "armada", "game-tweaks.json")
+    try:
+        st = os.stat(path)
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        _GAME_TWEAKS_CACHE.pop(path, None)
+        return None
+    hit = _GAME_TWEAKS_CACHE.get(path)
+    if hit and hit[0] == key:
+        return hit[1]
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = None
+    except (OSError, ValueError):
+        data = None
+    _GAME_TWEAKS_CACHE[path] = (key, data)
+    return data
+
+
+def _tweaks_env_conflicts(data, appid):
+    """Return sorted overridden Vela env keys ('VKD3D_CONFIG', 'WINEDLLOVERRIDES') in armada game-tweaks.json."""
+    if not isinstance(data, dict):
         return []
-    words = launchopts.words(launch_options)
-    ci = next((i for i, w in enumerate(words) if w == launchopts.CMD or launchopts.CMD in w), len(words))
-    before = words[:ci]
+    found = set()
+    aid = str(appid or "")
+    candidates = []
+    if aid and isinstance(data.get(aid), dict):
+        candidates.append(data[aid])
+    games = data.get("games")
+    if aid and isinstance(games, dict) and isinstance(games.get(aid), dict):
+        candidates.append(games[aid])
+    for gkey in ("global", "default"):
+        if isinstance(data.get(gkey), dict):
+            candidates.append(data[gkey])
+    for entry in candidates:
+        env_map = entry.get("env") if isinstance(entry.get("env"), dict) else entry
+        for k in ("VKD3D_CONFIG", "WINEDLLOVERRIDES"):
+            v = env_map.get(k)
+            if isinstance(v, str) and v.strip():
+                found.add(k)
+    return sorted(found)
+
+
+def detect_launch_warnings(launch_options, dev=None, appid=None, home=None):
+    """Detect conflicting manual launch flags (e.g. VKD3D_FEATURE_LEVEL=12_2 on Adreno 740 / SM8550,
+    manual VKD3D_SWAPCHAIN_LATENCY_FRAMES=1 / DXVK_MAX_FRAME_LATENCY=1, or armada game-tweaks.json overrides).
+    Never warns on tu_enable_ssbo_emulation."""
     warnings = []
+    if isinstance(launch_options, str) and launch_options.strip():
+        words = launchopts.words(launch_options)
+        ci = next((i for i, w in enumerate(words) if w == launchopts.CMD or launchopts.CMD in w), len(words))
+        before = words[:ci]
 
-    soc = str((dev or {}).get("soc") or "").upper()
-    gpu = str((dev or {}).get("gpu") or "")
-    is_a740 = soc == "SM8550" or "740" in gpu
-    if is_a740:
-        profile_env = set(profiles.env_tokens(appid)) if appid else set()
-        if "VKD3D_FEATURE_LEVEL=12_2" not in profile_env:
-            bad = []
-            for tok in before:
-                name = launchopts.env_name(tok)
-                if name == "VKD3D_FEATURE_LEVEL":
-                    val = tok.split("=", 1)[1].strip().strip('"').strip("'")
-                    if val == "12_2":
-                        bad.append(tok)
-            if bad:
-                warnings.append({
-                    "id": "vkd3d_fl12_2_a740",
-                    "scope": "upscale",
-                    "title": "VKD3D_FEATURE_LEVEL=12_2",
-                    "detail": "VKD3D_FEATURE_LEVEL=12_2 in launch options can prevent DirectX 12 games from starting on Adreno 740 (SM8550).",
-                    "tokens": bad,
-                })
+        soc = str((dev or {}).get("soc") or "").upper()
+        gpu = str((dev or {}).get("gpu") or "")
+        is_a740 = soc == "SM8550" or "740" in gpu
+        if is_a740:
+            profile_env = set(profiles.env_tokens(appid)) if appid else set()
+            if "VKD3D_FEATURE_LEVEL=12_2" not in profile_env:
+                bad = []
+                for tok in before:
+                    name = launchopts.env_name(tok)
+                    if name == "VKD3D_FEATURE_LEVEL":
+                        val = tok.split("=", 1)[1].strip().strip('"').strip("'")
+                        if val == "12_2":
+                            bad.append(tok)
+                if bad:
+                    warnings.append({
+                        "id": "vkd3d_fl12_2_a740",
+                        "scope": "upscale",
+                        "title": "VKD3D_FEATURE_LEVEL=12_2",
+                        "detail": "VKD3D_FEATURE_LEVEL=12_2 in launch options can prevent DirectX 12 games from starting on Adreno 740 (SM8550).",
+                        "tokens": bad,
+                    })
 
-    lat_toks = []
-    for tok in before:
-        name = launchopts.env_name(tok)
-        if name in ("VKD3D_SWAPCHAIN_LATENCY_FRAMES", "DXVK_MAX_FRAME_LATENCY"):
-            val = tok.split("=", 1)[1].strip().strip('"').strip("'")
-            if val == "1":
-                lat_toks.append(tok)
-    if lat_toks:
-        warnings.append({
-            "id": "manual_latency_1",
-            "scope": "both",
-            "title": " / ".join(lat_toks),
-            "detail": "Frame latency limit = 1 in launch options can reduce FPS by keeping the CPU and GPU from overlapping.",
-            "tokens": lat_toks,
-        })
+        lat_toks = []
+        for tok in before:
+            name = launchopts.env_name(tok)
+            if name in ("VKD3D_SWAPCHAIN_LATENCY_FRAMES", "DXVK_MAX_FRAME_LATENCY"):
+                val = tok.split("=", 1)[1].strip().strip('"').strip("'")
+                if val == "1":
+                    lat_toks.append(tok)
+        if lat_toks:
+            warnings.append({
+                "id": "manual_latency_1",
+                "scope": "both",
+                "title": " / ".join(lat_toks),
+                "detail": "Frame latency limit = 1 in launch options can reduce FPS by keeping the CPU and GPU from overlapping.",
+                "tokens": lat_toks,
+            })
+
+    if home and appid:
+        tw = _read_armada_game_tweaks(home)
+        ov = _tweaks_env_conflicts(tw, appid)
+        if ov:
+            warnings.append({
+                "id": "armada_game_tweaks",
+                "scope": "upscale",
+                "title": "Armada Game Tweaks",
+                "detail": f"Armada Game Tweaks overrides {', '.join(ov)}, which can interfere with Vela.",
+                "tokens": [],
+            })
 
     return warnings
 
@@ -2194,10 +2267,22 @@ class Sgsr3:
             st = os.stat(path)
         except OSError:
             return None
-        key = (st.st_size, st.st_mtime, since)
+        key = ("opti", st.st_size, st.st_mtime, since)
         hit = self.log_cache.get(path)
         if not hit or hit[0] != key:
             hit = (key, log_summary(path, since))
+            self.log_cache[path] = hit
+        return hit[1]
+
+    def _static_log(self, path, since):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        key = ("static", st.st_size, st.st_mtime, since)
+        hit = self.log_cache.get(path)
+        if not hit or hit[0] != key:
+            hit = (key, static_log_summary(path, since))
             self.log_cache[path] = hit
         return hit[1]
 
@@ -2428,6 +2513,8 @@ class Sgsr3:
             # be written there and go with it. It goes to Vela's own folder instead
             os.makedirs(self.logs_dir, exist_ok=True)
             extra = {"log_file": wine_path(os.path.join(self.logs_dir, f"{sc['appid']}-OptiScaler.log"))}
+        if (d is not None and not self._is_kit(d)) or is_shortcut(sc.get("appid")):
+            extra["vela_live_path"] = wine_path(f"/tmp/vela-live/{sc['appid']}.ini")
         with open(os.path.join(self.assets, "OptiScaler.ini"), encoding="utf-8", newline="") as f:
             return make_ini(f.read(), {**opts, "appid": sc["appid"], "exe": sc.get("exe"), "inputs": sc.get("inputs"),
                                        "fsr_pattern": fsr_pattern(sc),
@@ -2600,7 +2687,7 @@ class Sgsr3:
                 out["dxgi_old"] = sd == "old"
             path = self._log_path(d, kit)
             if kit["static"]:
-                out["log"] = static_log_summary(path, max(st.get("installed_at", 0) or 0, run_since or 0))
+                out["log"] = self._static_log(path, max(st.get("installed_at", 0) or 0, run_since or 0))
                 # amax follows the game's FSR 2 mode: when the last run had another ratio than the launch options
                 # were made for, the panel re-applies them (game closed) -- amax_stale
                 m = _RX_VAMAX.search(st.get("launch_set") or "")

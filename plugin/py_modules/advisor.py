@@ -24,12 +24,15 @@ VALID_IDS = (
     "npu_try_fg_fast",
     "npu_try_fsr4fast",
     "npu_try_cunny",
+    "low_render_res_360p",
     "gpu_try_fsr4fast",
+    "gpu_try_720p",
     "gpu_try_648p",
     "gpu_generic",
     "cpu_try_fg",
     "cpu_fg_on",
 )
+ACTION_COOLDOWN_S = 6.0
 
 _RX_DRM_DRIVER = re.compile(r"^drm-driver:\s*(\S+)", re.M)
 _RX_DRM_GPU_ENGINE = re.compile(r"^drm-engine-gpu:\s*(\d+)\s*(ns|us|ms)?", re.M)
@@ -305,6 +308,25 @@ def _output_height(s3_log):
     return int(m.group(1)) if m else 1080
 
 
+def _render_height(s3_log):
+    ren_str = (s3_log or {}).get("render") or ""
+    m = _RX_OUT_HEIGHT.search(str(ren_str))
+    return int(m.group(1)) if m else 0
+
+
+def _model_offered(gs, model_id):
+    models = (gs or {}).get("models")
+    if isinstance(models, list) and models:
+        for item in models:
+            if isinstance(item, dict) and item.get("id") == model_id:
+                return bool(item.get("ok"))
+        return False
+    dev = (gs or {}).get("device") or {}
+    if model_id == "fsr4fast" and "fsr4fast" in dev:
+        return bool(dev.get("fsr4fast"))
+    return True
+
+
 def _fg_mult_numeric(fg_mult, fg_tel):
     tel_m = (fg_tel or {}).get("mult")
     if isinstance(tel_m, (int, float)) and tel_m >= 2:
@@ -317,10 +339,11 @@ def _fg_mult_numeric(fg_mult, fg_tel):
 class Advisor:
     """Stateful bottleneck classifier with 2-poll hysteresis and strict suppression rules."""
 
-    def __init__(self, sampler=None, confirm_polls=CONFIRM_POLLS):
+    def __init__(self, sampler=None, confirm_polls=CONFIRM_POLLS, clock=time.monotonic):
         self.sampler = sampler if sampler is not None else TelemetrySampler()
         self.confirm_polls = max(1, int(confirm_polls))
-        self._state = {}        # appid -> {"pending": id|None, "streak": int, "prev_fb": int|None}
+        self._clock = clock
+        self._state = {}        # appid -> {"pending": id|None, "streak": int, "prev_fb": int|None, "cooldown_until": float}
         self._last_metrics = {} # appid -> snapshot dict for report.py
 
     def reset(self, appid):
@@ -328,6 +351,15 @@ class Advisor:
         self._state.pop(aid, None)
         self._last_metrics.pop(aid, None)
         self.sampler.reset(aid)
+
+    def clear_streak(self, appid, cooldown_s=ACTION_COOLDOWN_S):
+        """Clear pending hysteresis streak and apply a short cooldown without dropping last_metrics (used after 1-click fixes)."""
+        aid = str(appid)
+        st = self._state.setdefault(aid, {"pending": None, "streak": 0, "prev_fb": None, "cooldown_until": 0.0})
+        st["pending"] = None
+        st["streak"] = 0
+        if cooldown_s and cooldown_s > 0:
+            st["cooldown_until"] = float(self._clock()) + float(cooldown_s)
 
     def last_metrics(self, appid):
         m = self._last_metrics.get(str(appid))
@@ -338,13 +370,13 @@ class Advisor:
         st["streak"] = 0
 
     def evaluate(self, appid, gs, pid=None, gpu_cur_mhz=None, gpu_max_mhz=None):
-        """Return {'id': str, 'tone': 'blue'|'amber', 'metrics': {...}} or None."""
+        """Return {'id': str, 'tone': 'blue'|'amber', 'action': dict|None, 'params': dict, 'metrics': {...}} or None."""
         aid = str(appid)
         if not isinstance(gs, dict) or not gs.get("running"):
             self.reset(aid)
             return None
 
-        st = self._state.setdefault(aid, {"pending": None, "streak": 0, "prev_fb": None})
+        st = self._state.setdefault(aid, {"pending": None, "streak": 0, "prev_fb": None, "cooldown_until": 0.0})
         s3 = gs.get("sgsr3") or {}
         s3_log = s3.get("log") or {}
         s3_live = s3.get("live") or {}
@@ -354,6 +386,9 @@ class Advisor:
         nx = gs.get("npu_extra") or {}
         fg_tel = nx.get("fg_telemetry") or {}
         sr_tel = nx.get("sr_telemetry") or {}
+        dev = gs.get("device") or {}
+        soc = str(dev.get("soc") or "").upper()
+        check_reason = str((gs.get("check") or {}).get("reason") or "")
 
         # Derive GPU cur/max MHz from already-fetched gpufloor status when not passed explicitly
         if gpu_cur_mhz is None or gpu_max_mhz is None:
@@ -381,6 +416,7 @@ class Advisor:
 
         base_fps = _float_or_none(fg_tel.get("baseFps")) if fg_tel else None
         shown_fps = _float_or_none(fg_tel.get("shownFps")) if fg_tel else None
+        s3_fps = _float_or_none(s3_log.get("fps"))
         fg_npu_ms = _float_or_none(fg_tel.get("npuMs")) or 0.0
         ema_frame_ms = _float_or_none(fg_tel.get("emaFrameMs")) or 0.0
         ema_cpu_ms = _float_or_none(fg_tel.get("emaCpuMs")) or 0.0
@@ -423,11 +459,19 @@ class Advisor:
             metrics["base_fps"] = round(base_fps, 1)
         if shown_fps is not None and shown_fps > 0:
             metrics["shown_fps"] = round(shown_fps, 1)
+        if s3_fps is not None and s3_fps > 0:
+            metrics["s3_fps"] = round(s3_fps, 1)
         if hw.get("gpu_source"):
             metrics["gpu_source"] = hw["gpu_source"]
         self._last_metrics[aid] = metrics
 
-        # ---- Suppression rules ----
+        # ---- Post-action cooldown ----
+        now_mono = float(self._clock())
+        if now_mono < float(st.get("cooldown_until") or 0.0):
+            self._clear_streak(st)
+            return None
+
+        # ---- Hard suppression rules (apply to all hints incl. low_render_res_360p) ----
         run_secs = gs.get("run_secs")
         if run_secs is not None and run_secs < WARMUP_SECS:
             self._clear_streak(st)
@@ -472,24 +516,20 @@ class Advisor:
             self._clear_streak(st)
             return None
 
-        # Already smooth or player-capped
-        if base_fps is not None and base_fps >= 54.0:
-            self._clear_streak(st)
-            return None
-        if shown_fps is not None and shown_fps >= 110.0:
-            self._clear_streak(st)
-            return None
-        if fg_cap > 0 and base_fps is not None and base_fps >= (fg_cap - 2.0):
-            self._clear_streak(st)
-            return None
-        if gs_fps_limit > 0:
-            peak_fps = max(base_fps or 0.0, shown_fps or 0.0)
-            if peak_fps > 0 and peak_fps >= (gs_fps_limit - 2.0):
-                self._clear_streak(st)
-                return None
+        # Smooth / player-capped flags (low_render_res_360p is exempt from base_fps >= 54)
+        smooth_or_capped = (
+            (base_fps is not None and base_fps >= 54.0)
+            or (shown_fps is not None and shown_fps >= 110.0)
+            or (fg_cap > 0 and base_fps is not None and base_fps >= (fg_cap - 2.0))
+            or (gs_fps_limit > 0 and max(base_fps or 0.0, shown_fps or 0.0) >= (gs_fps_limit - 2.0) and max(base_fps or 0.0, shown_fps or 0.0) > 0)
+        )
 
         # ---- Priority decision tree ----
         model = str(gs.get("model") or "off").lower()
+        fastgrid = int(s3_live.get("fastgrid") or 0)
+        out_h = _output_height(s3_log)
+        render_h = _render_height(s3_log)
+        is_elite = soc in ("SM8750", "SM8850")
         s3_npu_active = bool(
             s3.get("installed")
             and model in ("fsr4", "fsr4fast", "anf")
@@ -499,25 +539,51 @@ class Advisor:
 
         cand_id = None
         tone = "blue"
+        action = None
+        params = {}
 
-        # 1. NPU busy (highest priority)
-        npu_busy = (
-            npu_sr_active
-            and fg_active
-            and ((sr_npu_ms + fg_npu_ms >= 9.5) or (fg_mult_num >= 3 and fg_npu_ms >= 3.5))
-        ) or (fb_delta > 0)
-        if npu_busy:
-            if fg_active and fg_quality in ("quality", "ultra"):
-                cand_id = "npu_try_fg_fast"
-                tone = "amber"
-            elif model == "fsr4":
-                cand_id = "npu_try_fsr4fast"
-                tone = "amber"
-            elif sr_model == "cunny_hq":
-                cand_id = "npu_try_cunny"
-                tone = "amber"
+        # 1. NPU busy (highest priority, skipped if smooth/capped)
+        if not smooth_or_capped:
+            npu_busy = (
+                npu_sr_active
+                and fg_active
+                and ((sr_npu_ms + fg_npu_ms >= 9.5) or (fg_mult_num >= 3 and fg_npu_ms >= 3.5))
+            ) or (fb_delta > 0)
+            if npu_busy:
+                if fg_active and fg_quality in ("quality", "ultra"):
+                    cand_id = "npu_try_fg_fast"
+                    tone = "amber"
+                    action = {"type": "fg_quality", "value": "fast"}
+                elif model == "fsr4" and _model_offered(gs, "fsr4fast"):
+                    cand_id = "npu_try_fsr4fast"
+                    tone = "amber"
+                    action = {"type": "model", "value": "fsr4fast"}
+                elif sr_model == "cunny_hq" and nx.get("sr_cunny_ready", True):
+                    cand_id = "npu_try_cunny"
+                    tone = "amber"
+                    action = {"type": "sr_model", "value": "cunny"}
 
-        # 2. GPU limited
+        # 2. Low render resolution guardrail on SM8750/SM8850 (exempt from base_fps >= 54 suppression!)
+        if (
+            cand_id is None
+            and s3.get("installed")
+            and s3_log.get("sgsr3")
+            and model in ("fsr4", "fsr4fast")
+            and 0 < render_h <= 400
+            and out_h >= 1080
+            and is_elite
+        ):
+            cand_id = "low_render_res_360p"
+            tone = "amber"
+            params = {"h": render_h}
+            if model == "fsr4fast" and fastgrid == 648:
+                action = {"type": "fastgrid", "value": 0}
+
+        if cand_id is None and smooth_or_capped:
+            self._clear_streak(st)
+            return None
+
+        # 3. GPU limited
         if cand_id is None:
             gpu_lim = (
                 gpu_busy is not None
@@ -531,17 +597,21 @@ class Advisor:
                 and 0.0 < base_fps < 48.0
             )
             if gpu_lim:
-                fastgrid = int(s3_live.get("fastgrid") or 0)
-                out_h = _output_height(s3_log)
-                if model == "fsr4":
+                if model == "fsr4" and _model_offered(gs, "fsr4fast"):
                     cand_id = "gpu_try_fsr4fast"
-                elif model == "fsr4fast" and fastgrid in (0, 810) and out_h <= 1080:
-                    cand_id = "gpu_try_648p"
+                    action = {"type": "model", "value": "fsr4fast"}
+                elif model == "fsr4fast" and fastgrid in (0, 810) and out_h <= 1080 and not (0 < render_h <= 400):
+                    if is_elite:
+                        cand_id = "gpu_try_720p"
+                        action = {"type": "fastgrid", "value": 720}
+                    else:
+                        cand_id = "gpu_try_648p"
+                        action = {"type": "fastgrid", "value": 648}
                 else:
                     cand_id = "gpu_generic"
                 tone = "blue"
 
-        # 3. CPU limited
+        # 4. CPU limited
         if cand_id is None:
             low_fps_ok = (
                 (base_fps is not None and 0.0 < base_fps < 48.0)
@@ -552,8 +622,10 @@ class Advisor:
                 or (ema_frame_ms > 20.0 and (ema_cpu_ms / ema_frame_ms) >= 0.68)
             )
             if gpu_busy is not None and gpu_busy <= 72.0 and cpu_sat and low_fps_ok:
-                if not fg_active and fg_ready:
+                blocked = check_reason in ("anticheat", "not_installed")
+                if not fg_active and fg_ready and not blocked:
                     cand_id = "cpu_try_fg"
+                    action = {"type": "fg_enable", "value": True}
                 else:
                     cand_id = "cpu_fg_on"
                 tone = "blue"
@@ -572,4 +644,4 @@ class Advisor:
         if st["streak"] < self.confirm_polls:
             return None
 
-        return {"id": cand_id, "tone": tone, "metrics": dict(metrics)}
+        return {"id": cand_id, "tone": tone, "action": action, "params": params, "metrics": dict(metrics)}

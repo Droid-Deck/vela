@@ -154,7 +154,12 @@ inline float reactive_strength_setting() {
 // Vela r5: g_fpx = the context's pass-01 is the exact X0-flag prepass (plx / plxw, vela-baked-pre.hpp): then slim (bit 1) is the default
 // of exact mode; VELA_FP set = that value as before (VELA_FP=0: no slim, and the context keeps pl without the flag)
 inline std::atomic<int> g_fpx{0};
-inline int fp_bits() { return g_fast.load() ? 7 : env_i("VELA_FP", g_fpx.load() ? 1 : 0); }   // VELA_FP bits: 1 slim, 2 history 10 bit, 4 reprojected 10 bit
+inline bool std_fp16_override() { return env_i("VELA_FSR4_STD_FP16", 0) != 0; }
+inline int fp_bits() {
+    if (g_fast.load()) return 7;
+    const int def = g_fpx.load() ? (std_fp16_override() ? 1 : 7) : 0;
+    return env_i("VELA_FP", def);   // VELA_FP bits: 1 slim, 2 history 10 bit, 4 reprojected 10 bit
+}
 inline int fx_bits() { const int f = g_fast.load(); return f == 2 ? 2 : f ? 0 : env_i("VELA_FX", 0); }   // VELA_FX bit 2: half-size recurrent (legacy Fast only)
 inline bool exact_setting() { const int lv = live_int("npuexact="); if (lv >= 0) return lv != 0; return env_i("VELA_NPU_EXACT", 1) != 0; }
 inline bool kick_setting() { const int lv = live_kick(); if (lv >= 0) return lv == 1; return kick_word(std::getenv("VELA_NPU_KICK")) != 0; }
@@ -167,7 +172,7 @@ inline const std::string kSizeGraph[][2] = {{"nf4_k1h_452", "nf4up_k1h_452"}, {"
 inline int size_index(uint32_t w, uint32_t h) { int i = 0; for (const SizeDim& d : kSizes) { if (d.w == w && d.h == h) return i; ++i; } return -1; }
 
 struct Bridge {
-    const uint32_t kStride = env_i("E4_ALIGN", 1) ? 4u : 3u;   // Words per indirect triple (4 = 16 B aligned)
+    const uint32_t kStride = 4u;   // Words per indirect triple (always 4 = 16 B aligned for fv_select_opt)
     VkPhysicalDevice pd{}; VkDevice dev{}; int mode = 0; bool delay = false; std::string graph;
     VkShaderModule sx{}, ss{}; VkPipelineLayout pl{}; VkPipeline px{}, ps{};
     VkBuffer mb{}; VkDeviceMemory mm{}; uint8_t* mk = nullptr; VkDeviceAddress ma = 0;     // markers: NR x 2 x 256 B
@@ -303,6 +308,10 @@ struct Bridge {
         return st == VELA_NPU_ACK_NODAEMON ? "nodaemon" : st == VELA_NPU_ACK_BADARGS ? "badargs" : st == VELA_NPU_ACK_BUSY ? "busy" : "error";
     }
     void fallback(const char* w) { char b[96]; std::snprintf(b, sizeof b, "Vela NPU: fallback %s, GPU path", w); say(w, b); }
+    void invalidate_layer() {
+        if (layer == 2 || layer == -2) layer = 0;
+        gen = 0; zbase = 0; pend = false; tail_pend = false; dup_pend = false; late_pend = false;
+    }
     void adopt(const VelaNpuAck& a, uint32_t caps) {
         if (!(caps & VELA_NPU_CAP_ZEROCOPY) || !(caps & VELA_NPU_CAP_BDA)) return;
         uint32_t g, q[3]; uint64_t b; std::memcpy(&g, a.reserved + 16, 4); std::memcpy(q, a.reserved + 20, 12); std::memcpy(&b, a.reserved + 32, 8);
@@ -318,7 +327,10 @@ struct Bridge {
             const uint32_t op = r.op[k];
             if (a.magic == VELA_NPU_MAGIC_CMD) { if (op == VELA_NPU_OP_PROBE) { layer = -1; fallback("nolayer"); } else ++fb; continue; }   // no layer below us
             if (a.magic != VELA_NPU_MAGIC_ACK || a.seq != r.s[k]) { if (op == VELA_NPU_OP_PROBE) layer = 0; else if (op == VELA_NPU_OP_WAIT) { ++fb; ++line_fb; } continue; }
-            uint32_t caps; std::memcpy(&caps, a.reserved, 4); adopt(a, caps);
+            uint32_t caps; std::memcpy(&caps, a.reserved, 4);
+            // Never adopt zc_info from a failed WAIT/UPSCALE ack: another QualityContext core may have switched the shared
+            // layer to a different NPU graph (e.g. nf4_k1h_360 vs nf4_k1h_324), which has an incompatible output stride!
+            if (op == VELA_NPU_OP_PROBE || a.status == VELA_NPU_ACK_OK) adopt(a, caps);
             if (op == VELA_NPU_OP_PROBE) {
                 if (k1h && !(a.status == VELA_NPU_ACK_OK && (caps & VELA_NPU_CAP_ZEROCOPY) && (caps & VELA_NPU_CAP_BDA) && zbase && ppo)) {
                     k1h_off_until = frame + 300; layer = 0;   // no nf4_k1h daemon or no output slot 1: the network graph (0.8.4 path) now
@@ -327,7 +339,12 @@ struct Bridge {
                 } else { layer = -2; probe_frame = frame; fallback(a.status == VELA_NPU_ACK_OK ? "badargs" : why(a.status)); }
             } else if (op == VELA_NPU_OP_WAIT) {
                 if (a.status == VELA_NPU_ACK_OK) { uint32_t us; std::memcpy(&us, a.reserved + 4, 4); ++ok; ++line_ok; line_htp += us / 1000.0; htp.push_back(us); if (layer == 2) say_on(exact_run); }
-                else { ++fb; ++line_fb; fallback(why(a.status)); }
+                else {
+                    ++fb; ++line_fb; fallback(why(a.status));
+                    if ((a.status == VELA_NPU_ACK_BADARGS || a.status == VELA_NPU_ACK_NODAEMON) && layer == 2) invalidate_layer();
+                }
+            } else if (op == VELA_NPU_OP_UPSCALE && a.status == VELA_NPU_ACK_BADARGS && layer == 2) {
+                invalidate_layer();
             }
         }
         r.mask = 0;
@@ -412,7 +429,7 @@ struct Bridge {
             static bool once = false; if (!once) { once = true; std::fprintf(stderr, "FV size %ux%u capacity %ux%u render %ux%u: GPU path\n", w, h, cw, ch, g_render_w.load(), g_render_h.load()); } }
         if (layer == -2 && frame - probe_frame > 300) layer = 0;
         k1h_frame = false; k1_addr = 0; late_pend = false;
-        if (frame % 120 == 0) { kick_late = kick_setting(); exact_set = exact_setting(); }   // NPU start (live key / env), changes between frames only
+        if (frame % 15 == 0) { kick_late = kick_setting(); exact_set = exact_setting(); }   // NPU start/exact live poll (15 frames = ~250 ms at 60 FPS)
         { const bool want = k1h_want && frame >= k1h_off_until;   // Graph follows the bound post (re-probe on a change)
           if (want != k1h && layer != 1) { k1h = want; if (layer == 2 || layer == -2) layer = 0; pend = false; } }
         if (layer == 1 && frame - probe_frame > NR) layer = 0;   // PROBE ack never came back: probe again

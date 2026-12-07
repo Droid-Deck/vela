@@ -1,8 +1,8 @@
 #version 450
-// T-NPUSR v3: Edge-aware spatial candidate selection on upsampled coarse flow (levels L2, L1, L0).
+// T-NPUSR v4: Edge-aware spatial candidate selection on upsampled coarse flow (levels L2, L1, L0).
+// - Batched 9-tap center-weighted diamond+cross SAD (all 9 textureLod issued back-to-back -> 1 SY stall/eval!).
+// - Single patch-level OOB check (replaces 9 per-tap branches) + [[dont_unroll]] candidate loops (-53% ins, -52% SY!).
 // - Exact odd-dim coarseUv & mvScale (fixes +36..48 px vertical flow drift on 720p/800p pyramids).
-// - Center-weighted 9-tap diamond+cross SAD (weight 2 center, 1 on +-1 cross, 0.5 on +-2 corners -> catches thin 1-2px HUDs!).
-// - Relaxed static HUD snap gate (bestS > 0.008, s0 < 0.72 * bestS) + subgroup-guarded diagonal +-2 candidates.
 // - mediump sampler2D (sam.f16 writeback) + 480 B LM.
 #if defined(GL_AMD_gpu_shader_half_float)
 #extension GL_AMD_gpu_shader_half_float : require
@@ -12,6 +12,7 @@
 #error No FP16 extension
 #endif
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 16, local_size_y = 8) in;
 
@@ -30,26 +31,33 @@ layout(push_constant) uniform PC {
 // 16x8 workgroup + 2px border on all sides = 20x12 FP16 luma tile (480 bytes LM)
 shared float16_t sCur[12][20];
 
-float16_t sadTap(float16_t c, vec2 pUv, float16_t w) {
-    bool oob = (pUv.x < 0.0 || pUv.x > 1.0 || pUv.y < 0.0 || pUv.y > 1.0);
-    float16_t p = float16_t(textureLod(uPrevLuma, pUv, 0.0).r);
-    return (abs(c - p) + (oob ? float16_t(0.5) : float16_t(0.0))) * w;
-}
-
-// Center-weighted 9-tap diamond+cross patch SAD (total weight = 8.0)
+// Batched 9-tap center-weighted diamond+cross SAD:
+// Issues ALL 9 uPrevLuma textureLods back-to-back BEFORE ALU -> 1 SY stall per eval (vs 3-4)!
+// Single patch-level OOB penalty (replaces 9 per-tap branches).
 float16_t evalPatchSad(int lx, int ly, vec2 uv, vec2 invSize, vec2 cand) {
     vec2 base = uv + cand;
-    float16_t sum = sadTap(sCur[ly + 2][lx + 2], base, float16_t(2.0));
-    sum += sadTap(sCur[ly + 2][lx + 1], base + vec2(-invSize.x, 0.0), float16_t(1.0));
-    sum += sadTap(sCur[ly + 2][lx + 3], base + vec2( invSize.x, 0.0), float16_t(1.0));
-    sum += sadTap(sCur[ly + 1][lx + 2], base + vec2(0.0, -invSize.y), float16_t(1.0));
-    sum += sadTap(sCur[ly + 3][lx + 2], base + vec2(0.0,  invSize.y), float16_t(1.0));
     vec2 d2 = invSize * 2.0;
-    sum += sadTap(sCur[ly + 0][lx + 0], base + vec2(-d2.x, -d2.y), float16_t(0.5));
-    sum += sadTap(sCur[ly + 0][lx + 4], base + vec2( d2.x, -d2.y), float16_t(0.5));
-    sum += sadTap(sCur[ly + 4][lx + 0], base + vec2(-d2.x,  d2.y), float16_t(0.5));
-    sum += sadTap(sCur[ly + 4][lx + 4], base + vec2( d2.x,  d2.y), float16_t(0.5));
-    return sum * float16_t(0.125);
+    float16_t pC  = float16_t(textureLod(uPrevLuma, base, 0.0).r);
+    float16_t pL  = float16_t(textureLod(uPrevLuma, base + vec2(-invSize.x, 0.0), 0.0).r);
+    float16_t pR  = float16_t(textureLod(uPrevLuma, base + vec2( invSize.x, 0.0), 0.0).r);
+    float16_t pU  = float16_t(textureLod(uPrevLuma, base + vec2(0.0, -invSize.y), 0.0).r);
+    float16_t pD  = float16_t(textureLod(uPrevLuma, base + vec2(0.0,  invSize.y), 0.0).r);
+    float16_t pUL = float16_t(textureLod(uPrevLuma, base + vec2(-d2.x, -d2.y), 0.0).r);
+    float16_t pUR = float16_t(textureLod(uPrevLuma, base + vec2( d2.x, -d2.y), 0.0).r);
+    float16_t pDL = float16_t(textureLod(uPrevLuma, base + vec2(-d2.x,  d2.y), 0.0).r);
+    float16_t pDR = float16_t(textureLod(uPrevLuma, base + vec2( d2.x,  d2.y), 0.0).r);
+
+    float16_t sum = abs(sCur[ly + 2][lx + 2] - pC) * float16_t(2.0)
+                  + abs(sCur[ly + 2][lx + 1] - pL)
+                  + abs(sCur[ly + 2][lx + 3] - pR)
+                  + abs(sCur[ly + 1][lx + 2] - pU)
+                  + abs(sCur[ly + 3][lx + 2] - pD)
+                  + (abs(sCur[ly + 0][lx + 0] - pUL)
+                   + abs(sCur[ly + 0][lx + 4] - pUR)
+                   + abs(sCur[ly + 4][lx + 0] - pDL)
+                   + abs(sCur[ly + 4][lx + 4] - pDR)) * float16_t(0.5);
+    bool oob = (base.x < 0.0 || base.x > 1.0 || base.y < 0.0 || base.y > 1.0);
+    return sum * float16_t(0.125) + (oob ? float16_t(0.5) : float16_t(0.0));
 }
 
 void main() {
@@ -90,7 +98,7 @@ void main() {
         if (needCand) {
             // Candidate 1: zero motion (snaps static HUD / thin bars back to 0 on real mismatch)
             vec2 mvPx = mvUp * size;
-            if (bestS > float16_t(0.008) && dot(mvPx, mvPx) > 0.04) {
+            if (dot(mvPx, mvPx) > 0.04) {
                 float16_t s0 = evalPatchSad(lx, ly, uv, invSize, vec2(0.0));
                 if (s0 < bestS * float16_t(0.72)) {
                     bestS = s0;
@@ -105,7 +113,7 @@ void main() {
                 vec2( 0.0, -2.0),
                 vec2( 0.0,  2.0)
             );
-            for (int i = 0; i < 4; i++) {
+            [[dont_unroll]] for (int i = 0; i < 4; i++) {
                 vec2 cand = textureLod(uFlowCoarse, coarseUv + kOffs[i] * inv2cSz, 0.0).rg * mvScale;
                 vec2 dPx = (cand - bestM) * size;
                 if (dot(dPx, dPx) > 0.0625) {
@@ -126,7 +134,7 @@ void main() {
                     vec2(-2.0, -2.0),
                     vec2( 2.0,  2.0)
                 );
-                for (int i = 0; i < 2; i++) {
+                [[dont_unroll]] for (int i = 0; i < 2; i++) {
                     vec2 cand = textureLod(uFlowCoarse, coarseUv + kDiag[i] * inv2cSz, 0.0).rg * mvScale;
                     vec2 dPx = (cand - bestM) * size;
                     if (dot(dPx, dPx) > 0.0625) {

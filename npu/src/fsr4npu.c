@@ -215,7 +215,7 @@ int fsr4npu_reconnect(fsr4npu* h, int timeout_ms) {
 void fsr4npu_set_verify(fsr4npu* h, int on) { h->verify = on ? 1u : 0u; }
 void fsr4npu_close(fsr4npu* h) {
   if (!h) return;
-  if (h->sock >= 0) { struct fsr4npu_msg m; msg_init(&m, M_BYE); fsr4npu_raw_send(h, &m, NULL, 0); close(h->sock); }
+  if (h->sock >= 0) { struct fsr4npu_msg m; msg_init(&m, M_BYE); (void)send(h->sock, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT); close(h->sock); }
   if (h->kick >= 0) close(h->kick); if (h->done >= 0) close(h->done);
   for (uint32_t k = 0; k < h->nt; k++) { int dupd = 0; for (uint32_t j = 0; j < k; j++) dupd |= h->t[j].fd == h->t[k].fd; if (!dupd && h->t[k].fd >= 0) close(h->t[k].fd); }
   free(h);

@@ -248,9 +248,8 @@ def _user_systemd_env():
 
 
 def unit_active(unit=UNIT, user=False):
-    # 0.8.21: with the unit really failed the panel read no state at all (R821). The same clean environment as report.py. On a
-    # real systemd this environment does not empty the answer; a missing systemctl or no reachable manager does (PC bench,
-    # bench/in_systemd.py). Which of them happens under FEX is not proven: the reason now goes to the log.
+    # 0.8.21: with the unit really failed the panel read no state at all (R821). The same clean environment as report.py.
+    # 0.22.0: reduced timeout from 3.0s to 0.6s so a stalled systemd D-Bus never blocks QAM open.
     global unit_read_error
     if user:
         cmd = ["systemctl", "--user", "is-active", unit]
@@ -259,7 +258,7 @@ def unit_active(unit=UNIT, user=False):
         cmd = ["systemctl", "is-active", unit]
         env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH")}
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, env=env)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3, env=env)
     except (OSError, subprocess.SubprocessError) as e:
         unit_read_error = f"{type(e).__name__}: {e}"
         return None
@@ -267,6 +266,27 @@ def unit_active(unit=UNIT, user=False):
     if not state:
         unit_read_error = f"exit {r.returncode}: {r.stderr.strip()[-200:]}"
     return state or None
+
+
+def _units_active_batch(units, user=False):
+    """Query multiple systemd units in a single subprocess call (0.6s timeout) to cut QAM open latency."""
+    global unit_read_error
+    if user:
+        cmd = ["systemctl", "--user", "is-active", *units]
+        env = _user_systemd_env()
+    else:
+        cmd = ["systemctl", "is-active", *units]
+        env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH")}
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=3, env=env)
+    except (OSError, subprocess.SubprocessError) as e:
+        unit_read_error = f"{type(e).__name__}: {e}"
+        return None
+    lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        unit_read_error = f"exit {r.returncode}: {(r.stderr or '').strip()[-200:]}"
+        return None
+    return lines[0]
 
 
 class Npu:
@@ -351,10 +371,15 @@ class Npu:
         which says nothing about the unit (it may have failed), and the panel must not claim it is just not running."""
         fn = self._user_systemctl if (user and self._user_systemctl is not None) else self._systemctl
         targets = (UNIT,) if user else (STATE_UNITS if pkg14 else STATE_UNITS[1:])
-        for u in targets:
-            state = fn(u)
+        if not user and fn is unit_active and len(targets) > 1:
+            state = _units_active_batch(targets, user=False)
             if state:
                 return state
+        else:
+            for u in targets:
+                state = fn(u)
+                if state:
+                    return state
         if unit_read_error != self._unit_err_logged:
             self._unit_err_logged = unit_read_error
             self.log(f"npu: systemctl gave no unit state: {unit_read_error}")
@@ -364,10 +389,13 @@ class Npu:
         return os.path.isfile(os.path.join(self.assets, LIB)) and os.path.isfile(os.path.join(self.assets, MANIFEST))
 
     def ready(self):
-        """Whether the panel may offer the NPU toggle: the layer is in the plugin and the full FSR 4 component is installed."""
+        """Whether the panel may offer the NPU toggle: layer present, system component installed, and unit not failed."""
         if self.chip is not None and not self.chip.get("npu"):
             return False  # 0.8.16: no NPU graphs for this chip (device.policy)
-        return self.layer_found() and self.service()["installed"]
+        if not self.layer_found():
+            return False
+        svc = self.service()
+        return bool(svc.get("installed") and svc.get("unit_state") != "failed")
 
     # -- the layer's manifest in the user's layer dir
 

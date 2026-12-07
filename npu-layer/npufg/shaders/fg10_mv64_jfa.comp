@@ -1,0 +1,128 @@
+#version 450
+// FrameGen 2.4: Fused 3-stage LDS Jump-Flood Hole-Fill (step 4 -> 2 -> 1) in 5,280 B LM!
+// Shares exact descriptor set layout (bindings 2, 5, 6, 7, 8) and push constant layout with fg10_mv64.comp.
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(std430, set = 0, binding = 2) readonly buffer DdP { float ddP[]; };
+layout(std430, set = 0, binding = 5) buffer FA           { uint  fA[];  };
+layout(std430, set = 0, binding = 6) buffer FB           { uint  fB[];  };
+layout(std430, set = 0, binding = 7) buffer VA           { uint  vA[];  };
+layout(std430, set = 0, binding = 8) buffer VB           { uint  vB[];  };
+
+layout(push_constant) uniform Pc {
+    ivec2 sz;
+    ivec2 rsz;
+    int mode;
+    int which;    // bit0: 0=A->B, 1=B->A
+    int rev;
+    int hasDepth;
+    float scalex;
+    float scaley;
+    int flip;
+    int pad;
+    ivec2 mvsz;
+} pc;
+
+// 16x8 WG + 7px halo (4+2+1) = 30x22 x 8B = 5,280 B LM
+// .x = packHalf2x16(f), .y = (keyBits(ddP) & 0xFFFFFFFCu) | (v & 3u)  (smaller depthKey == farther for BOTH rev and std Z!)
+shared uvec2 sJfa[22][30];
+
+uint keyBits(float dep) {
+    float d = (isnan(dep) || isinf(dep)) ? 0.0 : max(dep, 0.0);
+    uint bits = floatBitsToUint(d);
+    if (pc.rev != 0) {
+        return max(bits, 1u);
+    }
+    return max(0x7F800000u - min(bits, 0x7F7FFFFFu), 1u);
+}
+
+uvec2 jfaStepLds(int tx, int ty, int step) {
+    uvec2 cur = sJfa[ty][tx];
+    if ((cur.y & 3u) != 0u) return cur;
+    uint bestKey = 0xFFFFFFFFu;
+    uint bestF = cur.x;
+    bool got = false;
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            uvec2 nb = sJfa[ty + dy * step][tx + dx * step];
+            if ((nb.y & 3u) == 0u) continue;
+            uint dk = nb.y & 0xFFFFFFFCu;
+            if (!got || dk < bestKey) {
+                bestKey = dk;
+                bestF = nb.x;
+                got = true;
+            }
+        }
+    }
+    return got ? uvec2(bestF, (cur.y & 0xFFFFFFFCu) | 3u) : cur;
+}
+
+void main() {
+    bool ab = ((pc.which & 1) == 0);
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8) - ivec2(7, 7);
+    uint lid = gl_LocalInvocationIndex;
+    for (uint k = lid; k < 660u; k += 128u) {
+        int ty = int(k / 30u);
+        int tx = int(k) - ty * 30;
+        ivec2 p = base + ivec2(tx, ty);
+        if (p.x < 0 || p.y < 0 || p.x >= pc.sz.x || p.y >= pc.sz.y) {
+            sJfa[ty][tx] = uvec2(0u, 0u);
+        } else {
+            int j = p.y * pc.sz.x + p.x;
+            uint vj = ab ? vA[j] : vB[j];
+            uint fj = ab ? fA[j] : fB[j];
+            uint dk = keyBits(ddP[j]) & 0xFFFFFFFCu;
+            sJfa[ty][tx] = uvec2(fj, dk | (vj & 3u));
+        }
+    }
+    barrier();
+
+    uvec2 res4[3];
+    for (int it = 0; it < 3; it++) {
+        int k = int(lid) + it * 128;
+        if (k < 308) {
+            int ry = k / 22;
+            int rx = k - ry * 22;
+            res4[it] = jfaStepLds(rx + 4, ry + 4, 4);
+        }
+    }
+    barrier();
+    for (int it = 0; it < 3; it++) {
+        int k = int(lid) + it * 128;
+        if (k < 308) {
+            int ry = k / 22;
+            int rx = k - ry * 22;
+            sJfa[ry + 4][rx + 4] = res4[it];
+        }
+    }
+    barrier();
+
+    uvec2 res2[2];
+    for (int it = 0; it < 2; it++) {
+        int k = int(lid) + it * 128;
+        if (k < 180) {
+            int ry = k / 18;
+            int rx = k - ry * 18;
+            res2[it] = jfaStepLds(rx + 6, ry + 6, 2);
+        }
+    }
+    barrier();
+    for (int it = 0; it < 2; it++) {
+        int k = int(lid) + it * 128;
+        if (k < 180) {
+            int ry = k / 18;
+            int rx = k - ry * 18;
+            sJfa[ry + 6][rx + 6] = res2[it];
+        }
+    }
+    barrier();
+
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x < pc.sz.x && q.y < pc.sz.y) {
+        int i = q.y * pc.sz.x + q.x;
+        uvec2 res1 = jfaStepLds(int(gl_LocalInvocationID.x) + 7, int(gl_LocalInvocationID.y) + 7, 1);
+        if (ab) { fB[i] = res1.x; vB[i] = res1.y & 3u; }
+        else    { fA[i] = res1.x; vA[i] = res1.y & 3u; }
+    }
+}

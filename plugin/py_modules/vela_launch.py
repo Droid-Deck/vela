@@ -30,7 +30,7 @@ BWRAP = "bwrap"
 CMD = "%command%"
 DONE = "VELA_LAUNCH_DONE"  # set for the game: a second pass (launch options and the Armada wrapper) adds nothing
 APPID_KEYS = ("STEAM_COMPAT_APP_ID", "SteamAppId", "SteamGameId")
-APPEND = {"WINEDLLOVERRIDES": ";", "VKD3D_CONFIG": ","}  # variables Vela adds to instead of replacing
+APPEND = {"WINEDLLOVERRIDES": ";", "VKD3D_CONFIG": ",", "FEX_EXTENDEDVOLATILEMETADATA": ":"}  # variables Vela adds to instead of replacing
 LOG_MAX = 256 * 1024
 MAX_BINDS = 4000  # bwrap takes 9000 arguments at most, the game's command line included
 # CRASHREP: the game's stderr per run (see the module text)
@@ -53,13 +53,21 @@ STUB_OVERLAY = "VELA_STUB_OVERLAY"
 ANTICHEAT_MARKERS = (
     "easyanticheat", "start_protected_game", "eac_launcher",
     "battleye", "beservice", "vanguard", "xigncode", "nprotect",
+    "gameguard", "gamemon", "randgrid", "denuvo-anti-cheat", "denuvo_anti_cheat",
+    "mhyprot", "hoyokprotect", "blackcipher", "ngclient", "javelin",
+    "pbsvc", "pbcl", "pbag",
     "equ8", "anticheatexpert", "ace-base", "eaanticheat",
 )
-ANTICHEAT_APPIDS = frozenset({"393380", "578080", "1172470", "252490", "359550", "230410", "1665460"})
+ANTICHEAT_APPIDS = frozenset({
+    "393380", "578080", "1172470", "252490", "359550", "230410", "1665460",
+    "553850", "1938090", "2073850", "2767030", "1085660", "1599340",
+})
+_ANTICHEAT_SKIP_PARENTS = frozenset({"common", "games", "steamapps", "bin", "x64", "win64"})
+_VELA_PROXY_OVERRIDES = ("dxgi=n,b", "version=n,b", "winmm=n,b", "dbghelp=n,b", "wininet=n,b", "winhttp=n,b", "d3d12=n,b")
 
 
 def is_anticheat(args=None, env=None, game_dir=None):
-    """True when the game is detected as using anti-cheat (EAC, BattlEye, Vanguard, etc.). Never raises."""
+    """True when the game is detected as using anti-cheat (EAC, BattlEye, Vanguard, GameGuard, etc.). Never raises."""
     try:
         if env:
             for aid in app_ids(env):
@@ -75,7 +83,8 @@ def is_anticheat(args=None, env=None, game_dir=None):
             dirs.append(game_dir)
             parent = os.path.dirname(os.path.normpath(game_dir))
             if parent and parent != game_dir and os.path.isdir(parent):
-                dirs.append(parent)
+                if os.path.basename(parent).lower() not in _ANTICHEAT_SKIP_PARENTS:
+                    dirs.append(parent)
         elif args:
             for a in args:
                 s = str(a)
@@ -92,7 +101,7 @@ def is_anticheat(args=None, env=None, game_dir=None):
                 lo = name.lower()
                 if any(m in lo for m in ANTICHEAT_MARKERS):
                     full = os.path.join(d, name)
-                    if os.path.isdir(full) or lo.endswith((".exe", ".dll", ".sys")):
+                    if os.path.isdir(full) or lo.endswith((".exe", ".dll", ".sys", ".des")):
                         return True
     except Exception:
         pass
@@ -613,6 +622,38 @@ def inject_npufg_standby(env, home=None, live_dir=NPUFG_LIVE_DIR, args=None, gam
     return out
 
 
+def _standby_game_dir(args, env, kits=None):
+    """Derive a game directory for anti-cheat scanning on non-kit / Heroic / Lutris launches when possible."""
+    try:
+        aid = app_id(env, kits)
+        if aid:
+            kit = read_kit(aid, kits)
+            if kit and kit.get("game_dir") and os.path.isdir(kit["game_dir"]):
+                return kit["game_dir"]
+            # Check learned non-Steam / Heroic / Lutris game folder
+            settings_dir = os.path.dirname(os.path.normpath(kits or KITS))
+            learned_path = os.path.join(settings_dir, "learned.json")
+            if os.path.isfile(learned_path):
+                with open(learned_path, encoding="utf-8") as f:
+                    learned = json.load(f)
+                ent = learned.get(str(aid)) if isinstance(learned, dict) else None
+                if isinstance(ent, dict) and ent.get("install_dir") and os.path.isdir(ent["install_dir"]):
+                    return ent["install_dir"]
+        if args:
+            for a in args:
+                s = str(a)
+                if s.lower().endswith(".exe") and os.path.isfile(s):
+                    return os.path.dirname(s)
+    except Exception:
+        pass
+    return None
+
+
+def _has_vela_proxy_override(env):
+    wdo = (env.get("WINEDLLOVERRIDES") or "").lower().replace(" ", "")
+    return any(tok in wdo for tok in _VELA_PROXY_OVERRIDES)
+
+
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
@@ -636,13 +677,20 @@ def main(argv=None):
     if planned:
         cmd, env = planned
         try:
-            env = inject_npufg_standby(env, args=args, kits=KITS, vela_active=True)
+            gdir = _standby_game_dir(args, env, kits=KITS)
+            env = inject_npufg_standby(env, args=args, game_dir=gdir, kits=KITS, vela_active=True)
             os.execvpe(cmd[0], cmd, env)
         except (OSError, ValueError) as e:
             log(f"overlay launch failed: {e}", app_id(os.environ))
-    extra = inject_npufg_standby(dict(os.environ), args=args, kits=KITS)
-    if not is_anticheat(args, extra) and (
-        extra.get("VELA_NPU") == "1" or any(k.startswith("OPTI_SGSR3_") for k in extra)
+    base_env = dict(os.environ)
+    gdir = _standby_game_dir(args, base_env, kits=KITS)
+    extra = inject_npufg_standby(base_env, args=args, game_dir=gdir, kits=KITS)
+    aid = app_id(extra, kits=KITS)
+    if not is_anticheat(args, extra, game_dir=gdir) and (
+        extra.get("VELA_NPU") == "1"
+        or any(k.startswith("OPTI_SGSR3_") for k in extra)
+        or is_vela_active(aid, extra, kits=KITS)
+        or _has_vela_proxy_override(extra)
     ):
         extra = inject_no_descriptor_heap(extra)
     for k, v in extra.items():

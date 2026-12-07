@@ -217,7 +217,8 @@ st = P.s3.read_state(exe_dir)
 st["opts"]["ratio"] = "2.0"
 P.s3._write_state(exe_dir, st)
 gs = P._game_state(A, "Default")
-assert gs["sgsr3"]["live"] == {"model": "fsr4", "npu": 2, "npuexact": 1}, gs["sgsr3"]["live"]
+# v0.22: Low Latency (npuexact=0) is a user-exposed live toggle and is preserved across migration
+assert gs["sgsr3"]["live"] == {"model": "fsr4", "npu": 2, "npuexact": 0}, gs["sgsr3"]["live"]
 tmpini = open(os.path.join(live.TMP_DIR, A + ".ini")).read()
 for k in ("lossy", "ratio", "npukick", "fsr4lite"):
     assert k not in tmpini, (k, tmpini)

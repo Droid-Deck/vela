@@ -114,6 +114,12 @@ PROFILES = {
     # and died ~25 s after its swap chain, before any upscaler call (report 9NPQFQ, AYN Odin 3, 0.8.21). No env: nothing else known.
     # note (NOMSG 2026-11-11: no game-specific message in the plugin): no GPU spoofing (as OptiScaler does for this game)
     "1649240": {"name": "Returnal", "ini": {("Spoofing", "Dxgi"): "false"}},
+    # Caravan SandWitch (UE5, FSR 3.1 DX12 upscaler): crashes at 3s if user launches with -dx11 (VELA-ZYZ4DS).
+    "1582650": {"name": "Caravan SandWitch", "dx12_only": True},
+    # Wo Long: Fallen Dynasty: patch 0063 disables DXGI spoofing in OptiScaler GameConfigs.cpp (VELA-NXPMKV).
+    "1448440": {"name": "Wo Long: Fallen Dynasty", "ini": {("Spoofing", "Dxgi"): "false"}},
+    # Shadow of the Tomb Raider: avoid DXGI spoofing crash on Adreno 830 (VELA-HQUUFL).
+    "750920": {"name": "Shadow of the Tomb Raider", "ini": {("Spoofing", "Dxgi"): "false"}},
 }
 
 
@@ -130,6 +136,10 @@ EXES = {
     "fsd-win64-shipping.exe": "548430",
     "cyberpunk2077.exe": "1091500",
     "returnal-win64-shipping.exe": "1649240",
+    "caravansandwitch-win64-shipping.exe": "1582650",
+    "caravansandwitch-wingdk-shipping.exe": "1582650",
+    "wolong.exe": "1448440",
+    "sottr.exe": "750920",
 }
 _SHORTCUTS = {}  # shortcut appid -> the Steam appid whose profile it uses (set by every scan of the shortcut)
 

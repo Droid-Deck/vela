@@ -16,6 +16,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 
 import launchopts
@@ -25,23 +26,37 @@ SR_LAYER = "VK_LAYER_VELA_npusr"
 SR_LIB = "libVkLayer_VELA_npusr.so"
 SR_MANIFEST = "VkLayer_VELA_npusr.json"
 SR_INSTALLED_MANIFEST = "VkLayer_VELA_npu_20_sr.json"
-SR_CUNNY_HQ_GRAPHS = ("cunny_8x32_540_d2s2.bin", "cunny8x32_m15x_720_d2s3.bin")
-SR_CUNNY_HQ_SOCKETS = ("fsr4npud_cunny_8x32_540_d2s2", "fsr4npud_cunny8x32_m15x_720_d2s3")
+SR_CUNNY_HQ_GRAPHS = (
+    "cunny_8x32_540_d2s2.bin", "cunny8x32_m15x_720_d2s3.bin",
+    "cunny8x32_m2x_600_d2s2.bin", "cunny8x32_m2x_720_d2s2.bin",
+    "cunny8x32_m15x_800_d2s3.bin", "cunny8x32_m15x_960_1712_d2s3.bin",
+)
+SR_CUNNY_HQ_SOCKETS = (
+    "fsr4npud_cunny_8x32_540_d2s2", "fsr4npud_cunny8x32_m15x_720_d2s3",
+    "fsr4npud_cunny8x32_m2x_600_d2s2", "fsr4npud_cunny8x32_m2x_720_d2s2",
+    "fsr4npud_cunny8x32_m15x_800_d2s3", "fsr4npud_cunny8x32_m15x_960_1712_d2s3",
+)
 SR_CUNNY_GRAPHS = (
     "cunny_m2x_540_d2s2.bin", "cunny_4x32_540_d2s2.bin", "cunny_8x32_540_d2s2.bin",
     "cunny_m2x_360_d2s2.bin", "cunny_m15x_720_d2s3.bin",
     "cunny4x32_m15x_720_d2s3.bin", "cunny8x32_m15x_720_d2s3.bin",
-    "cunny4x32_m2x_600_d2s2.bin", "cunny4x32_m15x_800_d2s3.bin",
+    "cunny4x32_m2x_600_d2s2.bin", "cunny8x32_m2x_600_d2s2.bin",
+    "cunny4x32_m15x_800_d2s3.bin", "cunny8x32_m15x_800_d2s3.bin",
+    "cunny4x32_m2x_720_d2s2.bin", "cunny8x32_m2x_720_d2s2.bin",
     "cunny_m2x_720_d2s2.bin", "cunny_m2x_800_d2s2.bin",
     "cunny_m15x_960_d2s3_area.bin", "cunny_m15x_960_1712_d2s3.bin",
+    "cunny8x32_m15x_960_1712_d2s3.bin",
 )
 SR_CUNNY_SOCKETS = (
     "fsr4npud_cunny_m2x_540_d2s2", "fsr4npud_cunny_4x32_540_d2s2", "fsr4npud_cunny_8x32_540_d2s2",
     "fsr4npud_cunny_m2x_360_d2s2", "fsr4npud_cunny_m15x_720_d2s3",
     "fsr4npud_cunny4x32_m15x_720_d2s3", "fsr4npud_cunny8x32_m15x_720_d2s3",
-    "fsr4npud_cunny4x32_m2x_600_d2s2", "fsr4npud_cunny4x32_m15x_800_d2s3",
+    "fsr4npud_cunny4x32_m2x_600_d2s2", "fsr4npud_cunny8x32_m2x_600_d2s2",
+    "fsr4npud_cunny4x32_m15x_800_d2s3", "fsr4npud_cunny8x32_m15x_800_d2s3",
+    "fsr4npud_cunny4x32_m2x_720_d2s2", "fsr4npud_cunny8x32_m2x_720_d2s2",
     "fsr4npud_cunny_m2x_720_d2s2", "fsr4npud_cunny_m2x_800_d2s2",
     "fsr4npud_cunny_m15x_960_d2s3_area", "fsr4npud_cunny_m15x_960_1712_d2s3",
+    "fsr4npud_cunny8x32_m15x_960_1712_d2s3",
 )
 SR_GRAPHS = SR_CUNNY_GRAPHS + ("qsr_m2x_540_d2s2.bin", "qsr_m2x_360_d2s2.bin", "qsr_m2x_540_qat.bin", "qsr_m2x_360_qat.bin", "qsr_m15x_720_v2.bin", "qsr_m15x_720.bin")
 SR_SOCKETS = SR_CUNNY_SOCKETS + ("fsr4npud_qsr_m2x_540_d2s2", "fsr4npud_qsr_m2x_360_d2s2", "fsr4npud_qsr_m2x_540_qat", "fsr4npud_qsr_m2x_360_qat", "fsr4npud_qsr_m15x_720_v2", "fsr4npud_qsr_m15x_720")
@@ -118,6 +133,17 @@ def normalize_fg_cap(val):
     return c if c in FG_CAPS else 0
 
 
+def normalize_fg_target_fps(val):
+    """Normalize FrameGen fractional target FPS (0=Off, 60, 90, 120, 144)."""
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        t = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return t if t in FG_TARGET_FPS else 0
+
+
 def normalize_sr_state(sr, sr_res=None):
     """Normalize legacy modes (performance/quality/ultra/sesr) into (model, sr_res). Default sr_res='game' (do not alter Steam resolution)."""
     raw = str(sr or "off").strip().lower()
@@ -143,14 +169,11 @@ def steam_resolution_for(sr_model, sr_res="game"):
     return SR_RES_TO_STEAM.get(res, "Default")
 
 
-_GS_LIMIT_CACHE = {"ts": 0.0, "fps": 0, "refresh": 0}
+_GS_LIMIT_CACHE = {"ts": 0.0, "fps": 0, "refresh": 0, "refreshing": False}
+_GS_LIMIT_TTL = 10.0
 
 
-def read_gamescope_limits():
-    """Read live GAMESCOPE_FPS_LIMIT and GAMESCOPE_DYNAMIC_REFRESH from X11 root (2s cache)."""
-    now = time.monotonic()
-    if (now - _GS_LIMIT_CACHE["ts"]) < 2.0:
-        return _GS_LIMIT_CACHE["fps"], _GS_LIMIT_CACHE["refresh"]
+def _refresh_gamescope_limits_sync():
     fps, refresh = 0, 0
     try:
         env = {**os.environ, "DISPLAY": os.environ.get("DISPLAY") or ":0"}
@@ -169,8 +192,22 @@ def read_gamescope_limits():
                     refresh = int(m.group(1))
     except (OSError, subprocess.SubprocessError):
         pass
-    _GS_LIMIT_CACHE.update({"ts": now, "fps": fps, "refresh": refresh})
+    _GS_LIMIT_CACHE.update({"ts": time.monotonic(), "fps": fps, "refresh": refresh, "refreshing": False})
     return fps, refresh
+
+
+def read_gamescope_limits():
+    """Read live GAMESCOPE_FPS_LIMIT and GAMESCOPE_DYNAMIC_REFRESH from X11 root (10s cache, async refresh off _lk)."""
+    now = time.monotonic()
+    if _GS_LIMIT_CACHE["ts"] > 0.0 and (now - _GS_LIMIT_CACHE["ts"]) < _GS_LIMIT_TTL:
+        return _GS_LIMIT_CACHE["fps"], _GS_LIMIT_CACHE["refresh"]
+    # On subsequent refreshes, avoid blocking the caller (QAM _lk) by refreshing in a background thread.
+    if _GS_LIMIT_CACHE["ts"] > 0.0:
+        if not _GS_LIMIT_CACHE.get("refreshing"):
+            _GS_LIMIT_CACHE["refreshing"] = True
+            threading.Thread(target=_refresh_gamescope_limits_sync, daemon=True).start()
+        return _GS_LIMIT_CACHE["fps"], _GS_LIMIT_CACHE["refresh"]
+    return _refresh_gamescope_limits_sync()
 
 FG_LAYER = "VK_LAYER_VELA_npufg"
 FG_LIB = "libVkLayer_VELA_npufg.so"
@@ -184,6 +221,10 @@ FG_ULTRA_GRAPHS = (
 FG_RIFE_GRAPHS = (
     "rife425_lite_320_pyr_gs16_b34.bin",
     "rife425_lite_320_pyr_gs16.bin",
+    "rife415_lite_288x160_pyr_gs16_b23.bin",
+    "rife415_lite_256x160_pyr_gs16_b23.bin",
+    "rife415_lite_224x128_pyr_gs16_b23.bin",
+    "rife425_lite_288x160_pyr_gs16_b34_split.bin",
     "rife425_lite_288x160_pyr_gs16_b34.bin",
     "rife425_lite_288x160_pyr_gs16.bin",
     "rife415_lite_288x160_pyr_gs16.bin",
@@ -205,6 +246,10 @@ FG_ULTRA_SOCKETS = (
 FG_RIFE_SOCKETS = (
     "fsr4npud_rife425_lite_320_pyr_gs16_b34",
     "fsr4npud_rife425_lite_320_pyr_gs16",
+    "fsr4npud_rife415_lite_288x160_pyr_gs16_b23",
+    "fsr4npud_rife415_lite_256x160_pyr_gs16_b23",
+    "fsr4npud_rife415_lite_224x128_pyr_gs16_b23",
+    "fsr4npud_rife425_lite_288x160_pyr_gs16_b34_split",
     "fsr4npud_rife425_lite_288x160_pyr_gs16_b34",
     "fsr4npud_rife425_lite_288x160_pyr_gs16",
     "fsr4npud_rife415_lite_288x160_pyr_gs16",
@@ -223,6 +268,7 @@ FG_QUALITIES = ("ultra", "quality", "fast")
 FG_QUALITY_DEFAULT = "quality"
 FG_MULTS = ("auto", 2, 3, 4)
 FG_CAPS = (0, 30, 36, 40, 45, 60)
+FG_TARGET_FPS = (0, 60, 90, 120, 144)
 LEGACY_FG_LATENCY_TOKENS = (
     "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1",
     "DXVK_MAX_FRAME_LATENCY=1",
@@ -371,7 +417,7 @@ def detect_conflicts(launch_options, sr="off", fg=False, home=None):
                 "id": "rp6fg",
                 "scope": "fg",
                 "title": "RP6FG=1",
-                "detail": "Armada FrameGen (RP6FG=1) is in launch options — stacking two frame generators halves base FPS (e.g. 15 FPS on 60 Hz).",
+                "detail": "Armada FrameGen (RP6FG=1) is in launch options. Stacking two frame generators halves base FPS (e.g. 15 FPS on 60 Hz).",
                 "tokens": rp6,
             })
 
@@ -388,13 +434,13 @@ def detect_conflicts(launch_options, sr="off", fg=False, home=None):
     if lsfg_toks:
         if fg and sr != "off":
             scope = "both"
-            detail = "Lossless Scaling (lsfg) is in launch options — it conflicts with Vela FrameGen and causes Universal Upscale Surface cap."
+            detail = "Lossless Scaling (lsfg) is in launch options. It conflicts with Vela FrameGen and causes Universal Upscale Surface cap."
         elif fg:
             scope = "fg"
-            detail = "Lossless Scaling (lsfg) is in launch options — stacking two frame generators breaks pacing and cuts base FPS."
+            detail = "Lossless Scaling (lsfg) is in launch options. Stacking two frame generators breaks pacing and cuts base FPS."
         else:
             scope = "sr"
-            detail = "Lossless Scaling (lsfg) is in launch options — it blocks Gamescope WSI and causes Universal Upscale Surface cap."
+            detail = "Lossless Scaling (lsfg) is in launch options. It blocks Gamescope WSI and causes Universal Upscale Surface cap."
         out.append({
             "id": "lsfg",
             "scope": scope,
@@ -416,7 +462,7 @@ def detect_conflicts(launch_options, sr="off", fg=False, home=None):
                 "id": "wsi_disabled",
                 "scope": "sr",
                 "title": "Gamescope WSI disabled",
-                "detail": "Launch options disable Gamescope WSI — Universal NPU Upscale needs Gamescope WSI to open a 1080p surface.",
+                "detail": "Launch options disable Gamescope WSI. Universal NPU Upscale needs Gamescope WSI to open a 1080p surface.",
                 "tokens": wsi_toks,
             })
 
@@ -616,12 +662,13 @@ class NpuExtra:
         except (OSError, ValueError, TypeError):
             return None
 
-    def write_live_fg(self, appid, on, mult=2, cap=0, quality=FG_QUALITY_DEFAULT, lowfps_guard=True):
+    def write_live_fg(self, appid, on, mult=2, cap=0, quality=FG_QUALITY_DEFAULT, lowfps_guard=True, target_fps=0):
         path = self.live_fg_path(appid)
         m = normalize_fg_mult(mult)
         c = normalize_fg_cap(cap)
         q = normalize_fg_quality(quality)
         lfg = 1 if (lowfps_guard is None or bool(lowfps_guard)) else 0
+        tfps = normalize_fg_target_fps(target_fps)
         try:
             os.makedirs(self._live_dir, exist_ok=True)
             tmp = path + ".new"
@@ -632,6 +679,7 @@ class NpuExtra:
                     f.write(f"cap={c}\n")
                     f.write(f"fg_quality={q}\n")
                     f.write(f"lowfps_guard={lfg}\n")
+                    f.write(f"target_fps={tfps}\n")
             os.replace(tmp, path)
             return True
         except OSError as e:
@@ -672,6 +720,7 @@ class NpuExtra:
                         appid, True, st.get("fg_mult", 2), st.get("fg_cap", 0),
                         normalize_fg_quality(st.get("fg_quality")),
                         lowfps_guard=st.get("fg_lowfps_guard", True),
+                        target_fps=normalize_fg_target_fps(st.get("fg_target_fps")),
                     ):
                         did = True
             sr_m, sr_r = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
@@ -785,12 +834,13 @@ class NpuExtra:
         return out
 
     def tokens_for(self, sr, fg, appid=None, fg_mult=2, sr_res="auto", sr_sharp=SR_SHARP_DEFAULT,
-                   fg_quality=FG_QUALITY_DEFAULT, sr_in_res=SR_IN_RES_DEFAULT):
+                   fg_quality=FG_QUALITY_DEFAULT, sr_in_res=SR_IN_RES_DEFAULT, fg_target_fps=0):
         out = []
         sr_m, sr_r = normalize_sr_state(sr, sr_res)
         sh = normalize_sr_sharp(sr_sharp)
         ir = normalize_sr_in_res(sr_in_res)
         fq = normalize_fg_quality(fg_quality)
+        tfps = normalize_fg_target_fps(fg_target_fps)
         if sr_m != "off":
             out.extend([
                 "ENABLE_GAMESCOPE_WSI=1",
@@ -816,10 +866,30 @@ class NpuExtra:
                 out.append("VELA_FG_MULT=auto")
             elif m >= 3:
                 out.append(f"VELA_NPUFG_MULT={m}")
+            if tfps > 0:
+                out.append(f"VELA_NPUFG_TARGET_FPS={tfps}")
             if appid is not None:
                 out.append(f"VELA_NPUFG_LIVE_FILE={self.live_fg_path(appid)}")
                 out.append(f"VELA_NPUFG_LOG_FILE={os.path.join(self._live_dir, f'npufg-{appid}.log')}")
         return out
+
+    def tokens_lost(self, appid, launch_options):
+        """True when saved SR/FG state expects VELA_NPUSR=1 / VELA_NPUFG=1 in Steam launch options but they were wiped."""
+        if not isinstance(launch_options, str):
+            return False
+        st = self.read(str(appid))
+        if not isinstance(st, dict):
+            return False
+        sr_m, _ = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
+        fg_on = bool(st.get("fg"))
+        if sr_m == "off" and not fg_on:
+            return False
+        before = set(_before_cmd_words(launch_options))
+        if sr_m != "off" and "VELA_NPUSR=1" not in before:
+            return True
+        if fg_on and "VELA_NPUFG=1" not in before:
+            return True
+        return False
 
     @staticmethod
     def record(st):
@@ -861,8 +931,8 @@ class NpuExtra:
 
     def apply(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None,
               sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None,
-              sr_in_res=None, fg_lowfps_guard=None, npu_upscaler_active=False):
-        """Update per-game Universal NPU Upscaler (sr, sr_res, sr_temporal, sr_sharp=0..3, sr_in_res) and/or NPU FrameGen (fg, fg_mult=2|3|4, fg_cap=0|30|36|40|45|60, fg_quality=quality|fast, fg_lowfps_guard=bool)."""
+              sr_in_res=None, fg_lowfps_guard=None, npu_upscaler_active=False, fg_target_fps=None):
+        """Update per-game Universal NPU Upscaler (sr, sr_res, sr_temporal, sr_sharp=0..3, sr_in_res) and/or NPU FrameGen (fg, fg_mult=auto|2|3|4, fg_cap=0|30|36|40|45|60, fg_quality=ultra|quality|fast, fg_lowfps_guard=bool, fg_target_fps=0|60|90|120|144)."""
         appid = str(appid)
         st = self.read(appid) or {}
         cur_sr, cur_res = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
@@ -883,6 +953,15 @@ class NpuExtra:
                 raise ValueError(f"unknown npu_sr sharp {sr_sharp}")
         if fg_quality is not None and str(fg_quality).strip().lower() not in FG_QUALITIES:
             raise ValueError(f"unknown npu_fg quality {fg_quality}")
+        if fg_target_fps is not None:
+            if isinstance(fg_target_fps, bool):
+                raise ValueError(f"unknown npu_fg target_fps {fg_target_fps}")
+            try:
+                tfps_int = int(fg_target_fps)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"unknown npu_fg target_fps {fg_target_fps}") from exc
+            if tfps_int not in FG_TARGET_FPS:
+                raise ValueError(f"unknown npu_fg target_fps {fg_target_fps}")
         new_sr, new_res = normalize_sr_state(cur_sr if sr is None else sr, cur_res if sr_res is None else sr_res)
         new_temporal = bool(st.get("sr_temporal")) if sr_temporal is None else bool(sr_temporal)
         new_sharp = normalize_sr_sharp(st.get("sr_sharp")) if sr_sharp is None else normalize_sr_sharp(sr_sharp)
@@ -893,13 +972,19 @@ class NpuExtra:
         new_mult = cur_mult if fg_mult is None else normalize_fg_mult(fg_mult)
         cur_cap = normalize_fg_cap(st.get("fg_cap"))
         new_cap = cur_cap if fg_cap is None else normalize_fg_cap(fg_cap)
+        cur_tfps = normalize_fg_target_fps(st.get("fg_target_fps"))
+        new_tfps = cur_tfps if fg_target_fps is None else normalize_fg_target_fps(fg_target_fps)
         pinned = bool(st.get("fg_quality_pinned"))
         if fg_quality is not None:
             new_fg_quality = normalize_fg_quality(fg_quality)
             pinned = True
         elif fg is True and not was_fg and not pinned:
             any_npu_sr = bool(npu_upscaler_active) or (new_sr != "off")
-            new_fg_quality = "fast" if any_npu_sr else FG_QUALITY_DEFAULT
+            high_htp = isinstance(self.chip, dict) and (
+                self.chip.get("npu_graphs") in ("v79", "v81")
+                or str(self.chip.get("soc") or "").upper() in ("SM8750", "SM8850")
+            )
+            new_fg_quality = FG_QUALITY_DEFAULT if (high_htp or not any_npu_sr) else "fast"
         else:
             new_fg_quality = normalize_fg_quality(st.get("fg_quality"))
         cur_lfg = bool(st.get("fg_lowfps_guard", True))
@@ -910,14 +995,16 @@ class NpuExtra:
             raise RuntimeError(f"plugin files assets/npu ({FG_LIB}, {FG_MANIFEST}) are missing")
 
         # Always update the live control files so a running game reacts immediately
-        if fg is not None or fg_mult is not None or fg_cap is not None or fg_quality is not None or fg_lowfps_guard is not None:
-            self.write_live_fg(appid, new_fg, new_mult, new_cap, new_fg_quality, lowfps_guard=new_lfg)
+        if (fg is not None or fg_mult is not None or fg_cap is not None or fg_quality is not None
+                or fg_lowfps_guard is not None or fg_target_fps is not None):
+            self.write_live_fg(appid, new_fg, new_mult, new_cap, new_fg_quality, lowfps_guard=new_lfg, target_fps=new_tfps)
         if sr is not None or sr_res is not None or sr_temporal is not None or sr_sharp is not None or sr_in_res is not None:
             self.write_live_sr(appid, new_sr, new_res, new_temporal, new_sharp, in_res=new_in_res)
 
         tokens = self.tokens_for(
             new_sr, new_fg, appid=appid, fg_mult=new_mult, sr_res=new_res,
             sr_sharp=new_sharp, fg_quality=new_fg_quality, sr_in_res=new_in_res,
+            fg_target_fps=new_tfps,
         )
         had = bool(st.get("tokens"))
         if not tokens:
@@ -953,6 +1040,7 @@ class NpuExtra:
             "fg": new_fg,
             "fg_mult": new_mult,
             "fg_cap": new_cap,
+            "fg_target_fps": new_tfps,
             "fg_quality": new_fg_quality,
             "fg_quality_pinned": pinned,
             "fg_lowfps_guard": new_lfg,
@@ -966,7 +1054,7 @@ class NpuExtra:
         mult_lbl = f"{new_mult}x" if isinstance(new_mult, int) else str(new_mult)
         self.log(
             f"npu_extra: {appid} sr={new_sr} res={new_res} in_res={new_in_res} temporal={int(new_temporal)} sharp={new_sharp} "
-            f"fg={int(new_fg)} mult={mult_lbl} cap={new_cap} fg_quality={new_fg_quality} lowfps_guard={int(new_lfg)}, launch: {new}"
+            f"fg={int(new_fg)} mult={mult_lbl} cap={new_cap} target_fps={new_tfps} fg_quality={new_fg_quality} lowfps_guard={int(new_lfg)}, launch: {new}"
         )
         return new
 
@@ -1044,6 +1132,7 @@ class NpuExtra:
             "fg": fg,
             "fg_mult": fg_mult,
             "fg_cap": fg_cap,
+            "fg_target_fps": normalize_fg_target_fps(st.get("fg_target_fps")),
             "fg_quality": normalize_fg_quality(st.get("fg_quality")),
             "fg_quality_pinned": bool(st.get("fg_quality_pinned")),
             "fg_lowfps_guard": bool(st.get("fg_lowfps_guard", True)),

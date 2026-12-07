@@ -18,6 +18,7 @@ layout(constant_id = 1) const uint SPEC_HAS_GAMEMV  = 0u;
 layout(constant_id = 2) const uint SPEC_IS_UNBIASED = 0u;
 layout(constant_id = 3) const uint SPEC_HUD_ON      = 1u;
 layout(constant_id = 4) const uint SPEC_IS_3X       = 0u;
+layout(constant_id = 5) const uint SPEC_HDR_MODE    = 0u; // 0: dynamic pc.flags, 1: scRGB linear, 2: PQ/UNORM
 
 layout(set = 0, binding = 0) uniform mediump sampler2D uImg0;
 layout(set = 0, binding = 1) uniform mediump sampler2D uImg1;
@@ -32,8 +33,10 @@ layout(push_constant) uniform PC {
     int outW;
     int outH;
     int swapRB;
-    int flags; // bit0: sceneCut, bit1: isHdrFloat (no [0,1] clamp!), bit2: hasGameMv, bit3: hudGuardOn, bit4: updateHudMask, bit5: resetHudMask, bit6: isUnbiased, bit7: isRife, bit8: isNativeT, bit9: useSplatOcc
+    int flags; // bit0: sceneCut, bit1: isHdrFloat (no [0,1] clamp!), bit2: hasGameMv, bit3: hudGuardOn, bit4: updateHudMask, bit5: resetHudMask, bit6: isUnbiased, bit7: isRife, bit8: isNativeT, bit9: useSplatOcc, bit10: isPqHdr
     float t;
+    int mvW;
+    int mvH;
 } pc;
 
 shared uvec2 sTile[8][16];
@@ -74,18 +77,9 @@ void computeFlowOffsets(vec4 fl, bool is3x, float tF, out vec2 fl0, out vec2 fl1
         fl0 = fl.xy;
         fl1 = fl.zw;
     } else {
-        vec2 vMid  = 0.5 * (fl.zw - fl.xy);
-        vec2 accel = fl.zw + fl.xy;
-        float aMag2 = dot(accel, accel);
-        float vMag2 = max(dot(fl.xy, fl.xy), dot(fl.zw, fl.zw));
-        float maxA2 = 0.1225 * vMag2;
-        if (aMag2 > maxA2 && aMag2 > 1e-10) {
-            accel *= sqrt(maxA2 / aMag2);
-        }
-        float u = 2.0 * tF - 1.0;
-        vec2 xOff = u * vMid + (0.5 * u * u) * accel;
-        fl0 = fl.xy - xOff;
-        fl1 = fl.zw - xOff;
+        vec2 v = fl.zw - fl.xy;
+        fl0 = -tF * v;
+        fl1 = (1.0 - tF) * v;
     }
 }
 
@@ -112,17 +106,21 @@ f16vec3 sampleCatmullRom5(mediump sampler2D tex, vec2 uv, vec2 texSize, vec2 inv
     float s4 = w12f.x * w3f.y;
     float invSum = 1.0 / max(w12f.x + w12f.y - s2, 1e-4);
 
-    vec3 c0 = vec3(sanitizeHdrH(f16vec3(texture(tex, vec2(tc12.x, tc0.y )).rgb)));
-    vec3 c1 = vec3(sanitizeHdrH(f16vec3(texture(tex, vec2(tc0.x,  tc12.y)).rgb)));
-    vec3 c2 = vec3(sanitizeHdrH(f16vec3(texture(tex, vec2(tc12.x, tc12.y)).rgb)));
-    vec3 c3 = vec3(sanitizeHdrH(f16vec3(texture(tex, vec2(tc3.x,  tc12.y)).rgb)));
-    vec3 c4 = vec3(sanitizeHdrH(f16vec3(texture(tex, vec2(tc12.x, tc3.y )).rgb)));
+    // Issue all 5 raw texture fetches back-to-back BEFORE sanitizeHdrH, then accumulate incrementally (-9 scalar regs -> 8w a740 / 14w a830!)
+    f16vec3 r0 = f16vec3(texture(tex, vec2(tc12.x, tc0.y )).rgb);
+    f16vec3 r1 = f16vec3(texture(tex, vec2(tc0.x,  tc12.y)).rgb);
+    f16vec3 r2 = f16vec3(texture(tex, vec2(tc12.x, tc12.y)).rgb);
+    f16vec3 r3 = f16vec3(texture(tex, vec2(tc3.x,  tc12.y)).rgb);
+    f16vec3 r4 = f16vec3(texture(tex, vec2(tc12.x, tc3.y )).rgb);
 
-    // FP32 accumulation + sanitized taps prevent FP16 Inf/NaN explosion on 58k+ scRGB speculars while preserving full BT.2020 range!
-    vec3 col  = (c0 * s0 + c1 * s1 + c2 * s2 + c3 * s3 + c4 * s4) * invSum;
-    vec3 cMin = min(c2, min(min(c0, c1), min(c3, c4)));
-    vec3 cMax = max(c2, max(max(c0, c1), max(c3, c4)));
-    return f16vec3(clamp(col, cMin, cMax));
+    vec3 c = vec3(sanitizeHdrH(r0));
+    vec3 col = c * s0; vec3 cMin = c; vec3 cMax = c;
+    c = vec3(sanitizeHdrH(r1)); col += c * s1; cMin = min(cMin, c); cMax = max(cMax, c);
+    c = vec3(sanitizeHdrH(r2)); col += c * s2; cMin = min(cMin, c); cMax = max(cMax, c);
+    c = vec3(sanitizeHdrH(r3)); col += c * s3; cMin = min(cMin, c); cMax = max(cMax, c);
+    c = vec3(sanitizeHdrH(r4)); col += c * s4; cMin = min(cMin, c); cMax = max(cMax, c);
+
+    return f16vec3(clamp(col * invSum, cMin, cMax));
 }
 
 void main() {
@@ -142,12 +140,12 @@ void main() {
     const bool is3x       = (SPEC_IS_3X != 0u);
 
     bool sceneCut    = (pc.flags & 1) != 0;
-    bool isHdr       = (pc.flags & 2) != 0;
+    bool isHdr       = (SPEC_HDR_MODE == 1u) ? true : ((SPEC_HDR_MODE == 2u) ? false : ((pc.flags & 2) != 0));
     bool updHud      = (pc.flags & 16) != 0;
     bool resetHud    = (pc.flags & 32) != 0;
     bool isNativeT   = (pc.flags & 256) != 0;
     bool useSplatOcc = (pc.flags & 512) != 0;
-    bool isPqHdr     = (pc.flags & 1024) != 0;
+    bool isPqHdr     = (SPEC_HDR_MODE == 1u) ? false : ((pc.flags & 1024) != 0);
 
     f16vec3 outRgb;
     if (sceneCut) {
@@ -166,10 +164,6 @@ void main() {
 
         vec4 fl = texture(uFlowTex, uv);
         vec2 flSampleUv = uv;
-        if (is3x) {
-            flSampleUv = clamp(uv + (fl.zw - fl.xy) * (0.5 - pc.t), vec2(0.0), vec2(1.0));
-            fl = texture(uFlowTex, flSampleUv);
-        }
 
         float16_t t  = float16_t(pc.t);
         float16_t s0 = float16_t(2.0) * t;
@@ -181,8 +175,6 @@ void main() {
             i0 = sanitizeHdrH(i0);
             i1 = sanitizeHdrH(i1);
         }
-        // Signed perceptual representation for ALL decision metrics (preserves dark/midtone sensitivity & wide-gamut sign)
-        // while keeping 100% of color arithmetic strictly linear scRGB!
         f16vec3 pI0 = toPerceptH(i0, isHdr);
         f16vec3 pI1 = toPerceptH(i1, isHdr);
         float16_t pqScale = (!isHdr && isPqHdr) ? float16_t(1.35) : float16_t(1.0);
@@ -193,7 +185,6 @@ void main() {
         float mvMag2 = max(dot(fl0, fl0), dot(fl1, fl1));
         float mvBase2 = is3x ? max(dot(fl.xy, fl.xy), dot(fl.zw, fl.zw)) : mvMag2;
 
-        // 4x fewer uPrevHudMask fetches (-1.55M fetches/f @ 1080p) via exact 2x2 quad-leader fetch + subgroupQuadBroadcast!
         f16vec2 prevHudRg = f16vec2(0.0);
         if (hudOn && !resetHud) {
             vec2 pH = (qLane == 0u) ? texelFetch(uPrevHudMask, hgid, 0).rg : vec2(0.0);
@@ -202,7 +193,7 @@ void main() {
         float16_t prevHud = prevHudRg.r;
         float16_t prevStatCnt = prevHudRg.g;
 
-        // FG 2.2 subgroupAll(isStatic) early-out (strictly inside RIFE's 0.35px/0.006 static deadzone -> 0.00 dB delta!)
+        bool isStatOut = false;
         if (isRife || hasGameMv) {
             bool isStaticPx = (mvMag2 < (hasGameMv ? 1.7e-8 : 3.2e-8)) && (staticDiff < float16_t(0.006));
             if (subgroupAll(isStaticPx)) {
@@ -217,214 +208,248 @@ void main() {
                 }
                 outRgb = mix(i0, i1, t);
                 outRgb = isHdr ? sanitizeHdrH(outRgb) : clamp(outRgb, f16vec3(0.0), f16vec3(1.0));
-                if (pc.swapRB != 0) outRgb = outRgb.bgr;
-                if (inBounds) imageStore(uOut, gid, vec4(vec3(outRgb), 1.0));
-                return;
+                if (hasGameMv) {
+                    if (pc.swapRB != 0) outRgb = outRgb.bgr;
+                    if (inBounds) imageStore(uOut, gid, vec4(vec3(outRgb), 1.0));
+                    return;
+                }
+                isStatOut = true;
             }
         }
 
-        // Single uGameValTex fetch reused across Catmull-Rom, GameMV blend, and splatOcc (eliminates duplicate fetch!)
-        f16vec2 gameVal = (hasGameMv || useSplatOcc) ? f16vec2(texture(uGameValTex, flSampleUv).rg) : f16vec2(0.0);
-
-        f16vec4 wr = f16vec4(texture(uWeightsTex, flSampleUv));
-        float16_t wsum4 = wr.x + wr.y + wr.z + wr.w;
-        float16_t w4 = max(float16_t(0.0), float16_t(1.0) - wsum4);
-        if (!isNativeT || hasGameMv) {
-            wr.xz *= s1;
-            wr.yw *= s0;
-        }
-        float16_t ws = wr.x + wr.y + wr.z + wr.w + w4;
-        float16_t invWs = (ws > float16_t(0.05)) ? (float16_t(1.0) / ws) : float16_t(0.0);
-        f16vec4 w = wr * invWs;
-        w4 = (ws > float16_t(0.05)) ? (w4 * invWs) : float16_t(1.0);
-
+        f16vec2 gameVal = f16vec2(0.0);
+        f16vec4 w = f16vec4(0.0);
+        float16_t w4 = float16_t(1.0);
         vec3 lwF = (isHdr || isPqHdr) ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.299, 0.587, 0.114);
         float16_t spGradMax = float16_t(0.0), sdQuad = float16_t(0.0), gradHudBase = float16_t(0.0);
-        if (hudOn) {
-            vec3 q01s = vec3(dot(vec3(pI0), lwF) * float(pqScale), dot(vec3(pI1), lwF) * float(pqScale), float(staticDiff));
-            vec3 qH = subgroupQuadSwapHorizontal(q01s);
-            vec3 qV = subgroupQuadSwapVertical(q01s);
-            float16_t g0x = float16_t(q01s.x - qH.x);
-            float16_t g0y = float16_t(q01s.x - qV.x);
-            float16_t g1x = float16_t(q01s.y - qH.y);
-            float16_t g1y = float16_t(q01s.y - qV.y);
-            float16_t spGrad = max(abs(g1x), abs(g1y));
-            float sgQ = max(float(spGrad), subgroupQuadSwapHorizontal(float(spGrad)));
-            spGradMax = float16_t(max(sgQ, subgroupQuadSwapVertical(sgQ)));
-            float sdQ = q01s.z + qH.z;
-            sdQuad = float16_t((sdQ + subgroupQuadSwapVertical(sdQ)) * 0.25);
-            if (mvMag2 > 4.0e-6) {
-                float f0x = float(g0x), f0y = float(g0y), f1x = float(g1x), f1y = float(g1y);
-                float n0g = sqrt(f0x * f0x + f0y * f0y + 1e-8);
-                float n1g = sqrt(f1x * f1x + f1y * f1y + 1e-8);
-                float rhoGrad = (f0x * f1x + f0y * f1y) / (n0g * n1g + 1e-6);
-                float gMin = min(n0g, n1g), gMax = max(n0g, n1g);
-                gradHudBase = float16_t(
-                    smoothstep(0.90, 0.97, rhoGrad) *
-                    smoothstep(0.045, 0.10, gMin) *
-                    smoothstep(0.72, 0.88, gMin / max(gMax, 1e-4))
-                ) * (float16_t(1.0) - smoothsteph(float16_t(0.045), float16_t(0.095), staticDiff));
-            }
-        }
-
         float16_t hHere = prevHud;
         float16_t h0 = float16_t(0.0);
         float16_t h1 = float16_t(0.0);
-
         f16vec3 ml0 = i0;
         f16vec3 ml1 = i1;
         f16vec3 rawW0 = i0;
         f16vec3 rawW1 = i1;
         f16vec3 pRawW0 = pI0;
         f16vec3 pRawW1 = pI1;
+        f16vec3 pMl0 = pI0;
+        f16vec3 pMl1 = pI1;
         vec2 uv0 = uv;
         vec2 uv1 = uv;
         bool oob0 = false;
         bool oob1 = false;
+        f16vec3 iMix = mix(i0, i1, t);
+        float mvPx = 0.0;
+        float16_t warpDiff = float16_t(0.0);
+        float16_t warpDisagree = float16_t(0.0);
+        float16_t occHard = float16_t(0.0);
 
-        if (hasGameMv && min(gameVal.x, gameVal.y) < float16_t(0.85)) {
-            ivec2 mvSz = textureSize(uFlowTex, 0);
-            ivec2 mvC = clamp(ivec2(flSampleUv * vec2(mvSz)), ivec2(0), mvSz - 1);
-            fl = texelFetch(uFlowTex, mvC, 0);
-            computeFlowOffsets(fl, is3x, pc.t, fl0, fl1);
-            mvMag2 = max(dot(fl0, fl0), dot(fl1, fl1));
-        }
-
-        if (mvMag2 > 1e-8) {
-            vec2 rawUv0 = uv + fl0;
-            vec2 rawUv1 = uv + fl1;
-            oob0 = (rawUv0.x < 0.0 || rawUv0.x > 1.0 || rawUv0.y < 0.0 || rawUv0.y > 1.0);
-            oob1 = (rawUv1.x < 0.0 || rawUv1.x > 1.0 || rawUv1.y < 0.0 || rawUv1.y > 1.0);
-            uv0 = clamp(rawUv0, vec2(0.0), vec2(1.0));
-            uv1 = clamp(rawUv1, vec2(0.0), vec2(1.0));
-            rawW0 = f16vec3(texture(uImg0, uv0).rgb);
-            rawW1 = f16vec3(texture(uImg1, uv1).rgb);
-            if (isHdr) {
-                rawW0 = sanitizeHdrH(rawW0);
-                rawW1 = sanitizeHdrH(rawW1);
+        if (!isStatOut) {
+            if (hasGameMv || (!isRife && useSplatOcc)) {
+                gameVal = f16vec2(texture(uGameValTex, flSampleUv).rg);
             }
-            if (oob0 && !oob1) rawW0 = rawW1;
-            else if (oob1 && !oob0) rawW1 = rawW0;
-            ml0 = rawW0;
-            ml1 = rawW1;
-            pRawW0 = toPerceptH(rawW0, isHdr);
-            pRawW1 = toPerceptH(rawW1, isHdr);
-        }
 
-        if (hudOn && updHud) {
-            float16_t gradBoost = smoothsteph(float16_t(0.03), float16_t(0.10), spGradMax);
-            if (staticDiff > float16_t(0.08)) {
-                hHere = prevHud * float16_t(0.10);
-            } else {
-                float16_t moving = float16_t(smoothstep(1.44e-6, 2.025e-5, mvBase2));
-                if (moving < float16_t(0.01)) {
-                    float16_t holdRate = mix(float16_t(0.95), float16_t(0.99), gradBoost);
-                    hHere = (staticDiff < float16_t(0.025)) ? (prevHud * holdRate) : (prevHud * float16_t(0.55));
+            f16vec4 wr = f16vec4(texture(uWeightsTex, flSampleUv));
+            float16_t wsum4 = wr.x + wr.y + wr.z + wr.w;
+            w4 = max(float16_t(0.0), float16_t(1.0) - wsum4);
+            if (!isNativeT || hasGameMv) {
+                wr.xz *= s1;
+                wr.yw *= s0;
+            }
+            float16_t ws = wr.x + wr.y + wr.z + wr.w + w4;
+            float16_t invWs = (ws > float16_t(0.05)) ? (float16_t(1.0) / ws) : float16_t(0.0);
+            w = wr * invWs;
+            w4 = (ws > float16_t(0.05)) ? (w4 * invWs) : float16_t(1.0);
+
+            if (hudOn) {
+                vec3 q01s = vec3(dot(vec3(pI0), lwF) * float(pqScale), dot(vec3(pI1), lwF) * float(pqScale), float(staticDiff));
+                vec3 qH = subgroupQuadSwapHorizontal(q01s);
+                vec3 qV = subgroupQuadSwapVertical(q01s);
+                float16_t g0x = float16_t(q01s.x - qH.x);
+                float16_t g0y = float16_t(q01s.x - qV.x);
+                float16_t g1x = float16_t(q01s.y - qH.y);
+                float16_t g1y = float16_t(q01s.y - qV.y);
+                float16_t spGrad = max(abs(g1x), abs(g1y));
+                float sgQ = max(float(spGrad), subgroupQuadSwapHorizontal(float(spGrad)));
+                spGradMax = float16_t(max(sgQ, subgroupQuadSwapVertical(sgQ)));
+                float sdQ = q01s.z + qH.z;
+                sdQuad = float16_t((sdQ + subgroupQuadSwapVertical(sdQ)) * 0.25);
+
+                float f0x = float(g0x), f0y = float(g0y), f1x = float(g1x), f1y = float(g1y);
+                float n0sq = f0x * f0x + f0y * f0y + 1e-8;
+                float n1sq = f1x * f1x + f1y * f1y + 1e-8;
+                float invN0 = inversesqrt(n0sq);
+                float invN1 = inversesqrt(n1sq);
+                float n0g = n0sq * invN0;
+                float n1g = n1sq * invN1;
+                float rhoGrad = (f0x * f1x + f0y * f1y) * (invN0 * invN1);
+                float gMin = min(n0g, n1g), gMax = max(n0g, n1g);
+                float baseCorr = smoothstep(0.90, 0.97, rhoGrad) *
+                                 smoothstep(0.045, 0.10, gMin) *
+                                 smoothstep(0.72, 0.88, gMin / max(gMax, 1e-4));
+                bool strongStroke = (rhoGrad > 0.94 && gMin > 0.08);
+                float16_t sdFalloff = strongStroke
+                    ? (float16_t(1.0) - smoothsteph(float16_t(0.09), float16_t(0.20), staticDiff))
+                    : (float16_t(1.0) - smoothsteph(float16_t(0.045), float16_t(0.095), staticDiff));
+                float16_t ghRaw = float16_t(baseCorr) * sdFalloff;
+                float ghQ = max(float(ghRaw), subgroupQuadSwapHorizontal(float(ghRaw)));
+                ghQ = max(ghQ, subgroupQuadSwapVertical(ghQ));
+                gradHudBase = (staticDiff < float16_t(0.08)) ? max(ghRaw, float16_t(ghQ)) : ghRaw;
+            }
+
+            if (hasGameMv && min(gameVal.x, gameVal.y) < float16_t(0.85)) {
+                ivec2 mvSz = (pc.mvW > 0 && pc.mvH > 0) ? ivec2(pc.mvW, pc.mvH) : ivec2(320, 180);
+                ivec2 mvC = clamp(ivec2(flSampleUv * vec2(mvSz)), ivec2(0), mvSz - 1);
+                fl = texelFetch(uFlowTex, mvC, 0);
+                computeFlowOffsets(fl, is3x, pc.t, fl0, fl1);
+                mvMag2 = max(dot(fl0, fl0), dot(fl1, fl1));
+            }
+
+            if (mvMag2 > 1e-8) {
+                vec2 rawUv0 = uv + fl0;
+                vec2 rawUv1 = uv + fl1;
+                oob0 = (rawUv0.x < 0.0 || rawUv0.x > 1.0 || rawUv0.y < 0.0 || rawUv0.y > 1.0);
+                oob1 = (rawUv1.x < 0.0 || rawUv1.x > 1.0 || rawUv1.y < 0.0 || rawUv1.y > 1.0);
+                uv0 = clamp(rawUv0, vec2(0.0), vec2(1.0));
+                uv1 = clamp(rawUv1, vec2(0.0), vec2(1.0));
+                rawW0 = f16vec3(texture(uImg0, uv0).rgb);
+                rawW1 = f16vec3(texture(uImg1, uv1).rgb);
+                if (isHdr) {
+                    rawW0 = sanitizeHdrH(rawW0);
+                    rawW1 = sanitizeHdrH(rawW1);
+                }
+                if (oob0 && !oob1) rawW0 = rawW1;
+                else if (oob1 && !oob0) rawW1 = rawW0;
+                else if (oob0 && oob1) {
+                    float d0o = max(max(-rawUv0.x, rawUv0.x - 1.0), max(-rawUv0.y, rawUv0.y - 1.0));
+                    float d1o = max(max(-rawUv1.x, rawUv1.x - 1.0), max(-rawUv1.y, rawUv1.y - 1.0));
+                    rawW0 = (d0o <= d1o) ? rawW0 : rawW1;
+                    rawW1 = rawW0;
+                }
+                ml0 = rawW0;
+                ml1 = rawW1;
+                pRawW0 = toPerceptH(rawW0, isHdr);
+                pRawW1 = toPerceptH(rawW1, isHdr);
+            }
+
+            if (hudOn && updHud) {
+                float16_t gradBoost = smoothsteph(float16_t(0.03), float16_t(0.10), spGradMax);
+                if (staticDiff > float16_t(0.08)) {
+                    hHere = prevHud * float16_t(0.10);
                 } else {
-                    float16_t warpDis = max(max3h(abs(pRawW0 - pI1)), max3h(abs(pRawW1 - pI0))) * pqScale;
-                    float16_t isOpaque = float16_t(1.0) - smoothsteph(float16_t(0.009), float16_t(0.028), staticDiff);
-                    float16_t opaqueEv = isOpaque * moving * smoothsteph(float16_t(0.024), float16_t(0.080), warpDis);
-                    float16_t semiLo = max(float16_t(0.075), staticDiff * float16_t(3.0));
-                    float16_t semiHi = max(float16_t(0.16),  staticDiff * float16_t(5.0));
-                    float16_t isSemi = (float16_t(1.0) - smoothsteph(float16_t(0.022), float16_t(0.065), staticDiff)) *
-                                       smoothsteph(semiLo, semiHi, warpDis);
-                    float16_t semiEv = isSemi * moving * (float16_t(1.0) + gradBoost * float16_t(0.35));
-                    if (opaqueEv > float16_t(0.12)) {
-                        float16_t stepGain = mix(float16_t(0.32), float16_t(0.62), gradBoost);
-                        hHere = clamp(prevHud + opaqueEv * stepGain, float16_t(0.0), float16_t(1.0));
-                    } else if (semiEv > float16_t(0.15)) {
-                        hHere = clamp(prevHud * float16_t(0.88) + semiEv * float16_t(0.24), float16_t(0.0), float16_t(0.92));
-                    } else if (staticDiff < float16_t(0.018)) {
-                        hHere = prevHud * mix(float16_t(0.86), float16_t(0.96), gradBoost);
+                    float16_t moving = float16_t(smoothstep(1.44e-6, 2.025e-5, mvBase2));
+                    if (moving < float16_t(0.01)) {
+                        float16_t holdRate = mix(float16_t(0.95), float16_t(0.99), gradBoost);
+                        hHere = (staticDiff < float16_t(0.025)) ? (prevHud * holdRate) : (prevHud * float16_t(0.55));
                     } else {
-                        hHere = prevHud * float16_t(0.40);
+                        float16_t warpDis = max(max3h(abs(pRawW0 - pI1)), max3h(abs(pRawW1 - pI0))) * pqScale;
+                        float16_t isOpaque = float16_t(1.0) - smoothsteph(float16_t(0.009), float16_t(0.028), staticDiff);
+                        float16_t opaqueEv = isOpaque * moving * smoothsteph(float16_t(0.024), float16_t(0.080), warpDis);
+                        float16_t semiLo = max(float16_t(0.075), staticDiff * float16_t(3.0));
+                        float16_t semiHi = max(float16_t(0.16),  staticDiff * float16_t(5.0));
+                        float16_t isSemi = (float16_t(1.0) - smoothsteph(float16_t(0.022), float16_t(0.065), staticDiff)) *
+                                           smoothsteph(semiLo, semiHi, warpDis);
+                        float16_t semiEv = isSemi * moving * (float16_t(1.0) + gradBoost * float16_t(0.35));
+                        if (opaqueEv > float16_t(0.12)) {
+                            float16_t stepGain = mix(float16_t(0.32), float16_t(0.62), gradBoost);
+                            hHere = clamp(prevHud + opaqueEv * stepGain, float16_t(0.0), float16_t(1.0));
+                        } else if (semiEv > float16_t(0.15)) {
+                            hHere = clamp(prevHud * float16_t(0.88) + semiEv * float16_t(0.24), float16_t(0.0), float16_t(0.92));
+                        } else if (staticDiff < float16_t(0.018)) {
+                            hHere = prevHud * mix(float16_t(0.86), float16_t(0.96), gradBoost);
+                        } else {
+                            hHere = prevHud * float16_t(0.40);
+                        }
                     }
                 }
-            }
-            float hQ = max(float(hHere), subgroupQuadSwapHorizontal(float(hHere)));
-            hQ = max(hQ, subgroupQuadSwapVertical(hQ));
-            float16_t nextStatCnt = (sdQuad < float16_t(0.016))
-                ? min(prevStatCnt + float16_t(0.35), float16_t(1.0))
-                : (prevStatCnt * float16_t(0.10));
-            if (isQuadLeader) {
-                imageStore(uOutHudMask, hgid, vec4(hQ, float(nextStatCnt), 0.0, 1.0));
-            }
-        } else if (updHud && isQuadLeader) {
-            imageStore(uOutHudMask, hgid, vec4(0.0));
-        }
-
-        f16vec3 pMl0 = pRawW0;
-        f16vec3 pMl1 = pRawW1;
-        if (mvMag2 > 1e-8) {
-            if (hudOn && !resetHud && mvMag2 > 2.25e-6 && hHere < float16_t(0.45)) {
-                vec2 step0 = normalize(fl0 + vec2(1e-7)) * invSize * 2.0;
-                vec2 step1 = normalize(fl1 + vec2(1e-7)) * invSize * 2.0;
-                h0 = max(float16_t(texture(uPrevHudMask, uv0).r), float16_t(texture(uPrevHudMask, clamp(uv0 - step0, vec2(0.0), vec2(1.0))).r));
-                h1 = max(float16_t(texture(uPrevHudMask, uv1).r), float16_t(texture(uPrevHudMask, clamp(uv1 - step1, vec2(0.0), vec2(1.0))).r));
+                float hQ = max(float(hHere), subgroupQuadSwapHorizontal(float(hHere)));
+                hQ = max(hQ, subgroupQuadSwapVertical(hQ));
+                float16_t nextStatCnt = (sdQuad < float16_t(0.016))
+                    ? min(prevStatCnt + float16_t(0.35), float16_t(1.0))
+                    : (prevStatCnt * float16_t(0.10));
+                if (isQuadLeader) {
+                    imageStore(uOutHudMask, hgid, vec4(hQ, float(nextStatCnt), 0.0, 1.0));
+                }
+            } else if (updHud && isQuadLeader) {
+                imageStore(uOutHudMask, hgid, vec4(0.0));
             }
 
-            // Anti-ringing 5-tap Catmull-Rom ported to scRGB / HDR16F!
-            bool mlMod = false;
-            float crMvMin = isUnbiased ? 1.0e-6 : ((pc.outW >= 1600) ? 4.0e-6 : 2.0e-6);
-            float16_t crEdgeMin = isUnbiased ? float16_t(0.030) : ((pc.outW >= 1600) ? float16_t(0.075) : float16_t(0.045));
-            if (mvMag2 > crMvMin && max(hHere, max(h0, h1)) < float16_t(0.12)) {
-                float16_t edgeE = max(max3h(abs(pRawW0 - pI0)), max(max3h(abs(pRawW1 - pI1)), max3h(abs(pRawW0 - pRawW1)))) * pqScale;
-                if (edgeE > crEdgeMin) {
-                    bool need0 = !oob0;
-                    bool need1 = !oob1;
-                    if (isRife && !hasGameMv) {
-                        bool dom0 = (oob0 && !oob1) ? false : ((oob1 && !oob0) ? true : ((useSplatOcc && gameVal.r > float16_t(0.35)) ? (gameVal.g >= float16_t(0.5)) : (w.z >= w.w)));
-                        need0 = !oob0 && dom0;
-                        need1 = !oob1 && !dom0;
-                    } else if (hasGameMv) {
-                        bool gv0 = (gameVal.x > float16_t(0.5)) && !(oob0 && !oob1);
-                        bool gv1 = (gameVal.y > float16_t(0.5)) && !(oob1 && !oob0);
-                        need0 = !oob0 && !(gv1 && !gv0);
-                        need1 = !oob1 && !(gv0 && !gv1);
+            pMl0 = pRawW0;
+            pMl1 = pRawW1;
+            if (mvMag2 > 1e-8) {
+                if (hudOn && !resetHud && mvMag2 > 2.25e-6 && hHere < float16_t(0.45)) {
+                    vec2 step0 = normalize(fl0 + vec2(1e-7)) * invSize * 2.0;
+                    vec2 step1 = normalize(fl1 + vec2(1e-7)) * invSize * 2.0;
+                    h0 = max(float16_t(texture(uPrevHudMask, uv0).r), float16_t(texture(uPrevHudMask, clamp(uv0 - step0, vec2(0.0), vec2(1.0))).r));
+                    h1 = max(float16_t(texture(uPrevHudMask, uv1).r), float16_t(texture(uPrevHudMask, clamp(uv1 - step1, vec2(0.0), vec2(1.0))).r));
+                }
+
+                bool mlMod = false;
+                float crMvMin = isUnbiased ? 1.0e-6 : ((pc.outW >= 1600) ? 4.0e-6 : 2.0e-6);
+                float16_t crEdgeMin = isUnbiased ? float16_t(0.030) : ((pc.outW >= 1600) ? float16_t(0.075) : float16_t(0.045));
+                if (mvMag2 > crMvMin && max(hHere, max(h0, h1)) < float16_t(0.12)) {
+                    float16_t edgeE = max(max3h(abs(pRawW0 - pI0)), max(max3h(abs(pRawW1 - pI1)), max3h(abs(pRawW0 - pRawW1)))) * pqScale;
+                    if (edgeE > crEdgeMin) {
+                        bool need0 = !oob0;
+                        bool need1 = !oob1;
+                        if (isRife && !hasGameMv) {
+                            bool dom0 = (oob0 && !oob1) ? false : ((oob1 && !oob0) ? true : (w.z >= w.w));
+                            need0 = !oob0 && dom0;
+                            need1 = !oob1 && !dom0;
+                        } else if (hasGameMv) {
+                            bool gv0 = (gameVal.x > float16_t(0.5)) && !(oob0 && !oob1);
+                            bool gv1 = (gameVal.y > float16_t(0.5)) && !(oob1 && !oob0);
+                            bool dom0 = (gv0 && !gv1) ? true : ((gv1 && !gv0) ? false : ((w.x + w.z) >= (w.y + w.w)));
+                            need0 = !oob0 && dom0;
+                            need1 = !oob1 && !dom0;
+                        }
+                        if (need0) {
+                            vec2 fc0 = fract(uv0 * texSize - 0.5);
+                            if (max(abs(fc0.x), abs(fc0.y)) >= 0.08) { ml0 = sampleCatmullRom5(uImg0, uv0, texSize, invSize); mlMod = true; }
+                        }
+                        if (need1) {
+                            vec2 fc1 = fract(uv1 * texSize - 0.5);
+                            if (max(abs(fc1.x), abs(fc1.y)) >= 0.08) { ml1 = sampleCatmullRom5(uImg1, uv1, texSize, invSize); mlMod = true; }
+                        }
+                        if (oob0 && !oob1) ml0 = ml1;
+                        else if (oob1 && !oob0) ml1 = ml0;
                     }
-                    if (need0) ml0 = sampleCatmullRom5(uImg0, uv0, texSize, invSize);
-                    if (need1) ml1 = sampleCatmullRom5(uImg1, uv1, texSize, invSize);
-                    if (oob0 && !oob1) ml0 = ml1;
-                    else if (oob1 && !oob0) ml1 = ml0;
+                }
+
+                if (hudOn && hHere < float16_t(0.45) && max(h0, h1) > float16_t(0.16)) {
+                    float16_t bgWeight = float16_t(1.0) - smoothsteph(float16_t(0.18), float16_t(0.45), hHere);
+                    float16_t b0 = smoothsteph(float16_t(0.16), float16_t(0.48), h0) * bgWeight;
+                    float16_t b1 = smoothsteph(float16_t(0.16), float16_t(0.48), h1) * bgWeight;
+                    f16vec3 clean0 = ml1;
+                    f16vec3 clean1 = ml0;
+                    if (b0 > float16_t(0.5) && b1 > float16_t(0.5)) {
+                        vec2 ext0 = clamp(uv + fl0 * 1.5, vec2(0.0), vec2(1.0));
+                        vec2 ext1 = clamp(uv + fl1 * 1.5, vec2(0.0), vec2(1.0));
+                        bool okE0 = (float16_t(texture(uPrevHudMask, ext0).r) < float16_t(0.25));
+                        bool okE1 = (float16_t(texture(uPrevHudMask, ext1).r) < float16_t(0.25));
+                        f16vec3 fbMix = mix(i0, i1, t);
+                        f16vec3 sE0 = okE0 ? f16vec3(texture(uImg0, ext0).rgb) : fbMix;
+                        f16vec3 sE1 = okE1 ? f16vec3(texture(uImg1, ext1).rgb) : sE0;
+                        if (isHdr) { sE0 = sanitizeHdrH(sE0); sE1 = sanitizeHdrH(sE1); }
+                        clean0 = okE0 ? sE0 : (okE1 ? sE1 : fbMix);
+                        clean1 = okE1 ? sE1 : clean0;
+                    }
+                    ml0 = mix(ml0, clean0, b0);
+                    ml1 = mix(ml1, clean1, b1);
                     mlMod = true;
                 }
-            }
-
-            if (hudOn && hHere < float16_t(0.45) && max(h0, h1) > float16_t(0.16)) {
-                float16_t bgWeight = float16_t(1.0) - smoothsteph(float16_t(0.18), float16_t(0.45), hHere);
-                float16_t b0 = smoothsteph(float16_t(0.16), float16_t(0.48), h0) * bgWeight;
-                float16_t b1 = smoothsteph(float16_t(0.16), float16_t(0.48), h1) * bgWeight;
-                f16vec3 clean0 = ml1;
-                f16vec3 clean1 = ml0;
-                if (b0 > float16_t(0.5) && b1 > float16_t(0.5)) {
-                    vec2 ext0 = clamp(uv + fl0 * 1.5, vec2(0.0), vec2(1.0));
-                    vec2 ext1 = clamp(uv + fl1 * 1.5, vec2(0.0), vec2(1.0));
-                    bool okE0 = (float16_t(texture(uPrevHudMask, ext0).r) < float16_t(0.25));
-                    bool okE1 = (float16_t(texture(uPrevHudMask, ext1).r) < float16_t(0.25));
-                    f16vec3 fbMix = mix(i0, i1, t);
-                    f16vec3 sE0 = okE0 ? f16vec3(texture(uImg0, ext0).rgb) : fbMix;
-                    f16vec3 sE1 = okE1 ? f16vec3(texture(uImg1, ext1).rgb) : sE0;
-                    if (isHdr) { sE0 = sanitizeHdrH(sE0); sE1 = sanitizeHdrH(sE1); }
-                    clean0 = okE0 ? sE0 : (okE1 ? sE1 : fbMix);
-                    clean1 = okE1 ? sE1 : clean0;
+                if (mlMod) {
+                    pMl0 = toPerceptH(ml0, isHdr);
+                    pMl1 = toPerceptH(ml1, isHdr);
                 }
-                ml0 = mix(ml0, clean0, b0);
-                ml1 = mix(ml1, clean1, b1);
-                mlMod = true;
             }
-            if (mlMod) {
-                pMl0 = toPerceptH(ml0, isHdr);
-                pMl1 = toPerceptH(ml1, isHdr);
-            }
-        }
 
-        f16vec3 iMix = mix(i0, i1, t);
-        vec2 f0px = fl0 * texSize;
-        vec2 f1px = fl1 * texSize;
-        float mvPx = (mvMag2 > 1e-8) ? sqrt(max(dot(f0px, f0px), dot(f1px, f1px))) : 0.0;
-        float16_t warpDiff = max3h(abs(pMl0 - pMl1)) * pqScale;
-        float16_t warpDisagree = max(float16_t(abs(dot(vec3(pMl0) - vec3(pMl1), lwF))) * pqScale, float16_t(0.5) * warpDiff);
-        float16_t occHard = smoothsteph(float16_t(0.05), float16_t(0.16), warpDisagree);
+            vec2 f0px = fl0 * texSize;
+            vec2 f1px = fl1 * texSize;
+            mvPx = (mvMag2 > 1e-8) ? sqrt(max(dot(f0px, f0px), dot(f1px, f1px))) : 0.0;
+            warpDiff = max3h(abs(pMl0 - pMl1)) * pqScale;
+            warpDisagree = max(float16_t(abs(dot(vec3(pMl0) - vec3(pMl1), lwF))) * pqScale, float16_t(0.5) * warpDiff);
+            occHard = smoothsteph(float16_t(0.05), float16_t(0.16), warpDisagree);
+        }
 
         if (hasGameMv) {
             float16_t c0 = (oob0 && !oob1) ? float16_t(0.0) : gameVal.x;
@@ -475,8 +500,79 @@ void main() {
                     outRgb = w.x * cand0 + w.y * cand1 + w.z * ml0 + w.w * ml1 + w4 * iMix;
                 }
             }
+        } else if (isRife) {
+            float16_t occ = float16_t(0.0);
+            float16_t wW = float16_t(1.0);
+            f16vec3 warpedBs = outRgb;
+            if (!isStatOut) {
+                bool oobOne = (oob0 != oob1);
+                occ = oobOne ? float16_t(1.0) : float16_t(0.0);
+                float16_t pick0 = oobOne ? (oob1 ? float16_t(1.0) : float16_t(0.0)) : float16_t(0.5);
+                if (oobOne) {
+                    float16_t wWarp = w.z + w.w;
+                    if (wWarp > float16_t(0.05)) {
+                        float16_t p0 = w.z / wWarp;
+                        float16_t pFinal = mix(p0, pick0, float16_t(0.90));
+                        w.z = wWarp * pFinal;
+                        w.w = wWarp * (float16_t(1.0) - pFinal);
+                    }
+                }
+
+                vec3 ml0f = vec3(ml0);
+                vec3 ml1f = vec3(ml1);
+                vec3 dF = ml0f - ml1f;
+                vec3 dQ = dF + subgroupQuadSwapHorizontal(dF);
+                vec3 dLf = (dQ + subgroupQuadSwapVertical(dQ)) * 0.25;
+
+                vec3 dpF = vec3(pMl0 - pMl1);
+                vec3 dpQ = dpF + subgroupQuadSwapHorizontal(dpF);
+                f16vec3 dLp = f16vec3((dpQ + subgroupQuadSwapVertical(dpQ)) * 0.25);
+
+                wW = max(w.z + w.w, float16_t(1e-4));
+                float16_t p0Cur = w.z / wW;
+                float16_t pBase = float16_t(1.0) - t;
+                float16_t mvTrust = float16_t(smoothstep(1.5, 6.0, mvPx));
+                float16_t disoccTrust = max(occ, smoothsteph(float16_t(0.08), float16_t(0.26), warpDiff) * mvTrust * float16_t(0.25));
+                float16_t uiLo = isHdr ? float16_t(0.32) : (isPqHdr ? float16_t(0.24) : float16_t(0.40));
+                float16_t uiHi = isHdr ? float16_t(0.50) : (isPqHdr ? float16_t(0.40) : float16_t(0.60));
+                float16_t uiPop = (float16_t(1.0) - float16_t(smoothstep(0.35, 1.50, mvPx)))
+                                * smoothsteph(uiLo, uiHi, max3h(abs(dLp)));
+                float16_t p0Lf = mix(mix(pBase, p0Cur, disoccTrust), smoothsteph(float16_t(0.28), float16_t(0.72), p0Cur), uiPop);
+
+                float16_t qbCenter = mix(float16_t(0.5), pBase, float16_t(0.35));
+                float16_t qbRaw = smoothsteph(qbCenter - float16_t(0.15), qbCenter + float16_t(0.15), p0Cur);
+                float16_t hfGate = max(max(float16_t(smoothstep(0.8, 3.5, mvPx)), occ), uiPop);
+                float16_t mQb = mix(pBase, qbRaw, hfGate);
+
+                vec3 warpedBsF = mix(ml1f, ml0f, float(mQb)) + float(p0Lf - mQb) * dLf;
+                vec3 bsPadF = isHdr ? (vec3(0.03) * max(vec3(0.05), max(abs(ml0f), abs(ml1f)))) : (isPqHdr ? vec3(0.022) : vec3(0.03));
+                warpedBs = f16vec3(clamp(warpedBsF, min(ml0f, ml1f) - bsPadF, max(ml0f, ml1f) + bsPadF));
+            }
+
+            // Workgroup-uniform 1 KB sTile + barrier() -> Zero-Fetch WG-Clamped Exp E2 (fixes scRGB border NaN bug too!)
+            sTile[lid.y][lid.x] = packRgb16(warpedBs);
+            barrier();
+            if (!isStatOut) {
+                float16_t sharpGain = float16_t(0.15);
+                float16_t sharpGate = float16_t(smoothstep(0.8, 3.5, mvPx))
+                                    * (float16_t(1.0) - occ)
+                                    * (float16_t(1.0) - smoothsteph(float16_t(0.045), float16_t(0.14), warpDiff))
+                                    * (float16_t(1.0) - smoothsteph(float16_t(0.15), float16_t(0.45), hHere));
+                if (sharpGate > float16_t(0.005)) {
+                    f16vec3 nbL = unpackRgb16(sTile[lid.y][max(lid.x - 1, 0)]);
+                    f16vec3 nbR = unpackRgb16(sTile[lid.y][min(lid.x + 1, 15)]);
+                    f16vec3 nbU = unpackRgb16(sTile[max(lid.y - 1, 0)][lid.x]);
+                    f16vec3 nbD = unpackRgb16(sTile[min(lid.y + 1, 7)][lid.x]);
+                    vec3 avg4 = 0.25 * (vec3(nbL) + vec3(nbR) + vec3(nbU) + vec3(nbD));
+                    vec3 wF   = vec3(warpedBs);
+                    vec3 nmin = min(wF, min(min(vec3(nbL), vec3(nbR)), min(vec3(nbU), vec3(nbD))));
+                    vec3 nmax = max(wF, max(max(vec3(nbL), vec3(nbR)), max(vec3(nbU), vec3(nbD))));
+                    warpedBs = f16vec3(clamp(wF + (wF - avg4) * float(sharpGain * sharpGate), nmin, nmax));
+                }
+                outRgb = (w.x + w4 * (float16_t(1.0) - t)) * i0 + (w.y + w4 * t) * i1 + wW * warpedBs;
+            }
         } else {
-            if (!isRife && mvMag2 > 1e-8) {
+            if (mvMag2 > 1e-8) {
                 float mvThr = isUnbiased ? 2.0 : 10.0;
                 if (mvPx > mvThr) {
                     float16_t fastMv = isUnbiased ? float16_t(smoothstep(2.0, 8.0, mvPx)) : float16_t(smoothstep(10.0, 24.0, mvPx));
@@ -511,7 +607,7 @@ void main() {
             if (oobOne) {
                 occ = float16_t(1.0);
                 pick0 = oob1 ? float16_t(1.0) : float16_t(0.0);
-            } else if (mvMag2 > 4.0e-6 && warpDisagree > float16_t(0.035)) {
+            } else if (mvMag2 > 4.0e-6 && warpDisagree > float16_t(0.035) && !(useSplatOcc && gameVal.r >= float16_t(0.5))) {
                 vec4 flAt0 = texture(uFlowTex, uv0);
                 vec4 flAt1 = texture(uFlowTex, uv1);
                 float err0 = oob0 ? 999.0 : length((flAt0.zw - flAt0.xy) * texSize - vFull);
@@ -544,136 +640,87 @@ void main() {
                     w.z = wWarp * pFinal;
                     w.w = wWarp * (float16_t(1.0) - pFinal);
                 }
-                if (!isRife) {
-                    float16_t redir = occ * smoothsteph(float16_t(0.025), float16_t(0.075), staticDiff) * float16_t(0.80);
-                    if (redir > float16_t(0.001)) {
-                        float16_t rem = (w.x + w.y + w4) * redir;
-                        float16_t keep = float16_t(1.0) - redir;
-                        w.x *= keep; w.y *= keep; w4 *= keep;
-                        w.z += rem * pick0;
-                        w.w += rem * (float16_t(1.0) - pick0);
-                    }
+                float16_t redir = occ * smoothsteph(float16_t(0.025), float16_t(0.075), staticDiff) * float16_t(0.80);
+                if (redir > float16_t(0.001)) {
+                    float16_t rem = (w.x + w.y + w4) * redir;
+                    float16_t keep = float16_t(1.0) - redir;
+                    w.x *= keep; w.y *= keep; w4 *= keep;
+                    w.z += rem * pick0;
+                    w.w += rem * (float16_t(1.0) - pick0);
                 }
             }
 
-            if (isRife) {
-                vec3 ml0f = vec3(ml0);
-                vec3 ml1f = vec3(ml1);
-                vec3 dF = ml0f - ml1f;
-                vec3 dQ = dF + subgroupQuadSwapHorizontal(dF);
-                vec3 dLf = (dQ + subgroupQuadSwapVertical(dQ)) * 0.25;
+            outRgb = (w.x + w4 * (float16_t(1.0) - t)) * i0 + (w.y + w4 * t) * i1 + w.z * ml0 + w.w * ml1;
 
-                vec3 dpF = vec3(pMl0 - pMl1);
-                vec3 dpQ = dpF + subgroupQuadSwapHorizontal(dpF);
-                f16vec3 dLp = f16vec3((dpQ + subgroupQuadSwapVertical(dpQ)) * 0.25);
-
-                float16_t wW = max(w.z + w.w, float16_t(1e-4));
-                float16_t p0Cur = w.z / wW;
-                float16_t pBase = float16_t(1.0) - t;
-                float16_t mvTrust = float16_t(smoothstep(1.5, 6.0, mvPx));
-                float16_t loSpan = min(float16_t(2.0) * pBase, float16_t(1.0));
-                float16_t hiSpan = min(float16_t(2.0) * t,     float16_t(1.0));
-                float16_t popTail1 = float16_t(1.0) - smoothsteph(float16_t(0.06) * loSpan, float16_t(0.26) * loSpan, p0Cur);
-                float16_t popTail0 = smoothsteph(float16_t(1.0) - float16_t(0.26) * hiSpan, float16_t(1.0) - float16_t(0.06) * hiSpan, p0Cur);
-                float16_t popinTrust = max(popTail0, popTail1) * smoothsteph(float16_t(0.06), float16_t(0.20), warpDiff);
-                float16_t disoccTrust = max(max(occ, popinTrust), smoothsteph(float16_t(0.06), float16_t(0.22), warpDiff) * mvTrust);
-                float16_t uiLo = isHdr ? float16_t(0.32) : (isPqHdr ? float16_t(0.24) : float16_t(0.40));
-                float16_t uiHi = isHdr ? float16_t(0.50) : (isPqHdr ? float16_t(0.40) : float16_t(0.60));
-                float16_t uiPop = (float16_t(1.0) - float16_t(smoothstep(0.35, 1.10, mvPx)))
-                                * smoothsteph(uiLo, uiHi, max3h(abs(dLp)));
-                float16_t p0Lf = mix(mix(pBase, p0Cur, disoccTrust), smoothsteph(float16_t(0.28), float16_t(0.72), p0Cur), uiPop);
-
-                float16_t qbCenter = mix(float16_t(0.5), pBase, float16_t(0.35));
-                float16_t qbRaw = smoothsteph(qbCenter - float16_t(0.15), qbCenter + float16_t(0.15), p0Cur);
-                float16_t hfGate = max(max(mvTrust, occ), popinTrust);
-                float16_t mQb = mix(pBase, qbRaw, hfGate);
-
-                vec3 warpedBsF = mix(ml1f, ml0f, float(mQb)) + float(p0Lf - mQb) * dLf;
-                vec3 bsPadF = isHdr ? (vec3(0.03) * max(vec3(0.05), max(abs(ml0f), abs(ml1f)))) : (isPqHdr ? vec3(0.022) : vec3(0.03));
-                f16vec3 warpedBs = f16vec3(clamp(warpedBsF, min(ml0f, ml1f) - bsPadF, max(ml0f, ml1f) + bsPadF));
-                outRgb = (w.x + w4 * (float16_t(1.0) - t)) * i0 + (w.y + w4 * t) * i1 + wW * warpedBs;
-            } else {
-                outRgb = (w.x + w4 * (float16_t(1.0) - t)) * i0 + (w.y + w4 * t) * i1 + w.z * ml0 + w.w * ml1;
-
-                // Agent 2 Exp E2: strictly [nmin, nmax]-clamped 5-tap anti-ringing sharpness restoration for AMD Proto C/D
-                if (isUnbiased) {
-                    sTile[lid.y][lid.x] = packRgb16(outRgb);
-                    barrier();
-                    float16_t sharpGain = float16_t(0.24);
-                    float16_t sharpGate = float16_t(smoothstep(1.5, 5.0, mvPx))
-                                        * (float16_t(1.0) - occ)
-                                        * (float16_t(1.0) - smoothsteph(float16_t(0.04), float16_t(0.12), warpDiff))
-                                        * (float16_t(1.0) - smoothsteph(float16_t(0.15), float16_t(0.45), hHere));
-                    if (sharpGate > float16_t(0.005)) {
-                        float16_t wsW = w.z + w.w;
-                        float16_t p1 = (wsW > float16_t(0.05)) ? (w.w / wsW) : t;
-                        f16vec3 nbL = (lid.x > 0) ? unpackRgb16(sTile[lid.y][lid.x - 1])
-                                                  : mix(f16vec3(texture(uImg0, clamp(uv0 - vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0))).rgb),
-                                                        f16vec3(texture(uImg1, clamp(uv1 - vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0))).rgb), p1);
-                        f16vec3 nbR = (lid.x < 15) ? unpackRgb16(sTile[lid.y][lid.x + 1])
-                                                   : mix(f16vec3(texture(uImg0, clamp(uv0 + vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0))).rgb),
-                                                         f16vec3(texture(uImg1, clamp(uv1 + vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0))).rgb), p1);
-                        f16vec3 nbU = (lid.y > 0) ? unpackRgb16(sTile[lid.y - 1][lid.x])
-                                                  : mix(f16vec3(texture(uImg0, clamp(uv0 - vec2(0.0, invSize.y), vec2(0.0), vec2(1.0))).rgb),
-                                                        f16vec3(texture(uImg1, clamp(uv1 - vec2(0.0, invSize.y), vec2(0.0), vec2(1.0))).rgb), p1);
-                        f16vec3 nbD = (lid.y < 7) ? unpackRgb16(sTile[lid.y + 1][lid.x])
-                                                  : mix(f16vec3(texture(uImg0, clamp(uv0 + vec2(0.0, invSize.y), vec2(0.0), vec2(1.0))).rgb),
-                                                        f16vec3(texture(uImg1, clamp(uv1 + vec2(0.0, invSize.y), vec2(0.0), vec2(1.0))).rgb), p1);
-                        f16vec3 avg4 = float16_t(0.25) * (nbL + nbR + nbU + nbD);
-                        f16vec3 hf   = outRgb - avg4;
-                        f16vec3 nmin = min(outRgb, min(min(nbL, nbR), min(nbU, nbD)));
-                        f16vec3 nmax = max(outRgb, max(max(nbL, nbR), max(nbU, nbD)));
-                        outRgb = clamp(outRgb + hf * (sharpGain * sharpGate), nmin, nmax);
-                    }
+            if (isUnbiased) {
+                sTile[lid.y][lid.x] = packRgb16(outRgb);
+                barrier();
+                float16_t sharpGain = float16_t(0.24);
+                float16_t sharpGate = float16_t(smoothstep(1.5, 5.0, mvPx))
+                                    * (float16_t(1.0) - occ)
+                                    * (float16_t(1.0) - smoothsteph(float16_t(0.04), float16_t(0.12), warpDiff))
+                                    * (float16_t(1.0) - smoothsteph(float16_t(0.15), float16_t(0.45), hHere));
+                if (sharpGate > float16_t(0.005)) {
+                    f16vec3 nbL = unpackRgb16(sTile[lid.y][max(lid.x - 1, 0)]);
+                    f16vec3 nbR = unpackRgb16(sTile[lid.y][min(lid.x + 1, 15)]);
+                    f16vec3 nbU = unpackRgb16(sTile[max(lid.y - 1, 0)][lid.x]);
+                    f16vec3 nbD = unpackRgb16(sTile[min(lid.y + 1, 7)][lid.x]);
+                    vec3 avg4 = 0.25 * (vec3(nbL) + vec3(nbR) + vec3(nbU) + vec3(nbD));
+                    vec3 oF   = vec3(outRgb);
+                    vec3 nmin = min(oF, min(min(vec3(nbL), vec3(nbR)), min(vec3(nbU), vec3(nbD))));
+                    vec3 nmax = max(oF, max(max(vec3(nbL), vec3(nbR)), max(vec3(nbU), vec3(nbD))));
+                    outRgb = f16vec3(clamp(oF + (oF - avg4) * float(sharpGain * sharpGate), nmin, nmax));
                 }
             }
         }
 
-        f16vec3 pOut = toPerceptH(outRgb, isHdr);
-        float16_t warpErr = min(max3h(abs(pOut - pI0)), max3h(abs(pOut - pI1))) * pqScale;
-        if (hudOn && mvMag2 > 2.25e-6) {
-            float16_t gradGate = smoothsteph(float16_t(0.030), float16_t(0.085), spGradMax);
-            float16_t instGuard = gradGate *
-                                  (float16_t(1.0) - smoothsteph(float16_t(0.008), float16_t(0.024), staticDiff)) *
-                                  smoothsteph(float16_t(0.030), float16_t(0.090), warpErr);
-            float16_t tempGuard = smoothsteph(float16_t(0.42), float16_t(0.75), hHere) *
-                                  (float16_t(1.0) - smoothsteph(float16_t(0.015), float16_t(0.065), staticDiff));
-            float16_t edgeGuard = smoothsteph(float16_t(0.04), float16_t(0.12), spGradMax) *
-                                  (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.018), staticDiff)) *
-                                  smoothsteph(float16_t(0.018), float16_t(0.055), warpErr);
-            f16vec3 hudTarget = mix(i1, iMix, smoothsteph(float16_t(0.008), float16_t(0.025), staticDiff));
-            outRgb = mix(outRgb, hudTarget, max(max(instGuard, tempGuard), edgeGuard));
-        }
-
-        if (!hasGameMv && isRife && staticDiff < float16_t(0.018) && mvPx < 0.85) {
-            float16_t dz = (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.018), staticDiff))
-                         * float16_t(1.0 - smoothstep(0.35, 0.85, mvPx));
-            outRgb = mix(outRgb, iMix, dz);
-        }
-        if (hudOn && (isRife || isUnbiased || hasGameMv) && mvPx > 1.2) {
-            float16_t h3G = float16_t(0.0);
-            if (isUnbiased || hasGameMv) {
-                float16_t isStatQuad = (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.018), staticDiff))
-                                     * (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.016), sdQuad));
-                float16_t warpBad = smoothsteph(float16_t(0.014), float16_t(0.042), warpDiff - staticDiff);
-                h3G = isStatQuad * warpBad * float16_t(smoothstep(1.2, 3.0, mvPx));
-
-                float16_t tempStatG = smoothsteph(float16_t(0.62), float16_t(0.92), prevStatCnt)
-                                    * (float16_t(1.0) - smoothsteph(float16_t(0.012), float16_t(0.028), sdQuad))
-                                    * smoothsteph(float16_t(0.018), float16_t(0.048), warpErr)
-                                    * float16_t(smoothstep(1.5, 4.0, mvPx));
-                h3G = max(h3G, tempStatG);
+        if (!isStatOut) {
+            f16vec3 pOut = toPerceptH(outRgb, isHdr);
+            float16_t warpErr = min(max3h(abs(pOut - pI0)), max3h(abs(pOut - pI1))) * pqScale;
+            if (hudOn && mvMag2 > 2.25e-6) {
+                float16_t gradGate = smoothsteph(float16_t(0.030), float16_t(0.085), spGradMax);
+                float16_t instGuard = gradGate *
+                                      (float16_t(1.0) - smoothsteph(float16_t(0.008), float16_t(0.024), staticDiff)) *
+                                      smoothsteph(float16_t(0.030), float16_t(0.090), warpErr);
+                float16_t tempGuard = smoothsteph(float16_t(0.42), float16_t(0.75), hHere) *
+                                      (float16_t(1.0) - smoothsteph(float16_t(0.015), float16_t(0.065), staticDiff));
+                float16_t edgeGuard = smoothsteph(float16_t(0.04), float16_t(0.12), spGradMax) *
+                                      (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.018), staticDiff)) *
+                                      smoothsteph(float16_t(0.018), float16_t(0.055), warpErr);
+                f16vec3 hudTarget = mix(i1, iMix, smoothsteph(float16_t(0.008), float16_t(0.025), staticDiff));
+                outRgb = mix(outRgb, hudTarget, max(max(instGuard, tempGuard), edgeGuard));
             }
 
-            if (mvPx > 3.0) {
-                float16_t gradHud = gradHudBase * float16_t(smoothstep(3.0, 6.5, mvPx))
-                                  * smoothsteph(float16_t(0.018), float16_t(0.050), warpDiff - staticDiff);
-                h3G = max(h3G, gradHud);
+            if (!hasGameMv && isRife && staticDiff < float16_t(0.018) && mvPx < 0.85) {
+                float16_t dz = (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.018), staticDiff))
+                             * float16_t(1.0 - smoothstep(0.35, 0.85, mvPx));
+                outRgb = mix(outRgb, iMix, dz);
             }
-            outRgb = mix(outRgb, iMix, h3G);
-        }
+            if (hudOn && (isRife || isUnbiased || hasGameMv) && mvPx > 1.2) {
+                float16_t h3G = float16_t(0.0);
+                if (isUnbiased || hasGameMv) {
+                    float16_t isStatQuad = (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.018), staticDiff))
+                                         * (float16_t(1.0) - smoothsteph(float16_t(0.006), float16_t(0.016), sdQuad));
+                    float16_t warpBad = smoothsteph(float16_t(0.014), float16_t(0.042), warpDiff - staticDiff);
+                    h3G = isStatQuad * warpBad * float16_t(smoothstep(1.2, 3.0, mvPx));
 
-        outRgb = isHdr ? sanitizeHdrH(outRgb) : clamp(outRgb, f16vec3(0.0), f16vec3(1.0));
+                    float16_t tempStatG = smoothsteph(float16_t(0.62), float16_t(0.92), prevStatCnt)
+                                        * (float16_t(1.0) - smoothsteph(float16_t(0.012), float16_t(0.028), sdQuad))
+                                        * smoothsteph(float16_t(0.018), float16_t(0.048), warpErr)
+                                        * float16_t(smoothstep(1.5, 4.0, mvPx));
+                    h3G = max(h3G, tempStatG);
+                }
+
+                if (mvPx > 3.0) {
+                    float16_t gradHud = gradHudBase * float16_t(smoothstep(3.0, 6.5, mvPx))
+                                      * smoothsteph(float16_t(0.018), float16_t(0.050), warpDiff - staticDiff);
+                    h3G = max(h3G, gradHud);
+                }
+                outRgb = mix(outRgb, iMix, h3G);
+            }
+
+            outRgb = isHdr ? sanitizeHdrH(outRgb) : clamp(outRgb, f16vec3(0.0), f16vec3(1.0));
+        }
     }
     if (pc.swapRB != 0) outRgb = outRgb.bgr;
     if (inBounds) imageStore(uOut, gid, vec4(vec3(outRgb), 1.0));

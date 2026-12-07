@@ -16,18 +16,19 @@
 //   3  = fused 64-bit splat (1 -> 0, amount=1.0) into kv1
 //   10 = unpack kv1 into forward field fA/vA + clear kv1
 //   6  = depth-aware jump-flood hole fill (bit0 of which: 0=A->B, 1=B->A; which>>1: stride, 0->1)
-//   11 = fused 64-bit splat for both spl0 (0->0.5 -> kv1) & spl1 (1->0.5 -> kv2)
+//   11 = fused 64-bit splat for both spl0 (0->t -> kv1) & spl1 (1->t -> kv2)
 //   13 = unpack kv1/kv2 -> uGameMvTex (RGBA16F), uGameValTex (RG8), [optional splCpu (pad&1) | fused S3 bridge (pad&2)]
-layout(local_size_x = 16, local_size_y = 16) in;
+layout(local_size_x = 16, local_size_y = 8) in;
 layout(constant_id = 0) const uint SPEC_MODE = 0u;
 
-layout(std430, set = 0, binding = 0)  buffer Dmv    { vec2     dmv[];  };
+// FrameGen 2.4: FP16 packed dmv/fA/fB (uint via packHalf2x16) -> -50% SSBO traffic!
+layout(std430, set = 0, binding = 0)  buffer Dmv    { uint     dmv[];  };
 layout(std430, set = 0, binding = 1)  buffer DdC    { float    ddC[];  };
 layout(std430, set = 0, binding = 2)  buffer DdP    { float    ddP[];  };
 layout(std430, set = 0, binding = 3)  buffer Kv1    { uint64_t kv1[];  };
 layout(std430, set = 0, binding = 4)  buffer Kv2    { uint64_t kv2[];  };
-layout(std430, set = 0, binding = 5)  buffer FA     { vec2     fA[];   };
-layout(std430, set = 0, binding = 6)  buffer FB     { vec2     fB[];   };
+layout(std430, set = 0, binding = 5)  buffer FA     { uint     fA[];   };
+layout(std430, set = 0, binding = 6)  buffer FB     { uint     fB[];   };
 layout(std430, set = 0, binding = 7)  buffer VA     { uint     vA[];   };
 layout(std430, set = 0, binding = 8)  buffer VB     { uint     vB[];   };
 layout(std430, set = 0, binding = 9)  writeonly buffer SplCpu { uvec4 splCpu[]; };
@@ -62,8 +63,6 @@ layout(push_constant) uniform Pc {
     int pad;      // bit0: write splCpu, bit1: fused S3 bridge (+ zero uCut in mode 9), bit2: isHdrFloat, bit3: clear kv1/kv2 in mode 13, bits16..31: u16 tFrac (0 -> 0.5)
     ivec2 mvsz;   // active MV extent (displayW x displayH when VELA_FG_F_DISPLAY_RES_MV, else rsz)
 } pc;
-
-shared uint sWgSum[4];
 
 f16vec3 samplePerceptual(mediump sampler2D img, vec2 uv, vec2 halfTexel, bool isHdr) {
     vec2 cUv = clamp(uv, halfTexel, vec2(1.0) - halfTexel);
@@ -128,8 +127,14 @@ void dilate(int m, ivec2 q) {
     if (pc.flip != 0) rp.y = pc.rsz.y - 1 - rp.y;
     int i = idx(q);
     if (pc.hasDepth == 0) {
-        if (m == 0) { dmv[i] = mvUvAtRaw(rp); ddC[i] = 0.5; }
-        else        { ddP[i] = 0.5; }
+        if (m == 0) {
+            bool ok = true;
+            vec2 mv = sanitizeMv(mvUvAtRaw(rp), ok);
+            dmv[i] = ok ? packHalf2x16(mv) : NOMV;
+            ddC[i] = 0.5;
+        } else {
+            ddP[i] = 0.5;
+        }
         return;
     }
 
@@ -189,16 +194,24 @@ void dilate(int m, ivec2 q) {
 
     #undef CHECK_TAP
 
-    dmv[i] = mvUvAtRaw(rp + bestOff);
+    bool dmvOk = true;
+    vec2 mvRaw = sanitizeMv(mvUvAtRaw(rp + bestOff), dmvOk);
+    dmv[i] = dmvOk ? packHalf2x16(mvRaw) : NOMV;
     ddC[i] = best;
 }
 
 void splat64(ivec2 q, int field, int keysrc, float amount, bool second, bool isMode3) {
     int i = idx(q);
     bool useB = (field != 0 && (pc.which & 1) != 0);
-    bool valid = (field == 0) ? true : ((useB ? vB[i] : vA[i]) != 0u);
-    if (!valid) return;
-    vec2 f = (field == 0) ? dmv[i] : (useB ? fB[i] : fA[i]);
+    uint fPack;
+    if (field == 0) {
+        fPack = dmv[i];
+        if (fPack == NOMV) return;
+    } else {
+        if ((useB ? vB[i] : vA[i]) == 0u) return;
+        fPack = useB ? fB[i] : fA[i];
+    }
+    vec2 f = unpackHalf2x16(fPack);
     vec2 mvd = f * amount;
     bool finOk = true;
     mvd = sanitizeMv(mvd, finOk);
@@ -242,10 +255,7 @@ void main() {
     if (activeMode == 13) {
         bool fuseBridge = ((pc.pad & 2) != 0);
         uvec4 localStats = uvec4(0u);
-        if (fuseBridge) {
-            if (gl_LocalInvocationIndex < 4u) sWgSum[gl_LocalInvocationIndex] = 0u;
-            barrier();
-        } else if (!inBounds) {
+        if (!fuseBridge && !inBounds) {
             return;
         }
 
@@ -283,7 +293,7 @@ void main() {
                         bool farther = (pc.rev != 0) ? (dd < bd0) : (dd > bd0);
                         if (!got0 || farther) {
                             bd0 = dd;
-                            best0 = useB ? fB[j] : fA[j];
+                            best0 = unpackHalf2x16(useB ? fB[j] : fA[j]);
                             got0 = true;
                         }
                     }
@@ -301,8 +311,10 @@ void main() {
                     for (int dx = -1; dx <= 1; dx++) {
                         ivec2 n = clamp(q + ivec2(dx, dy), ivec2(0), pc.sz - 1);
                         int j = idx(n);
+                        uint dj = dmv[j];
+                        if (dj == NOMV) continue;
                         bool dOk = true;
-                        vec2 candMv = sanitizeMv(dmv[j], dOk);
+                        vec2 candMv = sanitizeMv(unpackHalf2x16(dj), dOk);
                         if (!dOk) continue;
                         float dd = ddC[j];
                         bool farther = (pc.rev != 0) ? (dd < bd1) : (dd > bd1);
@@ -334,8 +346,11 @@ void main() {
                 ivec2 p0 = clamp(ivec2(round(vec2(q) - mv0 * vec2(pc.sz))), ivec2(0), pc.sz - 1);
                 ivec2 p1 = clamp(ivec2(round(vec2(q) - mv1 * vec2(pc.sz))), ivec2(0), pc.sz - 1);
                 int ip0 = idx(p0), ip1 = idx(p1);
-                ivec2 p1In0 = clamp(ivec2(round(vec2(p1) + dmv[ip1] * vec2(pc.sz))), ivec2(0), pc.sz - 1);
-                ivec2 p0In1 = clamp(ivec2(round(vec2(p0) + (useB ? fB[ip0] : fA[ip0]) * vec2(pc.sz))), ivec2(0), pc.sz - 1);
+                uint dp1 = dmv[ip1];
+                vec2 dmvP1 = (dp1 != NOMV) ? unpackHalf2x16(dp1) : vec2(0.0);
+                vec2 fP0 = unpackHalf2x16(useB ? fB[ip0] : fA[ip0]);
+                ivec2 p1In0 = clamp(ivec2(round(vec2(p1) + dmvP1 * vec2(pc.sz))), ivec2(0), pc.sz - 1);
+                ivec2 p0In1 = clamp(ivec2(round(vec2(p0) + fP0 * vec2(pc.sz))), ivec2(0), pc.sz - 1);
                 float z0AtP1 = rawToInvZ(ddP[idx(p1In0)]);
                 float z1AtP0 = rawToInvZ(ddC[idx(p0In1)]);
                 float cueMix = smoothstep(0.25, 0.90, eFb + depthDelta);
@@ -429,19 +444,13 @@ void main() {
         }
 
         if (fuseBridge) {
+            // 16x8 WG: zero-LM, zero-barrier direct subgroup leader atomicAdd (1 subgroup on a740, 2 on a830!)
             uvec4 sgSum = subgroupAdd(localStats);
             if (subgroupElect()) {
-                if (sgSum.x != 0u) atomicAdd(sWgSum[0], sgSum.x);
-                if (sgSum.y != 0u) atomicAdd(sWgSum[1], sgSum.y);
-                if (sgSum.z != 0u) atomicAdd(sWgSum[2], sgSum.z);
-                if (sgSum.w != 0u) atomicAdd(sWgSum[3], sgSum.w);
-            }
-            barrier();
-            if (gl_LocalInvocationIndex == 0u) {
-                if (sWgSum[0] != 0u) atomicAdd(uCut.sumDy, sWgSum[0]);
-                if (sWgSum[1] != 0u) atomicAdd(uCut.sumWarpErr, sWgSum[1]);
-                if (sWgSum[2] != 0u) atomicAdd(uCut.sumWeber, sWgSum[2]);
-                if (sWgSum[3] != 0u) atomicAdd(uCut.brokenCnt, sWgSum[3]);
+                if (sgSum.x != 0u) atomicAdd(uCut.sumDy, sgSum.x);
+                if (sgSum.y != 0u) atomicAdd(uCut.sumWarpErr, sgSum.y);
+                if (sgSum.z != 0u) atomicAdd(uCut.sumWeber, sgSum.z);
+                if (sgSum.w != 0u) atomicAdd(uCut.brokenCnt, sgSum.w);
             }
         }
         return;
@@ -469,20 +478,20 @@ void main() {
         uint k = uint(pack >> 32);
         uint m = uint(pack & uint64_t(0xFFFFFFFFu));
         bool ok = (k >= 1u && m != NOMV);
-        fA[i] = ok ? -unpackHalf2x16(m) : vec2(0.0);
+        fA[i] = ok ? (m ^ 0x80008000u) : 0u;
         vA[i] = ok ? 1u : 0u;
         kv1[i] = uint64_t(0);
     } else if (activeMode == 6) {
         bool ab = ((pc.which & 1) == 0);
         int step = max(pc.which >> 1, 1);
         uint vi = ab ? vA[i] : vB[i];
-        vec2 fi = ab ? fA[i] : fB[i];
-        vec2 of; uint ov;
+        uint fi = ab ? fA[i] : fB[i];
+        uint of; uint ov;
         if (vi != 0u) {
             of = fi; ov = vi;
         } else {
             float far = (pc.rev != 0) ? -1e30 : 1e30;
-            float bd = -far; vec2 bf = vec2(0.0); bool got = false;
+            float bd = -far; uint bf = 0u; bool got = false;
             for (int dy = -1; dy <= 1; dy++) {
                 for (int dx = -1; dx <= 1; dx++) {
                     if (dx == 0 && dy == 0) continue;

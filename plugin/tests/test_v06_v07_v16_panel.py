@@ -51,7 +51,7 @@ else:
 
 # ---- 2. the panel uses it
 src = open(os.path.join(ROOT, "src", "index.tsx"), encoding="utf-8").read()
-check("3 V06a: `run` goes through the module's queue, the one-time fixes are queued", "serial.run(async () => {" in src and src.count("}, true), 0);") >= 2
+check("3 V06a: `run` goes through the module's queue, the one-time fixes are queued", "serial.run(async () => {" in src and src.count("}, true);") >= 2
       and "if (busy) return;" not in src)
 check("4 V06b: nothing is rendered or fixed until the state belongs to the game shown", "gsApp !== game.appid" in src and "setGsApp(g.appid)" in src)
 # NOFSR (2026-11-11): the any-game sharpness slider left with FSR 4 for any game; no slider makes calls of its own (makeLatest stays in

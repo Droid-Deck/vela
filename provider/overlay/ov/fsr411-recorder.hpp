@@ -62,14 +62,16 @@ inline void record_fsr411_frame(
     PFN_vkCmdWriteTimestamp2 write_timestamp2,
     VkPipeline post_k2=VK_NULL_HANDLE, VkDeviceAddress inter_address=0,
     fv::Bridge* fvb=nullptr, VkDeviceAddress fv_sadr=0, int part=0, bool fx=false, uint32_t k2t=0, bool pre_wg=false,
-    bool opt_barriers=false, VkQueryPool vprof_pool=VK_NULL_HANDLE, uint32_t vprof_base=0) {   // pre_wg: pipelines[0] reads gl_WorkGroupID.y as 2*y (vela_wg_pre)
+    bool opt_barriers=false, VkQueryPool vprof_pool=VK_NULL_HANDLE, uint32_t vprof_base=0,
+    VkImage dl_log_img=VK_NULL_HANDLE, VkImageLayout dl_log_old=VK_IMAGE_LAYOUT_UNDEFINED,
+    VkPipeline pre_pipe_override=VK_NULL_HANDLE) {   // pre_wg: pipelines[0] reads gl_WorkGroupID.y as 2*y (vela_wg_pre)
     bool fv_ind=false;
     const auto vts=[&](uint32_t slot){ if(vprof_pool) write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,vprof_pool,vprof_base+slot); };
     // History = L (K2 samples it, already READ_ONLY), reprojected = O (K2 writes it, already GENERAL): before K2 only recurrent moves;
     // a dropped TAIL (part 3) moves all three as before (L -> GENERAL, O -> READ_ONLY = the state after a K2 + swap)
     const auto tail_layouts=[&](bool all) {
         if (opt_barriers) {
-            VkImageMemoryBarrier2 bs[3]{}; uint32_t n = 0;
+            VkImageMemoryBarrier2 bs[4]{}; uint32_t n = 0;
             for (auto image : {history, recurrent}) if (all || image == recurrent) {
                 auto& b = bs[n++]; b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
                 b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; b.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
@@ -86,6 +88,14 @@ inline void record_fsr411_frame(
                 b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 b.image = reprojected; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             }
+            if (dl_log_img != VK_NULL_HANDLE && part != 3) {
+                auto& b = bs[n++]; b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                b.oldLayout = dl_log_old; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = dl_log_img; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            }
             VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; dep.imageMemoryBarrierCount = n; dep.pImageMemoryBarriers = bs;
             pipeline_barrier2(command_buffer, &dep);
             return;
@@ -95,6 +105,9 @@ inline void record_fsr411_frame(
                 VK_IMAGE_LAYOUT_GENERAL,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_STORAGE_READ_BIT|VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
         if(all) image_barrier(pipeline_barrier2,command_buffer,reprojected,VK_IMAGE_LAYOUT_GENERAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        if(dl_log_img != VK_NULL_HANDLE && part != 3) image_barrier(pipeline_barrier2,command_buffer,dl_log_img,dl_log_old,
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT); };
     if(part==3){ tail_layouts(true); return; }
@@ -145,7 +158,7 @@ inline void record_fsr411_frame(
         if(split){ const bool kh=fv_ind && fvb && fvb->k1h_frame;   // K1 (fallback only) and K2b always use the scratch InterBuf; K2a the HTP k1 slot of N-1
             const VkDeviceAddress ia=inter_address;
             std::array<uint32_t,6> p6{push[0],push[1],push[2],push[3],uint32_t(ia),uint32_t(ia>>32)};
-            vkCmdBindPipeline(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[i]);
+            vkCmdBindPipeline(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,(i==0 && pre_pipe_override) ? pre_pipe_override : pipelines[i]);
             vkCmdPushConstants(command_buffer,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,24,p6.data());
             if(timestamps)write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,timestamps,timestamp_base+i*2);
             static const bool skip1=std::getenv("FSR4_X_SKIP1")!=nullptr, skip2=std::getenv("FSR4_X_SKIP2")!=nullptr;
@@ -169,7 +182,7 @@ inline void record_fsr411_frame(
             if(timestamps)write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,timestamps,timestamp_base+i*2+1);
             continue;
         }
-        vkCmdBindPipeline(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[i]);
+        vkCmdBindPipeline(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,(i==0 && pre_pipe_override) ? pre_pipe_override : pipelines[i]);
         if(i==0){ const VkDeviceAddress pd0=fvb?fvb->pf_din():0; if(!pd0) { fp_hs=false; if(part==0) fp_ts=false; } const VkDeviceAddress pd=pd0 | (fp_hs ? 1u : 0u);   // Bit 0 = pre skips X0
             if(fvb && (part==1 || part==4)) { fvb->fp_prev_head=fp_hs; if(fp_hs) ++fvb->fp_heads; fvb->fp_say(fp_hs); }
             else if(fvb && part==0 && fvb->active && fvb->k1h) { if(fp_hs) ++fvb->fp_heads; fvb->fp_say(fp_hs); }

@@ -8,23 +8,56 @@ import sgsr3
 _RX_APPID = re.compile(rb"AppId=(\d+)")
 
 
-def running_appids(proc="/proc"):
-    """appids of the games Steam runs now: Steam's reaper keeps "SteamLaunch AppId=<id>" in its command line for
-    the game's whole life (Proton and native games alike)."""
-    out = set()
+def proc_snapshot(proc="/proc", want_started=None):
+    """Single-pass /proc scan returning (running_appids: set[str], started_map: dict[str, float])
+    so QAM open / polls never scan /proc multiple times."""
+    running = set()
+    started = {}
+    want = {str(a) for a in want_started} if want_started is not None else None
     try:
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
-        return out
+        return running, started
+    boot = None
+    tck = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
     for pid in pids:
         try:
             with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
                 cmd = f.read(4096)
         except OSError:
             continue
-        if b"SteamLaunch" in cmd:
-            out.update(m.decode() for m in _RX_APPID.findall(cmd))
-    return out
+        if b"SteamLaunch" not in cmd:
+            continue
+        ids = [m.decode() for m in _RX_APPID.findall(cmd)]
+        if not ids:
+            continue
+        running.update(ids)
+        need_time = [aid for aid in ids if want is None or aid in want]
+        if need_time:
+            if boot is None:
+                try:
+                    with open(os.path.join(proc, "stat"), "rb") as f:
+                        boot = int(re.search(rb"^btime\s+(\d+)", f.read(), re.M).group(1))
+                except (OSError, AttributeError, ValueError):
+                    boot = -1
+            if boot > 0:
+                try:
+                    with open(os.path.join(proc, pid, "stat"), "rb") as f:
+                        st = f.read()
+                    t = boot + int(st[st.rindex(b")") + 2:].split()[19]) / tck
+                    for aid in need_time:
+                        prev = started.get(aid)
+                        started[aid] = t if prev is None else min(prev, t)
+                except (OSError, ValueError, IndexError):
+                    pass
+    return running, started
+
+
+def running_appids(proc="/proc"):
+    """appids of the games Steam runs now: Steam's reaper keeps "SteamLaunch AppId=<id>" in its command line for
+    the game's whole life (Proton and native games alike)."""
+    running, _ = proc_snapshot(proc, want_started=())
+    return running
 
 
 def run_started(appid, proc="/proc"):

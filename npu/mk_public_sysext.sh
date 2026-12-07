@@ -1,13 +1,13 @@
 #!/bin/sh
-# Builds the Vela NPU system part, package 36: the systemd system extension vela-npu-sysext-36.raw (Vela v0.21.0).
-# Changes vs package 35:
-#   - Graphs: zero 8 MB VTCM spills across all 181 binaries (v73/v79/v81): zero-spill 450/405 & 1440p FSR 4 graphs (bit-exact vs pkg 35);
-#     added zero-spill RIFE v4.25-lite 288x160 b34 and RIFE v4.15-lite 288x160 FG graphs; retired 4 unused spilling legacy graphs.
-#   - Daemon: updated fsr4npud (fast-path execute & power-corner tuning, zero-copy socket optimizations).
+# Builds the Vela NPU system part, package 37: the systemd system extension vela-npu-sysext-37.raw (Vela v0.22.0).
+# Changes vs package 36:
+#   - Graphs: 0-spill 100% O=3 across v73/v79/v81; added RIFE v4.15-lite 288/256/224 b23, algebraic-split RIFE v4.25-lite b34,
+#     and 4+1 zero-spill 16:10/1440p CuNNy 4x32/8x32 graphs; deduplicated legacy RIFE bins via relative symlinks (symlinks.txt).
+#   - Daemon: RT scheduling (no sched_yield), cDSP SSR exit-75 recovery, rootless /run/vela-npu/diag ring, Auto/Eco/Perf power modes.
 # Reproducible: fixed SOURCE_DATE_EPOCH, all-root, no xattrs, 1 thread (two builds give the same sha256).
 set -e
 umask 022
-VER=36
+VER=37
 EPOCH=1761955200   # 2025-11-01 00:00 UTC
 SYSLIB=/usr/lib64/vela-npu
 dnf -y -q install squashfs-tools patchelf binutils >/dev/null 2>&1 || true
@@ -49,25 +49,67 @@ install -m 0755 $NB/fsr4npud.stripped $L/fsr4npud
 install -m 0755 $NB/fsr4npu-check $L/fsr4npu-check
 ln -s ../lib64/vela-npu/fsr4npu-check $T/usr/bin/fsr4npu-check
 GRAPH_LIST="nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf4_exact nf4_k1h_452 nf4up_k1h_452 nf4_k1h_405 nf4up_k1h_405 nf4_k1h_400 nf4up_k1h_400 nf4_k1h_324 nf4up_k1h_324 nf4_k1h_270 nf4up_k1h_270 nf4_k1h_720_1440p"
-SR_LIST="cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny4x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast"
-FG_LIST="mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16 rife425_lite_256x160_pyr_gs16 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_288x160_pyr_gs16"
+SR_LIST="cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny4x32_m2x_600_d2s2 cunny8x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny8x32_m15x_800_d2s3 cunny4x32_m2x_720_d2s2 cunny8x32_m2x_720_d2s2 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 cunny8x32_m15x_960_1712_d2s3 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast"
+SR_V79_OPT=""
+FG_LIST="mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_288x160_pyr_gs16_b23 rife415_lite_256x160_pyr_gs16_b23 rife415_lite_224x128_pyr_gs16_b23"
+# Helper: copy graph or preserve relative symlink if source is a symlink (deduplicated RIFE graphs)
+install_graph() {
+  src="$1"; dst="$2"
+  if [ -L "$src" ]; then
+    ln -sf "$(readlink "$src")" "$dst"
+  elif [ -f "$src" ]; then
+    install -m 0644 "$src" "$dst"
+  fi
+}
+apply_symlinks_txt() {
+  sf="$1"; dstdir="$2"; tree="${3:-}"
+  [ -f "$sf" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ""|\#*) continue;; esac
+    # Accept "tree link target", "link -> target", or "link target"
+    clean=$(printf '%s' "$line" | sed 's/->/ /g')
+    set -- $clean
+    if [ $# -ge 3 ]; then
+      [ -n "$tree" ] && [ "$1" != "$tree" ] && continue
+      lnk="$2"; tgt="$3"
+    elif [ $# -ge 2 ]; then
+      lnk="$1"; tgt="$2"
+    else
+      continue
+    fi
+    [ -e "$dstdir/$tgt" ] && ln -sf "$tgt" "$dstdir/$lnk"
+  done < "$sf"
+}
 for u in $GRAPH_LIST; do install -m 0644 $G/$u.bin $L/$u.bin; done
 for u in $GRAPH_LIST; do install -m 0644 $G79/$u.bin $L/v79/$u.bin; done
 if [ -n "$G81" ]; then for u in $GRAPH_LIST; do install -m 0644 $G81/$u.bin $L/v81/$u.bin; done; fi
 for u in $GRAPH_LIST; do install -m 0644 $GLOW/$u.bin $L/low4/$u.bin; done; install -m 0644 $GLOW/SELFCHECK $L/low4/SELFCHECK
 for u in anf360s32 anf480s32 anf540s32 anf648s32 anf720s32; do install -m 0644 $GANF/$u.bin $L/$u.bin; done
-# Package 21: Universal Any-Game NPU Upscaler (QuickSRNet QAT) & AMD FSR 4.0.2 ML FrameGen (mlfi_s1 + mlfi_s3 W8A16) for all 4 HTP targets
+# Universal Any-Game NPU Upscaler & ML FrameGen 2.4 for all 4 HTP targets
 for u in $SR_LIST; do
-  install -m 0644 $GSR/ctx_v73/$u.bin $L/$u.bin
-  install -m 0644 $GSR/ctx_low4/$u.bin $L/low4/$u.bin
-  install -m 0644 $GSR/ctx_v79/$u.bin $L/v79/$u.bin
-  [ -n "$G81" ] && install -m 0644 $GSR/ctx_v81/$u.bin $L/v81/$u.bin
+  install_graph $GSR/ctx_v73/$u.bin $L/$u.bin
+  install_graph $GSR/ctx_low4/$u.bin $L/low4/$u.bin
+  install_graph $GSR/ctx_v79/$u.bin $L/v79/$u.bin
+  [ -n "$G81" ] && install_graph $GSR/ctx_v81/$u.bin $L/v81/$u.bin
+done
+for u in $SR_V79_OPT; do
+  [ -e "$GSR/ctx_v73/$u.bin" ] && install_graph "$GSR/ctx_v73/$u.bin" "$L/$u.bin"
+  [ -e "$GSR/ctx_v79/$u.bin" ] && install_graph "$GSR/ctx_v79/$u.bin" "$L/v79/$u.bin"
+  [ -n "$G81" ] && [ -e "$GSR/ctx_v81/$u.bin" ] && install_graph "$GSR/ctx_v81/$u.bin" "$L/v81/$u.bin"
 done
 for u in $FG_LIST; do
-  install -m 0644 $GFG/v73/$u.bin $L/$u.bin
-  install -m 0644 $GFG/low4/$u.bin $L/low4/$u.bin
-  install -m 0644 $GFG/v79/$u.bin $L/v79/$u.bin
-  [ -n "$G81" ] && install -m 0644 $GFG/v81/$u.bin $L/v81/$u.bin
+  install_graph $GFG/v73/$u.bin $L/$u.bin
+  install_graph $GFG/low4/$u.bin $L/low4/$u.bin
+  install_graph $GFG/v79/$u.bin $L/v79/$u.bin
+  [ -n "$G81" ] && install_graph $GFG/v81/$u.bin $L/v81/$u.bin
+done
+# Apply deduplication symlinks from symlinks.txt (e.g. legacy rife425_288/256 -> rife425_288_b34)
+for sf in "${SYMLINKS_FILE:-}" "$GFG/symlinks.txt" "$GSR/symlinks.txt"; do
+  [ -n "$sf" ] && [ -f "$sf" ] || continue
+  apply_symlinks_txt "$sf" "$L" v73
+  apply_symlinks_txt "$sf" "$L/low4" low4
+  apply_symlinks_txt "$sf" "$L/v79" v79
+  [ -n "$G81" ] && apply_symlinks_txt "$sf" "$L/v81" v81
 done
 echo "$QNN_FILES" | while read -r sha dst src; do
   case $dst in usr/lib64/*) m=0755;; *) m=0644;; esac
@@ -93,8 +135,8 @@ SM8850_DESC="SM8850 (HTP v73 graphs, HTP v81 runtime)"
 cat > $D/README.txt <<R
 Vela NPU system part, package $VER (public image).
 Ours: fsr4npud, fsr4npu-check (the NPU daemon and its checker), the 18 One-View FSR 4.1.1 graphs nf4*.bin (incl. 1440p nf4_k1h_720_1440p),
-the 19 Universal Any-Game NPU Upscaler graphs (cunny_m2x_540_d2s2, cunny_m2x_360_d2s2, cunny_m15x_720_d2s3, cunny_m2x_720_d2s2, cunny_m2x_800_d2s2, cunny_4x32_540_d2s2, cunny_8x32_540_d2s2, cunny4x32_m2x_600_d2s2, cunny4x32_m15x_800_d2s3, cunny4x32_m15x_720_d2s3, cunny8x32_m15x_720_d2s3, cunny_m15x_960_1712_d2s3: CuNNy-4x24/4x32/8x32-NVL, LGPL-3.0 https://github.com/funnyplanter/CuNNy; qsr_m2x_*, qsr_m15x_*, sesr_m11_540_d2s2_fast: AIMET QuickSRNet & SESR QAT INT8, BSD-3-Clause Qualcomm),
-the 7 ML Frame Generation graphs (rife425_lite_288x160_pyr_gs16, rife425_lite_256x160_pyr_gs16, rife425_lite_288x160_pyr_gs16_b34, rife415_lite_288x160_pyr_gs16: 0-spill MIT Practical-RIFE v4.25-lite/v4.15-lite W8A8; mlfi_s3_320, mlfi_fused_320_w8a8, mlfi_fg2_192_s160_3lvl_u8: W8A8, MIT FidelityFX SDK v2.4.0),
+the 23+1 Universal Any-Game NPU Upscaler graphs (cunny_m2x_540_d2s2, cunny_m2x_360_d2s2, cunny_m15x_720_d2s3, cunny_m2x_720_d2s2, cunny_m2x_800_d2s2, cunny_4x32_540_d2s2, cunny_8x32_540_d2s2, cunny4x32_m2x_600_d2s2, cunny8x32_m2x_600_d2s2, cunny4x32_m15x_800_d2s3, cunny8x32_m15x_800_d2s3, cunny4x32_m2x_720_d2s2, cunny8x32_m2x_720_d2s2, cunny4x32_m15x_720_d2s3, cunny8x32_m15x_720_d2s3, cunny_m15x_960_1712_d2s3, cunny8x32_m15x_960_1712_d2s3 [v79/v81]: CuNNy-4x24/4x32/8x32-NVL, LGPL-3.0 https://github.com/funnyplanter/CuNNy; qsr_m2x_*, qsr_m15x_*, sesr_m11_540_d2s2_fast: AIMET QuickSRNet & SESR QAT INT8, BSD-3-Clause Qualcomm),
+the 7 canonical ML Frame Generation graphs + 4 compatibility symlinks (rife415_lite_{288x160,256x160,224x128}_pyr_gs16_b23, rife425_lite_288x160_pyr_gs16_b34: 0-spill MIT Practical-RIFE v4.15-lite/v4.25-lite W8A8; mlfi_s3_320, mlfi_fused_320_w8a8, mlfi_fg2_192_s160_3lvl_u8: W8A8, MIT FidelityFX SDK v2.4.0),
 for HTP v73, low4 (4 MB VTCM), v79 (Snapdragon 8 Elite SM8750), and v81 (Snapdragon 8 Elite Gen 5 SM8850),
 the systemd units and drop-ins, the udev rule, and the five Adreno Neural Fusion (Qualcomm) graph families anf*s32.bin (HTP v73, 32 phase graphs each).
 quic/fastrpc (BSD-3-Clause, fastrpc-BSD-3-Clause.txt): cdsprpcd, libcdsprpc, libcdsp_default_listener, built from source.
@@ -109,7 +151,7 @@ ARCHITECTURE=arm64
 # Not used by systemd-sysext: what is inside.
 X_VELA_NPU_PACKAGE=$VER
 X_VELA_NPU_PART=base + Qualcomm QNN runtime (public r2; the device's DSP shell: extension armada-vela-npu-qnn)
-X_VELA_NPU_GRAPHS=nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf4_exact nf4_k1h_452 nf4up_k1h_452 nf4_k1h_405 nf4up_k1h_405 nf4_k1h_400 nf4up_k1h_400 nf4_k1h_324 nf4up_k1h_324 nf4_k1h_270 nf4up_k1h_270 nf4_k1h_720_1440p anf360s32 anf480s32 anf540s32 anf648s32 anf720s32 cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny4x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m2x_540_qat qsr_m2x_360_qat qsr_m15x_720 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16 rife425_lite_256x160_pyr_gs16 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_288x160_pyr_gs16
+X_VELA_NPU_GRAPHS=$GRAPH_LIST anf360s32 anf480s32 anf540s32 anf648s32 anf720s32 $SR_LIST $FG_LIST
 X_VELA_NPU_UNIT=vela-npu.service
 X_VELA_NPU_CHIPS=SM8550 (HTP v73) SM8650 (HTP v73 graphs, HTP v75 runtime) SM8750 (HTP v79 E-BS, graphs in v79/) $SM8850_DESC
 X_VELA_NPU_QAIRT=$QAIRT_VER

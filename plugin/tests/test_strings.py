@@ -84,7 +84,12 @@ for fam, ids in {
     "npu_extra.sr.sharp": ["0", "1", "2", "3"],
     "npu_extra.fg": ["multAuto", "multAutoNote", "mult2", "mult3", "mult4", "ultra", "ultraNote", "quality", "qualityNote", "fast", "fastNote"],
     "adv": list(advisor.VALID_IDS),
-    "warn": ["vkd3d_fl12_2_a740", "manual_latency_1"],
+    "adv.act": ["fg_fast", "fsr4fast", "cunny", "grid_648", "grid_720", "grid_auto", "fg_on"],
+    "warn": ["vkd3d_fl12_2_a740", "manual_latency_1", "armada_game_tweaks"],
+    "npu_upd": ["doneGpuFallback", "rolledBack", "tryAgain", "errNet", "errHash", "errSpace", "errDsp", "errBusy", "errService", "errCheck", "switchUser"],
+    "npu_upd.stage": ["downloading", "verifying", "dsp", "installing", "starting", "checking", "rolling_back"],
+    "sys": ["npuPower", "npuPowerAuto", "npuPowerEco", "npuPowerPerf", "autoEcoBat", "autoEcoBatDesc", "pauseAll", "pauseAllDesc", "resetGame", "resetGameConfirm", "resetGameDone"],
+    "fsr4": ["lowLat", "lowLatDesc"],
 }.items():
     for i in ids:
         assert f"{fam}.{i}" in en, f"{fam}.{i}"
@@ -131,11 +136,12 @@ for p in [os.path.join(ROOT, "main.py")] + sorted(glob.glob(os.path.join(ROOT, "
         if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs:
             assert not CYR.search(n.value) and not CJK.search(n.value), (os.path.basename(p), n.lineno, n.value[:60])
 
-# ---- settings.py lang persistence
+# ---- settings.py lang & v0.22 settings persistence
 assert set(settings.VALID_LANGS) == set(["auto"] + EXPECTED_LOCALES), settings.VALID_LANGS
 with tempfile.TemporaryDirectory() as tmp:
     st = settings.Settings(tmp, log=lambda *_: None)
-    assert st.get_lang() == "auto" and st.get_all() == {"lang": "auto"}
+    assert st.get_lang() == "auto" and st.get_all()["lang"] == "auto"
+    assert st.get_npu_power_mode() == "auto" and st.get_auto_eco_battery() is True and st.get_paused_all() is False
     for loc in EXPECTED_LOCALES + ["auto"]:
         assert st.set_lang(loc) == loc
         assert settings.Settings(tmp, log=lambda *_: None).get_lang() == loc

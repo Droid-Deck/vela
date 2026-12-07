@@ -69,7 +69,8 @@ export function statusOf(gs: StatusIn): Status {
   if (gs.layer_on) return { dot: YELLOW, text: t("st.layer"), sub: gs.running ? t("st.layerRunning") : t("st.layerOff") };
   if (c.kind === "none") {
     const nx = gs.npu_extra;
-    const blocked = ["anticheat", "not_installed"].includes(c.reason ?? "");
+    const blocked = ["anticheat", "not_installed", "opengl"].includes(c.reason ?? "");
+    const unlearnedNonSteam = c.reason === "non_steam";
     if (nx && !blocked) {
       const srOn = nx.sr !== "off";
       const fgOn = !!nx.fg;
@@ -80,7 +81,7 @@ export function statusOf(gs: StatusIn): Status {
         if (fgOn) parts.push(t("npu_extra.st.fg", { mult }));
         return { dot: GREEN, text: parts.join(" + "), sub: gs.running ? t("npu_extra.st.running") : t("npu_extra.st.idle") };
       }
-      if (nx.sr_ready || nx.fg_ready) {
+      if (!unlearnedNonSteam && (nx.sr_ready || nx.fg_ready)) {
         return { dot: GREY, text: t("npu_extra.st.ready"), sub: t("npu_extra.st.readySub") };
       }
     }

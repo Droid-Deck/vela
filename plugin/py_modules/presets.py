@@ -169,10 +169,16 @@ def plan(kind, live):
     return {"kind": kind, "model": model, "npu": bool(live.get("npu")) and model in NPU_MODELS}
 
 
-def live_wanted(model, npu_state):
-    """0.8.15: the live values of a model: FSR 4 always on the NPU when it is ready (exact), nothing else."""
+def live_wanted(model, npu_state, cur_live=None):
+    """0.8.15/0.22.0: the live values of a model: FSR 4 on the NPU when ready; preserves user's live Low Latency
+    (npuexact=0) preference on FSR 4 / FSR 4 Fast while keeping ANF exact."""
     on = model in NPU_MODELS and npu_ready(npu_state)
-    return {"model": model, "npu": 2 if on else None, "npuexact": 1 if on else None}
+    if not on:
+        return {"model": model, "npu": None, "npuexact": None}
+    exact = 1
+    if model in FSR4_MODELS and isinstance(cur_live, dict) and cur_live.get("npuexact") in (0, 1):
+        exact = int(cur_live["npuexact"])
+    return {"model": model, "npu": 2, "npuexact": exact}
 
 
 def hint(p, st):

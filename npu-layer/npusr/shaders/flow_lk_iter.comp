@@ -1,9 +1,9 @@
 #version 450
-// T-NPUSR v2: Symmetric-gradient Lucas-Kanade + adaptive Tikhonov + cornerness-weighted Jacobi HS + fused median5.
-// Adreno 740/750/830 Wave128 (16x8 = 128 threads):
-// - Separable 1D-H + 1D-V structure-tensor box sum (10 vs 25 taps, 100% math-identical, specialized r=2)
-// - Ping-pong FP16 LM (sCur2/sWrp2 = +1.5 KB, total 8,112 B <= 8 KB -> 4 WGs/SP, -3 barriers!)
-// - Exact texelFetch for uCurLuma / uFlowIn + pure f16vec2 HS avg & median5
+// T-NPUSR v4: Symmetric-gradient Lucas-Kanade + adaptive Tikhonov + cornerness-weighted Jacobi HS + fused median5.
+// Adreno 740/750/830/840 LM-aliased (16x8 = 128 threads, 4,080 B <= 4,096 B LM -> 16w on a830/a840, 8 WGs/SP on a740!):
+// - Pre-scaled FP16 sH[12][16][5] (1,920 B) aliased onto dead sCur/sWrp inside unified sPool[1680] (3,360 B + 720 B sMv).
+// - Separable 1D-H + 1D-V structure-tensor box sum (10 vs 25 taps, 100% math-identical, specialized r=2).
+// - Q2 Visual Polish: C1 smoothstep soft deadzone (replaces hard 0.06 px cutoff snap on slow pans).
 #if defined(GL_AMD_gpu_shader_half_float)
 #extension GL_AMD_gpu_shader_half_float : require
 #elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
@@ -16,9 +16,9 @@ layout(local_size_x = 16, local_size_y = 8) in;
 
 layout(constant_id = 0) const int kWinRad = 2;
 
-layout(set = 0, binding = 0) uniform sampler2D uCurLuma;
-layout(set = 0, binding = 1) uniform sampler2D uPrevLuma;
-layout(set = 0, binding = 2) uniform sampler2D uFlowIn;
+layout(set = 0, binding = 0) uniform mediump sampler2D uCurLuma;
+layout(set = 0, binding = 1) uniform mediump sampler2D uPrevLuma;
+layout(set = 0, binding = 2) uniform mediump sampler2D uFlowIn;
 layout(set = 0, binding = 3, rg16f) writeonly uniform image2D uFlowOut;
 
 layout(push_constant) uniform PC {
@@ -30,14 +30,20 @@ layout(push_constant) uniform PC {
     float invH;
 } pc;
 
-shared float16_t sCur[16][24];  // 768 B: cur luma
-shared float16_t sWrp[16][24];  // 768 B: wrp luma
-shared float16_t sCur2[16][24]; // 768 B: ping-pong H-pass -> precomputed Ix
-shared float16_t sWrp2[16][24]; // 768 B: ping-pong H-pass -> precomputed Iy
-shared float16_t sIt[12][20];   // 480 B: precomputed It for [2..13]x[2..21]
-shared f16vec2   sMv[10][18];   // 720 B: 16x8 + 1px halo
-shared vec4      sH0[12][16];   // 3,072 B: 1D-H box sums (Sxx, Syy, Sxy, bx) in FP32
-shared float     sH1[12][16];   // 768 B:   1D-H box sum (by) in FP32  (total = 8,112 B <= 8 KB)
+// Unified FP16 scratch pool (3,360 B) + sMv (720 B) = 4,080 B <= 4,096 B (16w on a830/a840!)
+// Phase 1-2: sCur[0..383], sWrp[384..767], sCur2[768..1151], sWrp2[1152..1535]
+// Phase 3:   reads sCur[0..383], sWrp[384..767] -> writes sIx[960..1199], sIy[1200..1439], sIt[1440..1679]
+// Phase 4a:  reads sIx/sIy/sIt[960..1679] -> writes pre-scaled FP16 sH[0..959] (12*16*5 = 960 halfs)
+shared float16_t sPool[1680]; // 3,360 B
+shared f16vec2   sMv[10][18]; //   720 B (total = 4,080 B <= 4,096 B!)
+
+const int kCurOff  = 0;
+const int kWrpOff  = 384;
+const int kCur2Off = 768;
+const int kWrp2Off = 1152;
+const int kIxOff   = 960;
+const int kIyOff   = 1200;
+const int kItOff   = 1440;
 
 f16vec2 median5h(f16vec2 a, f16vec2 b, f16vec2 c, f16vec2 d, f16vec2 e) {
     f16vec2 t;
@@ -62,26 +68,28 @@ void main() {
         uint idx = tid + k * 128u;
         int ty = int(idx / 24u);
         int tx = int(idx - uint(ty) * 24u);
+        int off = ty * 24 + tx;
         ivec2 p = clamp(wgOrigin + ivec2(tx - 4, ty - 4), ivec2(0), maxCoord);
         vec2 uv = (vec2(p) + 0.5) * invSize;
-        sCur[ty][tx] = float16_t(texelFetch(uCurLuma, p, 0).r);
+        sPool[kCurOff + off] = float16_t(texelFetch(uCurLuma, p, 0).r);
         vec2 mvP = initZero ? vec2(0.0) : texelFetch(uFlowIn, p, 0).rg;
-        sWrp[ty][tx] = float16_t(textureLod(uPrevLuma, uv + mvP, 0.0).r);
+        sPool[kWrpOff + off] = float16_t(textureLod(uPrevLuma, uv + mvP, 0.0).r);
         if (tx >= 3 && tx <= 20 && ty >= 3 && ty <= 12) {
             sMv[ty - 3][tx - 3] = f16vec2(mvP);
         }
     }
     barrier();
 
-    // 2) Optional 3x3 [1,2,1]/4 ping-pong separable Gaussian smoothing in FP16 LM (2 barriers vs 4!)
+    // 2) Optional 3x3 [1,2,1]/4 ping-pong separable Gaussian smoothing in FP16 LM
     if (doGauss) {
         for (uint k = 0u; k < 3u; k++) {
             uint idx = tid + k * 128u;
             int ty = int(idx / 24u);
             int tx = int(idx - uint(ty) * 24u);
             if (tx >= 1 && tx <= 22) {
-                sCur2[ty][tx] = (sCur[ty][tx - 1] + float16_t(2.0) * sCur[ty][tx] + sCur[ty][tx + 1]) * float16_t(0.25);
-                sWrp2[ty][tx] = (sWrp[ty][tx - 1] + float16_t(2.0) * sWrp[ty][tx] + sWrp[ty][tx + 1]) * float16_t(0.25);
+                int off = ty * 24 + tx;
+                sPool[kCur2Off + off] = (sPool[kCurOff + off - 1] + float16_t(2.0) * sPool[kCurOff + off] + sPool[kCurOff + off + 1]) * float16_t(0.25);
+                sPool[kWrp2Off + off] = (sPool[kWrpOff + off - 1] + float16_t(2.0) * sPool[kWrpOff + off] + sPool[kWrpOff + off + 1]) * float16_t(0.25);
             }
         }
         barrier();
@@ -90,70 +98,92 @@ void main() {
             int ty = int(idx / 24u);
             int tx = int(idx - uint(ty) * 24u);
             if (tx >= 1 && tx <= 22 && ty >= 1 && ty <= 14) {
-                sCur[ty][tx] = (sCur2[ty - 1][tx] + float16_t(2.0) * sCur2[ty][tx] + sCur2[ty + 1][tx]) * float16_t(0.25);
-                sWrp[ty][tx] = (sWrp2[ty - 1][tx] + float16_t(2.0) * sWrp2[ty][tx] + sWrp2[ty + 1][tx]) * float16_t(0.25);
+                int off = ty * 24 + tx;
+                sPool[kCurOff + off] = (sPool[kCur2Off + off - 24] + float16_t(2.0) * sPool[kCur2Off + off] + sPool[kCur2Off + off + 24]) * float16_t(0.25);
+                sPool[kWrpOff + off] = (sPool[kWrp2Off + off - 24] + float16_t(2.0) * sPool[kWrp2Off + off] + sPool[kWrp2Off + off + 24]) * float16_t(0.25);
             }
         }
         barrier();
     }
 
-    // 3) Precompute symmetric gradients (Ix, Iy, It) directly into ping-pong sCur2/sWrp2/sIt (1 barrier vs 2!)
+    // Capture bilateral HS edge weights before sCur is reused for sH (1 packed uint reg!)
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    int cOff = (ly + 4) * 24 + (lx + 4);
+    float16_t lC = sPool[kCurOff + cOff];
+    float16_t wL = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sPool[kCurOff + cOff - 1]));
+    float16_t wR = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sPool[kCurOff + cOff + 1]));
+    float16_t wU = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sPool[kCurOff + cOff - 24]));
+    float16_t wD = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sPool[kCurOff + cOff + 24]));
+    uint wPack = packUnorm4x8(vec4(float(wL), float(wR), float(wU), float(wD)));
+
+    // 3) Precompute 8x pre-scaled symmetric gradients (Ix, Iy, It) into [960..1679] (zero overlap with sCur/sWrp [0..767]!)
     for (uint k = 0u; k < 3u; k++) {
         uint idx = tid + k * 128u;
         int ty = int(idx / 24u);
         int tx = int(idx - uint(ty) * 24u);
         if (tx >= 2 && tx <= 21 && ty >= 2 && ty <= 13) {
-            float16_t ixC = sCur[ty][tx + 1] - sCur[ty][tx - 1];
-            float16_t iyC = sCur[ty + 1][tx] - sCur[ty - 1][tx];
-            float16_t ixP = sWrp[ty][tx + 1] - sWrp[ty][tx - 1];
-            float16_t iyP = sWrp[ty + 1][tx] - sWrp[ty - 1][tx];
-            sCur2[ty][tx] = float16_t(0.25) * (ixC + ixP);
-            sWrp2[ty][tx] = float16_t(0.25) * (iyC + iyP);
-            float16_t rawIt = sCur[ty][tx] - sWrp[ty][tx];
-            sIt[ty - 2][tx - 2] = rawIt / (float16_t(1.0) + float16_t(4.0) * abs(rawIt));
+            int off = ty * 24 + tx;
+            int gOff = (ty - 2) * 20 + (tx - 2);
+            float16_t ixC = sPool[kCurOff + off + 1]  - sPool[kCurOff + off - 1];
+            float16_t iyC = sPool[kCurOff + off + 24] - sPool[kCurOff + off - 24];
+            float16_t ixP = sPool[kWrpOff + off + 1]  - sPool[kWrpOff + off - 1];
+            float16_t iyP = sPool[kWrpOff + off + 24] - sPool[kWrpOff + off - 24];
+            sPool[kIxOff + gOff] = float16_t(2.0) * (ixC + ixP);
+            sPool[kIyOff + gOff] = float16_t(2.0) * (iyC + iyP);
+            float16_t rawIt = sPool[kCurOff + off] - sPool[kWrpOff + off];
+            sPool[kItOff + gOff] = (float16_t(8.0) * rawIt) / (float16_t(1.0) + float16_t(4.0) * abs(rawIt));
         }
     }
     barrier();
 
-    // 4) Separable 1D-H + 1D-V Lucas-Kanade structure tensor over (2*r+1)^2 window (r=2 -> 10 vs 25 taps!)
-    int lx = int(gl_LocalInvocationID.x);
-    int ly = int(gl_LocalInvocationID.y);
-    int cx = lx + 4;
+    // 4) Separable 1D-H + 1D-V Lucas-Kanade structure tensor over (2*r+1)^2 window
     vec2 mvCenter = vec2(sMv[ly + 1][lx + 1]);
 
-    // 4a) 1D horizontal 5-tap sums for all 12 needed rows (ry = 0..11 -> gy = 2..13)
+    // 4a) 1D horizontal 5-tap sums for all 12 rows -> pre-scaled FP16 in sPool[0..959] (dead sCur/sWrp!)
     for (int pass = 0; pass < 2; pass++) {
         int ry = ly + pass * 8;
         if (ry < 12) {
-            int gy = ry + 2;
             float hSxx = 0.0, hSyy = 0.0, hSxy = 0.0, hBx = 0.0, hBy = 0.0;
+            int rowBase = ry * 20 + (lx + 2);
             for (int dx = -kWinRad; dx <= kWinRad; dx++) {
-                int gx = cx + dx;
-                float Ix = float(sCur2[gy][gx]);
-                float Iy = float(sWrp2[gy][gx]);
-                float It = float(sIt[ry][gx - 2]);
+                int gOff = rowBase + dx;
+                float Ix = float(sPool[kIxOff + gOff]);
+                float Iy = float(sPool[kIyOff + gOff]);
+                float It = float(sPool[kItOff + gOff]);
                 hSxx += Ix * Ix;
                 hSyy += Iy * Iy;
                 hSxy += Ix * Iy;
                 hBx  += Ix * It;
                 hBy  += Iy * It;
             }
-            sH0[ry][lx] = vec4(hSxx, hSyy, hSxy, hBx);
-            sH1[ry][lx] = hBy;
+            int hBase = (ry * 16 + lx) * 5;
+            sPool[hBase + 0] = float16_t(hSxx);
+            sPool[hBase + 1] = float16_t(hSyy);
+            sPool[hBase + 2] = float16_t(hSxy);
+            sPool[hBase + 3] = float16_t(hBx);
+            sPool[hBase + 4] = float16_t(hBy);
         }
     }
     barrier();
 
-    // 4b) 1D vertical 5-tap sum over [ly .. ly+4] (exact 5x5 box sum in FP32)
-    vec4 sum0 = sH0[ly + 0][lx] + sH0[ly + 1][lx] + sH0[ly + 2][lx] + sH0[ly + 3][lx] + sH0[ly + 4][lx];
-    float by  = sH1[ly + 0][lx] + sH1[ly + 1][lx] + sH1[ly + 2][lx] + sH1[ly + 3][lx] + sH1[ly + 4][lx];
+    // 4b) 1D vertical 5-tap sum over [ly .. ly+4] (cancels 8.0^2 = 64x FP16 pre-scale)
+    float Sxx = 0.0, Syy = 0.0, Sxy = 0.0, bx = 0.0, by = 0.0;
+    for (int dy = 0; dy <= 2 * kWinRad; dy++) {
+        int hBase = ((ly + dy) * 16 + lx) * 5;
+        Sxx += float(sPool[hBase + 0]);
+        Syy += float(sPool[hBase + 1]);
+        Sxy += float(sPool[hBase + 2]);
+        bx  += float(sPool[hBase + 3]);
+        by  += float(sPool[hBase + 4]);
+    }
 
-    const float invN = 1.0 / float((2 * kWinRad + 1) * (2 * kWinRad + 1));
-    float Sxx = sum0.x * invN;
-    float Syy = sum0.y * invN;
-    float Sxy = sum0.z * invN;
-    float bx  = sum0.w * invN;
-    by *= invN;
+    const float invN = (1.0 / float((2 * kWinRad + 1) * (2 * kWinRad + 1))) * (1.0 / 64.0);
+    Sxx *= invN;
+    Syy *= invN;
+    Sxy *= invN;
+    bx  *= invN;
+    by  *= invN;
 
     float trace = Sxx + Syy;
     float reg = max(0.06 * trace, 1e-4);
@@ -174,16 +204,12 @@ void main() {
     sMv[ly + 1][lx + 1] = mvNew;
     barrier();
 
-    float16_t lC = sCur[ly + 4][lx + 4];
-    float16_t wL = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sCur[ly + 4][lx + 3]));
-    float16_t wR = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sCur[ly + 4][lx + 5]));
-    float16_t wU = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sCur[ly + 3][lx + 4]));
-    float16_t wD = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sCur[ly + 5][lx + 4]));
-    f16vec2 mvAvg = (sMv[ly + 1][lx] * wL + sMv[ly + 1][lx + 2] * wR + sMv[ly][lx + 1] * wU + sMv[ly + 2][lx + 1] * wD + mvNew)
-                  / (wL + wR + wU + wD + float16_t(1.0));
+    f16vec4 w4 = f16vec4(unpackUnorm4x8(wPack));
+    f16vec2 mvAvg = (sMv[ly + 1][lx] * w4.x + sMv[ly + 1][lx + 2] * w4.y + sMv[ly][lx + 1] * w4.z + sMv[ly + 2][lx + 1] * w4.w + mvNew)
+                  / (w4.x + w4.y + w4.z + w4.w + float16_t(1.0));
     f16vec2 mvOut = clamp(mix(mvNew, mvAvg, smoothW), f16vec2(-0.5), f16vec2(0.5));
 
-    // 6) Optional fused 5-tap cross median filter + 0.06 px static flow deadzone in pure f16vec2 LM
+    // 6) Optional fused 5-tap cross median filter + Q2 C1 smoothstep soft deadzone in pure f16vec2 LM
     if (doMedian) {
         barrier();
         sMv[ly + 1][lx + 1] = mvOut;
@@ -196,9 +222,7 @@ void main() {
             sMv[ly + 2][lx + 1]
         ), f16vec2(-0.5), f16vec2(0.5));
         vec2 mvPx = vec2(mvOut) * vec2(float(pc.w), float(pc.h));
-        if (dot(mvPx, mvPx) < 0.0036) {
-            mvOut = f16vec2(0.0);
-        }
+        mvOut *= float16_t(smoothstep(0.0009, 0.0064, dot(mvPx, mvPx)));
     }
 
     ivec2 gid = wgOrigin + ivec2(lx, ly);

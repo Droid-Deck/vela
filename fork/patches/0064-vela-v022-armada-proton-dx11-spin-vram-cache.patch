@@ -1,0 +1,1035 @@
+diff --git a/OptiScaler/hooks/Vulkan_Hooks.cpp b/OptiScaler/hooks/Vulkan_Hooks.cpp
+index 51bcf80..972ae67 100644
+--- a/OptiScaler/hooks/Vulkan_Hooks.cpp
++++ b/OptiScaler/hooks/Vulkan_Hooks.cpp
+@@ -81,6 +81,41 @@ static HWND ResolveOverlayHwnd()
+ // Devices created while hooked, their destroy goes through the hook too
+ static std::mutex _hookedDevicesMutex;
+ static std::unordered_set<uint64_t> _hookedDevices;
++// D3D11/D3D12 (DXVK/vkd3d-proton) owned Vulkan devices & swapchains — never hooked for VK overlay/FG
++static std::unordered_set<uint64_t> _d3dDevices;
++static std::unordered_set<uint64_t> _d3dSwapchains;
++
++static bool IsD3DDevice(VkDevice device)
++{
++    if (device == VK_NULL_HANDLE)
++        return false;
++    std::scoped_lock lock(_hookedDevicesMutex);
++    return _d3dDevices.contains((uint64_t) device);
++}
++
++static void TrackD3DSwapchain(VkSwapchainKHR swapchain)
++{
++    if (swapchain == VK_NULL_HANDLE)
++        return;
++    std::scoped_lock lock(_hookedDevicesMutex);
++    _d3dSwapchains.insert((uint64_t) swapchain);
++}
++
++static bool IsD3DSwapchain(VkSwapchainKHR swapchain)
++{
++    if (swapchain == VK_NULL_HANDLE)
++        return false;
++    std::scoped_lock lock(_hookedDevicesMutex);
++    return _d3dSwapchains.contains((uint64_t) swapchain);
++}
++
++static bool ForgetD3DSwapchain(VkSwapchainKHR swapchain)
++{
++    if (swapchain == VK_NULL_HANDLE)
++        return false;
++    std::scoped_lock lock(_hookedDevicesMutex);
++    return _d3dSwapchains.erase((uint64_t) swapchain) > 0;
++}
+ 
+ static std::mutex _vkApiVersionMutex;
+ static std::unordered_map<VkInstance, uint32_t> _instanceApiVersions;
+@@ -236,6 +271,19 @@ static VkResult hkvkWaitForPresentKHR(VkDevice device, VkSwapchainKHR swapchain,
+ static VkResult hkvkWaitForPresent2KHR(VkDevice device, VkSwapchainKHR swapchain,
+                                        const VkPresentWait2InfoKHR* pPresentWait2Info);
+ 
++static bool IsDxgiModuleName(const std::string& name)
++{
++    return name == "dxgi.dll" || name == "d3d11.dll" || name == "d3d10core.dll" || name == "d3d12.dll" ||
++           name == "d3d12core.dll";
++}
++
++static bool IsThunkOrLoaderModuleName(const std::string& name)
++{
++    return name.empty() || name == "ntdll.dll" || name == "vulkan-1.dll" || name == "winevulkan.dll" ||
++           name == "libarm64ecfex.dll" || name == "xtajit64.dll" || name == "wow64.dll" ||
++           name == "kernelbase.dll" || name == "kernel32.dll";
++}
++
+ // Swapchain calls coming from dxvk/vkd3d-proton's DXGI based modules
+ // For those the menu is drawn on the DXGI swapchain instead
+ static bool IsDxgiBackedCaller(void* returnAddress)
+@@ -246,22 +294,62 @@ static bool IsDxgiBackedCaller(void* returnAddress)
+ 
+     auto module = Util::GetCallerModule(returnAddress);
+ 
+-    if (module == nullptr || module == dllModule)
+-        return false;
+-
+-    if (module == lastModule)
++    if (module != nullptr && module != dllModule && module == lastModule)
+         return lastResult;
+ 
+-    auto name = Util::WhoIsTheCaller(returnAddress);
+-    to_lower_in_place(name);
++    bool needStackWalk = (module == nullptr || module == dllModule);
++    std::string name;
++
++    if (!needStackWalk)
++    {
++        name = Util::WhoIsTheCaller(returnAddress);
++        to_lower_in_place(name);
++
++        if (IsDxgiModuleName(name))
++        {
++            lastModule = module;
++            lastResult = true;
++            LOG_DEBUG("Swapchain caller: {}, DXGI backed: true", name);
++            return true;
++        }
++
++        if (IsThunkOrLoaderModuleName(name))
++        {
++            needStackWalk = true;
++        }
++        else
++        {
++            lastModule = module;
++            lastResult = false;
++            LOG_DEBUG("Swapchain caller: {}, DXGI backed: false", name);
++            return false;
++        }
++    }
+ 
+-    lastModule = module;
+-    lastResult = name == "dxgi.dll" || name == "d3d11.dll" || name == "d3d10core.dll" || name == "d3d12.dll" ||
+-                 name == "d3d12core.dll";
++    // ARM64EC / Wine 11 (armada-proton / FEX) thunks and winevulkan stubs can sit between
++    // dxvk/vkd3d-proton and our detoured hook; walk up to 8 stack frames to identify the real caller.
++    if (needStackWalk)
++    {
++        void* frames[8] {};
++        const USHORT captured = RtlCaptureStackBackTrace(1, 8, frames, nullptr);
++        for (USHORT i = 0; i < captured; ++i)
++        {
++            auto frameMod = Util::GetCallerModule(frames[i]);
++            if (frameMod == nullptr || frameMod == dllModule)
++                continue;
+ 
+-    LOG_DEBUG("Swapchain caller: {}, DXGI backed: {}", name, lastResult);
++            auto frameName = Util::WhoIsTheCaller(frames[i]);
++            to_lower_in_place(frameName);
+ 
+-    return lastResult;
++            if (IsDxgiModuleName(frameName))
++            {
++                LOG_DEBUG("Swapchain stack caller[{}]: {}, DXGI backed: true (via {})", i, frameName, name);
++                return true;
++            }
++        }
++    }
++
++    return false;
+ }
+ 
+ // The game's low latency calls go to the low latency inputs, nullptr for the other functions. dxvk and vkd3d-proton
+@@ -694,6 +782,7 @@ static void hkvkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAll
+         {
+             std::scoped_lock lock(_hookedDevicesMutex);
+             _hookedDevices.erase((uint64_t) device);
++            _d3dDevices.erase((uint64_t) device);
+         }
+         // Its swapchains are already destroyed, the low latency output must not use one
+         if (device == _lowLatency2Device)
+@@ -806,14 +895,18 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
+         _fifoLatestReadyDevice = *pDevice;
+     }
+ 
++    const bool isD3DDevice = State::Instance().creatingD3DDevice || IsDxgiBackedCaller(_ReturnAddress());
++
+     if (result == VK_SUCCESS)
+     {
+         std::scoped_lock lock(_hookedDevicesMutex);
+         DeferredRelease::DropOwnersExcept(_hookedDevices);
+         _hookedDevices.insert((uint64_t) *pDevice);
++        if (isD3DDevice)
++            _d3dDevices.insert((uint64_t) *pDevice);
+     }
+ 
+-    if (result == VK_SUCCESS && fg != nullptr)
++    if (result == VK_SUCCESS && fg != nullptr && !isD3DDevice)
+     {
+         fg->OnDeviceCreated(*pDevice);
+         HookDevice(*pDevice);
+@@ -822,21 +915,18 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
+ 
+     if (result == VK_SUCCESS && Config::Instance()->OverlayMenu.value_or_default())
+     {
+-        if (!State::Instance().vulkanSkipHooks)
++        if (!State::Instance().vulkanSkipHooks && !isD3DDevice)
+         {
+             // Disabled to prevent unnecessary object release
+             // MenuOverlayVk::DestroyVulkanObjects(false);
+ 
+             HookDevice(*pDevice);
+ 
+-            if (!State::Instance().creatingD3DDevice)
+-            {
+-                _PD = physicalDevice;
+-                LOG_DEBUG("_PD captured: {0:X}", (UINT64) _PD);
+-                _device = *pDevice;
+-                LOG_DEBUG("_device captured: {0:X}", (UINT64) _device);
+-                MenuOverlayVk::DeviceCreated(_device, &localCreateInfo);
+-            }
++            _PD = physicalDevice;
++            LOG_DEBUG("_PD captured: {0:X}", (UINT64) _PD);
++            _device = *pDevice;
++            LOG_DEBUG("_device captured: {0:X}", (UINT64) _device);
++            MenuOverlayVk::DeviceCreated(_device, &localCreateInfo);
+         }
+ 
+         ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
+@@ -941,7 +1031,20 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
+     }
+ 
+     // dxvk/vkd3d-proton presents are handled by the DXGI swapchain
+-    const bool dxgiBacked = IsDxgiBackedCaller(_ReturnAddress());
++    bool dxgiBacked = IsDxgiBackedCaller(_ReturnAddress());
++    if (!dxgiBacked && pPresentInfo != nullptr)
++    {
++        for (uint32_t i = 0; i < pPresentInfo->swapchainCount; ++i)
++        {
++            if (IsD3DSwapchain(pPresentInfo->pSwapchains[i]))
++            {
++                dxgiBacked = true;
++                break;
++            }
++        }
++    }
++    if (!dxgiBacked && State::Instance().swapchainApi != Vulkan && State::Instance().currentSwapchain != nullptr)
++        dxgiBacked = true;
+ 
+     if (!dxgiBacked)
+     {
+@@ -1069,7 +1172,7 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
+     }
+ 
+     // dxvk/vkd3d-proton swapchains get the menu on the DXGI swapchain
+-    const bool dxgiBacked = IsDxgiBackedCaller(_ReturnAddress());
++    const bool dxgiBacked = IsD3DDevice(device) || IsDxgiBackedCaller(_ReturnAddress());
+ 
+     // Menu blur copies the swapchain image
+     VkSwapchainCreateInfoKHR localCreateInfo {};
+@@ -1213,11 +1316,14 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
+         }
+     }
+ 
++    if (result == VK_SUCCESS && dxgiBacked && pSwapchain != nullptr && *pSwapchain != VK_NULL_HANDLE)
++        TrackD3DSwapchain(*pSwapchain);
++
+     if (result == VK_SUCCESS && lowLatencySwapchain)
+         VulkanHooks::SetLowLatencySwapchain(*pSwapchain);
+ 
+     if (result == VK_SUCCESS && device != VK_NULL_HANDLE && pCreateInfo != nullptr && *pSwapchain != VK_NULL_HANDLE &&
+-        !State::Instance().vulkanSkipHooks && !dxgiBacked)
++        _PD != VK_NULL_HANDLE && _instance != VK_NULL_HANDLE && !State::Instance().vulkanSkipHooks && !dxgiBacked)
+     {
+         State::Instance().screenWidth = static_cast<float>(pCreateInfo->imageExtent.width);
+         State::Instance().screenHeight = static_cast<float>(pCreateInfo->imageExtent.height);
+@@ -1245,6 +1351,7 @@ static void hkvkDestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, c
+ {
+     // Forgotten first on every path, the game's swapchain can reuse the handle
+     if ((swapchain != VK_NULL_HANDLE && ForgetPassThroughSwapchain(device, swapchain)) ||
++        (swapchain != VK_NULL_HANDLE && ForgetD3DSwapchain(swapchain)) || IsD3DDevice(device) ||
+         FromFGOutput(_ReturnAddress()))
+     {
+         o_DestroySwapchainKHR(device, swapchain, pAllocator);
+@@ -1306,6 +1413,9 @@ VALIDATE_HOOK(hkvkAcquireNextImageKHR, PFN_vkAcquireNextImageKHR)
+ static VkResult hkvkAcquireNextImageKHR(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+                                         VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex)
+ {
++    if (IsD3DDevice(device))
++        return o_AcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, pImageIndex);
++
+     if (auto fg = State::Instance().currentVkFG;
+         fg != nullptr && fg->OwnsSwapchain(swapchain) && !FromFGOutput(_ReturnAddress()))
+     {
+@@ -1322,6 +1432,9 @@ VALIDATE_HOOK(hkvkAcquireNextImage2KHR, PFN_vkAcquireNextImage2KHR)
+ static VkResult hkvkAcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR* pAcquireInfo,
+                                          uint32_t* pImageIndex)
+ {
++    if (IsD3DDevice(device))
++        return o_AcquireNextImage2KHR(device, pAcquireInfo, pImageIndex);
++
+     if (auto fg = State::Instance().currentVkFG; fg != nullptr && pAcquireInfo != nullptr &&
+                                                  fg->OwnsSwapchain(pAcquireInfo->swapchain) &&
+                                                  !FromFGOutput(_ReturnAddress()))
+diff --git a/OptiScaler/menu/menu_overlay_vk.cpp b/OptiScaler/menu/menu_overlay_vk.cpp
+index 5603339..a70a2ab 100644
+--- a/OptiScaler/menu/menu_overlay_vk.cpp
++++ b/OptiScaler/menu/menu_overlay_vk.cpp
+@@ -82,11 +82,12 @@ static void CreateVulkanObjects(VkDevice device, VkPhysicalDevice pd, VkInstance
+ {
+     LOG_FUNC();
+ 
+-    if (device == VK_NULL_HANDLE || pCreateInfo == nullptr || *pSwapchain == VK_NULL_HANDLE)
++    if (device == VK_NULL_HANDLE || pd == VK_NULL_HANDLE || instance == VK_NULL_HANDLE || pCreateInfo == nullptr ||
++        pSwapchain == nullptr || *pSwapchain == VK_NULL_HANDLE)
+     {
+-        LOG_WARN(
+-            "device({0:X}) == VK_NULL_HANDLE || pCreateInfo({1:X}) == nullptr || *pSwapchain({2:X}) == VK_NULL_HANDLE",
+-            (UINT64) device, (UINT64) pCreateInfo, (UINT64) *pSwapchain);
++        LOG_WARN("Skipping CreateVulkanObjects: device({:X}) pd({:X}) instance({:X}) pCreateInfo({:X}) pSwapchain({:X})",
++                 (UINT64) device, (UINT64) pd, (UINT64) instance, (UINT64) pCreateInfo,
++                 pSwapchain != nullptr ? (UINT64) *pSwapchain : 0ULL);
+         return;
+     }
+ 
+@@ -736,6 +737,14 @@ void MenuOverlayVk::CreateSwapchain(VkDevice device, VkPhysicalDevice pd, VkInst
+ {
+     LOG_FUNC();
+ 
++    if (device == VK_NULL_HANDLE || pd == VK_NULL_HANDLE || instance == VK_NULL_HANDLE || pCreateInfo == nullptr ||
++        pSwapchain == nullptr || *pSwapchain == VK_NULL_HANDLE)
++    {
++        LOG_WARN("Skipping MenuOverlayVk::CreateSwapchain: invalid Vulkan handle(s) device={:X} pd={:X} instance={:X}",
++                 (UINT64) device, (UINT64) pd, (UINT64) instance);
++        return;
++    }
++
+     if (OnOtherWindow(hwnd))
+     {
+         LOG_DEBUG("Menu is on window {:X}, skipping swapchain of {:X}", (UINT64) MenuOverlayBase::Handle(),
+diff --git a/OptiScaler/upscalers/sgsr3/AnfSpv.h b/OptiScaler/upscalers/sgsr3/AnfSpv.h
+index 935baf7..27eab8a 100644
+--- a/OptiScaler/upscalers/sgsr3/AnfSpv.h
++++ b/OptiScaler/upscalers/sgsr3/AnfSpv.h
+@@ -151,9 +151,9 @@ inline constexpr uint32_t kPre[] = {
+ 0x0003001d, 0x0000028f, 0x0000028e, 0x0003001e, 0x00000290, 0x0000028f, 0x00040020, 0x0000028d,
+ 0x000014e5, 0x00000290, 0x00040020, 0x00000291, 0x00000007, 0x0000028d, 0x00040020, 0x00000293,
+ 0x00000009, 0x0000005a, 0x00040020, 0x000002cd, 0x000014e5, 0x0000028e, 0x00090019, 0x000002e1,
+-0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000002, 0x00000001, 0x00040020,
++0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000002, 0x00000002, 0x00040020,
+ 0x000002e2, 0x00000000, 0x000002e1, 0x0004003b, 0x000002e2, 0x000002e3, 0x00000000, 0x00090019,
+-0x000002eb, 0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000002, 0x00000006,
++0x000002eb, 0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000002, 0x00000007,
+ 0x00040020, 0x000002ec, 0x00000000, 0x000002eb, 0x0004003b, 0x000002ec, 0x000002ed, 0x00000000,
+ 0x0004002b, 0x00000008, 0x000002f4, 0x00000008, 0x0006002c, 0x000000c2, 0x000002f5, 0x000002f4,
+ 0x000002f4, 0x00000050, 0x0004003b, 0x00000076, 0x000002f6, 0x00000000, 0x00050036, 0x00000002,
+diff --git a/OptiScaler/upscalers/sgsr3/AnfVkBridge.h b/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
+index 1752930..42e1319 100644
+--- a/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
++++ b/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
+@@ -23,6 +23,7 @@
+ 
+ #include "AnfSpv.h"
+ #include "Dx12Unwrap.h"
++#include "VelaVkPipeCache.h"
+ #include "vela_npu_abi.h"
+ #include "vela_npu_ext.h"
+ #include "../VelaFgMetaEmitter.h"
+@@ -220,6 +221,7 @@ class AnfVkBridge
+                 vkDestroyPipeline(_vk, _postPipe, nullptr);
+             if (_rsPipe)
+                 vkDestroyPipeline(_vk, _rsPipe, nullptr);
++            _pipeCache.destroy(_vk, PipeCacheFns(), true);
+             if (_rsLayout)
+                 vkDestroyPipelineLayout(_vk, _rsLayout, nullptr);
+             if (_rsDsl)
+@@ -291,6 +293,8 @@ class AnfVkBridge
+         _kicks = 0;
+         _layer = 0;
+         _zbase = 0;
++        _npuUpFrame = 0;
++        _dummyBytes = 0;
+         _pend = false;
+         _cleared = false;
+     }
+@@ -408,6 +412,10 @@ class AnfVkBridge
+         vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+         return vkCreateImageView(_vk, &vi, nullptr, &o.view) == VK_SUCCESS;
+     }
++    static vela_pcache::Fns PipeCacheFns()
++    {
++        return { vkCreatePipelineCache, vkDestroyPipelineCache, vkGetPipelineCacheData };
++    }
+     VkPipeline MkPipe(const uint32_t* code, size_t bytes, VkPipelineLayout pl)
+     {
+         VkShaderModuleCreateInfo mi { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+@@ -423,7 +431,7 @@ class AnfVkBridge
+         ci.stage.pName = "main";
+         ci.layout = pl;
+         VkPipeline p = VK_NULL_HANDLE;
+-        if (vkCreateComputePipelines(_vk, VK_NULL_HANDLE, 1, &ci, nullptr, &p) != VK_SUCCESS)
++        if (vkCreateComputePipelines(_vk, _pipeCache.handle, 1, &ci, nullptr, &p) != VK_SUCCESS)
+             p = VK_NULL_HANDLE;
+         vkDestroyShaderModule(_vk, mod, nullptr);
+         return p;
+@@ -463,12 +471,21 @@ class AnfVkBridge
+         if (!lay(_preDsl, sizeof(PrePush), _preLayout) || !lay(_postDsl, sizeof(PostPush), _postLayout) ||
+             (_resample && !lay(_rsDsl, sizeof(RsPush), _rsLayout)))
+             return Fail("pipeline layouts");
++        {
++            VkPhysicalDeviceProperties props {};
++            vkGetPhysicalDeviceProperties(_physical, &props);
++            uint32_t bHash = vela_pcache::fnv1a_step(2166136261u, AnfSpv::kPre, sizeof AnfSpv::kPre);
++            bHash = vela_pcache::fnv1a_step(bHash, AnfSpv::kPost16, sizeof AnfSpv::kPost16);
++            bHash = vela_pcache::fnv1a_step(bHash, AnfSpv::kResample16, sizeof AnfSpv::kResample16);
++            _pipeCache.init(_vk, PipeCacheFns(), "sgsr3_anf", props, bHash);
++        }
+         _prePipe = MkPipe(AnfSpv::kPre, sizeof AnfSpv::kPre, _preLayout);
+         _postPipe = MkPipe(AnfSpv::kPost16, sizeof AnfSpv::kPost16, _postLayout);
+         if (!_prePipe || !_postPipe)
+             return Fail("compute pipelines (BDA / int64 shaders)");
+         if (_resample && !(_rsPipe = MkPipe(AnfSpv::kResample16, sizeof AnfSpv::kResample16, _rsLayout)))
+             return Fail("resample pipeline");
++        _pipeCache.save(_vk, PipeCacheFns(), false);
+         const VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 10 * Ring }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 7 * Ring } };
+         VkDescriptorPoolCreateInfo dp { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+         dp.maxSets = 4 * Ring;
+@@ -509,11 +526,14 @@ class AnfVkBridge
+         // Binding 4 (uFeat/oFeat) is declared but unused in kPre/kPost16; a 1x1 dummy frees ~16.6 MB VRAM at 1080p!
+         if (!MkImage(VK_FORMAT_R32_SFLOAT, 1, 1, _featDummy))
+             return Fail("feature dummy image");
+-        if (!MkImage(VK_FORMAT_R32G32B32A32_SFLOAT, _rw, _rh, _colLR) || !MkImage(VK_FORMAT_R32G32_SFLOAT, _rw, _rh, _mvLR))
++        // FP16 LR colour + MV intermediates (saves 5.9 MiB @ 1080p / 10.6 MiB @ 1440p; matches kPre Rgba16f/Rg16f)
++        if (!MkImage(VK_FORMAT_R16G16B16A16_SFLOAT, _rw, _rh, _colLR) || !MkImage(VK_FORMAT_R16G16_SFLOAT, _rw, _rh, _mvLR))
+             return Fail("LR images");
+         // stand-in network buffer (zero out): in = canvas x 32 B, out = canvas x 16 B (net grid canvas/2 x 64 B)
++        // Freed once _layer == 2 && _zbase != 0 has settled past NR+2 frames (saves 23.7 / 42.2 MiB HOST_VISIBLE).
+         _dummyOut = (VkDeviceSize) _cw * _ch * 32;
+         const VkDeviceSize dsz = _dummyOut + (VkDeviceSize) _cw * _ch * 16;
++        _dummyBytes = dsz;
+         if (!MkBuf(dsz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, _dummy))
+             return Fail("stand-in buffer");
+         std::memset(_dummy.map, 0, (size_t) dsz);
+@@ -719,7 +739,10 @@ class AnfVkBridge
+         if (h[0] && h[1])
+             cl->SetDescriptorHeaps(2, h);
+         if (_dummyRs)
++        {
+             cl->SetComputeRootSignature(_dummyRs);
++            cl->SetGraphicsRootSignature(_dummyRs);
++        }
+     }
+ 
+     // ---- NPU markers (the layer's vkCmdUpdateBuffer route)
+@@ -796,6 +819,8 @@ class AnfVkBridge
+             {
+                 if (a.status == VELA_NPU_ACK_OK && (caps & VELA_NPU_CAP_ZEROCOPY) && (caps & VELA_NPU_CAP_BDA) && _zbase)
+                 {
++                    if (_layer != 2)
++                        _npuUpFrame = _frames;
+                     _layer = 2;
+                     LOG_INFO("Vela ANF: NPU up, family {} (frame {}), zero-copy in @{} out @{} (16 B units)", _family, _frames, _qin, _qout);
+                 }
+@@ -1023,6 +1048,20 @@ class AnfVkBridge
+             _probeFrame = _frames;
+         }
+         const bool npu = _layer == 2 && _zbase != 0;
++        // Free the 23.7 / 42.2 MiB HOST_VISIBLE stand-in buffer once NPU is stably up and all in-flight frames
++        // that could reference _dummy.addr have retired (NR + 2 frames).
++        if (npu && _dummy.buf != VK_NULL_HANDLE && _frames >= _npuUpFrame + NR + 2)
++        {
++            vkDestroyBuffer(_vk, _dummy.buf, nullptr);
++            vkFreeMemory(_vk, _dummy.mem, nullptr);
++            _dummy = Buf {};
++            LOG_INFO("Vela ANF: freed stand-in buffer ({:.1f} MiB) after NPU came up",
++                     double(_dummyBytes) / (1024.0 * 1024.0));
++        }
++        // If NPU temporarily dropped after _dummy was freed, keep probing without touching freed BDA memory
++        // (SGSR3Feature_Dx12 renders SGSR 2 during !NpuUp()).
++        if (!npu && _dummy.buf == VK_NULL_HANDLE)
++            return;
+         // anf3 (late NPU result, DESIGN.md 'one-frame-late machinery', as FSR 4): frame N waits for the kick of frame N-1 (long done: the
+         // rest of N-1 and the game's work up to the upscale ran meanwhile), runs post(N-1) into frame N's output (+1 frame latency),
+         // then pre(N) and the kick of N. The math per frame is the same as the synchronous order; only the output is one frame older.
+@@ -1031,7 +1070,7 @@ class AnfVkBridge
+         const bool hadPend = late && _pend;  // a reset still waits for the kick in flight (the layer holds its slot until the WAIT)
+         const VkDeviceAddress inAddr = npu ? _zbase + VkDeviceAddress(_qin) * 16 : _dummy.addr;
+         const VkDeviceAddress outAddr = npu ? _zbase + VkDeviceAddress(_qout) * 16 : _dummy.addr + _dummyOut;
+-        const VkDeviceAddress zeroNet = _dummy.addr + _dummyOut;
++        const VkDeviceAddress zeroNet = (_dummy.buf != VK_NULL_HANDLE) ? (_dummy.addr + _dummyOut) : outAddr;
+         const uint32_t si = (uint32_t) (_frames % Ring);
+         VkDescriptorSet ps = _preSet[si], qs = _postSet[si];
+ 
+@@ -1218,6 +1257,9 @@ class AnfVkBridge
+     Own _hist[2], _featDummy, _colLR, _mvLR, _t2R, _tmpR;
+     Buf _dummy, _markers;
+     VkDeviceSize _dummyOut = 0;
++    VkDeviceSize _dummyBytes = 0;
++    uint64_t _npuUpFrame = 0;
++    vela_pcache::DiskCache _pipeCache;
+     VkImage _dimg = VK_NULL_HANDLE;
+     VkDeviceMemory _dmem = VK_NULL_HANDLE;
+     using ViewKey = std::tuple<uint64_t, int, int>;
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4VkBridge.h b/OptiScaler/upscalers/sgsr3/Fsr4VkBridge.h
+index 08aabdc..f172e0e 100644
+--- a/OptiScaler/upscalers/sgsr3/Fsr4VkBridge.h
++++ b/OptiScaler/upscalers/sgsr3/Fsr4VkBridge.h
+@@ -302,7 +302,10 @@ class Fsr4VkBridge : public Fsr4VkCore
+         ID3D12DescriptorHeap* h[2] = { _dummyHeap[0], _dummyHeap[1] };
+         cl->SetDescriptorHeaps(2, h);
+         if (_dummyRs)
++        {
+             cl->SetComputeRootSignature(_dummyRs);
++            cl->SetGraphicsRootSignature(_dummyRs);
++        }
+         if (!_heapLogged)
+             LOG_INFO("Vela FSR 4 VK: descriptor heaps + root signature handed back to vkd3d-proton after the provider");
+         _heapLogged = true;
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h b/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
+index faaca48..4c7c598 100644
+--- a/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
++++ b/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
+@@ -11,6 +11,7 @@
+ #include <proxies/Ntdll_Proxy.h>
+ #include <Util.h>
+ #include <vulkan/vulkan.h>
++#include "VelaVkPipeCache.h"
+ 
+ #include <algorithm>
+ #include <cstdint>
+@@ -615,6 +616,8 @@ class Fsr4VkCore
+         }
+         _ctx = nullptr;
+         MvRelease();
++        if (_vk != VK_NULL_HANDLE)
++            _pipeCache.destroy(_vk, PipeCacheFns(), true);
+         _ready = false;
+         _frames = 0;
+         // the provider DLL stays loaded (contexts of other features may still use it)
+@@ -788,10 +791,26 @@ class Fsr4VkCore
+         return false;
+     }
+ 
++    static vela_pcache::Fns PipeCacheFns()
++    {
++        return { vkCreatePipelineCache, vkDestroyPipelineCache, vkGetPipelineCacheData };
++    }
++
++    void EnsurePipeCache()
++    {
++        if (_pipeCache.handle != VK_NULL_HANDLE || _vk == VK_NULL_HANDLE || _physical == VK_NULL_HANDLE)
++            return;
++        VkPhysicalDeviceProperties props {};
++        vkGetPhysicalDeviceProperties(_physical, &props);
++        uint32_t bHash = vela_pcache::fnv1a_step(2166136261u, Fsr4Vk::kMvPrepSpv, sizeof(Fsr4Vk::kMvPrepSpv));
++        _pipeCache.init(_vk, PipeCacheFns(), "fsr4_vkcore", props, bHash);
++    }
++
+     bool MvInit()
+     {
+         if (_mvPipe != VK_NULL_HANDLE)
+             return true;
++        EnsurePipeCache();
+         VkSamplerCreateInfo si { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+         si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+         si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+@@ -827,13 +846,14 @@ class Fsr4VkCore
+         ci.stage.module = mod;
+         ci.stage.pName = "main";
+         ci.layout = _mvPl;
+-        const VkResult vr = vkCreateComputePipelines(_vk, VK_NULL_HANDLE, 1, &ci, nullptr, &_mvPipe);
++        const VkResult vr = vkCreateComputePipelines(_vk, _pipeCache.handle, 1, &ci, nullptr, &_mvPipe);
+         vkDestroyShaderModule(_vk, mod, nullptr);
+         if (vr != VK_SUCCESS)
+         {
+             _mvPipe = VK_NULL_HANDLE;
+             return MvFail("compute pipeline");
+         }
++        _pipeCache.save(_vk, PipeCacheFns(), false);
+         const VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MvRing },
+                                              { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, MvRing } };
+         VkDescriptorPoolCreateInfo dpi { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+@@ -1091,6 +1111,7 @@ class Fsr4VkCore
+ 
+     VkDevice _vk = VK_NULL_HANDLE;
+     VkPhysicalDevice _physical = VK_NULL_HANDLE;
++    vela_pcache::DiskCache _pipeCache;
+     HMODULE _dll = nullptr;
+     Fsr4Vk::PfnCreate _create = nullptr;
+     Fsr4Vk::PfnDestroy _destroy = nullptr;
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp b/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp
+index b1f7e48..4a15e52 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp
+@@ -107,7 +107,7 @@ bool SGSR3FastVk::MakePass(Pass& p, const uint32_t* spv, size_t bytes,
+         ci.stage.module = mod;
+         ci.stage.pName = "main";
+         ci.layout = p.pl;
+-        vr = vkCreateComputePipelines(_vk, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipe);
++        vr = vkCreateComputePipelines(_vk, _pipeCache.handle, 1, &ci, nullptr, &p.pipe);
+     }
+     else
+     {
+@@ -155,7 +155,7 @@ bool SGSR3FastVk::MakePass(Pass& p, const uint32_t* spv, size_t bytes,
+         gci.pColorBlendState = &cb;
+         gci.pDynamicState = &ds;
+         gci.layout = p.pl;
+-        vr = vkCreateGraphicsPipelines(_vk, VK_NULL_HANDLE, 1, &gci, nullptr, &p.pipe);
++        vr = vkCreateGraphicsPipelines(_vk, _pipeCache.handle, 1, &gci, nullptr, &p.pipe);
+     }
+     vkDestroyShaderModule(_vk, mod, nullptr);
+     if (vr != VK_SUCCESS)
+@@ -214,6 +214,14 @@ bool SGSR3FastVk::Init(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32_t
+     VkPhysicalDeviceProperties props {};
+     vkGetPhysicalDeviceProperties(_physical, &props);
+     _tsPeriodNs = props.limits.timestampPeriod;
++    {
++        uint32_t bHash = vela_pcache::fnv1a_step(2166136261u, v1f_spv_fullscreen_vert, sizeof(v1f_spv_fullscreen_vert));
++        bHash = vela_pcache::fnv1a_step(bHash, &bitSet, sizeof(bitSet));
++        const uint32_t vKey = static_cast<uint32_t>(variant);
++        bHash = vela_pcache::fnv1a_step(bHash, &vKey, sizeof(vKey));
++        _pipeCache.init(_vk, { vkCreatePipelineCache, vkDestroyPipelineCache, vkGetPipelineCacheData },
++                        "sgsr3_fast", props, bHash);
++    }
+ 
+     bool f16 = false, fragStores = false;
+     const VkPhysicalDeviceFeatures2* feats = nullptr;
+@@ -363,6 +371,7 @@ bool SGSR3FastVk::Init(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32_t
+                                _hp ? _histT[0].format : VK_FORMAT_R8G8_UNORM };
+     if (!MakePass(_upscale, up.spv, up.bytes, ub, !_compute, upRt, _hp ? 3 : _compact ? 2 : 1))
+         return false;
++    _pipeCache.save(_vk, { vkCreatePipelineCache, vkDestroyPipelineCache, vkGetPipelineCacheData }, false);
+     _ready = true;
+     return true;
+ }
+@@ -763,6 +772,7 @@ void SGSR3FastVk::Release()
+                 vkDestroyDescriptorSetLayout(_vk, p->dsl, nullptr);
+             *p = Pass {};
+         }
++        _pipeCache.destroy(_vk, { vkCreatePipelineCache, vkDestroyPipelineCache, vkGetPipelineCacheData }, true);
+         for (Img* i : { &_mdr, &_work, &_hist[0], &_hist[1], &_histN[0], &_histN[1], &_histT[0], &_histT[1],
+                         &_depth[0], &_depth[1] })
+         {
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.h b/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.h
+index bfbb356..00f8f00 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.h
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "SGSR3Student_Vk.h"  // ID3D12DXVKInteropDevice1
++#include "VelaVkPipeCache.h"
+ 
+ #include <deque>
+ #include <d3d12.h>
+@@ -137,6 +138,7 @@ class SGSR3FastVk
+     VkSampler _point = VK_NULL_HANDLE, _linear = VK_NULL_HANDLE;
+     VkDescriptorPool _pool = VK_NULL_HANDLE;
+     VkShaderModule _vs = VK_NULL_HANDLE;
++    vela_pcache::DiskCache _pipeCache;
+     Pass _convert, _upscale;
+     VkQueryPool _queries = VK_NULL_HANDLE;
+     std::map<std::tuple<uint64_t, int, int>, VkImageView> _gameViews;  // this call's views of game images
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.cpp b/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.cpp
+index ca09a44..fe23668 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.cpp
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.cpp
+@@ -320,7 +320,7 @@ bool SGSR3StudentVk::MakePass(Pass& p, const uint32_t* spv, size_t bytes, uint32
+         ci.stage.module = mod;
+         ci.stage.pName = "main";
+         ci.layout = p.pl;
+-        vr = vkCreateComputePipelines(_vk, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipe);
++        vr = vkCreateComputePipelines(_vk, _pipeCache.handle, 1, &ci, nullptr, &p.pipe);
+     }
+     else
+     {
+@@ -368,7 +368,7 @@ bool SGSR3StudentVk::MakePass(Pass& p, const uint32_t* spv, size_t bytes, uint32
+         gci.pColorBlendState = &cb;
+         gci.pDynamicState = &ds;
+         gci.layout = p.pl;
+-        vr = vkCreateGraphicsPipelines(_vk, VK_NULL_HANDLE, 1, &gci, nullptr, &p.pipe);
++        vr = vkCreateGraphicsPipelines(_vk, _pipeCache.handle, 1, &gci, nullptr, &p.pipe);
+     }
+     vkDestroyShaderModule(_vk, mod, nullptr);
+     if (vr != VK_SUCCESS)
+@@ -429,6 +429,15 @@ bool SGSR3StudentVk::Init(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32
+     VkPhysicalDeviceProperties props {};
+     vkGetPhysicalDeviceProperties(_physical, &props);
+     _tsPeriodNs = props.limits.timestampPeriod;
++    {
++        uint32_t bHash = vela_pcache::fnv1a_step(2166136261u, st_spv_fullscreen_vert, sizeof(st_spv_fullscreen_vert));
++        bHash = vela_pcache::fnv1a_str(Fp16Recipe().model.c_str(), bHash);
++#ifdef VELA_HAVE_Q8
++        bHash = vela_pcache::fnv1a_str(Q8Recipe().model.c_str(), bHash);
++#endif
++        _pipeCache.init(_vk, { vkCreatePipelineCache, vkDestroyPipelineCache, vkGetPipelineCacheData },
++                        "sgsr3_student", props, bHash);
++    }
+ 
+     // what vkd3d-proton enabled on its VkDevice (the student's SPIR-V declares Float16)
+     bool f16 = false, dynRendering = false, haveV12 = false;
+@@ -567,6 +576,7 @@ bool SGSR3StudentVk::Init(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32
+         if (!BuildRecipe(Fp16Recipe()))
+             return false;
+     }
++    _pipeCache.save(_vk, { vkCreatePipelineCache, vkDestroyPipelineCache, vkGetPipelineCacheData }, false);
+     _info = std::string("model ") + _r->model + ", " + _info;
+     LOG_INFO("SGSR3 student: {0}", _info);
+     _ready = true;
+@@ -1310,6 +1320,7 @@ void SGSR3StudentVk::Release()
+         if (_blit.dsl)
+             vkDestroyDescriptorSetLayout(_vk, _blit.dsl, nullptr);
+         _blit = Pass {};
++        _pipeCache.destroy(_vk, { vkCreatePipelineCache, vkDestroyPipelineCache, vkGetPipelineCacheData }, true);
+         for (auto& v : _retiring)
+             vkDestroyImageView(_vk, v.second, nullptr);
+         _retiring.clear();
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.h b/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.h
+index e2dea32..e4d9f91 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.h
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.h
+@@ -2,6 +2,7 @@
+ 
+ #include <deque>
+ #include <misc/IdentifyGpu.h>
++#include "VelaVkPipeCache.h"
+ 
+ #include <d3d12.h>
+ #include <vulkan/vulkan.h>
+@@ -218,6 +219,7 @@ class SGSR3StudentVk
+     VkSampler _point = VK_NULL_HANDLE, _linear = VK_NULL_HANDLE;
+     VkDescriptorPool _pool = VK_NULL_HANDLE;
+     VkShaderModule _vs = VK_NULL_HANDLE;
++    vela_pcache::DiskCache _pipeCache;
+     std::vector<Pass> _passes;
+     Pass _resolve, _blit;
+     VkQueryPool _queries = VK_NULL_HANDLE;
+diff --git a/OptiScaler/upscalers/sgsr3/VelaVkPipeCache.h b/OptiScaler/upscalers/sgsr3/VelaVkPipeCache.h
+new file mode 100644
+index 0000000..cae6767
+--- /dev/null
++++ b/OptiScaler/upscalers/sgsr3/VelaVkPipeCache.h
+@@ -0,0 +1,285 @@
++#pragma once
++// Crash-safe shared disk-backed VkPipelineCache helper for Vela Vulkan layers,
++// FSR 4 provider, and OptiScaler sgsr3 backends (POSIX aarch64 Linux + Win32/Wine).
++//
++// File layout: [24-byte VLPC Header] + [driver VkPipelineCache blob]
++// Header validates magic, version, buildHash, payloadSize, and CRC32 before loading.
++// Writes atomically via <path>.tmp.<pid> + fsync + rename (zero corruption on SIGKILL).
++
++#include <vulkan/vulkan.h>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++#include <vector>
++
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <direct.h>
++#include <io.h>
++#else
++#include <sys/stat.h>
++#include <sys/types.h>
++#include <unistd.h>
++#endif
++
++namespace vela_pcache {
++
++static constexpr uint32_t kMaxBlobBytes = 32u * 1024u * 1024u;
++static constexpr uint32_t kHeaderVersion = 1u;
++
++struct Header {
++  char magic[4];       // "VLPC"
++  uint32_t version;    // 1
++  uint32_t headerSize; // 24
++  uint32_t payloadSize;
++  uint32_t payloadCrc32;
++  uint32_t buildHash;
++};
++static_assert(sizeof(Header) == 24, "Header must be 24 bytes");
++
++inline uint32_t crc32(const uint8_t* data, size_t len) {
++  uint32_t c = 0xFFFFFFFFu;
++  for (size_t i = 0; i < len; ++i) {
++    c ^= data[i];
++    for (int b = 0; b < 8; ++b) {
++      c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
++    }
++  }
++  return ~c;
++}
++
++inline uint32_t fnv1a_step(uint32_t h, const void* data, size_t len) {
++  const auto* p = static_cast<const uint8_t*>(data);
++  for (size_t i = 0; i < len; ++i) {
++    h ^= p[i];
++    h *= 16777619u;
++  }
++  return h;
++}
++
++inline uint32_t fnv1a_str(const char* s, uint32_t seed = 2166136261u) {
++  return s ? fnv1a_step(seed, s, strlen(s)) : seed;
++}
++
++inline bool is_disabled() {
++  const char* v = getenv("VELA_PIPE_CACHE");
++  return v && v[0] == '0' && v[1] == '\0';
++}
++
++inline void mkdir_p(const std::string& dir) {
++  if (dir.empty()) return;
++  std::string cur;
++  cur.reserve(dir.size());
++  for (size_t i = 0; i < dir.size(); ++i) {
++    char ch = dir[i];
++    cur.push_back(ch);
++    bool isSep = (ch == '/' || ch == '\\');
++    bool atEnd = (i + 1 == dir.size());
++    if ((isSep && cur.size() > 1) || atEnd) {
++#ifdef _WIN32
++      if (cur.size() == 2 && cur[1] == ':') continue;
++      if (cur.size() == 3 && cur[1] == ':' && (cur[2] == '\\' || cur[2] == '/')) continue;
++      _mkdir(cur.c_str());
++#else
++      mkdir(cur.c_str(), 0755);
++#endif
++    }
++  }
++}
++
++inline std::string cache_dir() {
++  if (const char* env = getenv("VELA_PIPE_CACHE_DIR")) {
++    if (*env) return std::string(env);
++  }
++#ifdef _WIN32
++  if (const char* xdg = getenv("XDG_CACHE_HOME")) {
++    if (*xdg && xdg[0] == '/') return std::string("Z:") + xdg + "/vela/vk_pipe_cache";
++    if (*xdg) return std::string(xdg) + "\\vela\\vk_pipe_cache";
++  }
++  if (const char* home = getenv("HOME")) {
++    if (*home && home[0] == '/') return std::string("Z:") + home + "/.cache/vela/vk_pipe_cache";
++  }
++  if (const char* local = getenv("LOCALAPPDATA")) {
++    if (*local) return std::string(local) + "\\vela\\vk_pipe_cache";
++  }
++  return "Z:\\tmp\\vela_vk_pipe_cache";
++#else
++  if (const char* xdg = getenv("XDG_CACHE_HOME")) {
++    if (*xdg) return std::string(xdg) + "/vela/vk_pipe_cache";
++  }
++  if (const char* home = getenv("HOME")) {
++    if (*home) return std::string(home) + "/.cache/vela/vk_pipe_cache";
++  }
++  return "/tmp/vela_vk_pipe_cache";
++#endif
++}
++
++inline std::string make_path(const char* tag, const VkPhysicalDeviceProperties& props, uint32_t buildHash) {
++  std::string dir = cache_dir();
++  mkdir_p(dir);
++  uint64_t uuidLo = 0;
++  memcpy(&uuidLo, props.pipelineCacheUUID, sizeof(uuidLo));
++  char fname[160];
++  snprintf(fname, sizeof(fname), "%s_%04x_%04x_%08x_%016llx_%08x.bin",
++           tag ? tag : "vela",
++           (unsigned)props.vendorID,
++           (unsigned)props.deviceID,
++           (unsigned)props.driverVersion,
++           (unsigned long long)uuidLo,
++           (unsigned)buildHash);
++#ifdef _WIN32
++  const char sep = (dir.find('/') != std::string::npos && dir.find('\\') == std::string::npos) ? '/' : '\\';
++#else
++  const char sep = '/';
++#endif
++  if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') dir.push_back(sep);
++  return dir + fname;
++}
++
++struct Fns {
++  PFN_vkCreatePipelineCache create = nullptr;
++  PFN_vkDestroyPipelineCache destroy = nullptr;
++  PFN_vkGetPipelineCacheData getData = nullptr;
++};
++
++struct DiskCache {
++  VkPipelineCache handle = VK_NULL_HANDLE;
++  std::string path;
++  uint32_t buildHash = 0;
++  size_t loadedBytes = 0;
++  size_t lastSavedBytes = 0;
++
++  bool init(VkDevice dev, const Fns& fns, const char* tag,
++            const VkPhysicalDeviceProperties& props, uint32_t bHash,
++            VkPipelineCacheCreateFlags flags = 0) {
++    if (!dev || !fns.create) return false;
++    buildHash = bHash;
++    loadedBytes = 0;
++    lastSavedBytes = 0;
++
++    std::vector<uint8_t> initBlob;
++    if (!is_disabled()) {
++      path = make_path(tag, props, bHash);
++      if (FILE* f = fopen(path.c_str(), "rb")) {
++        Header h{};
++        if (fread(&h, 1, sizeof(h), f) == sizeof(h) &&
++            memcmp(h.magic, "VLPC", 4) == 0 &&
++            h.version == kHeaderVersion &&
++            h.headerSize == sizeof(Header) &&
++            h.buildHash == bHash &&
++            h.payloadSize > 0 && h.payloadSize <= kMaxBlobBytes) {
++          std::vector<uint8_t> buf(h.payloadSize);
++          if (fread(buf.data(), 1, h.payloadSize, f) == h.payloadSize &&
++              crc32(buf.data(), buf.size()) == h.payloadCrc32) {
++            // Optional Vulkan 1.0 header sanity check (bytes 16..32 = vendor, device, uuid)
++            bool vkHdrOk = true;
++            if (buf.size() >= 32) {
++              uint32_t vid = 0, did = 0;
++              memcpy(&vid, buf.data() + 8, 4);
++              memcpy(&did, buf.data() + 12, 4);
++              if (vid != props.vendorID || did != props.deviceID ||
++                  memcmp(buf.data() + 16, props.pipelineCacheUUID, VK_UUID_SIZE) != 0) {
++                vkHdrOk = false;
++              }
++            }
++            if (vkHdrOk) {
++              initBlob.swap(buf);
++              loadedBytes = initBlob.size();
++              lastSavedBytes = loadedBytes;
++            }
++          }
++        }
++        fclose(f);
++      }
++    }
++
++    VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
++    ci.flags = flags;
++    ci.initialDataSize = initBlob.size();
++    ci.pInitialData = initBlob.empty() ? nullptr : initBlob.data();
++    VkResult vr = fns.create(dev, &ci, nullptr, &handle);
++    if (vr != VK_SUCCESS && !initBlob.empty()) {
++      ci.initialDataSize = 0;
++      ci.pInitialData = nullptr;
++      loadedBytes = 0;
++      lastSavedBytes = 0;
++      vr = fns.create(dev, &ci, nullptr, &handle);
++    }
++    return vr == VK_SUCCESS && handle != VK_NULL_HANDLE;
++  }
++
++  bool save(VkDevice dev, const Fns& fns, bool force = false) {
++    if (!dev || !handle || !fns.getData || path.empty() || is_disabled()) return false;
++    size_t sz = 0;
++    if (fns.getData(dev, handle, &sz, nullptr) != VK_SUCCESS) return false;
++    if (sz == 0 || sz > kMaxBlobBytes) return false;
++    if (!force && sz <= lastSavedBytes) return true;
++
++    std::vector<uint8_t> buf(sz);
++    if (fns.getData(dev, handle, &sz, buf.data()) != VK_SUCCESS || sz == 0 || sz > kMaxBlobBytes) {
++      return false;
++    }
++    buf.resize(sz);
++
++    Header h{};
++    memcpy(h.magic, "VLPC", 4);
++    h.version = kHeaderVersion;
++    h.headerSize = sizeof(Header);
++    h.payloadSize = static_cast<uint32_t>(sz);
++    h.payloadCrc32 = crc32(buf.data(), buf.size());
++    h.buildHash = buildHash;
++
++    char suffix[48];
++#ifdef _WIN32
++    snprintf(suffix, sizeof(suffix), ".tmp.%lu", (unsigned long)GetCurrentProcessId());
++#else
++    snprintf(suffix, sizeof(suffix), ".tmp.%ld", (long)getpid());
++#endif
++    std::string tmpPath = path + suffix;
++    FILE* f = fopen(tmpPath.c_str(), "wb");
++    if (!f) return false;
++    bool ok = (fwrite(&h, 1, sizeof(h), f) == sizeof(h)) &&
++              (fwrite(buf.data(), 1, buf.size(), f) == buf.size()) &&
++              (fflush(f) == 0);
++    if (ok) {
++#ifdef _WIN32
++      _commit(_fileno(f));
++#else
++      fsync(fileno(f));
++#endif
++    }
++    fclose(f);
++    if (!ok) {
++      remove(tmpPath.c_str());
++      return false;
++    }
++#ifdef _WIN32
++    if (!MoveFileExA(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
++      remove(tmpPath.c_str());
++      return false;
++    }
++#else
++    if (rename(tmpPath.c_str(), path.c_str()) != 0) {
++      remove(tmpPath.c_str());
++      return false;
++    }
++#endif
++    lastSavedBytes = sz;
++    return true;
++  }
++
++  void destroy(VkDevice dev, const Fns& fns, bool persist = true) {
++    if (persist) save(dev, fns, false);
++    if (dev && handle && fns.destroy) {
++      fns.destroy(dev, handle, nullptr);
++    }
++    handle = VK_NULL_HANDLE;
++  }
++};
++
++}  // namespace vela_pcache
+diff --git a/OptiScaler/with_dx12/dx11_with_dx12.cpp b/OptiScaler/with_dx12/dx11_with_dx12.cpp
+index 8d3cd68..c4d0837 100644
+--- a/OptiScaler/with_dx12/dx11_with_dx12.cpp
++++ b/OptiScaler/with_dx12/dx11_with_dx12.cpp
+@@ -346,14 +346,29 @@ bool Dx11WithDx12::SyncDx12ToDx11()
+ 
+     if (UseCpuWaitForDx12())
+     {
+-        // Upscaler work is short, polling avoids the event wake up latency under Wine
+-        const auto spinStart = Util::MillisecondsNow();
+-        while (Util::MillisecondsNow() - spinStart < 2.0)
++        if (Dx12FenceTextureCopy->GetCompletedValue() >= fenceValue)
++            return true;
++
++        // Avoid the legacy 2.0 ms Prime-core busy-spin loop (saves 160-420 mW on handhelds).
++        // Optional micro-spin cap via VELA_DX11_SYNC_SPIN_US (default 0 = immediate WaitForSingleObject, max 50 us default).
++        static const double spinCapMs = []() -> double
+         {
+-            if (Dx12FenceTextureCopy->GetCompletedValue() >= fenceValue)
+-                return true;
++            const char* e = std::getenv("VELA_DX11_SYNC_SPIN_US");
++            if (!e || !*e)
++                return 0.0;
++            const int us = std::clamp(std::atoi(e), 0, 2000);
++            return static_cast<double>(us) * 0.001;
++        }();
++        if (spinCapMs > 0.0)
++        {
++            const auto spinStart = Util::MillisecondsNow();
++            while (Util::MillisecondsNow() - spinStart < spinCapMs)
++            {
++                if (Dx12FenceTextureCopy->GetCompletedValue() >= fenceValue)
++                    return true;
+ 
+-            YieldProcessor();
++                YieldProcessor();
++            }
+         }
+ 
+         if (Dx12FenceTextureCopy->GetCompletedValue() >= fenceValue)

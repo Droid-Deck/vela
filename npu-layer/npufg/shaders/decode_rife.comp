@@ -17,6 +17,7 @@ layout(push_constant) uniform PC {
     int s3W;
     int s3H;
     int isU8;
+    float maskK; // 1.0 default (rife425), 1.733 for rife415 (zero-SFU rational logit shift b=+0.55)
 } pc;
 
 bool hasHalfNanOrInf(uvec2 rawFl) {
@@ -29,6 +30,8 @@ vec4 packRifeWeight(float m, uvec2 rawFl) {
         return vec4(0.0);
     }
     float mc = clamp(m, 0.0, 1.0);
+    float k = (pc.maskK > 0.0) ? pc.maskK : 1.0;
+    mc = (mc * k) / (1.0 + mc * (k - 1.0));
     return vec4(0.0, 0.0, mc, 1.0 - mc);
 }
 

@@ -90,10 +90,12 @@ struct ProviderContext {
     ffxApiMessage message = nullptr;
     std::filesystem::path assets;
     std::map<std::string,std::unique_ptr<fsr4core::QualityContext>> cores;
+    std::map<std::string,uint64_t> core_last_dispatch;
     std::unique_ptr<fsr4core::LiteContext> lite;
     std::uint32_t lite_every = 1;
     std::uint32_t lite_npu = 0;
     std::string active_preset;
+    std::string active_core_key;
     std::uint32_t forced_preset = FSR4VK_PRESET_AUTO;
     fsr4core::QualityContext* active_core = nullptr;
     uint32_t last_output_width=0,last_output_height=0;
@@ -996,10 +998,14 @@ static ffxReturnCode_t dispatchImpl(
         }
         const std::string selected_preset=selectedPreset(*provider,rw,ow);
         if(provider->version==kVersion411Id) { fv::g_render_w=rw; fv::g_render_h=rh; fv::g_render_ok=true; fv::g_net_up=selected_preset=="ultraperf"; }   // Network per dispatch (UP graphs in fv_npu.hpp)
-        // Repeated dispatches use the same owned core without a map lookup.
-        // std::map keeps the other cores alive; switching never frees in-flight work.
-        const std::string core_key = u15 ? (selected_preset + (oh == 720u && !u15_grid ? "/u15" : ("/u" + std::to_string(oh)))) : selected_preset;   // Own core per fractional grid (810/720/648/540)
-        auto* core=provider->active_preset==core_key ? provider->active_core : nullptr;
+        // Collapse byte-identical 4.1.1 bundles (native/quality/balanced/performance/drs -> 1 shared "performance" core!)
+        // while keeping report_preset for FSR4VK_QUERY_DESC_TYPE_ACTIVE_PRESET and 16-frame LRU eviction for inactive cores.
+        const std::string model_preset = (provider->version == kVersion411Id && selected_preset != "ultraperf")
+            ? std::string("performance") : selected_preset;
+        const std::string core_suffix = u15 ? (oh == 720u && !u15_grid ? "/u15" : ("/u" + std::to_string(oh))) : std::string();
+        const std::string core_key = model_preset + core_suffix;
+        const std::string report_preset = selected_preset + core_suffix;
+        auto* core=provider->active_core_key==core_key ? provider->active_core : nullptr;
         if (!core) core=provider->cores[core_key].get();
         if(!core) {
             if (!provider->device_support_checked) {
@@ -1042,12 +1048,12 @@ static ffxReturnCode_t dispatchImpl(
                         "See context=0 device negotiation or supply the optional successful device-create snapshot. Physical support is not proof of enablement.");
                 provider->device_support_checked=true;
             }
-            diagnostic(*provider,"creating model="+selected_preset+
+            diagnostic(*provider,"creating model="+model_preset+" (preset="+selected_preset+")"+
                        " exposure="+((provider->flags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE) ? "auto" : "external"));
             stage="model/pipeline creation";
             const auto build_started=std::chrono::steady_clock::now();
             const auto bucket=provider->maxUpscaleSize.width>1920 || provider->maxUpscaleSize.height>1080 ? "2160" : "1080";
-            const auto bundle=provider->assets/"general"/bucket/selected_preset;
+            const auto bundle=provider->assets/"general"/bucket/model_preset;
             fv::g_u15=u15 ? provider->u15_mode : 0;   // Read by the QualityContext constructor (K2 choice)
             auto created=std::make_unique<fsr4core::QualityContext>(provider->physicalDevice,provider->device,
                 bundle,bundle/"initializers.bin",bundle/"weights.bin",true,
@@ -1082,9 +1088,10 @@ static ffxReturnCode_t dispatchImpl(
         if(color_changed || provider->first_dispatch)
             diagnostic(*provider,std::string("color_space=")+fsr4core::color_space_name(color_space)+
                        " history_reset=1");
-        const bool force_reset=provider->pending_color_reset || provider->active_preset!=core_key ||
+        const bool force_reset=provider->pending_color_reset || provider->active_core_key!=core_key ||
                                provider->last_output_width!=ow ||
                                provider->last_output_height!=oh;
+        if (provider->active_core_key != core_key) core->invalidate_npu_layer();
         stage="dispatch recording";
         fsr4core::OptimizedConstants c{};
         const bool fsr411=provider->version==kVersion411Id;
@@ -1120,11 +1127,12 @@ static ffxReturnCode_t dispatchImpl(
         for(const auto& line : fv::take_lines())   // "Vela NPU: ..." lines of the full network
             provider_message(*provider,FFX_API_MESSAGE_TYPE_WARNING,line);
         provider->pending_color_reset=false;
-        provider->active_preset=core_key;
+        provider->active_preset=report_preset;
+        provider->active_core_key=core_key;
         provider->active_core=core;
         provider->last_output_width=ow;provider->last_output_height=oh;
         if (provider->first_dispatch) {
-            diagnostic(*provider,"preset="+selected_preset);
+            diagnostic(*provider,"preset="+selected_preset+" core="+core_key);
             diagnostic(*provider, std::string("shader_backend=") + core->shader_backend());
             diagnostic(*provider,"first dispatch recorded: "+std::to_string(rw)+"x"+
                 std::to_string(rh)+" -> "+std::to_string(ow)+"x"+std::to_string(oh));
@@ -1134,6 +1142,22 @@ static ffxReturnCode_t dispatchImpl(
             provider->first_dispatch=false;
         }
         ++provider->dispatch_successes;
+        provider->core_last_dispatch[core_key] = provider->dispatch_successes;
+        if (provider->cores.size() > 1) {
+            for (auto it = provider->cores.begin(); it != provider->cores.end(); ) {
+                if (it->first != core_key) {
+                    const auto lit = provider->core_last_dispatch.find(it->first);
+                    const uint64_t last = (lit != provider->core_last_dispatch.end()) ? lit->second : 0u;
+                    if (provider->dispatch_successes > last + 16u) {
+                        diagnostic(*provider, "evicting inactive core=" + it->first + " after 16 frames");
+                        provider->core_last_dispatch.erase(it->first);
+                        it = provider->cores.erase(it);
+                        continue;
+                    }
+                }
+                ++it;
+            }
+        }
         return FFX_API_RETURN_OK;
     } catch (const std::invalid_argument& error) {
         provider_message(*provider,FFX_API_MESSAGE_TYPE_ERROR,

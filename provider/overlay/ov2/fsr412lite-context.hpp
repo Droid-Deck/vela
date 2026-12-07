@@ -21,6 +21,7 @@
 #include "fsr412lite-npu-spv.hpp"
 #include "fsr4fu-spv.hpp"
 #include "fsr4sr4-spv.hpp"   // GPL-2.0-or-later skipped-frame kernels, separate file on purpose
+#include "vela_vk_pipe_cache.h"
 #include <iterator>
 #include <stdexcept>
 #include <cstdio>
@@ -77,7 +78,17 @@ public:
         // size, exactly like the console replayer runs (no REPLAY_SG32).
         sg32 = sg.minSubgroupSize && sg.minSubgroupSize <= 32 && sg.maxSubgroupSize >= 32 &&
                (sg.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) && !std::getenv("FSR4_LITE_NO_SG32");
-        try { build(); build_npu(); } catch (...) { release(); throw; }
+        {
+            std::uint32_t bHash = vela_pcache::fnv1a_str("fsr4_lite_v022");
+            bHash = vela_pcache::fnv1a_step(bHash, &sg32, sizeof(sg32));
+            bHash = vela_pcache::fnv1a_step(bHash, &every, sizeof(every));
+            bHash = vela_pcache::fnv1a_step(bHash, &npu, sizeof(npu));
+            const std::size_t szs[4] = {sizeof(fsr4sr4_spv::k_sr_w), sizeof(fsr4npu_spv::k_npu_select),
+                                        sizeof(fsr4npu_spv::k_npu_pack_zc), sizeof(fsr4npu_spv::k_npu_unpack_zc)};
+            bHash = vela_pcache::fnv1a_step(bHash, szs, sizeof(szs));
+            pipe_cache.init(device, pcache_fns(), "fsr4_lite", props, bHash, 0);
+        }
+        try { build(); build_npu(); pipe_cache.save(device, pcache_fns(), false); } catch (...) { release(); throw; }
     }
     LiteContext(const LiteContext&) = delete;
     LiteContext& operator=(const LiteContext&) = delete;
@@ -140,7 +151,7 @@ public:
         const std::uint32_t si = take_slot();
         set_ubo(si, c);
         if (want_async && (out_written || keep_valid)) {
-            ensure_async_images(cb, color, output);
+            ensure_async_images(cb, color, output, false);
             write_sets(si, color.view, depth.view, motion.view, output.view, color.view);
             fullb(cb);
             run(cb, pipelines[0], 0, "aux");
@@ -152,7 +163,16 @@ public:
             npu_handoff(cb, si, seq, VELA_NPU_F_ASYNC, c);
             fu_pre_frame = false;
             copy_color(cb, color);
-            if (!out_written) copy_image(cb, keep.image, output.image, kOutW, kOutH);   // switch-on: repeat the last frame once
+            if (!out_written) {
+                copy_image(cb, keep.image, output.image, kOutW, kOutH);   // switch-on: repeat the last frame once
+                keep_last_used = total_frames;
+            } else if (keep.image && total_frames > keep_last_used + kSlots + 1u) {
+                // Entry frame retired across ring: free keep (-15.8 MiB VRAM, zero vkDeviceWaitIdle!)
+                vkDestroyImageView(device, keep.view, nullptr);
+                vkDestroyImage(device, keep.image, nullptr);
+                vkFreeMemory(device, keep.memory, nullptr);
+                keep = {}; keep_format = VK_FORMAT_UNDEFINED; keep_valid = false;
+            }
             pending = true; pending_slot = si; pending_seq = seq; prev_c = c; pending_zc = frame_zc; pending_fu = frame_zc >= 0 && p_fu_k1 && fu_enabled();
             if (pending_fu) ++nstats.fu_frames;
             ++nstats.npu_frames; ++nstats.async_frames;
@@ -183,13 +203,14 @@ public:
             }
             if (net || !sr) run(cb, k2, 10, "k2");
             if (net) { sr_h = 0; sr_cp = 0; }   // K1 wrote plane 0, K2 wrote kHistory
-            if (want_async) { ensure_async_images(cb, color, output); fullb(cb); copy_image(cb, output.image, keep.image, kOutW, kOutH); keep_valid = true; }
+            if (want_async) { ensure_async_images(cb, color, output, true); fullb(cb); copy_image(cb, output.image, keep.image, kOutW, kOutH); keep_valid = true; keep_last_used = total_frames; }
             else keep_valid = false;
         }
         finish_slot(cb, si, std::move(made));
         previous_exposure = c.pre_exposure;
         initialized = true;
         ++frame;
+        ++total_frames;
         g_lite_npu_stats = nstats; g_lite_npu_mode = npu;
         return net;
     }
@@ -225,7 +246,9 @@ private:
     VkDescriptorPool pool = VK_NULL_HANDLE;
     std::array<Slot, kSlots> slots{};
     std::uint32_t next = 0;
-    std::uint64_t frame = 0;
+    std::uint64_t frame = 0, total_frames = 0, keep_last_used = 0;
+    vela_pcache::DiskCache pipe_cache{};
+    static vela_pcache::Fns pcache_fns() noexcept { return {vkCreatePipelineCache, vkDestroyPipelineCache, vkGetPipelineCacheData}; }
     float previous_exposure = 0;
     bool initialized = false;
     VkCommandBuffer current = VK_NULL_HANDLE;
@@ -238,7 +261,7 @@ private:
     OptimizedConstants prev_c{};
     LiteNpuStats nstats{};
     std::vector<std::string> lines;
-    OwnedImage tin{}, out0{}, out1{}, color_copy{}, keep{};
+    OwnedImage npu_dummy{}, tin{}, out0{}, out1{}, color_copy{}, keep{};
     struct Zc { std::uint64_t buf = 0; std::uint32_t gen = 0, q[4] = {}; VkDescriptorSet set = VK_NULL_HANDLE; };
     static constexpr int kMaxZc = 8;
     Zc zcs[kMaxZc]{}; int nzc = 0, cur_zc = -1, frame_zc = -1, pending_zc = -1;
@@ -306,7 +329,12 @@ private:
                       const OptimizedConstants& c) {
         VelaNpuCmd m{}; m.magic = VELA_NPU_MAGIC_CMD; m.version = VELA_NPU_VERSION; m.op = op; m.seq = seq;
         m.flags = flags | (c.reset ? VELA_NPU_F_RESET : 0u);
-        if (op == VELA_NPU_OP_UPSCALE) { m.flags |= VELA_NPU_F_TENSORS; m.color = npu_image(tin.image); m.output = npu_image(out0.image); m.motion = npu_image(out1.image); }
+        if (op == VELA_NPU_OP_UPSCALE) {
+            m.flags |= VELA_NPU_F_TENSORS;
+            m.color = npu_image(tin.image ? tin.image : npu_dummy.image);
+            m.output = npu_image(out0.image ? out0.image : npu_dummy.image);
+            m.motion = npu_image(out1.image ? out1.image : npu_dummy.image);
+        }
         if (op == VELA_NPU_OP_UPSCALE && frame_zc >= 0) { m.flags |= VELA_NPU_F_ZEROCOPY; m.pad0 = zcs[frame_zc].gen; }   // DX: no layer copies
         m.jitter[0] = c.jitter[0]; m.jitter[1] = c.jitter[1]; m.mvScale[0] = c.mv_scale[0]; m.mvScale[1] = c.mv_scale[1];
         m.preExposure = c.pre_exposure;
@@ -315,11 +343,33 @@ private:
         if (pr) prof_e(cb);
         slots[si].marker_mask |= 1u << k; slots[si].marker_seq[k] = seq;
     }
+    void ensure_npu_copy_images(VkCommandBuffer cb) {
+        if (tin.image) return;
+        const VkImageUsageFlags tu = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        tin = make_image(VK_FORMAT_R32_UINT, kOutW, kOutH, tu);
+        out0 = make_image(VK_FORMAT_R32_UINT, kOutW, kOutH, tu);
+        out1 = make_image(VK_FORMAT_R32_UINT, kOutW, kOutH, tu);
+        const VkClearColorValue zero{}; const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        for (auto* im : {&tin, &out0, &out1}) {
+            layout_barrier(cb, im->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            vkCmdClearColorImage(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+        }
+        VkDescriptorImageInfo ii[3] = {{VK_NULL_HANDLE, tin.view, VK_IMAGE_LAYOUT_GENERAL},
+                                       {VK_NULL_HANDLE, out0.view, VK_IMAGE_LAYOUT_GENERAL},
+                                       {VK_NULL_HANDLE, out1.view, VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet w[3]{};
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[i].dstSet = npu_set; w[i].dstBinding = i + 1u;
+            w[i].descriptorCount = 1; w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; w[i].pImageInfo = &ii[i];
+        }
+        vkUpdateDescriptorSets(device, 3, w, 0, nullptr);
+    }
     // GPU -> HTP: pack (or, test only, the GPU network + its result in the HTP output layout) then the marker
     void npu_handoff(VkCommandBuffer cb, std::uint32_t si, std::uint64_t seq, std::uint32_t flags, const OptimizedConstants& c) {
         // DX: zero-copy for async kicks only. Exact keeps 0.8.0's copy path: its GPU waits for the HTP anyway (no saving),
         // and exact+zero-copy hashed differently run to run on the test device (open finding).
         frame_zc = (g_lite_npu_loopback || !(flags & VELA_NPU_F_ASYNC)) ? -1 : cur_zc;
+        if (frame_zc < 0 || g_lite_npu_loopback) ensure_npu_copy_images(cb);
         if (g_lite_npu_loopback) {
             for (int p = 3; p <= 9; ++p) run(cb, pipelines[p], p, "net");
             run_npu(cb, p_netref, kPackGroups, "netref");
@@ -327,7 +377,7 @@ private:
             vkCmdFillBuffer(cb, scratch.buffer, 16684928, kScratchBytes - 16684928, 0);   // unpack must deliver it again
         } else {
             if (frame_zc >= 0 && fu_pre_frame) { /* Written by the prepass */ }
-            else if (frame_zc >= 0) run_zc(cb, p_pack_zc, kPackGroups, "pack", frame_zc);
+            else if (frame_zc >= 0) run_zc(cb, p_pack_zc, 60u, 34u, "pack", frame_zc);
             else run_npu(cb, p_pack, kPackGroups, "pack");
         }
         fullb(cb);
@@ -344,29 +394,34 @@ private:
         if (prof) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_lite_profile_pool, g_lite_profile_used++);
     }
     void select(VkCommandBuffer cb, std::uint32_t kick_word, std::uint32_t wait_word, std::uint64_t seq) {
-        const std::uint32_t pc[4] = {kick_word, wait_word, std::uint32_t(seq), std::uint32_t(seq >> 32)};
+        const std::uint32_t pc[4] = {kick_word >> 2u, wait_word == 0xffffffffu ? 0xffffffffu : (wait_word >> 2u),
+                                     std::uint32_t(seq), std::uint32_t(seq >> 32)};
         run_npu(cb, p_select, 1, "sel", pc);
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER}; mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &mb, 0, nullptr, 0, nullptr);
     }
-    // the GPU network (passes 3..9) or the unpack: exactly one of them gets non-zero groups (npu_select.comp)
+    // the GPU network (passes 3..9) or the unpack: exactly one of them gets non-zero groups (16B-aligned stride = 4 words!)
     void net_or_unpack(VkCommandBuffer cb, int zc) {
         const bool pr = prof_b(cb, "nz");   // the 7 indirect GPU-network dispatches (0 groups on NPU frames) + their barriers
         for (int p = 3; p <= 9; ++p) {
             barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[p]);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layouts[p], 0, 1, &slots[cur].sets[p], 0, nullptr);
-            vkCmdDispatchIndirect(cb, args_live.buffer, VkDeviceSize(p - 3) * 12);
+            vkCmdDispatchIndirect(cb, args_live.buffer, VkDeviceSize(p - 3) * 16);
         }
         barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
         if (pr) prof_e(cb);
         const bool pu = prof_b(cb, "unp");
-        if (zc >= 0) { bind_zc(cb, p_unpack_zc, zc); }
-        else { vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p_unpack);
-               vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npu_layout, 0, 1, &npu_set, 0, nullptr); }
-        vkCmdDispatchIndirect(cb, args_live.buffer, 7 * 12);
+        if (zc >= 0) {
+            bind_zc(cb, p_unpack_zc, zc);
+            vkCmdDispatchIndirect(cb, args_live.buffer, 7 * 16);    // slot 7: 2D (61, 34, 1) unpack_zc_opt
+        } else {
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p_unpack);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npu_layout, 0, 1, &npu_set, 0, nullptr);
+            vkCmdDispatchIndirect(cb, args_live.buffer, 10 * 16);   // slot 10: 1D (kUnpackGroups, 1, 1) non-ZC fallback
+        }
         if (pu) prof_e(cb);
     }
     // ---- DX (0.8.1): per-section timestamps (bench only: g_lite_profile_pool is null in the game) + zero-copy tensors
@@ -383,10 +438,10 @@ private:
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, zc_layout, 0, 2, sets, 0, nullptr);
         vkCmdPushConstants(cb, zc_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, zcs[zc].q);
     }
-    void run_zc(VkCommandBuffer cb, VkPipeline p, std::uint32_t groups, const char* name, int zc) {
+    void run_zc(VkCommandBuffer cb, VkPipeline p, std::uint32_t gx, std::uint32_t gy, const char* name, int zc) {
         barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         const bool pr = prof_b(cb, name);
-        bind_zc(cb, p, zc); vkCmdDispatch(cb, groups, 1, 1);
+        bind_zc(cb, p, zc); vkCmdDispatch(cb, gx, gy, 1);
         if (pr) prof_e(cb);
     }
     // a captured-layout pass with set 1 = the dma-buf and the zc push constants (qin, q0, q1)
@@ -409,16 +464,16 @@ private:
             barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[p]);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layouts[p], 0, 1, &slots[cur].sets[p], 0, nullptr);
-            vkCmdDispatchIndirect(cb, args_live.buffer, VkDeviceSize(p - 3) * 12);
+            vkCmdDispatchIndirect(cb, args_live.buffer, VkDeviceSize(p - 3) * 16);
         }
         barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
         if (pr) prof_e(cb);
-        const bool pk = prof_b(cb, "k1");   // exactly one of the two K1 dispatches has groups (npu_select_fu.comp)
+        const bool pk = prof_b(cb, "k1");   // exactly one of the two K1 dispatches has groups (16B-aligned slots 8 & 9!)
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[10]);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layouts[10], 0, 1, &slots[cur].sets[10], 0, nullptr);
-        vkCmdDispatchIndirect(cb, args_live.buffer, 25 * 4);
+        vkCmdDispatchIndirect(cb, args_live.buffer, 8 * 16);
         bind_fu(cb, p_fu_k1, fu_k1_layout, 10, zc);
-        vkCmdDispatchIndirect(cb, args_live.buffer, 28 * 4);
+        vkCmdDispatchIndirect(cb, args_live.buffer, 9 * 16);
         if (pk) prof_e(cb);
     }
     // ack.reserved: [0..3] caps, [8..15] VkBuffer, [16..19] gen, [20..31] in/out0/out1 in 16-byte units (vela_npu_ext.h).
@@ -458,7 +513,7 @@ private:
         layout_barrier(cb, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, input_layout);
         if (pr) prof_e(cb);
     }
-    void ensure_async_images(VkCommandBuffer cb, const Image& color, const Image& output) {
+    void ensure_async_images(VkCommandBuffer cb, const Image& color, const Image& output, bool need_keep) {
         auto mk = [&](OwnedImage& im, VkFormat& have, VkFormat f, std::uint32_t w, std::uint32_t h) {
             if (im.image && have == f) return;
             if (im.image) { vkDestroyImageView(device, im.view, nullptr); vkDestroyImage(device, im.image, nullptr); vkFreeMemory(device, im.memory, nullptr); im = {}; }
@@ -466,7 +521,7 @@ private:
             have = f; layout_barrier(cb, im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
         };
         mk(color_copy, color_copy_format, color.format, rw_, rh_);
-        mk(keep, keep_format, output.format, kOutW, kOutH);
+        if (need_keep) mk(keep, keep_format, output.format, kOutW, kOutH);
     }
     void poll_markers() {
         for (std::uint32_t i = 0; i < kSlots; ++i)
@@ -518,16 +573,18 @@ private:
     void build_npu() {
         if (!npu) return;
         const VkImageUsageFlags tu = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        tin = make_image(VK_FORMAT_R32_UINT, kOutW, kOutH, tu); out0 = make_image(VK_FORMAT_R32_UINT, kOutW, kOutH, tu);
-        out1 = make_image(VK_FORMAT_R32_UINT, kOutW, kOutH, tu);
+        // Lazy-allocate full-size tin/out0/out1 only if !CAP_ZEROCOPY (-23.7 MiB on zero-copy NPU!)
+        npu_dummy = make_image(VK_FORMAT_R32_UINT, 1, 1, tu);
         marker = make_buffer(VkDeviceSize(kSlots) * 2 * 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
         std::memset(marker.map, 0, std::size_t(kSlots) * 2 * 256);
-        args_full = make_buffer(128, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
-        args_live = make_buffer(128, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, false);
-        std::uint32_t* f = reinterpret_cast<std::uint32_t*>(args_full.map); std::memset(f, 0, 128);
-        for (int p = 3; p <= 9; ++p) for (int k = 0; k < 3; ++k) f[(p - 3) * 3 + k] = fsr4lite::kPasses[p].groups[k];
-        f[21] = kUnpackGroups; f[22] = 1; f[23] = 1;
-        for (int k = 0; k < 3; ++k) f[25 + k] = f[28 + k] = fsr4lite::kPasses[10].groups[k];   // K1 GPU / K1 fused
+        args_full = make_buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+        args_live = make_buffer(256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, false);
+        std::uint32_t* f = reinterpret_cast<std::uint32_t*>(args_full.map); std::memset(f, 0, 256);
+        // 16-byte aligned indirect triples (stride 4): slots 0..6 passes 3..9, slot 7 2D unpack_zc, slot 8 GPU K1, slot 9 fused K1, slot 10 1D unpack
+        for (int p = 3; p <= 9; ++p) for (int k = 0; k < 3; ++k) f[(p - 3) * 4 + k] = fsr4lite::kPasses[p].groups[k];
+        f[7 * 4 + 0] = 61; f[7 * 4 + 1] = 34; f[7 * 4 + 2] = 1;
+        for (int k = 0; k < 3; ++k) f[8 * 4 + k] = f[9 * 4 + k] = fsr4lite::kPasses[10].groups[k];
+        f[10 * 4 + 0] = kUnpackGroups; f[10 * 4 + 1] = 1; f[10 * 4 + 2] = 1;
         VkDescriptorSetLayoutBinding bs[7]{};
         const VkDescriptorType ty[7] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -545,7 +602,7 @@ private:
         VkDescriptorSetAllocateInfo sa{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; sa.descriptorPool = npu_pool; sa.descriptorSetCount = 1; sa.pSetLayouts = &npu_set_layout;
         check(vkAllocateDescriptorSets(device, &sa, &npu_set), "NPU descriptor set");
         VkDescriptorBufferInfo bi[4] = {{scratch.buffer, 0, VK_WHOLE_SIZE}, {marker.buffer, 0, VK_WHOLE_SIZE}, {args_full.buffer, 0, VK_WHOLE_SIZE}, {args_live.buffer, 0, VK_WHOLE_SIZE}};
-        VkDescriptorImageInfo ii[3] = {{VK_NULL_HANDLE, tin.view, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, out0.view, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, out1.view, VK_IMAGE_LAYOUT_GENERAL}};
+        VkDescriptorImageInfo ii[3] = {{VK_NULL_HANDLE, npu_dummy.view, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, npu_dummy.view, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, npu_dummy.view, VK_IMAGE_LAYOUT_GENERAL}};
         VkWriteDescriptorSet w[7]{};
         for (std::uint32_t i = 0; i < 7; ++i) { w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[i].dstSet = npu_set; w[i].dstBinding = i; w[i].descriptorCount = 1; w[i].descriptorType = ty[i]; }
         w[0].pBufferInfo = &bi[0]; w[1].pImageInfo = &ii[0]; w[2].pImageInfo = &ii[1]; w[3].pImageInfo = &ii[2];
@@ -557,12 +614,12 @@ private:
             VkComputePipelineCreateInfo pc{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
             pc.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; pc.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
             pc.stage.module = module; pc.stage.pName = "main"; pc.layout = npu_layout;
-            VkPipeline p = VK_NULL_HANDLE; const VkResult r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pc, nullptr, &p);
+            VkPipeline p = VK_NULL_HANDLE; const VkResult r = vkCreateComputePipelines(device, pipe_cache.handle, 1, &pc, nullptr, &p);
             vkDestroyShaderModule(device, module, nullptr); check(r, "NPU pipeline"); return p;
         };
         p_pack = mkp(fsr4npu_spv::k_npu_pack, sizeof fsr4npu_spv::k_npu_pack);
         p_unpack = mkp(fsr4npu_spv::k_npu_unpack, sizeof fsr4npu_spv::k_npu_unpack);
-        p_select = mkp(fsr4fu_spv::k_npu_select_fu, sizeof fsr4fu_spv::k_npu_select_fu);   // Words 0..24 as 0.8.1
+        p_select = mkp(fsr4npu_spv::k_npu_select, sizeof fsr4npu_spv::k_npu_select);
         p_netref = mkp(fsr4npu_spv::k_npu_netref, sizeof fsr4npu_spv::k_npu_netref);
         {   // DX: zero-copy pipelines (set 0 = npu_set, set 1 = the layer's dma-buf buffer)
             VkDescriptorSetLayoutBinding zb{}; zb.binding = 0; zb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; zb.descriptorCount = 1; zb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -603,7 +660,7 @@ private:
             if (b->memory) vkFreeMemory(device, b->memory, nullptr);
             *b = {};
         }
-        for (auto* im : {&tin, &out0, &out1, &color_copy, &keep}) { if (im->view) vkDestroyImageView(device, im->view, nullptr); if (im->image) vkDestroyImage(device, im->image, nullptr);
+        for (auto* im : {&npu_dummy, &tin, &out0, &out1, &color_copy, &keep}) { if (im->view) vkDestroyImageView(device, im->view, nullptr); if (im->image) vkDestroyImage(device, im->image, nullptr);
                                   if (im->memory) vkFreeMemory(device, im->memory, nullptr); *im = {}; }
     }
 
@@ -653,7 +710,7 @@ private:
         pc.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO; pc.stage.pNext = sg32 ? &rs : nullptr;
         pc.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; pc.stage.module = module; pc.stage.pName = entry; pc.layout = layout;
         VkPipeline p = VK_NULL_HANDLE;
-        const VkResult r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &pc, nullptr, &p);
+        const VkResult r = vkCreateComputePipelines(device, pipe_cache.handle, 1, &pc, nullptr, &p);
         vkDestroyShaderModule(device, module, nullptr);
         check(r, (std::string("Lite pipeline ") + entry).c_str());
         return p;
@@ -757,12 +814,12 @@ private:
         const VkClearColorValue zero{}; const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         for (auto& im : images) if (im.image) vkCmdClearColorImage(cb, im.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
         vkCmdFillBuffer(cb, scratch.buffer, 0, VK_WHOLE_SIZE, 0);
-        if (npu) for (auto* im : {&tin, &out0, &out1}) {
+        if (npu && npu_dummy.image) {
             VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_GENERAL; b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            b.image = im->image; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            b.image = npu_dummy.image; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-            vkCmdClearColorImage(cb, im->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+            vkCmdClearColorImage(cb, npu_dummy.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
         }
         const VkBufferCopy copy{0, 0, kWeightsBytes}; vkCmdCopyBuffer(cb, staging.buffer, weights.buffer, 1, &copy);
         barrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -876,6 +933,7 @@ private:
         for (auto& l : layouts) { if (l) vkDestroyPipelineLayout(device, l, nullptr); l = VK_NULL_HANDLE; }
         for (auto& l : set_layouts) { if (l) vkDestroyDescriptorSetLayout(device, l, nullptr); l = VK_NULL_HANDLE; }
         if (sampler) vkDestroySampler(device, sampler, nullptr); sampler = VK_NULL_HANDLE;
+        pipe_cache.destroy(device, pcache_fns(), true);
     }
 };
 

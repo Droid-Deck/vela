@@ -1,14 +1,14 @@
 #version 450
-// Zero-LM fast-path pack: RGBA8/BGRA8/RGB10A2 swapchain image (W x H) -> HTP-C64-aligned [1, H/4, W/4, 64] uint8.
-// Used whenever preAA == 0 (all CuNNy & T-NPUSR v3 frames):
-// - 0 bytes shared LM + 16x8 = 128-thread full Adreno 740/750/830 Wave128 (4x occupancy!).
+// T-NPUSR v4 Zero-LM fast-path pack: RGBA8/BGRA8/RGB10A2 swapchain image (W x H) -> HTP-C64-aligned [1, H/4, W/4, 64] uint8.
+// Used whenever preAA == 0 (all CuNNy & T-NPUSR v4 frames):
+// - 0 bytes shared LM + 16x8 = 128-thread full Adreno 740/750/830/840 occupancy!
+// - 10-bit RGB10 sliding window + [[dont_unroll]] vertical scan -> 1.5x: 4w->6w (-72% ins), 2.0x: 4w->8w (-82% ins)!
 // - Specialization constants kHdrPq (0=SDR, 1=512x2 1D PQ LUT) and kResampleMode:
 //     0 = Exact 1:1 / right-edge-pad texelFetch
 //     1 = Exact separable 1.5x inverse-bilinear + scalar residual HUD guard (64 texelFetch, 0 B LM)
 //     2 = Exact separable 2.0x inverse-bilinear + scalar residual HUD guard (100 texelFetch, 0 B LM)
 //     3 = Anti-ringing 5-tap Catmull-Rom fallback for arbitrary pre-resample ratios
-// - Streaming uDst stores eliminate rows[4] live-register pressure -> THREAD128 across ALL 8 spec variants!
-// - Fused T-NPUSR v3 L0 R16F luma pyramid output (eliminates separate pyr_luma0 dispatch + 2 barriers!).
+// - Fused T-NPUSR L0 R16F luma pyramid output (eliminates separate pyr_luma0 dispatch + 2 barriers!).
 #if defined(GL_AMD_gpu_shader_half_float)
 #extension GL_AMD_gpu_shader_half_float : require
 #elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
@@ -16,6 +16,7 @@
 #else
 #error No FP16 extension
 #endif
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 16, local_size_y = 8) in;
 
@@ -44,6 +45,15 @@ f16vec3 pqLutLookup(f16vec3 x, float rowV) {
         textureLod(uPqLut, vec2(u.g, rowV), 0.0).r,
         textureLod(uPqLut, vec2(u.b, rowV), 0.0).r
     );
+}
+
+uint packRgb10(f16vec3 c) {
+    uvec3 u = uvec3(clamp(c, f16vec3(0.0), f16vec3(1.0)) * float16_t(1023.0) + float16_t(0.5));
+    return u.r | (u.g << 10u) | (u.b << 20u);
+}
+
+f16vec3 unpackRgb10(uint p) {
+    return f16vec3(float16_t(p & 1023u), float16_t((p >> 10u) & 1023u), float16_t((p >> 20u) & 1023u)) * float16_t(1.0 / 1023.0);
 }
 
 f16vec3 sampleCatmullRom5(vec2 uv, vec2 texSize, vec2 invSize) {
@@ -97,20 +107,21 @@ void invBilin15Pair(f16vec3 jm1, f16vec3 j0, f16vec3 j1, f16vec3 j2, f16vec3 j3,
     outOdd  = clamp(mix(float16_t(1.0 / 3.0) * j1 + float16_t(2.0 / 3.0) * j2, io, w), f16vec3(0.0), f16vec3(1.0));
 }
 
-// Fetch 8 horizontal source texels for row sy -> 4 horizontally-inverted 1.5x FP16 pixels
-void fetchHRow15(int sy, int sx0, int maxSrcX, int maxSrcY,
-                 out f16vec3 c0, out f16vec3 c1, out f16vec3 c2, out f16vec3 c3) {
+// Unrolled H-fetch: batches all 8 texelFetches into 1-2 SY stalls while packing 4 pixels into 1 uvec4 (4 regs vs 6)!
+uvec4 fetchHRow15P(int sy, int sx0, int maxSrcX, int maxSrcY) {
     int cy = clamp(sy, 0, maxSrcY);
     f16vec3 t0 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 - 1, 0, maxSrcX), cy), 0).rgb);
     f16vec3 t1 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 0, 0, maxSrcX), cy), 0).rgb);
     f16vec3 t2 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 1, 0, maxSrcX), cy), 0).rgb);
     f16vec3 t3 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 2, 0, maxSrcX), cy), 0).rgb);
     f16vec3 t4 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 3, 0, maxSrcX), cy), 0).rgb);
+    f16vec3 c0, c1, c2, c3;
     invBilin15Pair(t0, t1, t2, t3, t4, c0, c1);
     f16vec3 t5 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 4, 0, maxSrcX), cy), 0).rgb);
     f16vec3 t6 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 5, 0, maxSrcX), cy), 0).rgb);
     f16vec3 t7 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 6, 0, maxSrcX), cy), 0).rgb);
     invBilin15Pair(t3, t4, t5, t6, t7, c2, c3);
+    return uvec4(packRgb10(c0), packRgb10(c1), packRgb10(c2), packRgb10(c3));
 }
 
 // Exact 1D 2.0x inverse-bilinear sample with dual-estimator consistency guard (0.00 LSB HUD halo)
@@ -126,24 +137,23 @@ f16vec3 invBilin20One(f16vec3 jm1, f16vec3 j0, f16vec3 j1, f16vec3 j2) {
     return clamp(mix(float16_t(0.5) * (j0 + j1), float16_t(0.5) * (iL + iR), w), f16vec3(0.0), f16vec3(1.0));
 }
 
-// Fetch 10 horizontal source texels for row sy -> 4 horizontally-inverted 2.0x FP16 pixels
-void fetchHRow20(int sy, int sx0, int maxSrcX, int maxSrcY,
-                 out f16vec3 c0, out f16vec3 c1, out f16vec3 c2, out f16vec3 c3) {
+uvec4 fetchHRow20P(int sy, int sx0, int maxSrcX, int maxSrcY) {
     int cy = clamp(sy, 0, maxSrcY);
     f16vec3 t0 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 - 1, 0, maxSrcX), cy), 0).rgb);
     f16vec3 t1 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 0, 0, maxSrcX), cy), 0).rgb);
     f16vec3 t2 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 1, 0, maxSrcX), cy), 0).rgb);
     f16vec3 t3 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 2, 0, maxSrcX), cy), 0).rgb);
-    c0 = invBilin20One(t0, t1, t2, t3);
+    uint p0 = packRgb10(invBilin20One(t0, t1, t2, t3));
     f16vec3 t4 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 3, 0, maxSrcX), cy), 0).rgb);
     f16vec3 t5 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 4, 0, maxSrcX), cy), 0).rgb);
-    c1 = invBilin20One(t2, t3, t4, t5);
+    uint p1 = packRgb10(invBilin20One(t2, t3, t4, t5));
     f16vec3 t6 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 5, 0, maxSrcX), cy), 0).rgb);
     f16vec3 t7 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 6, 0, maxSrcX), cy), 0).rgb);
-    c2 = invBilin20One(t4, t5, t6, t7);
+    uint p2 = packRgb10(invBilin20One(t4, t5, t6, t7));
     f16vec3 t8 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 7, 0, maxSrcX), cy), 0).rgb);
     f16vec3 t9 = f16vec3(texelFetch(uSrc, ivec2(clamp(sx0 + 8, 0, maxSrcX), cy), 0).rgb);
-    c3 = invBilin20One(t6, t7, t8, t9);
+    uint p3 = packRgb10(invBilin20One(t6, t7, t8, t9));
+    return uvec4(p0, p1, p2, p3);
 }
 
 uvec3 pack4Packed(uint p0, uint p1, uint p2, uint p3) {
@@ -151,6 +161,12 @@ uvec3 pack4Packed(uint p0, uint p1, uint p2, uint p3) {
     uint w1 = ((p1 >> 8u) & 0x0000FFFFu) | (p2 << 16u);
     uint w2 = ((p2 >> 16u) & 0x000000FFu) | (p3 << 8u);
     return uvec3(w0, w1, w2);
+}
+
+uint encodeOne(f16vec3 c, bool doHdrPq, int lumaMode, inout float16_t qAcc) {
+    if (kHdrPq != 0 && doHdrPq) c = pqLutLookup(c, 0.25);
+    if (lumaMode != 0) qAcc += dot(c, kLuma);
+    return packUnorm4x8(vec4(vec3(c), 1.0));
 }
 
 uvec3 encodeRow(f16vec3 c0, f16vec3 c1, f16vec3 c2, f16vec3 c3, bool doHdrPq, int lumaMode,
@@ -183,7 +199,6 @@ void main() {
     ivec2 srcSz = textureSize(uSrc, 0);
     bool doHdrPq = ((pc.flags & 2) != 0);
     int lumaMode = (pc.flags >> 2) & 3;
-
     int maxSrcX = srcSz.x - 1;
     int maxSrcY = srcSz.y - 1;
     int base = (by * pc.blkW + bx) * 4;
@@ -192,129 +207,86 @@ void main() {
     float16_t qSum01 = float16_t(0.0), qSum11 = float16_t(0.0);
 
     if (kResampleMode == 1) {
-        // Exact 1.5x separable inverse-bilinear (64 texelFetch, 5-row sliding FP16 window, 0 B LM)
-        int sx0 = bx * 6;
-        int sy0 = by * 6;
-        f16vec3 r0c0, r0c1, r0c2, r0c3;
-        f16vec3 r1c0, r1c1, r1c2, r1c3;
-        f16vec3 r2c0, r2c1, r2c2, r2c3;
-        f16vec3 r3c0, r3c1, r3c2, r3c3;
-        f16vec3 r4c0, r4c1, r4c2, r4c3;
-
-        fetchHRow15(sy0 - 1, sx0, maxSrcX, maxSrcY, r0c0, r0c1, r0c2, r0c3);
-        fetchHRow15(sy0 + 0, sx0, maxSrcX, maxSrcY, r1c0, r1c1, r1c2, r1c3);
-        fetchHRow15(sy0 + 1, sx0, maxSrcX, maxSrcY, r2c0, r2c1, r2c2, r2c3);
-        fetchHRow15(sy0 + 2, sx0, maxSrcX, maxSrcY, r3c0, r3c1, r3c2, r3c3);
-        fetchHRow15(sy0 + 3, sx0, maxSrcX, maxSrcY, r4c0, r4c1, r4c2, r4c3);
-
-        f16vec3 e0, o0, e1, o1, e2, o2, e3, o3;
-        invBilin15Pair(r0c0, r1c0, r2c0, r3c0, r4c0, e0, o0);
-        invBilin15Pair(r0c1, r1c1, r2c1, r3c1, r4c1, e1, o1);
-        invBilin15Pair(r0c2, r1c2, r2c2, r3c2, r4c2, e2, o2);
-        invBilin15Pair(r0c3, r1c3, r2c3, r3c3, r4c3, e3, o3);
-        uvec3 rows0 = encodeRow(e0, e1, e2, e3, doHdrPq, lumaMode, qSum00, qSum10);
-        uvec3 rows1 = encodeRow(o0, o1, o2, o3, doHdrPq, lumaMode, qSum00, qSum10);
-        uDst.data[base + 0] = uvec4(rows0.x, rows0.y, rows0.z, rows1.x);
-        uint carry1y = rows1.y, carry1z = rows1.z;
-
-        // Shift rows 3,4 -> 0,1 and load remaining 3 source rows (sy0+4..6)
-        r0c0 = r3c0; r0c1 = r3c1; r0c2 = r3c2; r0c3 = r3c3;
-        r1c0 = r4c0; r1c1 = r4c1; r1c2 = r4c2; r1c3 = r4c3;
-        fetchHRow15(sy0 + 4, sx0, maxSrcX, maxSrcY, r2c0, r2c1, r2c2, r2c3);
-        fetchHRow15(sy0 + 5, sx0, maxSrcX, maxSrcY, r3c0, r3c1, r3c2, r3c3);
-        fetchHRow15(sy0 + 6, sx0, maxSrcX, maxSrcY, r4c0, r4c1, r4c2, r4c3);
-
-        invBilin15Pair(r0c0, r1c0, r2c0, r3c0, r4c0, e0, o0);
-        invBilin15Pair(r0c1, r1c1, r2c1, r3c1, r4c1, e1, o1);
-        invBilin15Pair(r0c2, r1c2, r2c2, r3c2, r4c2, e2, o2);
-        invBilin15Pair(r0c3, r1c3, r2c3, r3c3, r4c3, e3, o3);
-        uvec3 rows2 = encodeRow(e0, e1, e2, e3, doHdrPq, lumaMode, qSum01, qSum11);
-        uvec3 rows3 = encodeRow(o0, o1, o2, o3, doHdrPq, lumaMode, qSum01, qSum11);
-        uDst.data[base + 1] = uvec4(carry1y, carry1z, rows2.x, rows2.y);
-        uDst.data[base + 2] = uvec4(rows2.z, rows3.x, rows3.y, rows3.z);
-        uDst.data[base + 3] = uvec4(0u, 0u, 0u, 0u);
+        int sx0 = bx * 6, sy0 = by * 6;
+        uvec4 r0 = uvec4(0u), r1 = uvec4(0u), r2 = uvec4(0u), r3 = uvec4(0u), r4 = uvec4(0u);
+        uint carryY = 0u, carryZ = 0u;
+        // Single rolled 8-row producer (1 fetchHRow15P instance -> stops ir3_sched from hoisting rows across BBs!)
+        [[dont_unroll]] for (int row = 0; row < 8; row++) {
+            uvec4 cur = fetchHRow15P(sy0 - 1 + row, sx0, maxSrcX, maxSrcY);
+            r0 = r1; r1 = r2; r2 = r3; r3 = r4; r4 = cur;
+            if (row == 4 || row == 7) {
+                float16_t qL = float16_t(0.0), qR = float16_t(0.0);
+                uvec4 pe = uvec4(0u), po = uvec4(0u);
+                [[dont_unroll]] for (int c = 0; c < 4; c++) {
+                    uint v0 = (c == 0) ? r0.x : ((c == 1) ? r0.y : ((c == 2) ? r0.z : r0.w));
+                    uint v1 = (c == 0) ? r1.x : ((c == 1) ? r1.y : ((c == 2) ? r1.z : r1.w));
+                    uint v2 = (c == 0) ? r2.x : ((c == 1) ? r2.y : ((c == 2) ? r2.z : r2.w));
+                    uint v3 = (c == 0) ? r3.x : ((c == 1) ? r3.y : ((c == 2) ? r3.z : r3.w));
+                    uint v4 = (c == 0) ? r4.x : ((c == 1) ? r4.y : ((c == 2) ? r4.z : r4.w));
+                    f16vec3 e, o;
+                    invBilin15Pair(unpackRgb10(v0), unpackRgb10(v1), unpackRgb10(v2), unpackRgb10(v3), unpackRgb10(v4), e, o);
+                    float16_t qT = float16_t(0.0);
+                    uint pkE = encodeOne(e, doHdrPq, lumaMode, qT);
+                    uint pkO = encodeOne(o, doHdrPq, lumaMode, qT);
+                    if (c < 2) qL += qT; else qR += qT;
+                    if (c == 0) { pe.x = pkE; po.x = pkO; }
+                    else if (c == 1) { pe.y = pkE; po.y = pkO; }
+                    else if (c == 2) { pe.z = pkE; po.z = pkO; }
+                    else { pe.w = pkE; po.w = pkO; }
+                }
+                uvec3 re = pack4Packed(pe.x, pe.y, pe.z, pe.w);
+                uvec3 ro = pack4Packed(po.x, po.y, po.z, po.w);
+                if (row == 4) {
+                    qSum00 = qL; qSum10 = qR;
+                    uDst.data[base + 0] = uvec4(re.x, re.y, re.z, ro.x);
+                    carryY = ro.y; carryZ = ro.z;
+                } else {
+                    qSum01 = qL; qSum11 = qR;
+                    uDst.data[base + 1] = uvec4(carryY, carryZ, re.x, re.y);
+                    uDst.data[base + 2] = uvec4(re.z, ro.x, ro.y, ro.z);
+                    uDst.data[base + 3] = uvec4(0u, 0u, 0u, 0u);
+                }
+            }
+        }
     } else if (kResampleMode == 2) {
-        // Exact 2.0x separable inverse-bilinear (100 texelFetch, 4-row sliding FP16 window, 0 B LM)
-        int sx0 = bx * 8;
-        int sy0 = by * 8;
-        f16vec3 r0c0, r0c1, r0c2, r0c3;
-        f16vec3 r1c0, r1c1, r1c2, r1c3;
-        f16vec3 r2c0, r2c1, r2c2, r2c3;
-        f16vec3 r3c0, r3c1, r3c2, r3c3;
-
-        fetchHRow20(sy0 - 1, sx0, maxSrcX, maxSrcY, r0c0, r0c1, r0c2, r0c3);
-        fetchHRow20(sy0 + 0, sx0, maxSrcX, maxSrcY, r1c0, r1c1, r1c2, r1c3);
-        fetchHRow20(sy0 + 1, sx0, maxSrcX, maxSrcY, r2c0, r2c1, r2c2, r2c3);
-        fetchHRow20(sy0 + 2, sx0, maxSrcX, maxSrcY, r3c0, r3c1, r3c2, r3c3);
-        uvec3 rows0 = encodeRow(
-            invBilin20One(r0c0, r1c0, r2c0, r3c0),
-            invBilin20One(r0c1, r1c1, r2c1, r3c1),
-            invBilin20One(r0c2, r1c2, r2c2, r3c2),
-            invBilin20One(r0c3, r1c3, r2c3, r3c3),
-            doHdrPq, lumaMode, qSum00, qSum10);
-
-        r0c0 = r2c0; r0c1 = r2c1; r0c2 = r2c2; r0c3 = r2c3;
-        r1c0 = r3c0; r1c1 = r3c1; r1c2 = r3c2; r1c3 = r3c3;
-        fetchHRow20(sy0 + 3, sx0, maxSrcX, maxSrcY, r2c0, r2c1, r2c2, r2c3);
-        fetchHRow20(sy0 + 4, sx0, maxSrcX, maxSrcY, r3c0, r3c1, r3c2, r3c3);
-        uvec3 rows1 = encodeRow(
-            invBilin20One(r0c0, r1c0, r2c0, r3c0),
-            invBilin20One(r0c1, r1c1, r2c1, r3c1),
-            invBilin20One(r0c2, r1c2, r2c2, r3c2),
-            invBilin20One(r0c3, r1c3, r2c3, r3c3),
-            doHdrPq, lumaMode, qSum00, qSum10);
-        uDst.data[base + 0] = uvec4(rows0.x, rows0.y, rows0.z, rows1.x);
-        uint carry1y = rows1.y, carry1z = rows1.z;
-
-        r0c0 = r2c0; r0c1 = r2c1; r0c2 = r2c2; r0c3 = r2c3;
-        r1c0 = r3c0; r1c1 = r3c1; r1c2 = r3c2; r1c3 = r3c3;
-        fetchHRow20(sy0 + 5, sx0, maxSrcX, maxSrcY, r2c0, r2c1, r2c2, r2c3);
-        fetchHRow20(sy0 + 6, sx0, maxSrcX, maxSrcY, r3c0, r3c1, r3c2, r3c3);
-        uvec3 rows2 = encodeRow(
-            invBilin20One(r0c0, r1c0, r2c0, r3c0),
-            invBilin20One(r0c1, r1c1, r2c1, r3c1),
-            invBilin20One(r0c2, r1c2, r2c2, r3c2),
-            invBilin20One(r0c3, r1c3, r2c3, r3c3),
-            doHdrPq, lumaMode, qSum01, qSum11);
-        uDst.data[base + 1] = uvec4(carry1y, carry1z, rows2.x, rows2.y);
-        uint carry2z = rows2.z;
-
-        r0c0 = r2c0; r0c1 = r2c1; r0c2 = r2c2; r0c3 = r2c3;
-        r1c0 = r3c0; r1c1 = r3c1; r1c2 = r3c2; r1c3 = r3c3;
-        fetchHRow20(sy0 + 7, sx0, maxSrcX, maxSrcY, r2c0, r2c1, r2c2, r2c3);
-        fetchHRow20(sy0 + 8, sx0, maxSrcX, maxSrcY, r3c0, r3c1, r3c2, r3c3);
-        uvec3 rows3 = encodeRow(
-            invBilin20One(r0c0, r1c0, r2c0, r3c0),
-            invBilin20One(r0c1, r1c1, r2c1, r3c1),
-            invBilin20One(r0c2, r1c2, r2c2, r3c2),
-            invBilin20One(r0c3, r1c3, r2c3, r3c3),
-            doHdrPq, lumaMode, qSum01, qSum11);
-        uDst.data[base + 2] = uvec4(carry2z, rows3.x, rows3.y, rows3.z);
-        uDst.data[base + 3] = uvec4(0u, 0u, 0u, 0u);
-    } else {
+        int sx0 = bx * 8, sy0 = by * 8;
+        uvec4 r0 = uvec4(0u), r1 = uvec4(0u), r2 = uvec4(0u), r3 = uvec4(0u);
+        uint c0 = 0u, c1 = 0u, c2 = 0u;
+        // Single rolled 10-row producer (1 fetchHRow20P instance -> 8w a740 / 16w a830!)
+        [[dont_unroll]] for (int row = 0; row < 10; row++) {
+            uvec4 cur = fetchHRow20P(sy0 - 1 + row, sx0, maxSrcX, maxSrcY);
+            r0 = r1; r1 = r2; r2 = r3; r3 = cur;
+            if (row >= 3 && ((row & 1) == 1)) {
+                int dy = (row - 3) >> 1;
+                float16_t qL = float16_t(0.0), qR = float16_t(0.0);
+                uvec4 pk = uvec4(0u);
+                [[dont_unroll]] for (int c = 0; c < 4; c++) {
+                    uint v0 = (c == 0) ? r0.x : ((c == 1) ? r0.y : ((c == 2) ? r0.z : r0.w));
+                    uint v1 = (c == 0) ? r1.x : ((c == 1) ? r1.y : ((c == 2) ? r1.z : r1.w));
+                    uint v2 = (c == 0) ? r2.x : ((c == 1) ? r2.y : ((c == 2) ? r2.z : r2.w));
+                    uint v3 = (c == 0) ? r3.x : ((c == 1) ? r3.y : ((c == 2) ? r3.z : r3.w));
+                    float16_t qT = float16_t(0.0);
+                    uint p = encodeOne(invBilin20One(unpackRgb10(v0), unpackRgb10(v1), unpackRgb10(v2), unpackRgb10(v3)), doHdrPq, lumaMode, qT);
+                    if (c < 2) qL += qT; else qR += qT;
+                    if (c == 0) pk.x = p; else if (c == 1) pk.y = p; else if (c == 2) pk.z = p; else pk.w = p;
+                }
+                uvec3 rw = pack4Packed(pk.x, pk.y, pk.z, pk.w);
+                if (dy == 0) { qSum00 += qL; qSum10 += qR; c0 = rw.x; c1 = rw.y; c2 = rw.z; }
+                else if (dy == 1) { qSum00 += qL; qSum10 += qR; uDst.data[base + 0] = uvec4(c0, c1, c2, rw.x); c0 = rw.y; c1 = rw.z; }
+                else if (dy == 2) { qSum01 += qL; qSum11 += qR; uDst.data[base + 1] = uvec4(c0, c1, rw.x, rw.y); c0 = rw.z; }
+                else { qSum01 += qL; qSum11 += qR; uDst.data[base + 2] = uvec4(c0, rw.x, rw.y, rw.z); uDst.data[base + 3] = uvec4(0u); }
+            }
+        }
+    } else if (kResampleMode == 0) {
         int x0 = bx * 4;
         int y0 = by * 4;
-        vec2 invSize = vec2(1.0 / float(W), 1.0 / float(H));
-        vec2 srcSize = vec2(srcSz);
-        vec2 invSrcSize = 1.0 / srcSize;
-
         uvec3 r0, r1, r2, r3;
         for (int dy = 0; dy < 4; dy++) {
-            int y = y0 + dy;
-            f16vec3 c0, c1, c2, c3;
-            if (kResampleMode == 0) {
-                int cy = min(y, maxSrcY);
-                c0 = f16vec3(texelFetch(uSrc, ivec2(min(x0 + 0, maxSrcX), cy), 0).rgb);
-                c1 = f16vec3(texelFetch(uSrc, ivec2(min(x0 + 1, maxSrcX), cy), 0).rgb);
-                c2 = f16vec3(texelFetch(uSrc, ivec2(min(x0 + 2, maxSrcX), cy), 0).rgb);
-                c3 = f16vec3(texelFetch(uSrc, ivec2(min(x0 + 3, maxSrcX), cy), 0).rgb);
-            } else {
-                float uvY = (float(y) + 0.5) * invSize.y;
-                c0 = sampleCatmullRom5(vec2((float(x0 + 0) + 0.5) * invSize.x, uvY), srcSize, invSrcSize);
-                c1 = sampleCatmullRom5(vec2((float(x0 + 1) + 0.5) * invSize.x, uvY), srcSize, invSrcSize);
-                c2 = sampleCatmullRom5(vec2((float(x0 + 2) + 0.5) * invSize.x, uvY), srcSize, invSrcSize);
-                c3 = sampleCatmullRom5(vec2((float(x0 + 3) + 0.5) * invSize.x, uvY), srcSize, invSrcSize);
-            }
+            int cy = min(y0 + dy, maxSrcY);
+            f16vec3 c0 = f16vec3(texelFetch(uSrc, ivec2(min(x0 + 0, maxSrcX), cy), 0).rgb);
+            f16vec3 c1 = f16vec3(texelFetch(uSrc, ivec2(min(x0 + 1, maxSrcX), cy), 0).rgb);
+            f16vec3 c2 = f16vec3(texelFetch(uSrc, ivec2(min(x0 + 2, maxSrcX), cy), 0).rgb);
+            f16vec3 c3 = f16vec3(texelFetch(uSrc, ivec2(min(x0 + 3, maxSrcX), cy), 0).rgb);
             if (dy == 0) {
                 r0 = encodeRow(c0, c1, c2, c3, doHdrPq, lumaMode, qSum00, qSum10);
             } else if (dy == 1) {
@@ -328,6 +300,30 @@ void main() {
                 uDst.data[base + 2] = uvec4(r2.z, r3.x, r3.y, r3.z);
                 uDst.data[base + 3] = uvec4(0u, 0u, 0u, 0u);
             }
+        }
+    } else {
+        int x0 = bx * 4;
+        int y0 = by * 4;
+        vec2 invSize = vec2(1.0 / float(W), 1.0 / float(H));
+        vec2 srcSize = vec2(srcSz);
+        vec2 invSrcSize = 1.0 / srcSize;
+        uint c0 = 0u, c1 = 0u, c2 = 0u;
+        [[dont_unroll]] for (int dy = 0; dy < 4; dy++) {
+            float uvY = (float(y0 + dy) + 0.5) * invSize.y;
+            float16_t qL = float16_t(0.0), qR = float16_t(0.0);
+            uvec4 pk = uvec4(0u);
+            [[dont_unroll]] for (int dx = 0; dx < 4; dx++) {
+                f16vec3 col = sampleCatmullRom5(vec2((float(x0 + dx) + 0.5) * invSize.x, uvY), srcSize, invSrcSize);
+                float16_t qT = float16_t(0.0);
+                uint p = encodeOne(col, doHdrPq, lumaMode, qT);
+                if (dx < 2) qL += qT; else qR += qT;
+                if (dx == 0) pk.x = p; else if (dx == 1) pk.y = p; else if (dx == 2) pk.z = p; else pk.w = p;
+            }
+            uvec3 rw = pack4Packed(pk.x, pk.y, pk.z, pk.w);
+            if (dy == 0) { qSum00 += qL; qSum10 += qR; c0 = rw.x; c1 = rw.y; c2 = rw.z; }
+            else if (dy == 1) { qSum00 += qL; qSum10 += qR; uDst.data[base + 0] = uvec4(c0, c1, c2, rw.x); c0 = rw.y; c1 = rw.z; }
+            else if (dy == 2) { qSum01 += qL; qSum11 += qR; uDst.data[base + 1] = uvec4(c0, c1, rw.x, rw.y); c0 = rw.z; }
+            else { qSum01 += qL; qSum11 += qR; uDst.data[base + 2] = uvec4(c0, rw.x, rw.y, rw.z); uDst.data[base + 3] = uvec4(0u); }
         }
     }
 

@@ -1,0 +1,1857 @@
+diff --git a/OptiScaler/dllmain.cpp b/OptiScaler/dllmain.cpp
+index f213bb5..adc0e6c 100644
+--- a/OptiScaler/dllmain.cpp
++++ b/OptiScaler/dllmain.cpp
+@@ -110,7 +110,45 @@ uint32_t CheckAgilitySDK(HMODULE exe)
+     return 0;
+ }
+ 
+-UINT customD3D12SDKVersion = 615;
++constexpr UINT minCustomD3D12SDKVersion = 615;
++
++static std::filesystem::path CustomD3D12CorePath()
++{
++    return std::filesystem::path(Config::Instance()->MainDllPath.value()) / L"D3D12_OptiScaler" / L"D3D12Core.dll";
++}
++
++// SDK version of the provided D3D12Core.dll (file version 1.<sdk>.x.x), 0 if missing or older than the minimum
++static UINT CustomD3D12SDKVersion()
++{
++    static UINT sdkVersion = []() -> UINT
++    {
++        auto corePath = CustomD3D12CorePath();
++
++        if (std::error_code ec; !std::filesystem::exists(corePath, ec))
++        {
++            LOG_INFO("Custom Agility SDK {} is missing", wstring_to_string(corePath.wstring()));
++            return 0;
++        }
++
++        version_t fileVersion {};
++        if (!Util::GetFileVersion(corePath.wstring(), &fileVersion, nullptr))
++        {
++            LOG_ERROR("Can't read version of {}", wstring_to_string(corePath.wstring()));
++            return 0;
++        }
++
++        if (fileVersion.minor < minCustomD3D12SDKVersion)
++        {
++            LOG_WARN("Custom Agility SDK {} is too old, minimum is {}", fileVersion.minor, minCustomD3D12SDKVersion);
++            return 0;
++        }
++
++        LOG_INFO("Custom Agility SDK Version: {}", fileVersion.minor);
++        return fileVersion.minor;
++    }();
++
++    return sdkVersion;
++}
+ 
+ static void RunAgilityUpgrade(HMODULE dx12Module)
+ {
+@@ -171,27 +209,26 @@ static void RunAgilityUpgrade(HMODULE dx12Module)
+                 pathSet = true;
+             }
+ 
+-            auto corePath =
+-                std::filesystem::path(Config::Instance()->MainDllPath.value()) / L"D3D12_OptiScaler" / L"D3D12Core.dll";
++            auto sdkVersion = CustomD3D12SDKVersion();
+ 
+             if (path.empty())
+             {
+                 LOG_ERROR("Can't upgrade Agility SDK, Opti folder isn't reachable from the exe folder");
+             }
+-            else if (std::error_code ec; !std::filesystem::exists(corePath, ec))
++            else if (sdkVersion == 0)
+             {
+-                LOG_ERROR("Can't upgrade Agility SDK, {} is missing", wstring_to_string(corePath.wstring()));
++                LOG_ERROR("Can't upgrade Agility SDK, no usable D3D12Core.dll in D3D12_OptiScaler");
+             }
+             else
+             {
+-                hr = sdkConfig->SetSDKVersion(customD3D12SDKVersion, reinterpret_cast<LPCSTR>(path.c_str()));
++                hr = sdkConfig->SetSDKVersion(sdkVersion, reinterpret_cast<LPCSTR>(path.c_str()));
+                 if (FAILED(hr))
+                 {
+                     LOG_ERROR("Failed to upgrade Agility SDK: {0}", hr);
+                 }
+                 else
+                 {
+-                    LOG_INFO("Agility SDK upgraded successfully");
++                    LOG_INFO("Agility SDK upgraded successfully to {}", sdkVersion);
+                 }
+             }
+         }
+@@ -213,6 +250,14 @@ static void RunAgilityUpgrade(HMODULE dx12Module)
+     }
+ }
+ 
++void RunAgilityUpgradeOnce()
++{
++    static std::once_flag once;
++
++    if (Config::Instance()->FsrAgilitySDKUpgrade.value_or_default())
++        std::call_once(once, [] { RunAgilityUpgrade(GetDllNameWModule(&dx12NamesW)); });
++}
++
+ // Remembers the plugin for the menu
+ static void RegisterLoadedAsi(const std::filesystem::path& path)
+ {
+@@ -1331,29 +1376,23 @@ static void CheckWorkingMode()
+     if (State::Instance().isWindows10 && !State::Instance().isRunningOnLinux &&
+         !Config::Instance()->FsrAgilitySDKUpgrade.has_value())
+     {
+-        auto corePath =
+-            std::filesystem::path(Config::Instance()->MainDllPath.value()) / L"D3D12_OptiScaler" / L"D3D12Core.dll";
++        auto sdkVersion = CustomD3D12SDKVersion();
+ 
+-        if (gameAgilityVersion < customD3D12SDKVersion)
++        if (sdkVersion == 0)
+         {
+-            if (std::error_code ec; std::filesystem::exists(corePath, ec))
+-            {
+-                LOG_INFO("Enabling AgilitySDKUpgrade");
+-                Config::Instance()->FsrAgilitySDKUpgrade.set_volatile_value(true);
+-            }
+-            else
+-            {
+-                LOG_WARN("Game's Agility SDK is older than {}, but AgilitySDKUpgrade can't be enabled, {} is missing",
+-                         customD3D12SDKVersion, wstring_to_string(corePath.wstring()));
+-            }
++            if (gameAgilityVersion < minCustomD3D12SDKVersion)
++                LOG_WARN("Game's Agility SDK is older than {}, but AgilitySDKUpgrade can't be enabled",
++                         minCustomD3D12SDKVersion);
++        }
++        else if (gameAgilityVersion < sdkVersion)
++        {
++            LOG_INFO("Enabling AgilitySDKUpgrade");
++            Config::Instance()->FsrAgilitySDKUpgrade.set_volatile_value(true);
+         }
+     }
+ 
+-    // For Agility SDK Upgrade
+-    if (Config::Instance()->FsrAgilitySDKUpgrade.value_or_default())
+-    {
+-        RunAgilityUpgrade(GetDllNameWModule(&dx12NamesW));
+-    }
++    if (!_staticLoad)
++        RunAgilityUpgradeOnce();
+ 
+     if ((ShouldLoadSpecialK() || ShouldLoadReShade()) && (!_staticLoad || !HookExeEntry()))
+         LoadInjectedDlls();
+@@ -1652,7 +1691,11 @@ void CheckMemoryForProxies()
+ 
+     XeSSProxy::InitXeSS();
+     XeSSProxy::InitXeSSDx11();
+-    XeFGProxy::InitXeFG();
++
++    // Preloaded, the game shares Opti's XeFG and may enable it, taking the swapchain from Streamline's DLSSG
++    if (State::Instance().activeFgOutput == FGOutput::XeFG || State::Instance().activeFgInput == FGInput::XeFG)
++        XeFGProxy::InitXeFG();
++
+     XeLLProxy::InitXeLL();
+     XeFGInputs::Hook(gameXeFG);
+ 
+@@ -1661,6 +1704,7 @@ void CheckMemoryForProxies()
+ 
+ DWORD WINAPI getGpuInfo(LPVOID hModuleVoid)
+ {
++    RunAgilityUpgradeOnce();
+     // TODO: dxvk deadlocks when the game and identify gpu calls create at the same time
+     // Sleep(1000);
+ 
+diff --git a/OptiScaler/hooks/D3D12_Hooks.cpp b/OptiScaler/hooks/D3D12_Hooks.cpp
+index 36734bc..f1ffc18 100644
+--- a/OptiScaler/hooks/D3D12_Hooks.cpp
++++ b/OptiScaler/hooks/D3D12_Hooks.cpp
+@@ -1381,6 +1381,8 @@ static HRESULT hkD3D12CreateDevice(IUnknown* pAdapter, D3D_FEATURE_LEVEL Minimum
+     LOG_DEBUG("Adapter: {:X}, Level: {:X}, Caller: {}", (size_t) pAdapter, (UINT) MinimumFeatureLevel,
+               Util::WhoIsTheCaller(_ReturnAddress()));
+ 
++    RunAgilityUpgradeOnce();
++
+ #ifdef ENABLE_DEBUG_LAYER_DX12
+     LOG_WARN("Debug layers active!");
+     if (debugController == nullptr && D3D12GetDebugInterface(IID_PPV_ARGS(&debugController)) == S_OK)
+@@ -1920,7 +1922,9 @@ static HRESULT hkSetResidencyPriority(ID3D12Device1* This, UINT NumObjects, ID3D
+         auto xefgModule = XeFGProxy::Module();
+         auto xessModule = XeSSProxy::Module();
+ 
+-        if (callerModule == xefgModule || callerModule == xessModule)
++        // The game's own XeFG too, Opti's copy is only loaded when used
++        if (callerModule == xefgModule || callerModule == xessModule ||
++            callerModule == KernelBaseProxy::GetModuleHandleW_()(L"libxess_fg.dll"))
+         {
+             LOG_WARN("SetResidencyPriority failed, faking success for xess/xefg");
+             result = S_OK;
+diff --git a/OptiScaler/hooks/D3D12_Hooks.h b/OptiScaler/hooks/D3D12_Hooks.h
+index bb18077..f84adba 100644
+--- a/OptiScaler/hooks/D3D12_Hooks.h
++++ b/OptiScaler/hooks/D3D12_Hooks.h
+@@ -2,6 +2,8 @@
+ #include "SysUtils.h"
+ #include <d3d12.h>
+ 
++void RunAgilityUpgradeOnce();
++
+ class D3D12Hooks
+ {
+   private:
+diff --git a/OptiScaler/hooks/Vulkan_Hooks.cpp b/OptiScaler/hooks/Vulkan_Hooks.cpp
+index 972ae67..e9efcd8 100644
+--- a/OptiScaler/hooks/Vulkan_Hooks.cpp
++++ b/OptiScaler/hooks/Vulkan_Hooks.cpp
+@@ -720,7 +720,7 @@ static VkResult hkvkCreateInstance(const VkInstanceCreateInfo* pCreateInfo, cons
+ 
+     VkResult result;
+     {
+-        ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
++        ScopedSkipSpoofingThread skipSpoofingThread {};
+         const bool previousCreatingInstance = State::Instance().creatingVulkanInstance;
+         State::Instance().creatingVulkanInstance = true;
+         result = o_vkCreateInstance(&localCreateInfo, pAllocator, pInstance);
+@@ -929,7 +929,7 @@ static VkResult hkvkCreateDevice(VkPhysicalDevice physicalDevice, const VkDevice
+             MenuOverlayVk::DeviceCreated(_device, &localCreateInfo);
+         }
+ 
+-        ScopedSkipSpoofingGlobal skipSpoofingGlobal {};
++        ScopedSkipSpoofingThread skipSpoofingThread {};
+ 
+         VkPhysicalDeviceIDProperties idProps {};
+         idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+diff --git a/OptiScaler/include/imgui/ImGuiNotify.hpp b/OptiScaler/include/imgui/ImGuiNotify.hpp
+index 9eae5bd..732f318 100644
+--- a/OptiScaler/include/imgui/ImGuiNotify.hpp
++++ b/OptiScaler/include/imgui/ImGuiNotify.hpp
+@@ -17,6 +17,7 @@
+ #include <vector>			// Vector for storing notifications list
+ #include <string>
+ #include <chrono>			// For the notifications timed dissmiss
++#include <mutex>
+ #include <functional>		// For storing the code, which executest on the button click in the notification
+ 
+ #include "imgui.h"
+@@ -478,12 +479,30 @@ namespace ImGui
+ {
+     inline std::vector<ImGuiToast> notifications;
+ 
++    // Upscalers and inputs add notifications from the threads they run on while the menu renders them on its own.
++    // Recursive as rendering removes expired ones.
++    inline std::recursive_mutex notificationsMutex;
++
+     /**
+      * Inserts a new notification into the notification queue.
++     * A notification like one still shown is dropped, a failure repeated every frame shows once.
+      * @param toast The notification to be inserted.
+      */
+     inline void InsertNotification(const ImGuiToast& toast)
+     {
++        std::scoped_lock lock(notificationsMutex);
++
++        auto inserted = toast;
++
++        for (auto& shown : notifications)
++        {
++            if (shown.getType() == inserted.getType() && strcmp(shown.getTitle(), inserted.getTitle()) == 0 &&
++                strcmp(shown.getContent(), inserted.getContent()) == 0)
++            {
++                return;
++            }
++        }
++
+         notifications.push_back(toast);
+     }
+ 
+@@ -494,6 +513,7 @@ namespace ImGui
+      */
+     inline void RemoveNotification(size_t index)
+     {
++        std::scoped_lock lock(notificationsMutex);
+         notifications.erase(notifications.begin() + index);
+     }
+ 
+@@ -504,6 +524,8 @@ namespace ImGui
+      */
+     inline void RenderNotifications(ImGuiToastPos toastPos, float scale, bool toneMap = false)
+     {
++        std::scoped_lock lock(notificationsMutex);
++
+         const ImVec2 mainWindowPos = GetMainViewport()->Pos;
+         const ImVec2 mainWindowSize = GetMainViewport()->Size;
+ 
+diff --git a/OptiScaler/inputs/FSR2_Vk.cpp b/OptiScaler/inputs/FSR2_Vk.cpp
+index b78fdbc..8220064 100644
+--- a/OptiScaler/inputs/FSR2_Vk.cpp
++++ b/OptiScaler/inputs/FSR2_Vk.cpp
+@@ -337,8 +337,20 @@ static FfxErrorCode ffxFsr2ContextCreate_Vk(FfxFsr2Context* context, FfxFsr2Cont
+     if (contextDescription->device == VK_NULL_HANDLE)
+         return ccResult;
+ 
+-    _vkDevice = (VkDevice) contextDescription->device;
+-    LOG_DEBUG("VkDevice: {:X}", (size_t) _vkDevice);
++    // Only trust the description's device while no device is known. ffxGetDevice normally records the game's
++    // VkDevice first, and a title built against another FSR2 revision lays this struct out differently: World War Z
++    // has a size value in this field, and using it as a VkDevice crashed in vkCreateImageView. A replaced device is
++    // forgotten in FSR2VkDeviceDestroyed, so its successor is still picked up here.
++    if (_vkDevice == VK_NULL_HANDLE)
++    {
++        _vkDevice = (VkDevice) contextDescription->device;
++        LOG_DEBUG("VkDevice: {:X}", (size_t) _vkDevice);
++    }
++    else if (_vkDevice != (VkDevice) contextDescription->device)
++    {
++        LOG_WARN("Context description device {:X} is not the known VkDevice {:X}, keeping the known one",
++                 (size_t) contextDescription->device, (size_t) _vkDevice);
++    }
+ 
+     // Re-initialise NGX when the device this input initialised it with was replaced
+     if (!state.nvngxVkInited || (_nvngxInited && _nvngxDevice.load() != _vkDevice))
+@@ -769,4 +781,8 @@ void FSR2VkDeviceDestroyed(VkDevice device)
+ {
+     VkDevice expected = device;
+     _nvngxDevice.compare_exchange_strong(expected, nullptr);
++
++    // Forget the destroyed device, so the next ffxGetDevice or context creation records its replacement
++    if (_vkDevice == device)
++        _vkDevice = nullptr;
+ }
+diff --git a/OptiScaler/inputs/XeSS_Dx12.cpp b/OptiScaler/inputs/XeSS_Dx12.cpp
+index 2856fb1..deb76bb 100644
+--- a/OptiScaler/inputs/XeSS_Dx12.cpp
++++ b/OptiScaler/inputs/XeSS_Dx12.cpp
+@@ -143,9 +143,6 @@ xess_result_t hk_xessD3D12CreateContext(ID3D12Device* pDevice, xess_context_hand
+     if (pDevice == nullptr)
+         return XESS_RESULT_ERROR_DEVICE;
+ 
+-    if (State::Instance().gameEngine == GameEngineType::Unreal)
+-        XeSSUnreal::Hook();
+-
+     // Re-initialise NGX when the device this input initialised it with was replaced
+     if (!State::Instance().nvngxDx12Inited || (_nvngxInited && _nvngxDevice.load() != pDevice))
+     {
+@@ -225,6 +222,16 @@ xess_result_t hk_xessD3D12Execute(xess_context_handle_t hContext, ID3D12Graphics
+     if (pCommandList == nullptr)
+         return XESS_RESULT_ERROR_INVALID_ARGUMENT;
+ 
++    // The plugin's code is patched only once XeSS upscales. Games with other upscalers still create a context to query
++    // resolutions, and their executable stays untouched.
++    static bool ueHookChecked = false;
++
++    if (!ueHookChecked && State::Instance().gameEngine == GameEngineType::Unreal)
++    {
++        ueHookChecked = true;
++        XeSSUnreal::Hook();
++    }
++
+     auto depth = pExecParams->pDepthTexture;
+     auto depthBase = pExecParams->inputDepthBase;
+     auto depthState = D3D12_RESOURCE_STATE_COMMON;
+diff --git a/OptiScaler/inputs/XeSS_UE_Dx12.cpp b/OptiScaler/inputs/XeSS_UE_Dx12.cpp
+index 90848ac..1ccab35 100644
+--- a/OptiScaler/inputs/XeSS_UE_Dx12.cpp
++++ b/OptiScaler/inputs/XeSS_UE_Dx12.cpp
+@@ -95,7 +95,7 @@ constexpr size_t CopyListCount = DS_NUM_OF_HEAPS;
+ // can be written as another depth target.
+ constexpr uint64_t ConfirmedRequests = 120;
+ 
+-// Requests since the latest copy, past this the copy no longer follows the frames
++// Requests since the latest copy, past this it's logged
+ constexpr uint32_t StaleRequests = 60;
+ 
+ struct QueueState
+@@ -708,6 +708,9 @@ ID3D12GraphicsCommandList* RecordCopy(ID3D12CommandQueue* queue, uint64_t& fence
+     if (FAILED(commandList->Close()) || !dispatched)
+         return nullptr;
+ 
++    if (_requestsSinceCopy >= StaleRequests)
++        LOG_INFO("Scene depth copied again after {} frames", _requestsSinceCopy);
++
+     _requestsSinceCopy = 0;
+     fenceValue = ++_fenceValue;
+     _copyFenceValues[index] = fenceValue;
+@@ -878,9 +881,9 @@ ID3D12Resource* RequestCopy(ID3D12GraphicsCommandList* commandList, ID3D12Resour
+     _requestCount++;
+ 
+     if (++_requestsSinceCopy == StaleRequests)
+-        LOG_WARN("Scene depth not copied for {} frames, the upscaler gets no depth until it is", StaleRequests);
++        LOG_WARN("Scene depth not copied for {} frames, the upscaler keeps the last copy until it is", StaleRequests);
+ 
+-    return _requestsSinceCopy < StaleRequests ? _shader->Buffer() : nullptr;
++    return _shader->Buffer();
+ }
+ 
+ // Looks for the scene depth texture through the latest FRDGTexture. Runs when XeSS executes and on every queue
+@@ -1133,23 +1136,24 @@ void TrackViewRegisters(uintptr_t address, uint32_t& viewRegisters, int32_t& loa
+ // Every plugin version calls GetSecondaryViewRectSize(View) in the flattening, View being the 4th argument, and the
+ // first View field it loads is ViewRect: in the flattening itself (UE4 1.x, UE5), or in the helper the XeSS wrapper
+ // calls right after naming the texture (UE4 2.x, modular UE5 builds)
+-// First call rel32 after the texture name is loaded. nameArgument tells whether the name goes in as the 5th argument
+-// and a true bool as the 7th, the shape of the flattening shared with XeFG:
++// First call rel32 after the texture name is loaded, walking from start. nameArgument tells whether the name goes in
++// as the 5th argument and a true bool as the 7th, the shape of the flattening shared with XeFG:
+ // lea reg, [Name]; mov [rsp + 20h], reg; mov byte ptr [rsp + 30h], 1; call
+-uintptr_t CallAfterName(uintptr_t nameReference, bool& nameArgument)
++// The bool can be stored before the name is loaded, a wrapper is walked from its start for it.
++uintptr_t CallAfterName(uintptr_t start, uintptr_t nameReference, bool& nameArgument)
+ {
+     uintptr_t target = 0;
+     bool fifth = false;
+     bool seventh = false;
+ 
+-    WalkInstructions(nameReference, nameReference + 0x40, 16,
++    WalkInstructions(start, nameReference + 0x40, 64,
+                      [&](uintptr_t address, uintptr_t next)
+                      {
+                          auto code = (uint8_t*) address;
+ 
+                          // mov [rsp + 20h], r64
+-                         if ((code[0] == 0x48 || code[0] == 0x4C) && code[1] == 0x89 && (code[2] & 0xC7) == 0x44 &&
+-                             code[3] == 0x24 && code[4] == 0x20)
++                         if (address > nameReference && (code[0] == 0x48 || code[0] == 0x4C) && code[1] == 0x89 &&
++                             (code[2] & 0xC7) == 0x44 && code[3] == 0x24 && code[4] == 0x20)
+                          {
+                              fifth = true;
+                          }
+@@ -1158,7 +1162,7 @@ uintptr_t CallAfterName(uintptr_t nameReference, bool& nameArgument)
+                          if (code[0] == 0xC6 && code[1] == 0x44 && code[2] == 0x24 && code[3] == 0x30 && code[4] == 1)
+                              seventh = true;
+ 
+-                         if (code[0] == 0xE8)
++                         if (address > nameReference && code[0] == 0xE8)
+                              target = CallTarget(address, next);
+ 
+                          return target == 0;
+@@ -1203,7 +1207,7 @@ void FindViewSizeAccess(uintptr_t function, uintptr_t nameReference, uintptr_t&
+ 
+     bool nameArgument = false;
+ 
+-    if (auto helper = CallAfterName(nameReference, nameArgument); helper != 0)
++    if (auto helper = CallAfterName(nameReference, nameReference, nameArgument); helper != 0)
+         walk(helper, helper + 0x400, 128);
+ }
+ 
+@@ -1291,19 +1295,21 @@ bool HookModule(HMODULE module)
+         return false;
+     }
+ 
+-    // The XeSS wrapper inlined into AddPasses
+-    if (StoresThroughRdx(function))
+-    {
+-        bool nameArgument = false;
+-        auto flattening = CallAfterName(reference, nameArgument);
++    // The XeSS wrapper, or AddPasses it's inlined into, calling the flattening shared with XeFG. Its upsample flag
++    // gives render resolution motion vectors without touching GetSecondaryViewRectSize.
++    auto inlined = StoresThroughRdx(function);
++    bool nameArgument = false;
++    auto flattening = CallAfterName(inlined ? reference : function, reference, nameArgument);
+ 
+-        if (flattening == 0 || !nameArgument)
+-        {
+-            LOG_WARN("The XeSS plugin's velocity texture is named in {:X}, which isn't a known velocity flattening",
+-                     function);
+-            return false;
+-        }
++    if (inlined && (flattening == 0 || !nameArgument))
++    {
++        LOG_WARN("The XeSS plugin's velocity texture is named in {:X}, which isn't a known velocity flattening",
++                 function);
++        return false;
++    }
+ 
++    if (flattening != 0 && nameArgument)
++    {
+         o_FlattenVelocity = (PFN_FlattenVelocity) flattening;
+         _xessVelocityName = (const wchar_t*) name;
+ 
+@@ -1324,6 +1330,20 @@ bool HookModule(HMODULE module)
+ 
+     o_AddVelocityFlatteningXeSSPass = (PFN_AddVelocityFlatteningXeSSPass) function;
+ 
++    // Callers in a module built with link time code generation can keep values in the registers they know
++    // GetSecondaryViewRectSize leaves untouched, which a detour doesn't preserve. Only a call into another module
++    // follows the calling convention.
++    HMODULE sizeModule = nullptr;
++    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                       (LPCWSTR) getSecondaryViewRectSize, &sizeModule);
++
++    if (getSecondaryViewRectSize != 0 && sizeModule == module)
++    {
++        LOG_WARN("GetSecondaryViewRectSize at {:X} is in the plugin's module, it isn't hooked",
++                 getSecondaryViewRectSize);
++        getSecondaryViewRectSize = 0;
++    }
++
+     if (getSecondaryViewRectSize != 0 && viewRectOffset > 0 && VelaRenderMV())
+     {
+         o_GetSecondaryViewRectSize = (PFN_GetSecondaryViewRectSize) getSecondaryViewRectSize;
+diff --git a/OptiScaler/inputs/XeSS_UE_Dx12.h b/OptiScaler/inputs/XeSS_UE_Dx12.h
+index 7a78132..04f6f46 100644
+--- a/OptiScaler/inputs/XeSS_UE_Dx12.h
++++ b/OptiScaler/inputs/XeSS_UE_Dx12.h
+@@ -9,7 +9,7 @@
+ // is hooked to get the scene depth and render resolution motion vectors.
+ namespace XeSSUnreal
+ {
+-// Finds and hooks the plugin's velocity flattening, called whenever the game sets up XeSS
++// Finds and hooks the plugin's velocity flattening, called on the first XeSS execute
+ void Hook();
+ 
+ // Vela 0038: VELA_UE_XESS_DEPTH is not 0 (default on), logged once
+diff --git a/OptiScaler/menu/menu_overlay_dx.cpp b/OptiScaler/menu/menu_overlay_dx.cpp
+index c4b2dca..e192b84 100644
+--- a/OptiScaler/menu/menu_overlay_dx.cpp
++++ b/OptiScaler/menu/menu_overlay_dx.cpp
+@@ -60,6 +60,29 @@ static bool _d3d12Captured = false;
+ // for showing
+ static bool _showRenderImGuiDebugOnce = true;
+ 
++// Every swapchain presents on its own thread, the menu and its ImGui context are shared by all of them.
++// Recursive, menu actions can end up in CleanupRenderTarget
++static std::recursive_mutex _menuMutex;
++static std::chrono::steady_clock::time_point _lastMenuPresent {};
++
++// Menu stays on one window while that window's swapchain keeps presenting
++static bool MenuOnOtherWindow(HWND hWnd)
++{
++    auto menuHwnd = MenuOverlayBase::Handle();
++
++    if (!MenuOverlayBase::IsInited() || menuHwnd == nullptr || menuHwnd == hWnd || !IsWindow(menuHwnd))
++        return false;
++
++    // A window inside the menu's one (video player, web view) never takes the menu, its parent always does
++    if (IsChild(menuHwnd, hWnd))
++        return true;
++
++    if (IsChild(hWnd, menuHwnd))
++        return false;
++
++    return std::chrono::steady_clock::now() - _lastMenuPresent < std::chrono::seconds(1);
++}
++
+ static IID streamlineRiid {};
+ static bool CheckForRealObject(std::string functionName, IUnknown* pObject, IUnknown** ppRealObject)
+ {
+@@ -711,6 +734,8 @@ void MenuOverlayDx::CleanupRenderTarget(bool clearQueue, HWND hWnd)
+ {
+     LOG_FUNC();
+ 
++    std::scoped_lock lock(_menuMutex);
++
+     auto fg = State::Instance().currentFG;
+     if (fg != nullptr && fg->FrameGenerationContext() != nullptr && fg->IsActive())
+     {
+@@ -736,6 +761,17 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT
+ 
+     LOG_DEBUG("");
+ 
++    std::scoped_lock lock(_menuMutex);
++
++    if (MenuOnOtherWindow(hWnd))
++    {
++        LOG_TRACE("Menu is on window {:X}, skipping swapchain of {:X}", (size_t) MenuOverlayBase::Handle(),
++                  (size_t) hWnd);
++        return;
++    }
++
++    _lastMenuPresent = std::chrono::steady_clock::now();
++
+     ID3D12CommandQueue* cq = nullptr;
+     ID3D11Device* device = nullptr;
+     ID3D12Device* device12 = nullptr;
+diff --git a/OptiScaler/misc/CrashDumps.cpp b/OptiScaler/misc/CrashDumps.cpp
+index 00cf141..4d9f9ea 100644
+--- a/OptiScaler/misc/CrashDumps.cpp
++++ b/OptiScaler/misc/CrashDumps.cpp
+@@ -178,7 +178,7 @@ LONG CALLBACK CrashDumps::ExceptionHandler(EXCEPTION_POINTERS* info)
+     auto code = info->ExceptionRecord->ExceptionCode;
+ 
+     // dbghelp reading unreadable memory while dumping
+-    if (GetCurrentThreadId() == _dumperThreadId || !IsFatal(code))
++    if (GetCurrentThreadId() == _dumperThreadId || !IsFatal(code) || ExpectedFaults)
+         return EXCEPTION_CONTINUE_SEARCH;
+ 
+     // The exit after it is only skipped for a crash that got dumped
+diff --git a/OptiScaler/misc/CrashDumps.h b/OptiScaler/misc/CrashDumps.h
+index 25c48b8..af7dd9f 100644
+--- a/OptiScaler/misc/CrashDumps.h
++++ b/OptiScaler/misc/CrashDumps.h
+@@ -57,4 +57,9 @@ class CrashDumps
+ 
+   public:
+     static void Init();
++
++    // Set by this thread around reads guarded by __try that fault by design, like probing engine memory that can be
++    // freed. Their access violations aren't dumped: writing a dump suspends the game's threads, which protected games
++    // don't survive.
++    inline static thread_local bool ExpectedFaults = false;
+ };
+diff --git a/OptiScaler/misc/GameConfigs.cpp b/OptiScaler/misc/GameConfigs.cpp
+index 43b73c0..974ba48 100644
+--- a/OptiScaler/misc/GameConfigs.cpp
++++ b/OptiScaler/misc/GameConfigs.cpp
+@@ -802,9 +802,9 @@ const std::vector<GameConfig> gameConfigs = {
+     },
+ 
+     // Rise of the Tomb Raider
+-    // Hudfix incompatible
++    // Hudfix incompatible / DX11 feature level elevation breaks CryEngine DX11 (Crysis Remastered, VELA-6NMHQE)
+     {
+-        .exes = { "rottr.exe" },
++        .exes = { "rottr.exe", "crysisremastered.exe" },
+         .quirks = { SkipD3D11FeatureLevelElevation },
+     },
+ 
+diff --git a/OptiScaler/shaders/color_clamp/CC_Common.h b/OptiScaler/shaders/color_clamp/CC_Common.h
+new file mode 100644
+index 0000000..109da67
+--- /dev/null
++++ b/OptiScaler/shaders/color_clamp/CC_Common.h
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include "SysUtils.h"
++
++// Source of precompile/color_clamp.hlsl, compiled at runtime when the precompiled shader fails
++static std::string colorClampShader = R"(
++Texture2D<float4> Source : register(t0);
++RWTexture2D<float4> Dest : register(u0);
++
++[numthreads(16, 16, 1)]
++void CSMain(uint3 DTid : SV_DispatchThreadID)
++{
++    uint width, height;
++    Dest.GetDimensions(width, height);
++
++    if (DTid.x >= width || DTid.y >= height)
++        return;
++
++    float4 color = Source.Load(int3(DTid.xy, 0));
++
++    [unroll]
++    for (uint i = 0; i < 4; i++)
++        color[i] = isnan(color[i]) ? 0.0f : clamp(color[i], -65504.0f, 65504.0f);
++
++    Dest[DTid.xy] = color;
++}
++)";
+diff --git a/OptiScaler/shaders/color_clamp/CC_Dx12.cpp b/OptiScaler/shaders/color_clamp/CC_Dx12.cpp
+new file mode 100644
+index 0000000..e628627
+--- /dev/null
++++ b/OptiScaler/shaders/color_clamp/CC_Dx12.cpp
+@@ -0,0 +1,112 @@
++#include "pch.h"
++#include "CC_Dx12.h"
++
++#include "CC_Common.h"
++#include "precompile/color_clamp_Shader.h"
++
++bool ColorClamp_Dx12::CreateBufferResource(ID3D12Device* InDevice, ID3D12Resource* InSource,
++                                           D3D12_RESOURCE_STATES InState)
++{
++    auto oldBuffer = _buffer;
++    auto result = Shader_Dx12::CreateBufferResource(InDevice, InSource, InState, &_buffer,
++                                                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 0, 0,
++                                                    DXGI_FORMAT_R16G16B16A16_FLOAT);
++
++    if (result && _buffer != oldBuffer)
++    {
++        _buffer->SetName(L"ColorClamp_Buffer");
++        _bufferState = InState;
++    }
++
++    return result;
++}
++
++void ColorClamp_Dx12::SetBufferState(ID3D12GraphicsCommandList* InCommandList, D3D12_RESOURCE_STATES InState)
++{
++    return Shader_Dx12::SetBufferState(InCommandList, InState, _buffer, &_bufferState);
++}
++
++bool ColorClamp_Dx12::NeedsClamp(DXGI_FORMAT InFormat)
++{
++    switch (TranslateTypelessFormats(InFormat))
++    {
++    case DXGI_FORMAT_R32G32B32A32_FLOAT:
++    case DXGI_FORMAT_R32G32B32_FLOAT:
++    case DXGI_FORMAT_R16G16B16A16_FLOAT:
++    case DXGI_FORMAT_R11G11B10_FLOAT:
++        return true;
++
++    default:
++        return false;
++    }
++}
++
++bool ColorClamp_Dx12::Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InResource)
++{
++    if (!_init || _device == nullptr || InCmdList == nullptr || InResource == nullptr || _buffer == nullptr)
++        return false;
++
++    LOG_DEBUG("[{0}] Start!", _name);
++
++    ScopedGpuTime_Dx12 scopedGpuTime(GpuTime.get(), InCmdList);
++
++    _counter++;
++    _counter = _counter % CC_NUM_OF_HEAPS;
++    FrameDescriptorHeap& currentHeap = _frameHeaps[_counter];
++
++    CreateShaderResourceView(_device, InResource, currentHeap.GetSrvCPU(0));
++    CreateUnorderedAccessView(_device, _buffer, currentHeap.GetUavCPU(0), 0);
++
++    ID3D12DescriptorHeap* heaps[] = { currentHeap.GetHeapCSU() };
++    InCmdList->SetDescriptorHeaps(_countof(heaps), heaps);
++
++    InCmdList->SetComputeRootSignature(_rootSignature);
++    InCmdList->SetPipelineState(_pipelineState);
++
++    InCmdList->SetComputeRootDescriptorTable(0, currentHeap.GetTableGPUStart());
++
++    auto bufferDesc = _buffer->GetDesc();
++    auto dispatchWidth = static_cast<UINT>((bufferDesc.Width + InNumThreadsX - 1) / InNumThreadsX);
++    auto dispatchHeight = (bufferDesc.Height + InNumThreadsY - 1) / InNumThreadsY;
++
++    InCmdList->Dispatch(dispatchWidth, dispatchHeight, 1);
++
++    return true;
++}
++
++ColorClamp_Dx12::ColorClamp_Dx12(std::string InName, ID3D12Device* InDevice) : Shader_Dx12(InName, InDevice)
++{
++    if (InDevice == nullptr)
++    {
++        LOG_ERROR("InDevice is nullptr!");
++        return;
++    }
++
++    LOG_DEBUG("{0} start!", _name);
++
++    if (!SetupRootSignature(InDevice, 1, 1, 0))
++    {
++        LOG_ERROR("Failed to setup root signature");
++        return;
++    }
++
++    if (!CreateComputePipeline(InDevice, &_pipelineState, color_clamp_cso, sizeof(color_clamp_cso),
++                               colorClampShader.c_str()))
++    {
++        LOG_ERROR("[{0}] Failed to create compute pipeline", _name);
++        return;
++    }
++
++    _init = InitHeaps(InDevice, _frameHeaps, CC_NUM_OF_HEAPS);
++}
++
++ColorClamp_Dx12::~ColorClamp_Dx12()
++{
++    if (State::Instance().isShuttingDown)
++        return;
++
++    for (int i = 0; i < CC_NUM_OF_HEAPS; i++)
++        _frameHeaps[i].ReleaseHeaps();
++
++    DeferredRelease::Release(_buffer);
++}
+diff --git a/OptiScaler/shaders/color_clamp/CC_Dx12.h b/OptiScaler/shaders/color_clamp/CC_Dx12.h
+new file mode 100644
+index 0000000..28c5e92
+--- /dev/null
++++ b/OptiScaler/shaders/color_clamp/CC_Dx12.h
+@@ -0,0 +1,42 @@
++#pragma once
++#include <d3d12.h>
++#include <d3dx/d3dx12.h>
++#include <shaders/Shader_Dx12Utils.h>
++#include <shaders/Shader_Dx12.h>
++
++#define CC_NUM_OF_HEAPS 3
++
++// Copies color into an RGBA16F buffer with Inf clamped to the fp16 range and NaN zeroed.
++//
++// The INT8 FSR 4 models (INT8, INT8 Lite) blow up when the color has a +Inf pixel and the camera moves: the bad
++// values get reprojected with the history and spread over the frame as white, blocky garbage until a reset.
++// FP8 handles the same input fine. Games can write +Inf into fp16 targets, e.g. overflowing additive effects.
++class ColorClamp_Dx12 : public Shader_Dx12
++{
++  private:
++    FrameDescriptorHeap _frameHeaps[CC_NUM_OF_HEAPS];
++
++    ID3D12Resource* _buffer = nullptr;
++    D3D12_RESOURCE_STATES _bufferState = D3D12_RESOURCE_STATE_COMMON;
++
++    UINT InNumThreadsX = 16;
++    UINT InNumThreadsY = 16;
++
++  public:
++    // Same size as InSource, always RGBA16F, which holds every clamped value exactly
++    bool CreateBufferResource(ID3D12Device* InDevice, ID3D12Resource* InSource, D3D12_RESOURCE_STATES InState);
++    void SetBufferState(ID3D12GraphicsCommandList* InCommandList, D3D12_RESOURCE_STATES InState);
++
++    // InResource has to be readable by compute shaders, the buffer has to be in UNORDERED_ACCESS
++    bool Dispatch(ID3D12GraphicsCommandList* InCmdList, ID3D12Resource* InResource);
++
++    ID3D12Resource* Buffer() { return _buffer; }
++    bool CanRender() const { return _init && _buffer != nullptr; }
++
++    // Only float formats can hold Inf or NaN
++    static bool NeedsClamp(DXGI_FORMAT InFormat);
++
++    ColorClamp_Dx12(std::string InName, ID3D12Device* InDevice);
++
++    ~ColorClamp_Dx12();
++};
+diff --git a/OptiScaler/shaders/color_clamp/CC_Vk.cpp b/OptiScaler/shaders/color_clamp/CC_Vk.cpp
+new file mode 100644
+index 0000000..ddb7369
+--- /dev/null
++++ b/OptiScaler/shaders/color_clamp/CC_Vk.cpp
+@@ -0,0 +1,106 @@
++#include <pch.h>
++#include "CC_Vk.h"
++#include "precompile/color_clamp_Shader_Vk.h"
++
++ColorClamp_Vk::ColorClamp_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InPhysicalDevice)
++    : Shader_Vk(InName, InDevice, InPhysicalDevice)
++{
++    if (InDevice == VK_NULL_HANDLE)
++    {
++        LOG_ERROR("InDevice is nullptr!");
++        return;
++    }
++
++    LOG_DEBUG("{0} start!", _name);
++
++    VkDescriptorSetLayoutBinding bindings[2] = { CreateBinding(0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE),
++                                                 CreateBinding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) };
++
++    VkDescriptorSetLayoutCreateInfo layoutInfo { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
++    layoutInfo.bindingCount = _countof(bindings);
++    layoutInfo.pBindings = bindings;
++
++    if (vkCreateDescriptorSetLayout(_device, &layoutInfo, nullptr, &_descriptorSetLayout) != VK_SUCCESS)
++    {
++        LOG_ERROR("[{0}] vkCreateDescriptorSetLayout failed", _name);
++        return;
++    }
++
++    VkPipelineLayoutCreateInfo pipelineLayoutInfo { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
++    pipelineLayoutInfo.setLayoutCount = 1;
++    pipelineLayoutInfo.pSetLayouts = &_descriptorSetLayout;
++
++    if (vkCreatePipelineLayout(_device, &pipelineLayoutInfo, nullptr, &_pipelineLayout) != VK_SUCCESS)
++    {
++        LOG_ERROR("[{0}] vkCreatePipelineLayout failed", _name);
++        return;
++    }
++
++    CreateDescriptorPool({ { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, _maxFramesInFlight },
++                           { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, _maxFramesInFlight } },
++                         _maxFramesInFlight);
++    CreateDescriptorSets(_descriptorSetLayout, _descriptorPool, _descriptorSets);
++
++    std::vector<char> shaderCode(color_clamp_spv, color_clamp_spv + sizeof(color_clamp_spv));
++    if (!CreateComputePipeline(_device, _pipelineLayout, &_pipeline, shaderCode))
++    {
++        LOG_ERROR("[{0}] Failed to create pipeline!", _name);
++        return;
++    }
++
++    // CreateDescriptorSets sizes the vector before allocating, a failed allocation leaves null sets
++    _init = _descriptorSets.size() == _maxFramesInFlight &&
++            std::ranges::none_of(_descriptorSets, [](VkDescriptorSet set) { return set == VK_NULL_HANDLE; });
++}
++
++bool ColorClamp_Vk::CreateImage(uint32_t width, uint32_t height)
++{
++    return Shader_Vk::CreateImageResource(width, height, VK_FORMAT_R16G16B16A16_SFLOAT, 0);
++}
++
++bool ColorClamp_Vk::NeedsClamp(VkFormat InFormat)
++{
++    switch (InFormat)
++    {
++    case VK_FORMAT_R16G16B16A16_SFLOAT:
++    case VK_FORMAT_R16G16B16_SFLOAT:
++    case VK_FORMAT_R32G32B32A32_SFLOAT:
++    case VK_FORMAT_R32G32B32_SFLOAT:
++    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
++        return true;
++
++    default:
++        return false;
++    }
++}
++
++bool ColorClamp_Vk::Dispatch(VkCommandBuffer InCmdList, VkImageView InResourceView)
++{
++    if (!_init || InCmdList == VK_NULL_HANDLE || InResourceView == VK_NULL_HANDLE ||
++        _intermediateImageView == VK_NULL_HANDLE)
++        return false;
++
++    LOG_DEBUG("[{0}] Start!", _name);
++
++    _currentSetIndex = (_currentSetIndex + 1) % _maxFramesInFlight;
++
++    VkDescriptorSet descriptorSet = _descriptorSets[_currentSetIndex];
++    VkDescriptorImageInfo sourceInfo { VK_NULL_HANDLE, InResourceView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
++    VkDescriptorImageInfo destInfo { VK_NULL_HANDLE, _intermediateImageView, VK_IMAGE_LAYOUT_GENERAL };
++
++    VkWriteDescriptorSet writes[2] = { { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descriptorSet, 0, 0, 1,
++                                         VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &sourceInfo, nullptr, nullptr },
++                                       { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, descriptorSet, 1, 0, 1,
++                                         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &destInfo, nullptr, nullptr } };
++
++    vkUpdateDescriptorSets(_device, _countof(writes), writes, 0, nullptr);
++
++    vkCmdBindPipeline(InCmdList, VK_PIPELINE_BIND_POINT_COMPUTE, _pipeline);
++    vkCmdBindDescriptorSets(InCmdList, VK_PIPELINE_BIND_POINT_COMPUTE, _pipelineLayout, 0, 1, &descriptorSet, 0,
++                            nullptr);
++
++    vkCmdDispatch(InCmdList, (_width + InNumThreadsX - 1) / InNumThreadsX,
++                  (_height + InNumThreadsY - 1) / InNumThreadsY, 1);
++
++    return true;
++}
+diff --git a/OptiScaler/shaders/color_clamp/CC_Vk.h b/OptiScaler/shaders/color_clamp/CC_Vk.h
+new file mode 100644
+index 0000000..a57b5cd
+--- /dev/null
++++ b/OptiScaler/shaders/color_clamp/CC_Vk.h
+@@ -0,0 +1,30 @@
++#pragma once
++#include <pch.h>
++#include <shaders/Shader_Vk.h>
++
++// Copies color into an RGBA16F image with Inf clamped to the fp16 range and NaN zeroed,
++// see ColorClamp_Dx12 for why FSR 4 needs it
++class ColorClamp_Vk : public Shader_Vk
++{
++    uint32_t InNumThreadsX = 16;
++    uint32_t InNumThreadsY = 16;
++
++  public:
++    ColorClamp_Vk(std::string InName, VkDevice InDevice, VkPhysicalDevice InPhysicalDevice);
++    ~ColorClamp_Vk() = default;
++
++    // The image of GetImage(), same size as the color, always RGBA16F
++    bool CreateImage(uint32_t width, uint32_t height);
++
++    // InResourceView is read in SHADER_READ_ONLY_OPTIMAL, the image is written in GENERAL
++    bool Dispatch(VkCommandBuffer InCmdList, VkImageView InResourceView);
++
++    // Only float formats can hold Inf or NaN
++    static bool NeedsClamp(VkFormat InFormat);
++
++    void SetImageLayout(VkCommandBuffer cmdBuffer, VkImageLayout oldLayout, VkImageLayout newLayout)
++    {
++        Shader_Vk::SetImageLayout(cmdBuffer, _intermediateImage, oldLayout, newLayout,
++                                  { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 });
++    }
++};
+diff --git a/OptiScaler/shaders/color_clamp/precompile/color_clamp.hlsl b/OptiScaler/shaders/color_clamp/precompile/color_clamp.hlsl
+new file mode 100644
+index 0000000..43568cc
+--- /dev/null
++++ b/OptiScaler/shaders/color_clamp/precompile/color_clamp.hlsl
+@@ -0,0 +1,30 @@
++// Copies the color input with every channel kept finite: +-Inf becomes +-65504 (fp16 max), NaN becomes 0
++
++#ifdef VK_MODE
++[[vk::binding(0, 0)]]
++#endif
++Texture2D<float4> Source : register(t0);
++
++#ifdef VK_MODE
++[[vk::binding(1, 0)]]
++#endif
++RWTexture2D<float4> Dest : register(u0);
++
++[numthreads(16, 16, 1)]
++void CSMain(uint3 DTid : SV_DispatchThreadID)
++{
++    uint width, height;
++    Dest.GetDimensions(width, height);
++
++    if (DTid.x >= width || DTid.y >= height)
++        return;
++
++    float4 color = Source.Load(int3(DTid.xy, 0));
++
++    // NaN goes first, clamp would turn it into 65504
++    [unroll]
++    for (uint i = 0; i < 4; i++)
++        color[i] = isnan(color[i]) ? 0.0f : clamp(color[i], -65504.0f, 65504.0f);
++
++    Dest[DTid.xy] = color;
++}
+diff --git a/OptiScaler/shaders/color_clamp/precompile/color_clamp_Shader.h b/OptiScaler/shaders/color_clamp/precompile/color_clamp_Shader.h
+new file mode 100644
+index 0000000..f16551c
+--- /dev/null
++++ b/OptiScaler/shaders/color_clamp/precompile/color_clamp_Shader.h
+@@ -0,0 +1,122 @@
++#pragma once
++
++inline static const unsigned char color_clamp_cso[] = {
++    0x44, 0x58, 0x42, 0x43, 0x18, 0xdc, 0xfe, 0x4d, 0xe8, 0x0f, 0x27, 0x06, 0xd1, 0x1f, 0x95, 0xaa, 0x83, 0x5a, 0xf8,
++    0xdc, 0x01, 0x00, 0x00, 0x00, 0xbc, 0x08, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x48, 0x00,
++    0x00, 0x00, 0x58, 0x00, 0x00, 0x00, 0x68, 0x00, 0x00, 0x00, 0xf0, 0x00, 0x00, 0x00, 0x0c, 0x01, 0x00, 0x00, 0x53,
++    0x46, 0x49, 0x30, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x49, 0x53, 0x47, 0x31,
++    0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x4f, 0x53, 0x47, 0x31, 0x08, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x50, 0x53, 0x56, 0x30, 0x80, 0x00, 0x00, 0x00, 0x34, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x10, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
++    0x00, 0x18, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
++    0x00, 0x43, 0x53, 0x4d, 0x61, 0x69, 0x6e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x41, 0x53, 0x48, 0x14, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x17, 0x66, 0x2d, 0xe4, 0x85, 0xa4, 0x3d, 0xf4, 0xab, 0x3c, 0x68, 0x97, 0x0c, 0xce,
++    0x34, 0x31, 0x44, 0x58, 0x49, 0x4c, 0xa8, 0x07, 0x00, 0x00, 0x60, 0x00, 0x05, 0x00, 0xea, 0x01, 0x00, 0x00, 0x44,
++    0x58, 0x49, 0x4c, 0x00, 0x01, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x90, 0x07, 0x00, 0x00, 0x42, 0x43, 0xc0, 0xde,
++    0x21, 0x0c, 0x00, 0x00, 0xe1, 0x01, 0x00, 0x00, 0x0b, 0x82, 0x20, 0x00, 0x02, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00,
++    0x00, 0x07, 0x81, 0x23, 0x91, 0x41, 0xc8, 0x04, 0x49, 0x06, 0x10, 0x32, 0x39, 0x92, 0x01, 0x84, 0x0c, 0x25, 0x05,
++    0x08, 0x19, 0x1e, 0x04, 0x8b, 0x62, 0x80, 0x18, 0x45, 0x02, 0x42, 0x92, 0x0b, 0x42, 0xc4, 0x10, 0x32, 0x14, 0x38,
++    0x08, 0x18, 0x4b, 0x0a, 0x32, 0x62, 0x88, 0x48, 0x90, 0x14, 0x20, 0x43, 0x46, 0x88, 0xa5, 0x00, 0x19, 0x32, 0x42,
++    0xe4, 0x48, 0x0e, 0x90, 0x11, 0x23, 0xc4, 0x50, 0x41, 0x51, 0x81, 0x8c, 0xe1, 0x83, 0xe5, 0x8a, 0x04, 0x31, 0x46,
++    0x06, 0x51, 0x18, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x1b, 0x8c, 0xe0, 0xff, 0xff, 0xff, 0xff, 0x07, 0x40, 0x02,
++    0xa8, 0x0d, 0x86, 0xf0, 0xff, 0xff, 0xff, 0xff, 0x03, 0x20, 0x01, 0xd5, 0x06, 0x62, 0xf8, 0xff, 0xff, 0xff, 0xff,
++    0x01, 0x90, 0x00, 0x49, 0x18, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x13, 0x82, 0x60, 0x42, 0x20, 0x4c, 0x08, 0x06,
++    0x00, 0x00, 0x00, 0x00, 0x89, 0x20, 0x00, 0x00, 0x58, 0x00, 0x00, 0x00, 0x32, 0x22, 0x88, 0x09, 0x20, 0x64, 0x85,
++    0x04, 0x13, 0x23, 0xa4, 0x84, 0x04, 0x13, 0x23, 0xe3, 0x84, 0xa1, 0x90, 0x14, 0x12, 0x4c, 0x8c, 0x8c, 0x0b, 0x84,
++    0xc4, 0x4c, 0x10, 0x84, 0xc1, 0x08, 0x40, 0x09, 0x00, 0x0a, 0xe6, 0x08, 0xc0, 0xa0, 0x0c, 0xc3, 0x30, 0x10, 0x71,
++    0xd3, 0x70, 0xf9, 0x13, 0xf6, 0x10, 0x92, 0xdf, 0x21, 0x0c, 0xd1, 0x48, 0x88, 0xd3, 0x48, 0x88, 0x18, 0x86, 0x61,
++    0x98, 0x23, 0x40, 0xe8, 0xb8, 0x67, 0xb8, 0xfc, 0x09, 0x7b, 0x08, 0xc9, 0x0f, 0x81, 0x66, 0x58, 0x08, 0x14, 0x20,
++    0x85, 0x30, 0x86, 0x64, 0x20, 0x65, 0x06, 0xe0, 0xa6, 0xe1, 0xf2, 0x27, 0xec, 0x21, 0x24, 0x7f, 0x25, 0xa4, 0x95,
++    0x98, 0xfc, 0xe2, 0xb6, 0x51, 0xc1, 0x30, 0x0c, 0x33, 0x14, 0xa5, 0x19, 0x92, 0x61, 0x18, 0x86, 0x61, 0x18, 0xc8,
++    0x99, 0x23, 0x08, 0xca, 0x00, 0x0d, 0x0c, 0x45, 0x85, 0x60, 0x06, 0x86, 0xa1, 0xa9, 0x2c, 0xc0, 0x90, 0x0c, 0xc3,
++    0xc0, 0x30, 0x0c, 0x73, 0x50, 0x55, 0x8c, 0x64, 0x38, 0x86, 0x01, 0xa2, 0x6b, 0x20, 0x60, 0x18, 0x81, 0x60, 0x66,
++    0x6a, 0x83, 0x71, 0x60, 0x87, 0x70, 0x98, 0x87, 0x79, 0x70, 0x03, 0x5a, 0x28, 0x07, 0x7c, 0xa0, 0x87, 0x7a, 0x90,
++    0x87, 0x72, 0x90, 0x03, 0x52, 0xe0, 0x03, 0x7b, 0x28, 0x87, 0x71, 0xa0, 0x87, 0x77, 0x90, 0x07, 0x3e, 0x30, 0x07,
++    0x76, 0x78, 0x87, 0x70, 0xa0, 0x07, 0x36, 0x00, 0x03, 0x3a, 0xf0, 0x03, 0x30, 0xf0, 0x03, 0x3d, 0xd0, 0x83, 0x76,
++    0x48, 0x07, 0x78, 0x98, 0x87, 0x5f, 0xa0, 0x87, 0x7c, 0x80, 0x87, 0x72, 0x40, 0xc1, 0x30, 0x93, 0x18, 0x8c, 0x03,
++    0x3b, 0x84, 0xc3, 0x3c, 0xcc, 0x83, 0x1b, 0xd0, 0x42, 0x39, 0xe0, 0x03, 0x3d, 0xd4, 0x83, 0x3c, 0x94, 0x83, 0x1c,
++    0x90, 0x02, 0x1f, 0xd8, 0x43, 0x39, 0x8c, 0x03, 0x3d, 0xbc, 0x83, 0x3c, 0xf0, 0x81, 0x39, 0xb0, 0xc3, 0x3b, 0x84,
++    0x03, 0x3d, 0xb0, 0x01, 0x18, 0xd0, 0x81, 0x1f, 0x80, 0x81, 0x1f, 0x20, 0x41, 0xdb, 0x88, 0x9b, 0x89, 0x0c, 0xc6,
++    0x81, 0x1d, 0xc2, 0x61, 0x1e, 0xe6, 0xc1, 0x0d, 0x64, 0xe1, 0x16, 0x68, 0xa1, 0x1c, 0xf0, 0x81, 0x1e, 0xea, 0x41,
++    0x1e, 0xca, 0x41, 0x0e, 0x48, 0x81, 0x0f, 0xec, 0xa1, 0x1c, 0xc6, 0x81, 0x1e, 0xde, 0x41, 0x1e, 0xf8, 0xc0, 0x1c,
++    0xd8, 0xe1, 0x1d, 0xc2, 0x81, 0x1e, 0xd8, 0x00, 0x0c, 0xe8, 0xc0, 0x0f, 0xc0, 0xc0, 0x0f, 0x50, 0xa0, 0x91, 0x37,
++    0x05, 0x00, 0x00, 0x13, 0x14, 0x72, 0xc0, 0x87, 0x74, 0x60, 0x87, 0x36, 0x68, 0x87, 0x79, 0x68, 0x03, 0x72, 0xc0,
++    0x87, 0x0d, 0xaf, 0x50, 0x0e, 0x6d, 0xd0, 0x0e, 0x7a, 0x50, 0x0e, 0x6d, 0x00, 0x0f, 0x7a, 0x30, 0x07, 0x72, 0xa0,
++    0x07, 0x73, 0x20, 0x07, 0x6d, 0x90, 0x0e, 0x71, 0xa0, 0x07, 0x73, 0x20, 0x07, 0x6d, 0x90, 0x0e, 0x78, 0xa0, 0x07,
++    0x73, 0x20, 0x07, 0x6d, 0x90, 0x0e, 0x71, 0x60, 0x07, 0x7a, 0x30, 0x07, 0x72, 0xd0, 0x06, 0xe9, 0x30, 0x07, 0x72,
++    0xa0, 0x07, 0x73, 0x20, 0x07, 0x6d, 0x90, 0x0e, 0x76, 0x40, 0x07, 0x7a, 0x60, 0x07, 0x74, 0xd0, 0x06, 0xe6, 0x10,
++    0x07, 0x76, 0xa0, 0x07, 0x73, 0x20, 0x07, 0x6d, 0x60, 0x0e, 0x73, 0x20, 0x07, 0x7a, 0x30, 0x07, 0x72, 0xd0, 0x06,
++    0xe6, 0x60, 0x07, 0x74, 0xa0, 0x07, 0x76, 0x40, 0x07, 0x6d, 0xe0, 0x0e, 0x78, 0xa0, 0x07, 0x71, 0x60, 0x07, 0x7a,
++    0x30, 0x07, 0x72, 0xa0, 0x07, 0x76, 0x40, 0x07, 0x43, 0x9e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x86, 0x3c, 0x04, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x79, 0x14, 0x20,
++    0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0xf2, 0x38, 0x40, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x30, 0xe4, 0x89, 0x80, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0xc8, 0x33,
++    0x01, 0x01, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x90, 0xa7, 0x02, 0x02, 0x60, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x80, 0x21, 0xcf, 0x05, 0x04, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x59,
++    0x20, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x32, 0x1e, 0x98, 0x14, 0x19, 0x11, 0x4c, 0x90, 0x8c, 0x09, 0x26,
++    0x47, 0xc6, 0x04, 0x43, 0x1a, 0x4a, 0x60, 0x04, 0xa0, 0x24, 0x8a, 0xa1, 0x08, 0x0a, 0xa1, 0x40, 0x08, 0x1a, 0x01,
++    0xa0, 0x6e, 0x06, 0x80, 0xbe, 0x19, 0x00, 0x00, 0x00, 0x00, 0x79, 0x18, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x1a,
++    0x03, 0x4c, 0x90, 0x46, 0x02, 0x13, 0x44, 0x8f, 0x0c, 0x6f, 0xec, 0xed, 0x4d, 0x0c, 0x24, 0xc6, 0x25, 0xc7, 0x45,
++    0xc6, 0x06, 0x46, 0xc6, 0x25, 0xe6, 0x06, 0x04, 0x45, 0x26, 0x86, 0x4c, 0x06, 0xc7, 0xec, 0x46, 0xe6, 0x26, 0x65,
++    0x43, 0x10, 0x4c, 0x10, 0x06, 0x64, 0x82, 0x30, 0x24, 0x1b, 0x84, 0x81, 0x98, 0x20, 0x0c, 0xca, 0x06, 0x61, 0x30,
++    0x28, 0x8c, 0xcd, 0x4d, 0x10, 0x86, 0x65, 0xc3, 0x80, 0x24, 0xc4, 0x04, 0xa1, 0x83, 0x08, 0x4c, 0x10, 0x06, 0x66,
++    0x83, 0x40, 0x18, 0x1b, 0x12, 0x62, 0x61, 0x08, 0x62, 0x68, 0x08, 0x67, 0x43, 0xf0, 0x4c, 0x10, 0xbe, 0x68, 0x82,
++    0x00, 0x3d, 0x1b, 0x16, 0x22, 0x62, 0x08, 0x62, 0x68, 0x24, 0x49, 0x72, 0x36, 0x04, 0xd3, 0x06, 0x02, 0xa2, 0x00,
++    0x60, 0x82, 0x20, 0x00, 0x34, 0x86, 0xa6, 0x9a, 0xc2, 0xd2, 0xdc, 0x26, 0x08, 0x43, 0x33, 0x41, 0x18, 0x9c, 0x0d,
++    0x43, 0x96, 0x0d, 0x1b, 0x04, 0x4c, 0xdb, 0x50, 0x58, 0x17, 0x50, 0x6d, 0x55, 0xd8, 0xd8, 0xec, 0xda, 0x5c, 0xd2,
++    0xc8, 0xca, 0xdc, 0xe8, 0xa6, 0x04, 0x41, 0x15, 0x32, 0x3c, 0x17, 0xbb, 0x32, 0xb9, 0xb9, 0xb4, 0x37, 0xb7, 0x29,
++    0x01, 0xd1, 0x84, 0x0c, 0xcf, 0xc5, 0x2e, 0x8c, 0xcd, 0xae, 0x4c, 0x6e, 0x4a, 0x60, 0xd4, 0x21, 0xc3, 0x73, 0x99,
++    0x43, 0x0b, 0x23, 0x2b, 0x93, 0x6b, 0x7a, 0x23, 0x2b, 0x63, 0x9b, 0x12, 0x24, 0x65, 0xc8, 0xf0, 0x5c, 0xe4, 0xca,
++    0xe6, 0xde, 0xea, 0xe4, 0xc6, 0xca, 0xe6, 0xa6, 0x04, 0x54, 0x1d, 0x32, 0x3c, 0x97, 0x32, 0x37, 0x3a, 0xb9, 0x3c,
++    0xa8, 0xb7, 0x34, 0x37, 0xba, 0xb9, 0x29, 0xc1, 0x06, 0x00, 0x00, 0x79, 0x18, 0x00, 0x00, 0x55, 0x00, 0x00, 0x00,
++    0x33, 0x08, 0x80, 0x1c, 0xc4, 0xe1, 0x1c, 0x66, 0x14, 0x01, 0x3d, 0x88, 0x43, 0x38, 0x84, 0xc3, 0x8c, 0x42, 0x80,
++    0x07, 0x79, 0x78, 0x07, 0x73, 0x98, 0x71, 0x0c, 0xe6, 0x00, 0x0f, 0xed, 0x10, 0x0e, 0xf4, 0x80, 0x0e, 0x33, 0x0c,
++    0x42, 0x1e, 0xc2, 0xc1, 0x1d, 0xce, 0xa1, 0x1c, 0x66, 0x30, 0x05, 0x3d, 0x88, 0x43, 0x38, 0x84, 0x83, 0x1b, 0xcc,
++    0x03, 0x3d, 0xc8, 0x43, 0x3d, 0x8c, 0x03, 0x3d, 0xcc, 0x78, 0x8c, 0x74, 0x70, 0x07, 0x7b, 0x08, 0x07, 0x79, 0x48,
++    0x87, 0x70, 0x70, 0x07, 0x7a, 0x70, 0x03, 0x76, 0x78, 0x87, 0x70, 0x20, 0x87, 0x19, 0xcc, 0x11, 0x0e, 0xec, 0x90,
++    0x0e, 0xe1, 0x30, 0x0f, 0x6e, 0x30, 0x0f, 0xe3, 0xf0, 0x0e, 0xf0, 0x50, 0x0e, 0x33, 0x10, 0xc4, 0x1d, 0xde, 0x21,
++    0x1c, 0xd8, 0x21, 0x1d, 0xc2, 0x61, 0x1e, 0x66, 0x30, 0x89, 0x3b, 0xbc, 0x83, 0x3b, 0xd0, 0x43, 0x39, 0xb4, 0x03,
++    0x3c, 0xbc, 0x83, 0x3c, 0x84, 0x03, 0x3b, 0xcc, 0xf0, 0x14, 0x76, 0x60, 0x07, 0x7b, 0x68, 0x07, 0x37, 0x68, 0x87,
++    0x72, 0x68, 0x07, 0x37, 0x80, 0x87, 0x70, 0x90, 0x87, 0x70, 0x60, 0x07, 0x76, 0x28, 0x07, 0x76, 0xf8, 0x05, 0x76,
++    0x78, 0x87, 0x77, 0x80, 0x87, 0x5f, 0x08, 0x87, 0x71, 0x18, 0x87, 0x72, 0x98, 0x87, 0x79, 0x98, 0x81, 0x2c, 0xee,
++    0xf0, 0x0e, 0xee, 0xe0, 0x0e, 0xf5, 0xc0, 0x0e, 0xec, 0x30, 0x03, 0x62, 0xc8, 0xa1, 0x1c, 0xe4, 0xa1, 0x1c, 0xcc,
++    0xa1, 0x1c, 0xe4, 0xa1, 0x1c, 0xdc, 0x61, 0x1c, 0xca, 0x21, 0x1c, 0xc4, 0x81, 0x1d, 0xca, 0x61, 0x06, 0xd6, 0x90,
++    0x43, 0x39, 0xc8, 0x43, 0x39, 0x98, 0x43, 0x39, 0xc8, 0x43, 0x39, 0xb8, 0xc3, 0x38, 0x94, 0x43, 0x38, 0x88, 0x03,
++    0x3b, 0x94, 0xc3, 0x2f, 0xbc, 0x83, 0x3c, 0xfc, 0x82, 0x3b, 0xd4, 0x03, 0x3b, 0xb0, 0xc3, 0x0c, 0xc4, 0x21, 0x07,
++    0x7c, 0x70, 0x03, 0x7a, 0x28, 0x87, 0x76, 0x80, 0x87, 0x19, 0xca, 0xc3, 0x0e, 0xec, 0x60, 0x0f, 0xed, 0xe0, 0x06,
++    0xec, 0xf0, 0x0e, 0xef, 0x00, 0x0f, 0x33, 0x22, 0x88, 0x1c, 0xf0, 0xc1, 0x0d, 0xc8, 0x41, 0x1c, 0xce, 0xc1, 0x0d,
++    0xec, 0x21, 0x1c, 0xe4, 0x81, 0x1d, 0xc2, 0x21, 0x1f, 0xde, 0xa1, 0x1e, 0xe8, 0x61, 0x06, 0x13, 0x91, 0x03, 0x3e,
++    0xb8, 0x81, 0x38, 0xc8, 0x43, 0x39, 0x84, 0xc3, 0x3a, 0xb8, 0x81, 0x38, 0xc8, 0x03, 0x00, 0x00, 0x00, 0x71, 0x20,
++    0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x06, 0x60, 0x70, 0xac, 0x09, 0x20, 0x8d, 0x15, 0x40, 0xc3, 0xe5, 0x3b, 0x8f,
++    0x1f, 0x20, 0x0d, 0x10, 0x61, 0x7e, 0x71, 0xdb, 0x76, 0x20, 0x0d, 0x97, 0xef, 0x3c, 0xbe, 0x10, 0x11, 0xc0, 0x44,
++    0x84, 0x40, 0x33, 0x2c, 0x84, 0x09, 0x4c, 0xc3, 0xe5, 0x3b, 0x8f, 0x6f, 0x10, 0x53, 0x87, 0x30, 0x44, 0x23, 0x21,
++    0x4e, 0x23, 0x19, 0x01, 0x36, 0x5c, 0xbe, 0xf3, 0xf8, 0x88, 0xc4, 0x3e, 0x84, 0x80, 0x00, 0xcb, 0xb7, 0x38, 0xc0,
++    0xe4, 0x17, 0xb7, 0x6d, 0x03, 0xd5, 0x70, 0xf9, 0xce, 0xe3, 0x4f, 0xc4, 0x35, 0x51, 0x11, 0x51, 0x3a, 0xc0, 0xe0,
++    0x17, 0xb7, 0x6d, 0x06, 0xd6, 0x70, 0xf9, 0xce, 0xe3, 0x4f, 0xc4, 0x35, 0x51, 0x11, 0xc1, 0x4e, 0x4e, 0x44, 0xf8,
++    0xc5, 0x6d, 0x5b, 0x80, 0x34, 0x5c, 0xbe, 0xf3, 0xf8, 0xd3, 0x11, 0x11, 0xc0, 0x20, 0x0e, 0x3e, 0x72, 0xdb, 0x00,
++    0x00, 0x61, 0x20, 0x00, 0x00, 0x5f, 0x00, 0x00, 0x00, 0x13, 0x04, 0x4b, 0x2c, 0x10, 0x00, 0x00, 0x00, 0x0b, 0x00,
++    0x00, 0x00, 0x34, 0xcc, 0x00, 0x14, 0x44, 0x19, 0x15, 0x52, 0xc9, 0x95, 0x6e, 0x40, 0x41, 0x06, 0x14, 0x61, 0x40,
++    0x19, 0x06, 0xd0, 0x51, 0x02, 0x23, 0x00, 0xe5, 0x41, 0xcc, 0x18, 0x01, 0x08, 0xe2, 0xff, 0x3d, 0x0e, 0x63, 0x04,
++    0x20, 0x88, 0xff, 0xf7, 0x18, 0x8c, 0x00, 0x00, 0x23, 0x06, 0x09, 0x00, 0x82, 0x60, 0x70, 0x69, 0x8b, 0x81, 0x61,
++    0xd2, 0x88, 0x41, 0x02, 0x80, 0x20, 0x18, 0x5c, 0x1b, 0x63, 0x64, 0xd9, 0x34, 0x62, 0x60, 0x00, 0x20, 0x08, 0x06,
++    0x84, 0x18, 0x30, 0xda, 0x88, 0x81, 0x01, 0x80, 0x20, 0x18, 0x10, 0x63, 0xd0, 0x70, 0x23, 0x06, 0x07, 0x00, 0x82,
++    0x60, 0xa0, 0x8c, 0x41, 0x43, 0x70, 0xa3, 0x09, 0x01, 0x30, 0x9a, 0x20, 0x04, 0xc3, 0x0d, 0x85, 0x30, 0x06, 0xc3,
++    0x0d, 0x85, 0x30, 0x06, 0x25, 0x04, 0x3b, 0xcb, 0xa0, 0x04, 0xc1, 0x88, 0x41, 0x03, 0x80, 0x20, 0x18, 0x38, 0x68,
++    0x20, 0x25, 0x62, 0x80, 0x1c, 0x59, 0x96, 0x65, 0xa3, 0x09, 0x01, 0x30, 0x9a, 0x20, 0x04, 0xa3, 0x09, 0x83, 0x30,
++    0x9a, 0x40, 0x0c, 0x23, 0x06, 0x06, 0x00, 0x82, 0x60, 0x10, 0xb1, 0x41, 0x47, 0xcc, 0x32, 0x0c, 0x42, 0x30, 0x62,
++    0x70, 0x00, 0x20, 0x08, 0x06, 0x13, 0x1b, 0x74, 0xc5, 0x34, 0x62, 0x70, 0x00, 0x20, 0x08, 0x06, 0x53, 0x1b, 0x74,
++    0xc1, 0x34, 0x4b, 0x30, 0x0c, 0x54, 0x30, 0x82, 0x60, 0x06, 0xc1, 0x88, 0x81, 0x01, 0x80, 0x20, 0x18, 0x44, 0x70,
++    0x10, 0x06, 0xc7, 0x2c, 0x43, 0x41, 0x04, 0x23, 0x06, 0x07, 0x00, 0x82, 0x60, 0x30, 0xc1, 0x41, 0x18, 0x20, 0xd7,
++    0x88, 0xc1, 0x01, 0x80, 0x20, 0x18, 0x4c, 0x71, 0x10, 0x06, 0xc1, 0x35, 0x4b, 0x50, 0x0c, 0x54, 0x30, 0x02, 0xe1,
++    0x06, 0xc3, 0x88, 0x81, 0x01, 0x80, 0x20, 0x18, 0x44, 0x74, 0x50, 0x06, 0xca, 0x2c, 0xc3, 0x61, 0x04, 0x23, 0x06,
++    0x07, 0x00, 0x82, 0x60, 0x30, 0xd1, 0x41, 0x19, 0x2c, 0xdb, 0x88, 0xc1, 0x01, 0x80, 0x20, 0x18, 0x4c, 0x75, 0x50,
++    0x06, 0xc1, 0x36, 0x4b, 0x70, 0x0c, 0x54, 0x30, 0x82, 0x61, 0x07, 0xc5, 0x88, 0x81, 0x01, 0x80, 0x20, 0x18, 0x44,
++    0x78, 0x90, 0x06, 0xcd, 0x2c, 0x43, 0x82, 0x04, 0x23, 0x06, 0x07, 0x00, 0x82, 0x60, 0x30, 0xe1, 0x41, 0x1a, 0x38,
++    0xdf, 0x88, 0xc1, 0x01, 0x80, 0x20, 0x18, 0x4c, 0x79, 0x90, 0x06, 0xc1, 0x37, 0x4b, 0x90, 0x0c, 0x54, 0x30, 0x02,
++    0xe2, 0x07, 0xc7, 0x88, 0x81, 0x03, 0x80, 0x20, 0x18, 0x54, 0x7a, 0x60, 0x06, 0x5f, 0xc7, 0xb9, 0x41, 0x93, 0x14,
++    0xc1, 0x18, 0xcc, 0x12, 0x28, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++};
+diff --git a/OptiScaler/shaders/color_clamp/precompile/color_clamp_Shader_Vk.h b/OptiScaler/shaders/color_clamp/precompile/color_clamp_Shader_Vk.h
+new file mode 100644
+index 0000000..9009579
+--- /dev/null
++++ b/OptiScaler/shaders/color_clamp/precompile/color_clamp_Shader_Vk.h
+@@ -0,0 +1,110 @@
++#pragma once
++
++inline static const unsigned char color_clamp_spv[] = {
++    0x03, 0x02, 0x23, 0x07, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x11, 0x00, 0x02, 0x00, 0x38, 0x00, 0x00, 0x00, 0x11, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x11, 0x00,
++    0x02, 0x00, 0x32, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x47, 0x4c, 0x53, 0x4c, 0x2e,
++    0x73, 0x74, 0x64, 0x2e, 0x34, 0x35, 0x30, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x01, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x06, 0x00, 0x05, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x43, 0x53, 0x4d,
++    0x61, 0x69, 0x6e, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x10, 0x00, 0x06, 0x00, 0x02, 0x00, 0x00, 0x00, 0x11, 0x00,
++    0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x03, 0x00, 0x05,
++    0x00, 0x00, 0x00, 0x58, 0x02, 0x00, 0x00, 0x05, 0x00, 0x06, 0x00, 0x04, 0x00, 0x00, 0x00, 0x74, 0x79, 0x70, 0x65,
++    0x2e, 0x32, 0x64, 0x2e, 0x69, 0x6d, 0x61, 0x67, 0x65, 0x00, 0x00, 0x00, 0x05, 0x00, 0x04, 0x00, 0x05, 0x00, 0x00,
++    0x00, 0x53, 0x6f, 0x75, 0x72, 0x63, 0x65, 0x00, 0x00, 0x05, 0x00, 0x06, 0x00, 0x06, 0x00, 0x00, 0x00, 0x74, 0x79,
++    0x70, 0x65, 0x2e, 0x32, 0x64, 0x2e, 0x69, 0x6d, 0x61, 0x67, 0x65, 0x00, 0x00, 0x00, 0x05, 0x00, 0x04, 0x00, 0x07,
++    0x00, 0x00, 0x00, 0x44, 0x65, 0x73, 0x74, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00,
++    0x43, 0x53, 0x4d, 0x61, 0x69, 0x6e, 0x00, 0x00, 0x47, 0x00, 0x04, 0x00, 0x03, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00,
++    0x00, 0x1c, 0x00, 0x00, 0x00, 0x47, 0x00, 0x04, 0x00, 0x05, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x47, 0x00, 0x04, 0x00, 0x05, 0x00, 0x00, 0x00, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x47,
++    0x00, 0x04, 0x00, 0x07, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x47, 0x00, 0x04, 0x00,
++    0x07, 0x00, 0x00, 0x00, 0x21, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x15, 0x00, 0x04, 0x00, 0x08, 0x00, 0x00,
++    0x00, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x04, 0x00, 0x08, 0x00, 0x00, 0x00, 0x09, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x02, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x29, 0x00, 0x03, 0x00, 0x0a,
++    0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x15, 0x00, 0x04, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x04, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x16, 0x00, 0x03, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x04, 0x00, 0x0e, 0x00,
++    0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x04, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x10,
++    0x00, 0x00, 0x00, 0x00, 0xe0, 0x7f, 0x47, 0x19, 0x00, 0x09, 0x00, 0x04, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00,
++    0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x04, 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00,
++    0x00, 0x00, 0x19, 0x00, 0x09, 0x00, 0x06, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x20, 0x00, 0x04, 0x00, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x17, 0x00, 0x04,
++    0x00, 0x13, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x20, 0x00, 0x04, 0x00, 0x14, 0x00,
++    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x13, 0x00, 0x00, 0x00, 0x13, 0x00, 0x02, 0x00, 0x15, 0x00, 0x00, 0x00, 0x21,
++    0x00, 0x03, 0x00, 0x16, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x17, 0x00, 0x04, 0x00, 0x17, 0x00, 0x00, 0x00,
++    0x0e, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x17, 0x00, 0x04, 0x00, 0x18, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00,
++    0x00, 0x02, 0x00, 0x00, 0x00, 0x17, 0x00, 0x04, 0x00, 0x19, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x03, 0x00,
++    0x00, 0x00, 0x17, 0x00, 0x04, 0x00, 0x1a, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x3b,
++    0x00, 0x04, 0x00, 0x11, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3b, 0x00, 0x04, 0x00,
++    0x12, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3b, 0x00, 0x04, 0x00, 0x14, 0x00, 0x00,
++    0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x04, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x1b, 0x00,
++    0x00, 0x00, 0x00, 0xe0, 0x7f, 0xc7, 0x36, 0x00, 0x05, 0x00, 0x15, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x16, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x02, 0x00, 0x1c, 0x00, 0x00, 0x00, 0x3d, 0x00, 0x04, 0x00,
++    0x13, 0x00, 0x00, 0x00, 0x1d, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0xf7, 0x00, 0x03, 0x00, 0x1e, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0xfb, 0x00, 0x03, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00, 0xf8, 0x00,
++    0x02, 0x00, 0x1f, 0x00, 0x00, 0x00, 0x3d, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x07,
++    0x00, 0x00, 0x00, 0x68, 0x00, 0x04, 0x00, 0x18, 0x00, 0x00, 0x00, 0x21, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
++    0x51, 0x00, 0x05, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x51, 0x00, 0x05, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x23, 0x00, 0x00, 0x00, 0x21, 0x00, 0x00, 0x00, 0x01, 0x00,
++    0x00, 0x00, 0x51, 0x00, 0x05, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00, 0x00, 0x1d, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0xb0, 0x00, 0x05, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x25, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00, 0x00,
++    0x22, 0x00, 0x00, 0x00, 0xf7, 0x00, 0x03, 0x00, 0x26, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfa, 0x00, 0x04,
++    0x00, 0x25, 0x00, 0x00, 0x00, 0x27, 0x00, 0x00, 0x00, 0x26, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x02, 0x00, 0x27, 0x00,
++    0x00, 0x00, 0x51, 0x00, 0x05, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x1d, 0x00, 0x00, 0x00, 0x01,
++    0x00, 0x00, 0x00, 0xae, 0x00, 0x05, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x29, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00,
++    0x23, 0x00, 0x00, 0x00, 0xf9, 0x00, 0x02, 0x00, 0x26, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x02, 0x00, 0x26, 0x00, 0x00,
++    0x00, 0xf5, 0x00, 0x07, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x1f, 0x00,
++    0x00, 0x00, 0x29, 0x00, 0x00, 0x00, 0x27, 0x00, 0x00, 0x00, 0xf7, 0x00, 0x03, 0x00, 0x2b, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0xfa, 0x00, 0x04, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x00, 0x00,
++    0xf8, 0x00, 0x02, 0x00, 0x2c, 0x00, 0x00, 0x00, 0xf9, 0x00, 0x02, 0x00, 0x1e, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x02,
++    0x00, 0x2b, 0x00, 0x00, 0x00, 0x4f, 0x00, 0x07, 0x00, 0x18, 0x00, 0x00, 0x00, 0x2d, 0x00, 0x00, 0x00, 0x1d, 0x00,
++    0x00, 0x00, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x51, 0x00, 0x05, 0x00, 0x0c,
++    0x00, 0x00, 0x00, 0x2e, 0x00, 0x00, 0x00, 0x1d, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x7c, 0x00, 0x04, 0x00,
++    0x08, 0x00, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00, 0x00, 0x7c, 0x00, 0x04, 0x00, 0x08, 0x00, 0x00,
++    0x00, 0x30, 0x00, 0x00, 0x00, 0x2e, 0x00, 0x00, 0x00, 0x50, 0x00, 0x06, 0x00, 0x19, 0x00, 0x00, 0x00, 0x31, 0x00,
++    0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4f, 0x00, 0x07, 0x00, 0x1a,
++    0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00, 0x31, 0x00, 0x00, 0x00, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x01, 0x00, 0x00, 0x00, 0x3d, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00,
++    0x00, 0x5f, 0x00, 0x07, 0x00, 0x17, 0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x33, 0x00, 0x00, 0x00, 0x32, 0x00,
++    0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x51, 0x00, 0x05, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x35,
++    0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x9c, 0x00, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00,
++    0x36, 0x00, 0x00, 0x00, 0x35, 0x00, 0x00, 0x00, 0xf7, 0x00, 0x03, 0x00, 0x37, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++    0x00, 0xfa, 0x00, 0x04, 0x00, 0x36, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x39, 0x00, 0x00, 0x00, 0xf8, 0x00,
++    0x02, 0x00, 0x38, 0x00, 0x00, 0x00, 0xf9, 0x00, 0x02, 0x00, 0x37, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x02, 0x00, 0x39,
++    0x00, 0x00, 0x00, 0x0c, 0x00, 0x08, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x3a, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++    0x2b, 0x00, 0x00, 0x00, 0x35, 0x00, 0x00, 0x00, 0x1b, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0xf9, 0x00, 0x02,
++    0x00, 0x37, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x02, 0x00, 0x37, 0x00, 0x00, 0x00, 0xf5, 0x00, 0x07, 0x00, 0x0e, 0x00,
++    0x00, 0x00, 0x3b, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x3a, 0x00, 0x00, 0x00, 0x39,
++    0x00, 0x00, 0x00, 0x51, 0x00, 0x05, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00,
++    0x01, 0x00, 0x00, 0x00, 0x9c, 0x00, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x3d, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x00,
++    0x00, 0xf7, 0x00, 0x03, 0x00, 0x3e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfa, 0x00, 0x04, 0x00, 0x3d, 0x00,
++    0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x02, 0x00, 0x40, 0x00, 0x00, 0x00, 0x0c,
++    0x00, 0x08, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x00, 0x00,
++    0x3c, 0x00, 0x00, 0x00, 0x1b, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0xf9, 0x00, 0x02, 0x00, 0x3e, 0x00, 0x00,
++    0x00, 0xf8, 0x00, 0x02, 0x00, 0x3f, 0x00, 0x00, 0x00, 0xf9, 0x00, 0x02, 0x00, 0x3e, 0x00, 0x00, 0x00, 0xf8, 0x00,
++    0x02, 0x00, 0x3e, 0x00, 0x00, 0x00, 0xf5, 0x00, 0x07, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x0f,
++    0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x51, 0x00, 0x05, 0x00,
++    0x0e, 0x00, 0x00, 0x00, 0x43, 0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x9c, 0x00, 0x04,
++    0x00, 0x0a, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x00, 0x43, 0x00, 0x00, 0x00, 0xf7, 0x00, 0x03, 0x00, 0x45, 0x00,
++    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfa, 0x00, 0x04, 0x00, 0x44, 0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00, 0x47,
++    0x00, 0x00, 0x00, 0xf8, 0x00, 0x02, 0x00, 0x47, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x08, 0x00, 0x0e, 0x00, 0x00, 0x00,
++    0x48, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x00, 0x00, 0x43, 0x00, 0x00, 0x00, 0x1b, 0x00, 0x00,
++    0x00, 0x10, 0x00, 0x00, 0x00, 0xf9, 0x00, 0x02, 0x00, 0x45, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x02, 0x00, 0x46, 0x00,
++    0x00, 0x00, 0xf9, 0x00, 0x02, 0x00, 0x45, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x02, 0x00, 0x45, 0x00, 0x00, 0x00, 0xf5,
++    0x00, 0x07, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x49, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00,
++    0x48, 0x00, 0x00, 0x00, 0x47, 0x00, 0x00, 0x00, 0x51, 0x00, 0x05, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00,
++    0x00, 0x34, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x9c, 0x00, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x4b, 0x00,
++    0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0xf7, 0x00, 0x03, 0x00, 0x4c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfa,
++    0x00, 0x04, 0x00, 0x4b, 0x00, 0x00, 0x00, 0x4d, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x02, 0x00,
++    0x4e, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x08, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x4f, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
++    0x00, 0x2b, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x1b, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0xf9, 0x00,
++    0x02, 0x00, 0x4c, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x02, 0x00, 0x4d, 0x00, 0x00, 0x00, 0xf9, 0x00, 0x02, 0x00, 0x4c,
++    0x00, 0x00, 0x00, 0xf8, 0x00, 0x02, 0x00, 0x4c, 0x00, 0x00, 0x00, 0xf5, 0x00, 0x07, 0x00, 0x0e, 0x00, 0x00, 0x00,
++    0x50, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x4d, 0x00, 0x00, 0x00, 0x4f, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x00,
++    0x00, 0x50, 0x00, 0x07, 0x00, 0x17, 0x00, 0x00, 0x00, 0x51, 0x00, 0x00, 0x00, 0x3b, 0x00, 0x00, 0x00, 0x42, 0x00,
++    0x00, 0x00, 0x49, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00, 0x3d, 0x00, 0x04, 0x00, 0x06, 0x00, 0x00, 0x00, 0x52,
++    0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x63, 0x00, 0x05, 0x00, 0x52, 0x00, 0x00, 0x00, 0x2d, 0x00, 0x00, 0x00,
++    0x51, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf9, 0x00, 0x02, 0x00, 0x1e, 0x00, 0x00, 0x00, 0xf8, 0x00, 0x02,
++    0x00, 0x1e, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x01, 0x00, 0x38, 0x00, 0x01, 0x00
++};
+diff --git a/OptiScaler/upscalers/IFeature_Dx12.cpp b/OptiScaler/upscalers/IFeature_Dx12.cpp
+index 6d32533..6445892 100644
+--- a/OptiScaler/upscalers/IFeature_Dx12.cpp
++++ b/OptiScaler/upscalers/IFeature_Dx12.cpp
+@@ -790,9 +790,10 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+         }
+     }
+ 
+-    finishOutput(true);
+-    // After Imgui, which expects the output in UAV
++    // Restore ForwardBarrier transitions (including OutputPacker->Buffer() when packOutput is active)
++    // before OutputPacker->Dispatch reads _buffer with its tracked _bufferState.
+     RestoreBarriers(InCommandList);
++    finishOutput(true);
+ 
+     return evalResult;
+ }
+diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Dx12.cpp b/OptiScaler/upscalers/ffx/FFXFeature_Dx12.cpp
+index 8f950b2..edeb4ce 100644
+--- a/OptiScaler/upscalers/ffx/FFXFeature_Dx12.cpp
++++ b/OptiScaler/upscalers/ffx/FFXFeature_Dx12.cpp
+@@ -8,6 +8,7 @@
+ #include <proxies/FfxApi_Proxy.h>
+ #include "FFXFeature_Dx12.h"
+ #include <misc/DeferredRelease.h>
++#include <fsr4/FSR4Models.h>
+ #include "MathUtils.h"
+ 
+ using namespace OptiMath;
+@@ -132,6 +133,7 @@ bool FFXFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList,
+         }
+ 
+         paramColor = SubrectInput(InCommandList, paramColor, SubrectSlot::Color);
++        paramColor = ClampColorInput(InCommandList, paramColor);
+         params.color = ffxApiGetResourceDX12(paramColor, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+     }
+     else
+@@ -554,6 +556,34 @@ bool FFXFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList,
+     return true;
+ }
+ 
++ID3D12Resource* FFXFeatureDx12::ClampColorInput(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InColor)
++{
++    if (Version().major < 4 || !ColorClamp_Dx12::NeedsClamp(InColor->GetDesc().Format))
++        return InColor;
++
++    // Only FP8 is known to handle +Inf, an unknown model gets the clamp too
++    if (FSR4Models::ActiveModel(_upscalerModule) == FSR4Model::FP8)
++        return InColor;
++
++    if (_colorClamp == nullptr)
++        _colorClamp = std::make_unique<ColorClamp_Dx12>("ColorClamp", Device);
++
++    if (!_colorClamp->IsInit() ||
++        !_colorClamp->CreateBufferResource(Device, InColor, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
++    {
++        return InColor;
++    }
++
++    _colorClamp->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++
++    if (!_colorClamp->Dispatch(InCommandList, InColor))
++        return InColor;
++
++    _colorClamp->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++
++    return _colorClamp->Buffer();
++}
++
+ bool FFXFeatureDx12::InitFFX(const NVSDK_NGX_Parameter* InParameters)
+ {
+     LOG_FUNC();
+@@ -693,6 +723,9 @@ bool FFXFeatureDx12::InitFFX(const NVSDK_NGX_Parameter* InParameters)
+         override.versionId = versions.ids[upscalerIndex.value_or_default()];
+         backendDesc.header.pNext = &override.header;
+ 
++        _upscalerModule =
++            _customUpscaler != nullptr ? _customUpscaler->module.dll : FfxApiProxy::UpscalerModule(override.versionId);
++
+         // FSR4's own auto exposure reads the whole color texture instead of just renderSize. On UE the padding
+         // outside the view can hold garbage that makes it think the scene is very bright and black out the frame.
+         // Run our own auto exposure instead and hand FSR4 the result as a regular exposure texture.
+diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Dx12.h b/OptiScaler/upscalers/ffx/FFXFeature_Dx12.h
+index 5a1cc95..8eab9e1 100644
+--- a/OptiScaler/upscalers/ffx/FFXFeature_Dx12.h
++++ b/OptiScaler/upscalers/ffx/FFXFeature_Dx12.h
+@@ -5,6 +5,7 @@
+ #include "dx12/ffx_api_dx12.h"
+ #include "proxies/FfxApi_Proxy.h"
+ #include <shaders/auto_exposure/AE_Dx12.h>
++#include <shaders/color_clamp/CC_Dx12.h>
+ 
+ class FFXFeatureDx12 : public FFXFeature, public IFeature_Dx12
+ {
+@@ -12,14 +13,21 @@ class FFXFeatureDx12 : public FFXFeature, public IFeature_Dx12
+     std::unique_ptr<AE_Dx12> _autoExposure;
+     bool _customAutoExposure = false;
+ 
++    std::unique_ptr<ColorClamp_Dx12> _colorClamp;
++
+     // Custom upscaler dll, nullptr for the regular FFX ones
+     CustomFfxModule* _customUpscaler = nullptr;
++    // Module running the context, to see which FSR 4 model it picked
++    HMODULE _upscalerModule = nullptr;
+     // nullptr: the destructor releases them, and they are made only when the colour is larger than the render
+     // size -- left uninitialised, the release of garbage crashed Into the Dead when it released a feature (Vela, 29.10)
+     ID3D12Resource* smallerColor[2] = { nullptr, nullptr };
+ 
+     NVSDK_NGX_Parameter* SetParameters(NVSDK_NGX_Parameter* InParameters);
+ 
++    // Clamped copy of the color for FSR 4 models that can't handle non finite input, the color itself otherwise
++    ID3D12Resource* ClampColorInput(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InColor);
++
+   protected:
+     bool InitFFX(const NVSDK_NGX_Parameter* InParameters);
+ 
+diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
+index c1ff75a..9c925d3 100644
+--- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
++++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.cpp
+@@ -8,6 +8,7 @@
+ #include "nvsdk_ngx_vk.h"
+ #include "MathUtils.h"
+ #include <fsr4/FSR4DriverProviderVk.h>
++#include <fsr4/FSR4Models.h>
+ 
+ using namespace OptiMath;
+ 
+@@ -167,6 +168,45 @@ FFXFeatureVk::FFXFeatureVk(unsigned int InHandleId, NVSDK_NGX_Parameter* InParam
+         _moduleLoaded = true;
+ }
+ 
++NVSDK_NGX_Resource_VK* FFXFeatureVk::ClampColorInput(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Resource_VK* InColor)
++{
++    if (InColor == nullptr || Version().major < 4)
++        return InColor;
++
++    const auto& info = InColor->Resource.ImageViewInfo;
++
++    if (!ColorClamp_Vk::NeedsClamp(info.Format))
++        return InColor;
++
++    // Only FP8 is known to handle +Inf, an unknown model gets the clamp too
++    if (_ffx != nullptr && FSR4Models::ActiveModel(_ffx->dll) == FSR4Model::FP8)
++        return InColor;
++
++    if (_colorClamp == nullptr)
++        _colorClamp = std::make_unique<ColorClamp_Vk>("ColorClamp", Device, PhysicalDevice);
++
++    if (!_colorClamp->IsInit() || !_colorClamp->CreateImage(info.Width, info.Height))
++        return InColor;
++
++    _colorClamp->SetImageLayout(InCmdBuffer, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
++
++    if (!_colorClamp->Dispatch(InCmdBuffer, info.ImageView))
++        return InColor;
++
++    _colorClamp->SetImageLayout(InCmdBuffer, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++
++    _clampedColor = *InColor;
++    _clampedColor.ReadWrite = false;
++
++    auto& clampedInfo = _clampedColor.Resource.ImageViewInfo;
++    clampedInfo.ImageView = _colorClamp->GetImageView();
++    clampedInfo.Image = _colorClamp->GetImage();
++    clampedInfo.SubresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
++    clampedInfo.Format = VK_FORMAT_R16G16B16A16_SFLOAT;
++
++    return &_clampedColor;
++}
++
+ // Vela: VELA_FFX_VK_DEBUG=1 (default off) -- what the Vulkan FFX context is created with, what AMD's module answers
+ // and what its Vulkan backend reads from the device before it allocates (AUDIT/r9/ffx/FFX_VK.md)
+ static bool VelaFfxVkDebug()
+@@ -559,6 +599,7 @@ bool FFXFeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Param
+     NVSDK_NGX_Resource_VK* paramColor = nullptr;
+     InParameters->Get(NVSDK_NGX_Parameter_Color, (void**) &paramColor);
+     paramColor = SubrectInput(InCmdBuffer, paramColor, SubrectSlot::Color);
++    paramColor = ClampColorInput(InCmdBuffer, paramColor);
+ 
+     if (paramColor)
+     {
+diff --git a/OptiScaler/upscalers/ffx/FFXFeature_Vk.h b/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
+index 2859066..a792797 100644
+--- a/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
++++ b/OptiScaler/upscalers/ffx/FFXFeature_Vk.h
+@@ -5,6 +5,7 @@
+ #include "vk/ffx_api_vk.h"
+ #include <proxies/FfxApi_Proxy.h>
+ #include <shaders/velocity_convert/VC_Vk.h>
++#include <shaders/color_clamp/CC_Vk.h>
+ 
+ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
+ {
+@@ -17,6 +18,12 @@ class FFXFeatureVk : public FFXFeature, public IFeature_Vk
+ 
+     std::unique_ptr<VelocityConvert_Vk> _velocityConvert = nullptr;
+ 
++    std::unique_ptr<ColorClamp_Vk> _colorClamp = nullptr;
++    NVSDK_NGX_Resource_VK _clampedColor {};
++
++    // Clamped copy of the color for FSR 4 models that can't handle non finite input, the color itself otherwise
++    NVSDK_NGX_Resource_VK* ClampColorInput(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Resource_VK* InColor);
++
+     // Last logged inputs of the driver provided FSR 4
+     std::string _lastFsr4Inputs;
+ 
+diff --git a/OptiScaler/upscalers/sgsr2/SGSR2Feature_Dx12.cpp b/OptiScaler/upscalers/sgsr2/SGSR2Feature_Dx12.cpp
+index d773fb4..b9eacfa 100644
+--- a/OptiScaler/upscalers/sgsr2/SGSR2Feature_Dx12.cpp
++++ b/OptiScaler/upscalers/sgsr2/SGSR2Feature_Dx12.cpp
+@@ -57,6 +57,11 @@ static DXGI_FORMAT ResolveFormat(DXGI_FORMAT format)
+     }
+ }
+ 
++static bool SupportsDirectUav(DXGI_FORMAT format)
++{
++    return format != DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
++}
++
+ static ID3D12Resource* CreateTexture(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format,
+                                      const wchar_t* name)
+ {
+@@ -187,6 +192,7 @@ bool SGSR2FeatureDx12::CreatePipelines(ID3D12Device* device)
+         { SGSR2_UpscaleShader, "SGSR2_Upscale", nullptr, &_upscalePipeline },
+         { SGSR2_VelaTonemapShader, "Vela tonemap in (0024c)", velaTmIn, &_vtInPipeline },
+         { SGSR2_VelaTonemapShader, "Vela tonemap out (0024c)", nullptr, &_vtOutPipeline },
++        { SGSR2_PackR9E5Shader, "Vela R9G9B9E5 output pack", nullptr, &_packR9E5Pipeline },
+     };
+ 
+     for (auto& pass : passes)
+@@ -194,7 +200,8 @@ bool SGSR2FeatureDx12::CreatePipelines(ID3D12Device* device)
+         // cs_5_0 keeps this compatible with Wine's d3dcompiler and vkd3d-proton,
+         // which is what actually runs under Proton on ARM64.
+         ID3DBlob* blob = CompileShader(pass.source, "CSMain", "cs_5_0", pass.defines);
+-        const bool velaOptional = pass.target == &_vtInPipeline || pass.target == &_vtOutPipeline;  // 0024c: never in SGSR 2's way
++        const bool velaOptional =
++            pass.target == &_vtInPipeline || pass.target == &_vtOutPipeline || pass.target == &_packR9E5Pipeline;
+         if (blob == nullptr)
+         {
+             LOG_ERROR("Failed to compile {0}", pass.name);
+@@ -562,6 +569,67 @@ D3D12_GPU_DESCRIPTOR_HANDLE SGSR2FeatureDx12::BindPass(ID3D12Device* device, uin
+     return gpu;
+ }
+ 
++void SGSR2FeatureDx12::CopyOutputToTarget(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* paramOutput,
++                                          D3D12_RESOURCE_STATES outputState)
++{
++    const auto outDesc = paramOutput->GetDesc();
++    const uint32_t copyW = std::min(TargetWidth(), static_cast<uint32_t>(outDesc.Width));
++    const uint32_t copyH = std::min(TargetHeight(), outDesc.Height);
++    if (copyW == 0 || copyH == 0)
++        return;
++
++    ID3D12Resource* copySrc = _outputBuffer;
++    if (outDesc.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP && _packR9E5Pipeline != nullptr)
++    {
++        if (_outputPackR9E5 == nullptr)
++            _outputPackR9E5 = CreateTexture(Device, TargetWidth(), TargetHeight(), DXGI_FORMAT_R32_UINT,
++                                            L"SGSR2_OutputPackR9E5");
++        if (_outputPackR9E5 != nullptr)
++        {
++            ResourceBarrier(InCommandList, _outputBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++            ID3D12DescriptorHeap* heaps[] = { _descriptorHeap };
++            InCommandList->SetDescriptorHeaps(1, heaps);
++            InCommandList->SetComputeRootSignature(_rootSignature);
++            const uint32_t cbStride = (sizeof(SGSR2Constants) + 255) & ~255u;
++            InCommandList->SetComputeRootConstantBufferView(
++                0, _constantBuffer->GetGPUVirtualAddress() + (UINT64) _ringIndex * cbStride);
++            ID3D12Resource* srvs[SRV_Count] = { _outputBuffer, nullptr, nullptr, nullptr };
++            DXGI_FORMAT srvFormats[SRV_Count] = { DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
++                                                  DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT };
++            ID3D12Resource* uavs[UAV_Count] = { _outputPackR9E5, nullptr, nullptr };
++            DXGI_FORMAT uavFormats[UAV_Count] = { DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_UINT };
++            auto table = BindPass(Device, 2, srvs, srvFormats, uavs, uavFormats);
++            InCommandList->SetPipelineState(_packR9E5Pipeline);
++            InCommandList->SetComputeRootDescriptorTable(1, table);
++            auto uavTable = table;
++            uavTable.ptr += (UINT64) SRV_Count * _descriptorSize;
++            InCommandList->SetComputeRootDescriptorTable(2, uavTable);
++            InCommandList->Dispatch(DivRoundUp(copyW, kTileSize), DivRoundUp(copyH, kTileSize), 1);
++            ResourceBarrier(InCommandList, _outputBuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++            copySrc = _outputPackR9E5;
++        }
++    }
++
++    ResourceBarrier(InCommandList, copySrc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    if (outputState != D3D12_RESOURCE_STATE_COPY_DEST)
++        ResourceBarrier(InCommandList, paramOutput, outputState, D3D12_RESOURCE_STATE_COPY_DEST);
++
++    D3D12_TEXTURE_COPY_LOCATION dst {};
++    dst.pResource = paramOutput;
++    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    D3D12_TEXTURE_COPY_LOCATION src {};
++    src.pResource = copySrc;
++    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    D3D12_BOX box { 0, 0, 0, copyW, copyH, 1 };
++    InCommandList->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
++
++    ResourceBarrier(InCommandList, copySrc, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    if (outputState != D3D12_RESOURCE_STATE_COPY_DEST)
++        ResourceBarrier(InCommandList, paramOutput, D3D12_RESOURCE_STATE_COPY_DEST, outputState);
++}
++
+ 
+ // Copy the game's velocity texture into system memory and report what is in it.
+ // SGSR2 reading zero motion and the game supplying an empty buffer look
+@@ -1013,7 +1081,9 @@ bool SGSR2FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+     {
+         if (_spatial == nullptr)
+             _spatial = std::make_unique<OS_Dx12>("Vela no-depth FSR1", Device, true, true);
+-        const bool direct = (paramOutput->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
++        const auto outDesc = paramOutput->GetDesc();
++        const bool direct = (outDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
++                            SupportsDirectUav(outDesc.Format);
+         ID3D12Resource* target = direct ? paramOutput : _outputBuffer;
+         if (direct && outputState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+             ResourceBarrier(InCommandList, paramOutput, (D3D12_RESOURCE_STATES) outputState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+@@ -1076,11 +1146,7 @@ bool SGSR2FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+         }
+         else
+         {
+-            ResourceBarrier(InCommandList, _outputBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+-            ResourceBarrier(InCommandList, paramOutput, (D3D12_RESOURCE_STATES) outputState, D3D12_RESOURCE_STATE_COPY_DEST);
+-            InCommandList->CopyResource(paramOutput, _outputBuffer);
+-            ResourceBarrier(InCommandList, _outputBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+-            ResourceBarrier(InCommandList, paramOutput, D3D12_RESOURCE_STATE_COPY_DEST, (D3D12_RESOURCE_STATES) outputState);
++            CopyOutputToTarget(InCommandList, paramOutput, (D3D12_RESOURCE_STATES) outputState);
+         }
+         if (colorBefore.has_value())
+             ResourceBarrier(InCommandList, paramColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+@@ -1241,7 +1307,9 @@ bool SGSR2FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+         // copy every frame (~16 MB at 1080p RGBA16F), which is a large cost on a
+         // mobile GPU. Fall back to the internal buffer when the game did not
+         // create its output with UAV access.
+-        const bool directToOutput = (paramOutput->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
++        const auto outDesc = paramOutput->GetDesc();
++        const bool directToOutput = (outDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
++                                    SupportsDirectUav(outDesc.Format);
+         ID3D12Resource* finalTarget = directToOutput ? paramOutput : _outputBuffer;
+ 
+         ID3D12Resource* uavs[UAV_Count] = { finalTarget, nextHistory, _motionCounter };
+@@ -1287,61 +1355,43 @@ bool SGSR2FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+         _dumper.EndFrame(dumpMeta);
+     }
+ 
+-    const bool wroteDirect = (paramOutput->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
++    const auto outDescFinal = paramOutput->GetDesc();
++    const bool wroteDirect = (outDescFinal.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
++                             SupportsDirectUav(outDescFinal.Format);
+ 
+     if (!wroteDirect)
+     {
+-        D3D12_RESOURCE_BARRIER barriers[2] {};
+-        barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+-        barriers[0].Transition.pResource = _outputBuffer;
+-        barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+-        barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+-        barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+-
+-        barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+-        barriers[1].Transition.pResource = paramOutput;
+-        barriers[1].Transition.StateBefore = (D3D12_RESOURCE_STATES) outputState;
+-        barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+-        barriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+-
+-        InCommandList->ResourceBarrier(2, barriers);
+-        InCommandList->CopyResource(paramOutput, _outputBuffer);
++        CopyOutputToTarget(InCommandList, paramOutput, (D3D12_RESOURCE_STATES) outputState);
+     }
+ 
+     // Restore everything to the states the caller expects.
+     {
+-        D3D12_RESOURCE_BARRIER barriers[5] {};
+-        auto make = [](ID3D12Resource* res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
++        D3D12_RESOURCE_BARRIER barriers[4] {};
++        uint32_t nBarriers = 0;
++        auto push = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+         {
++            if (before == after)
++                return;
+             D3D12_RESOURCE_BARRIER b {};
+             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+             b.Transition.pResource = res;
+             b.Transition.StateBefore = before;
+             b.Transition.StateAfter = after;
+             b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+-            return b;
++            barriers[nBarriers++] = b;
+         };
+ 
+         if (wroteDirect)
+-        {
+-            barriers[0] = make(_outputBuffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+-                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+-            barriers[1] = make(paramOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+-                               (D3D12_RESOURCE_STATES) outputState);
+-        }
+-        else
+-        {
+-            barriers[0] = make(_outputBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+-            barriers[1] = make(paramOutput, D3D12_RESOURCE_STATE_COPY_DEST, (D3D12_RESOURCE_STATES) outputState);
+-        }
+-        barriers[2] = make(_motionDepthClipAlpha, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+-                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+-        barriers[3] = make(_ycocgColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+-                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+-        barriers[4] = make(prevHistory, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+-                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+-
+-        InCommandList->ResourceBarrier(5, barriers);
++            push(paramOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, (D3D12_RESOURCE_STATES) outputState);
++        push(_motionDepthClipAlpha, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++        push(_ycocgColor, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++        push(prevHistory, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++
++        if (nBarriers > 0)
++            InCommandList->ResourceBarrier(nBarriers, barriers);
+     }
+ 
+     if (colorBefore.has_value())
+@@ -1418,8 +1468,10 @@ void SGSR2FeatureDx12::ReleaseResources()
+     release(_upscalePipeline);
+     release(_vtInPipeline);
+     release(_vtOutPipeline);
++    release(_packR9E5Pipeline);
+     release(_vtIn);
+     release(_vtOut);
++    release(_outputPackR9E5);
+     release(_rootSignature);
+ }
+ 
+diff --git a/OptiScaler/upscalers/sgsr2/SGSR2Feature_Dx12.h b/OptiScaler/upscalers/sgsr2/SGSR2Feature_Dx12.h
+index 412c20c..b241a94 100644
+--- a/OptiScaler/upscalers/sgsr2/SGSR2Feature_Dx12.h
++++ b/OptiScaler/upscalers/sgsr2/SGSR2Feature_Dx12.h
+@@ -50,9 +50,9 @@ class SGSR2FeatureDx12 : public SGSR2Feature, public IFeature_Dx12
+         UAV_Count = 3,
+     };
+ 
+-    // Descriptors consumed per frame: one SRV+UAV set per pass.
++    // Descriptors consumed per frame: one SRV+UAV set per pass (Convert, Upscale, optional R9E5 pack).
+     static constexpr uint32_t DescriptorsPerPass = SRV_Count + UAV_Count;
+-    static constexpr uint32_t DescriptorsPerFrame = DescriptorsPerPass * 2;
++    static constexpr uint32_t DescriptorsPerFrame = DescriptorsPerPass * 3;
+     // Ring depth, so descriptors are not rewritten while still in flight.
+     static constexpr uint32_t FrameRingDepth = 4;
+ 
+@@ -87,8 +87,10 @@ class SGSR2FeatureDx12 : public SGSR2Feature, public IFeature_Dx12
+     // 0024c: the reversible tonemap around it (two passes, SGSR 2's root signature) and its two textures
+     ID3D12PipelineState* _vtInPipeline = nullptr;
+     ID3D12PipelineState* _vtOutPipeline = nullptr;
++    ID3D12PipelineState* _packR9E5Pipeline = nullptr;
+     ID3D12Resource* _vtIn = nullptr;  // render size, RGBA16F: the tonemapped colour EASU reads
+     ID3D12Resource* _vtOut = nullptr; // output size, RGBA16F: EASU's result before the inverse
++    ID3D12Resource* _outputPackR9E5 = nullptr; // output size, R32_UINT: packed R9G9B9E5 fallback
+     bool _loggedSpatial = false;
+ 
+     // GPU timing, opt-in via OPTI_SGSR2_TIMING=1.
+@@ -148,6 +150,8 @@ class SGSR2FeatureDx12 : public SGSR2Feature, public IFeature_Dx12
+     D3D12_GPU_DESCRIPTOR_HANDLE BindPass(ID3D12Device* device, uint32_t passIndex, ID3D12Resource* const* srvs,
+                                          const DXGI_FORMAT* srvFormats, ID3D12Resource* const* uavs,
+                                          const DXGI_FORMAT* uavFormats);
++    void CopyOutputToTarget(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* paramOutput,
++                            D3D12_RESOURCE_STATES outputState);
+ 
+   public:
+     SGSR2FeatureDx12(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters)
+diff --git a/OptiScaler/upscalers/sgsr2/SGSR2_Shaders.h b/OptiScaler/upscalers/sgsr2/SGSR2_Shaders.h
+index e3a0098..2387277 100644
+--- a/OptiScaler/upscalers/sgsr2/SGSR2_Shaders.h
++++ b/OptiScaler/upscalers/sgsr2/SGSR2_Shaders.h
+@@ -351,6 +351,50 @@ void CSMain(uint3 tid : SV_DispatchThreadID)
+ }
+ )";
+ 
++// Pack RGBA16F output into IEEE-754 R9G9B9E5_SHAREDEXP bits (stored in R32_UINT)
++// for games whose output texture is DXGI_FORMAT_R9G9B9E5_SHAREDEXP (no typed UAV support).
++inline const char* SGSR2_PackR9E5Shader = SGSR2_COMMON_HLSL R"(
++Texture2D<float4> PackIn  : register(t0);
++RWTexture2D<uint> PackOut : register(u0);
++
++[numthreads(8, 8, 1)]
++void CSMain(uint3 tid : SV_DispatchThreadID)
++{
++    if (tid.x >= displaySize.x || tid.y >= displaySize.y)
++        return;
++    float3 rgb = PackIn.Load(int3(tid.xy, 0)).rgb;
++    float3 c;
++    c.x = (rgb.x > 0.0f) ? min(rgb.x, 65408.0f) : 0.0f;
++    c.y = (rgb.y > 0.0f) ? min(rgb.y, 65408.0f) : 0.0f;
++    c.z = (rgb.z > 0.0f) ? min(rgb.z, 65408.0f) : 0.0f;
++    float maxc = max(c.x, max(c.y, c.z));
++    if (maxc <= 0.0f)
++    {
++        PackOut[tid.xy] = 0u;
++        return;
++    }
++    uint maxBits = asuint(maxc);
++    int expUnbiased = (int)((maxBits >> 23u) & 0xFFu) - 127;
++    int expShared = max(0, expUnbiased + 16);
++    float denom = asfloat((uint)(expShared - 24 + 127) << 23u);
++    uint maxm = (uint)floor(maxc / denom + 0.5f);
++    if (maxm == 512u)
++    {
++        expShared += 1;
++        denom *= 2.0f;
++    }
++    if (expShared > 31)
++    {
++        expShared = 31;
++        denom = 128.0f;
++    }
++    uint r = min(511u, (uint)floor(c.x / denom + 0.5f));
++    uint g = min(511u, (uint)floor(c.y / denom + 0.5f));
++    uint b = min(511u, (uint)floor(c.z / denom + 0.5f));
++    PackOut[tid.xy] = r | (g << 9u) | (b << 18u) | ((uint)expShared << 27u);
++}
++)";
++
+ inline const char* SGSR2_UpscaleShader = SGSR2_COMMON_HLSL R"(
+ #ifdef VK_MODE
+ [[vk::binding(3, 0)]]
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp b/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp
+index d9e0078..81d986b 100644
+--- a/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp
++++ b/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp
+@@ -159,6 +159,7 @@ bool Fsr4FeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Para
+     const uint32_t rh = sh != 0 ? sh : _rh;
+     if (rw == 0 || rh == 0)
+         return Refuse("the render subrect is invalid");
++    bool forceReset = false;
+     if (rw > _rw || rh > _rh)
+     {
+         // DRS upward growth: recreate the provider context at the larger max render size instead of permanently
+@@ -178,6 +179,7 @@ bool Fsr4FeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Para
+             return Refuse("the provider did not restart after DRS upward resize");
+         _rw = newRw;
+         _rh = newRh;
++        forceReset = true;
+     }
+     Fsr4VkCore::Img in[3], out;
+     auto fill = [](NVSDK_NGX_Resource_VK* r, Fsr4VkCore::Img& i, VkImageLayout layout, bool isDepth)
+@@ -207,7 +209,7 @@ bool Fsr4FeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Para
+         f.preExposure = 1.0f;
+     int reset = 0;
+     InParameters->Get(NVSDK_NGX_Parameter_Reset, &reset);
+-    f.reset = reset != 0;
++    f.reset = reset != 0 || forceReset;
+     if (InParameters->Get(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, &f.frameTimeMs) != NVSDK_NGX_Result_Success ||
+         f.frameTimeMs < 1.0f)
+         f.frameTimeMs = 16.6f;
+@@ -245,6 +247,7 @@ bool Fsr4FeatureVk::EvaluateInternal(VkCommandBuffer InCmdBuffer, NVSDK_NGX_Para
+                               TargetWidth(), TargetHeight(), DepthInverted(), IsHdr(), LowResMV(), JitteredMV(), lite,
+                               every, npu, true))
+                 return Refuse("the provider did not restart with auto-exposure");
++            f.reset = true;
+         }
+     }
+ 
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h b/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
+index 2c03791..e7c8ba6 100644
+--- a/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
++++ b/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
+@@ -480,10 +480,14 @@ class Fsr4VkCore
+     // former Init, lines 442-453: the MV pass objects, the context line, the NPU line
+     bool FinishInit(bool hdr)
+     {
++        // Upstream 5685a918: FSR 4 INT8 cannot handle +/-Inf or NaN inputs (causes spreading black boxes).
++        // Default ON for HDR float inputs (unless VELA_FSR4_INF_CLAMP=0), or forced ON via VELA_FSR4_INF_CLAMP=1.
++        const char* clampEnv = std::getenv("VELA_FSR4_INF_CLAMP");
++        _infClamp = clampEnv != nullptr ? (clampEnv[0] == '1') : hdr;
+         if ((_mvDisplay || _mvJittered || _mvForce) && !MvInit())
+             return false;
+-        LOG_INFO("Vela FSR 4 VK: FSR {} VK INT8 context {}x{} -> {}x{} (hdr {}, autoExp {}, network every {} frames)",
+-                 _lite ? "4.1.2 Lite" : _v402 ? "4.0.2" : "4.1.1", _rw, _rh, _dw, _dh, hdr, _autoExposure, _every);
++        LOG_INFO("Vela FSR 4 VK: FSR {} VK INT8 context {}x{} -> {}x{} (hdr {}, autoExp {}, infClamp {}, network every {} frames)",
++                 _lite ? "4.1.2 Lite" : _v402 ? "4.0.2" : "4.1.1", _rw, _rh, _dw, _dh, hdr, _autoExposure, _infClamp, _every);
+         // apps_npu/docs/11-npu-log-lines.md F3: the provider prints F1/F2/F4 itself (Message below, verbatim)
+         if (_npu == 0 && NpuShown())
+         {
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp b/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
+index d766efa..906badf 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
+@@ -809,9 +809,11 @@ bool SGSR3FeatureDx12::EvaluateFsr4(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Par
+         }
+         else
+         {
+-            LOG_INFO("SGSR3: FSR 4 external exposure unavailable (res {}), recreating context with auto-exposure",
+-                     expRes != nullptr);
+-            if (!_fsr4.Init(Device, RenderWidth(), RenderHeight(), TargetWidth(), TargetHeight(), DepthInverted(),
++            const uint32_t maxRw = std::max(RenderWidth(), activeRw);
++            const uint32_t maxRh = std::max(RenderHeight(), activeRh);
++            LOG_INFO("SGSR3: FSR 4 external exposure unavailable (res {}), recreating context {}x{} with auto-exposure",
++                     expRes != nullptr, maxRw, maxRh);
++            if (!_fsr4.Init(Device, maxRw, maxRh, TargetWidth(), TargetHeight(), DepthInverted(),
+                             IsHdr(), LowResMV(), JitteredMV(), _fsr4.IsLite(), _fsr4.NetworkEvery(), _fsr4.NpuMode(),
+                             true))
+             {
+@@ -821,6 +823,8 @@ bool SGSR3FeatureDx12::EvaluateFsr4(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Par
+                 _fsr4.Release();
+                 return false;
+             }
++            // Force a clean reset on the freshly recreated auto-exposure context (VELA-A3FUQT).
++            f.reset = true;
+         }
+     }
+     const bool ok = _fsr4.Evaluate(cl, { color, SRV }, { depth, SRV }, { mv, SRV }, { output, UAV }, f, expPtr,
+diff --git a/OptiScaler/wrapped/wrapped_swapchain.cpp b/OptiScaler/wrapped/wrapped_swapchain.cpp
+index 36aef70..a6535e8 100644
+--- a/OptiScaler/wrapped/wrapped_swapchain.cpp
++++ b/OptiScaler/wrapped/wrapped_swapchain.cpp
+@@ -191,7 +191,7 @@ static bool IsGameOutput(IDXGISwapChain* swapchain, HWND hwnd)
+            (State::Instance().currentFGSwapchain != nullptr && !FGHooks::IsOtherWindowThanFG(hwnd));
+ }
+ 
+-// Menu draws on the last presenting window, other windows' swapchains must not tear it down.
++// Menu draws on one window, other windows' swapchains must not tear it down.
+ // Without the overlay menu the cleanup only stops FG, which the game's swapchain still needs
+ static bool HasMenu(IDXGISwapChain* swapchain, HWND hwnd)
+ {

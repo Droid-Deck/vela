@@ -68,6 +68,8 @@
 #include "vela_npu_wait_spv.h"   // kWaitSpv (vela_npu_wait.comp)
 #include "vela_npu_poll.h"       // CPUW: the E1 poll settings (async share / step from the environment)
 #include "vela_npu_retire.h"     // A1: when a retired tensor set is freed
+#include "vela_excluded_procs.h" // Shared runner-aware launcher / helper exclusion list
+#include "vela_vk_pipe_cache.h"  // Shared crash-safe disk VkPipelineCache
 static NpuPollCfg g_poll;            // CPUW: set once per device before its worker starts (same environment for every device)
 static NpuPollCfg g_poll_env;        // CPUW2: the environment's settings (the live file's keys go on top of these)
 static void vlog(const char* f, ...);
@@ -165,7 +167,7 @@ struct CbRec { std::vector<Job> jobs; std::vector<Consumer> cons; bool submitted
 struct BoundComputeState { VkPipeline pipe = VK_NULL_HANDLE; };
 
 struct Dev {
-  VkDevice dev; PFN_vkGetDeviceProcAddr gdpa; VkPhysicalDeviceMemoryProperties mp{};
+  VkDevice dev; PFN_vkGetDeviceProcAddr gdpa; VkPhysicalDeviceMemoryProperties mp{}; VkPhysicalDeviceProperties pdProps{};
   bool fsr4 = false; std::vector<std::string> exts;   // build 23: FSR 4 device set made; names of the extensions enabled on the device
   bool on = false, extOk = false, bda = false;   // bda = the app enabled bufferDeviceAddress
   std::atomic<int> live{1};                      // 0 once vl_DestroyDevice begins teardown (guards async-signal release_all)
@@ -176,13 +178,15 @@ struct Dev {
   F(GetEventStatus) F(CmdSetEvent) F(CmdResetEvent) F(CmdWaitEvents) F(CmdPipelineBarrier) F(CmdUpdateBuffer) F(CmdCopyBuffer)
   F(CmdCopyImageToBuffer) F(CmdCopyBufferToImage)
   F(QueueSubmit) F(QueueSubmit2) F(QueueSubmit2KHR) F(BeginCommandBuffer) F(ResetCommandBuffer) F(AllocateCommandBuffers) F(FreeCommandBuffers)
-  F(ResetCommandPool) F(DeviceWaitIdle) F(GetBufferDeviceAddress)
+  F(ResetCommandPool) F(DestroyCommandPool) F(DeviceWaitIdle) F(GetBufferDeviceAddress)
   F(CreateShaderModule) F(DestroyShaderModule) F(CreatePipelineLayout) F(DestroyPipelineLayout) F(CreateComputePipelines) F(DestroyPipeline)
+  F(CreatePipelineCache) F(DestroyPipelineCache) F(GetPipelineCacheData)
   F(CmdBindPipeline) F(CmdDispatchIndirect) F(CmdExecuteCommands)
   F(CmdDispatch) F(EndCommandBuffer) F(CmdBeginRenderPass) F(CmdBeginRenderPass2) F(CmdBeginRenderPass2KHR) F(CmdEndRenderPass) F(CmdEndRenderPass2) F(CmdEndRenderPass2KHR)
   F(CmdBeginRendering) F(CmdBeginRenderingKHR) F(CmdEndRendering) F(CmdEndRenderingKHR) F(CmdPipelineBarrier2) F(CmdPipelineBarrier2KHR) F(UpdateDescriptorSets) F(CmdPushDescriptorSetKHR)
 #undef F
   // bounded wait (bw): DEVICE_LOCAL scratch for the step atomics, one pipeline per (slot, step) (no sets, no push constants)
+  std::mutex bwMtx; bool bwAttempted = false;
   bool bw = false; VkBuffer wsBuf = VK_NULL_HANDLE; VkDeviceMemory wsMem = VK_NULL_HANDLE; VkShaderModule wsm = VK_NULL_HANDLE;
   VkPipelineLayout wpl = VK_NULL_HANDLE; VkPipeline wp[NSLOT][KSTEP] = {}; long bwWaits = 0, bwRestores = 0, bwNoRestore = 0;
   std::mutex pipeMtx;
@@ -219,6 +223,7 @@ static DevEnt g_dev[16];                                // lock-free lookup on t
 // SIGKILL cannot be caught: with the vkCmdWaitEvents wait a SIGKILL with a job in flight still hangs; the bounded wait does not
 // depend on this process.
 static std::atomic<int> g_dying{0};
+static std::atomic<int> g_inRelease{0};   // Dekker-ordered async-signal-safe fence against vl_DestroyDevice deleting Dev*
 static void safe_line(const char* a, long v, const char* b) {   // async-signal-safe: write(2) of "[vela-npu exit] <a><v><b>\n"
   int fd = g_logfd; if (fd < 0) fd = 2;
   char buf[192]; size_t n = 0; auto put = [&](const char* s) { while (s && *s && n < sizeof buf - 1) buf[n++] = *s++; };
@@ -227,17 +232,19 @@ static void safe_line(const char* a, long v, const char* b) {   // async-signal-
   put(b); buf[n++] = 10; ssize_t r = write(fd, buf, n); (void)r;
 }
 static void release_all(const char* why, int sig) {   // async-signal-safe (atomics + vkSetEvent = a store in the event's BO)
+  g_inRelease.fetch_add(1, std::memory_order_seq_cst);
   g_dying.store(1, std::memory_order_seq_cst);
   long n = 0, devs = 0;
   for (auto& e : g_dev) {
-    if (!e.key.load(std::memory_order_acquire)) continue;
-    Dev* d = e.d; if (!d || !d->live.load(std::memory_order_acquire) || !d->stBuf || !d->SetEvent) continue;   // tearing down or never probed
+    if (!e.key.load(std::memory_order_seq_cst)) continue;
+    Dev* d = e.d; if (!d || !d->live.load(std::memory_order_seq_cst) || !d->stBuf || !d->SetEvent) continue;   // tearing down or never probed
     devs++;
     for (int i = 0; i < NSLOT; i++) if (d->slots[i].e2) {
       if (d->bw && d->st) { __atomic_store_n((uint32_t*)&d->st[i * 16 + 4], 0u, __ATOMIC_RELEASE); __asm__ volatile("dsb st" ::: "memory"); }
       d->SetEvent(d->dev, d->slots[i].e2); n++;
     }
   }
+  g_inRelease.fetch_sub(1, std::memory_order_seq_cst);
   if (devs) { safe_line(why, sig, ""); safe_line("released E2 events: ", n, ""); }
 }
 static Dev* dev_of(const void* h) {
@@ -322,72 +329,9 @@ static void dg_gp(const char* kind, const char* name, bool null) {   // vkGet{De
   { std::lock_guard<std::mutex> l(g_dgm); if (!g_gpseen.insert(k).second) return; }
   if (g_gpn.fetch_add(1) < 400) vlog("gp %s %s -> %s", kind, name, null ? "NULL" : "ok");
 }
-static const char* base_name(const char* s) {
-  const char* p = s;
-  for (const char* q = s; *q; ++q) if (*q == '/' || *q == '\\') p = q + 1;
-  return p;
-}
-static bool match_excluded_name(const char* name, bool allowCommTrunc) {
-  static const char* const kExcl[] = {
-    "PlayRDR2.exe", "Launcher.exe", "SocialClubHelper.exe",
-    "CrashReportClient.exe", "CrashReportClient", "crs-handler.exe", "crs-handler",
-    "steamwebhelper", "iscriptevaluator.exe"
-  };
-  if (!name || !*name) return false;
-  for (const char* x : kExcl) {
-    if (strcasecmp(name, x) == 0) return true;
-    if (allowCommTrunc && strlen(x) > 15 && strlen(name) == 15 && strncasecmp(name, x, 15) == 0) return true;
-  }
-  return false;
-}
-static bool is_runner_name(const char* name) {
-  static const char* const kRun[] = {
-    "wine", "wine64", "wine-preloader", "wine64-preloader",
-    "fexinterpreter", "fex", "pressure-vessel", "reaper", "srt-bwrap"
-  };
-  for (const char* r : kRun) if (strcasecmp(name, r) == 0) return true;
-  return false;
-}
 // Known 2D launchers and helper executables: skip attaching heavy NPU/FSR4 layer state so we never consume daemon slots or spoof launchers.
 static bool is_excluded_process() {
-  static const int excl = []() -> int {
-    const char* force = getenv("VELA_NPU_FORCE_ENABLE");
-    if (force && !strcmp(force, "1")) return 0;
-    char buf[4096];
-    if (FILE* f = fopen("/proc/self/cmdline", "rb")) {
-      size_t n = fread(buf, 1, sizeof buf - 1, f);
-      fclose(f);
-      buf[n] = '\0';
-      if (n > 0) {
-        const char* tok0 = buf;
-        const char* bn0 = base_name(tok0);
-        if (match_excluded_name(bn0, false)) return 1;
-        if (is_runner_name(bn0)) {
-          size_t pos = strlen(tok0) + 1;
-          while (pos < n) {
-            const char* tok = buf + pos;
-            size_t len = strlen(tok);
-            pos += len + 1;
-            if (!len || tok[0] == '-' || strchr(tok, '=')) continue;
-            const char* bn = base_name(tok);
-            if (is_runner_name(bn)) continue;
-            if (match_excluded_name(bn, false)) return 1;
-            break;
-          }
-        }
-      }
-    }
-    if (FILE* f = fopen("/proc/self/comm", "r")) {
-      char comm[64] = {};
-      if (fgets(comm, sizeof comm, f)) {
-        size_t l = strlen(comm);
-        while (l && (comm[l - 1] == '\n' || comm[l - 1] == '\r')) comm[--l] = '\0';
-        if (match_excluded_name(comm, true)) { fclose(f); return 1; }
-      }
-      fclose(f);
-    }
-    return 0;
-  }();
+  static const int excl = vela_proc::is_excluded_process("VELA_NPU_FORCE_ENABLE") ? 1 : 0;
   return excl != 0;
 }
 static int g_enabled = -1;
@@ -481,7 +425,8 @@ static void install_exit_hooks() {
 }
 __attribute__((destructor)) static void vl_fini() { release_all("exit() / unload, sig ", 0); }
 static void slot_unref(Dev* d, int i) { Slot& s = d->slots[i]; if (s.refs > 0 && --s.refs == 0 && s.prod == P_RECORDED) s.prod = P_DROPPED; }
-// bounded wait setup (d->mtx held, first PROBE). Any failure -> d->bw stays false = the vkCmdWaitEvents wait.
+// bounded wait setup: runs with d->mtx NOT held (compiles 56 pipelines into locals, then assigns under d->mtx).
+// Serialized by d->bwMtx against concurrent PROBEs and vl_DestroyDevice. Any failure -> d->bw stays false (vkCmdWaitEvents).
 static void bw_free(Dev* d) {
   for (int si = 0; si < NSLOT; si++)
     for (int k = 0; k < KSTEP; k++) { if (d->wp[si][k]) d->DestroyPipeline(d->dev, d->wp[si][k], nullptr); d->wp[si][k] = VK_NULL_HANDLE; }
@@ -490,28 +435,46 @@ static void bw_free(Dev* d) {
   d->wpl = VK_NULL_HANDLE; d->wsm = VK_NULL_HANDLE; d->wsBuf = VK_NULL_HANDLE; d->wsMem = VK_NULL_HANDLE; d->bw = false;
 }
 static void bw_init(Dev* d) {
+  std::lock_guard<std::mutex> bl(d->bwMtx);
+  if (d->bwAttempted || !d->live.load(std::memory_order_acquire)) return;
+  d->bwAttempted = true;
   const char* v = getenv("VELA_NPU_BOUNDED");
   if (v && v[0] == '0') { vlog("bounded GPU wait off (VELA_NPU_BOUNDED=0): host-event wait"); return; }
-  if (!d->bda || !d->stBda || !d->GetBufferDeviceAddress || !d->CreateComputePipelines || !d->CmdDispatchIndirect || !d->CmdBindPipeline) {
+  VkDeviceAddress stBda = 0;
+  { std::lock_guard<std::mutex> l(d->mtx); stBda = d->stBda; }
+  if (!d->bda || !stBda || !d->GetBufferDeviceAddress || !d->CreateComputePipelines || !d->CmdDispatchIndirect || !d->CmdBindPipeline) {
     vlog("bounded GPU wait unavailable (bufferDeviceAddress %s): host-event wait", d->bda ? "on" : "off"); return; }
   const char* why = nullptr; void* p = nullptr; VkDeviceAddress a = 0; uint32_t total = 0;
+  VkBuffer wsBuf = VK_NULL_HANDLE; VkDeviceMemory wsMem = VK_NULL_HANDLE;
+  VkShaderModule wsm = VK_NULL_HANDLE; VkPipelineLayout wpl = VK_NULL_HANDLE;
+  VkPipeline wp[NSLOT][KSTEP] = {};
+  vela_pcache::Fns pcFns{d->CreatePipelineCache, d->DestroyPipelineCache, d->GetPipelineCacheData};
+  vela_pcache::DiskCache pc;
+  auto freeLocals = [&]() {
+    for (int si = 0; si < NSLOT; si++)
+      for (int k = 0; k < KSTEP; k++) if (wp[si][k]) d->DestroyPipeline(d->dev, wp[si][k], nullptr);
+    if (wpl) d->DestroyPipelineLayout(d->dev, wpl, nullptr);
+    if (wsm) d->DestroyShaderModule(d->dev, wsm, nullptr);
+    if (wsBuf) d->DestroyBuffer(d->dev, wsBuf, nullptr);
+    if (wsMem) d->FreeMemory(d->dev, wsMem, nullptr);
+  };
   {
     VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bc.size = 256; bc.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     VkMemoryRequirements mr{}; VkMemoryAllocateFlagsInfo fl{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO}; fl.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ma.pNext = &fl;
-    if (d->CreateBuffer(d->dev, &bc, nullptr, &d->wsBuf) != VK_SUCCESS) { why = "scratch buffer"; goto fail; }
-    d->GetBufferMemoryRequirements(d->dev, d->wsBuf, &mr); ma.allocationSize = mr.size;
+    if (d->CreateBuffer(d->dev, &bc, nullptr, &wsBuf) != VK_SUCCESS) { why = "scratch buffer"; goto fail; }
+    d->GetBufferMemoryRequirements(d->dev, wsBuf, &mr); ma.allocationSize = mr.size;
     // Prefer DEVICE_LOCAL_BIT scratch for GPU-cached atomics (falls back to HOST_VISIBLE | HOST_COHERENT if needed)
     ma.memoryTypeIndex = mem_type(d, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (ma.memoryTypeIndex == UINT32_MAX) ma.memoryTypeIndex = mem_type(d, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (ma.memoryTypeIndex == UINT32_MAX || d->AllocateMemory(d->dev, &ma, nullptr, &d->wsMem) != VK_SUCCESS || d->BindBufferMemory(d->dev, d->wsBuf, d->wsMem, 0) != VK_SUCCESS) { why = "scratch memory"; goto fail; }
-    if ((d->mp.memoryTypes[ma.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && d->MapMemory(d->dev, d->wsMem, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS && p) memset(p, 0, 256);
-    VkBufferDeviceAddressInfo bi{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO}; bi.buffer = d->wsBuf; a = d->GetBufferDeviceAddress(d->dev, &bi);
+    if (ma.memoryTypeIndex == UINT32_MAX || d->AllocateMemory(d->dev, &ma, nullptr, &wsMem) != VK_SUCCESS || d->BindBufferMemory(d->dev, wsBuf, wsMem, 0) != VK_SUCCESS) { why = "scratch memory"; goto fail; }
+    if ((d->mp.memoryTypes[ma.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && d->MapMemory(d->dev, wsMem, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS && p) memset(p, 0, 256);
+    VkBufferDeviceAddressInfo bi{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO}; bi.buffer = wsBuf; a = d->GetBufferDeviceAddress(d->dev, &bi);
     if (!a) { why = "scratch address"; goto fail; }
     VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; sm.codeSize = sizeof kWaitSpv; sm.pCode = kWaitSpv;
-    if (d->CreateShaderModule(d->dev, &sm, nullptr, &d->wsm) != VK_SUCCESS) { why = "shader module"; goto fail; }
+    if (d->CreateShaderModule(d->dev, &sm, nullptr, &wsm) != VK_SUCCESS) { why = "shader module"; goto fail; }
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};   // empty: binding it disturbs no set and no push constant
-    if (d->CreatePipelineLayout(d->dev, &pl, nullptr, &d->wpl) != VK_SUCCESS) { why = "pipeline layout"; goto fail; }
+    if (d->CreatePipelineLayout(d->dev, &pl, nullptr, &wpl) != VK_SUCCESS) { why = "pipeline layout"; goto fail; }
     for (int k = 0; k < KSTEP; k++) total += kWaitSteps[k];
     VkSpecializationMapEntry me[5];
     for (int i = 0; i < 5; i++) { me[i].constantID = uint32_t(i); me[i].offset = uint32_t(i * 4); me[i].size = 4; }
@@ -519,7 +482,7 @@ static void bw_init(Dev* d) {
     VkSpecializationInfo siArr[NSLOT][KSTEP];
     VkComputePipelineCreateInfo ciArr[NSLOT * KSTEP];
     for (int s = 0; s < NSLOT; s++) {
-      const VkDeviceAddress da = d->stBda + uint64_t(s) * 64 + 16;   // coherent done/x word for slot s
+      const VkDeviceAddress da = stBda + uint64_t(s) * 64 + 16;   // coherent done/x word for slot s
       for (int k = 0; k < KSTEP; k++) {
         sc[s][k][0] = uint32_t(a); sc[s][k][1] = uint32_t(a >> 32); sc[s][k][2] = kWaitSteps[k];
         sc[s][k][3] = uint32_t(da); sc[s][k][4] = uint32_t(da >> 32);
@@ -527,17 +490,27 @@ static void bw_init(Dev* d) {
         VkComputePipelineCreateInfo& ci = ciArr[s * KSTEP + k];
         ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; ci.stage.module = d->wsm; ci.stage.pName = "main";
-        ci.stage.pSpecializationInfo = &siArr[s][k]; ci.layout = d->wpl;
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; ci.stage.module = wsm; ci.stage.pName = "main";
+        ci.stage.pSpecializationInfo = &siArr[s][k]; ci.layout = wpl;
       }
     }
-    if (d->CreateComputePipelines(d->dev, VK_NULL_HANDLE, NSLOT * KSTEP, ciArr, nullptr, &d->wp[0][0]) != VK_SUCCESS) { why = "compute pipeline"; goto fail; }
+    const uint32_t bHash = vela_pcache::fnv1a_step(2166136261u, kWaitSpv, sizeof kWaitSpv);
+    pc.init(d->dev, pcFns, "npu_bw", d->pdProps, bHash, 0);
+    if (d->CreateComputePipelines(d->dev, pc.handle, NSLOT * KSTEP, ciArr, nullptr, &wp[0][0]) != VK_SUCCESS) { pc.destroy(d->dev, pcFns, false); why = "compute pipeline"; goto fail; }
+    pc.destroy(d->dev, pcFns, true);
   }
-  d->bw = true;
-  vlog("bounded GPU wait on: %d steps (smooth ladder, no per-step UCHE flush, 64-atomic early-exit poll, DEVICE_LOCAL scratch), %u iterations in all (~56 ms at 680 MHz, ~170 ms at 220 MHz)", KSTEP, total);
+  {
+    std::lock_guard<std::mutex> l(d->mtx);
+    if (!d->live.load(std::memory_order_acquire)) { freeLocals(); return; }
+    d->wsBuf = wsBuf; d->wsMem = wsMem; d->wsm = wsm; d->wpl = wpl;
+    memcpy(d->wp, wp, sizeof wp);
+    d->bw = true;
+  }
+  vlog("bounded GPU wait on: %d steps (smooth ladder, no per-step UCHE flush, 64-atomic early-exit poll, DEVICE_LOCAL scratch, disk cache %zu B), %u iterations in all (~56 ms at 680 MHz, ~170 ms at 220 MHz)", KSTEP, pc.loadedBytes, total);
   return;
 fail:
-  vlog("bounded GPU wait setup failed (%s): host-event wait", why); bw_free(d);
+  vlog("bounded GPU wait setup failed (%s): host-event wait", why);
+  freeLocals();
 }
 // Per-command-buffer active compute pipeline tracking, restored after bounded_wait.
 // Lock ordering: always d->mtx -> d->pipeMtx (never acquire d->mtx while holding d->pipeMtx).
@@ -555,40 +528,86 @@ static VkPipeline app_pipe(Dev* d, VkCommandBuffer cb) {
   auto it = d->cbPipes.find(cb);
   return it == d->cbPipes.end() ? VK_NULL_HANDLE : it->second.pipe;
 }
-static bool ctx_init(Dev* d) {  // d->mtx held; first PROBE: status buffer, events, worker
+static void pinWorkerOffPrime(pthread_t tid) {
+  const long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+  if (ncpu < 4) return;
+  long maxFreq[64] = {};
+  long topFreq = 0;
+  int known = 0;
+  for (long c = 0; c < ncpu && c < 64; c++) {
+    char path[96];
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c);
+    if (FILE* f = fopen(path, "r")) {
+      long khz = 0;
+      if (fscanf(f, "%ld", &khz) == 1 && khz > 0) { maxFreq[c] = khz; if (khz > topFreq) topFreq = khz; known++; }
+      fclose(f);
+    }
+  }
+  cpu_set_t cs; CPU_ZERO(&cs); int added = 0;
+  if (known >= 4 && topFreq > 0) {
+    for (long c = 0; c < ncpu && c < 64; c++) {
+      if (maxFreq[c] > 0 && maxFreq[c] < topFreq) { CPU_SET((int)c, &cs); added++; }
+    }
+  }
+  if (added == 0) {
+    // Fallback for 8-core Snapdragon (SM8550/8650: CPU 7 is Prime; SM8750/8850: CPU 6-7 are Prime).
+    const long lim = (ncpu >= 8) ? (ncpu - 2) : (ncpu - 1);
+    for (long c = 0; c < lim && c < CPU_SETSIZE; c++) { CPU_SET((int)c, &cs); added++; }
+  }
+  if (added > 0) {
+    (void)pthread_setaffinity_np(tid, sizeof cs, &cs);
+    vlog("worker pinned off Prime core (%d non-prime CPUs)", added);
+  }
+}
+static bool ctx_init(Dev* d) {  // d->mtx held; first PROBE: status buffer, events, worker (bw_init runs unlocked after)
   if (d->stBuf) return true;
+  auto cleanupPartial = [&]() {
+    for (Slot& s : d->slots) {
+      if (s.e1) { d->DestroyEvent(d->dev, s.e1, nullptr); s.e1 = VK_NULL_HANDLE; }
+      if (s.e2) { d->DestroyEvent(d->dev, s.e2, nullptr); s.e2 = VK_NULL_HANDLE; }
+    }
+    if (d->stBuf) { d->DestroyBuffer(d->dev, d->stBuf, nullptr); d->stBuf = VK_NULL_HANDLE; }
+    if (d->stMem) { d->FreeMemory(d->dev, d->stMem, nullptr); d->stMem = VK_NULL_HANDLE; }
+    d->st = nullptr; d->stBda = 0;
+  };
   const bool wantBda = d->bda && d->GetBufferDeviceAddress;
   VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bc.size = NSLOT * 64;
   bc.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | (wantBda ? (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) : 0u);
-  if (d->CreateBuffer(d->dev, &bc, nullptr, &d->stBuf) != VK_SUCCESS) return false;
+  if (d->CreateBuffer(d->dev, &bc, nullptr, &d->stBuf) != VK_SUCCESS) { cleanupPartial(); return false; }
   VkMemoryRequirements mr; d->GetBufferMemoryRequirements(d->dev, d->stBuf, &mr);
   VkMemoryAllocateFlagsInfo fl{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO}; fl.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
   VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ma.pNext = wantBda ? &fl : nullptr; ma.allocationSize = mr.size;
   ma.memoryTypeIndex = mem_type(d, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
   void* p = nullptr;
   if (ma.memoryTypeIndex == UINT32_MAX || d->AllocateMemory(d->dev, &ma, nullptr, &d->stMem) != VK_SUCCESS ||
-      d->BindBufferMemory(d->dev, d->stBuf, d->stMem, 0) != VK_SUCCESS || d->MapMemory(d->dev, d->stMem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) return false;
+      d->BindBufferMemory(d->dev, d->stBuf, d->stMem, 0) != VK_SUCCESS || d->MapMemory(d->dev, d->stMem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p) {
+    cleanupPartial(); return false;
+  }
   if (wantBda) { VkBufferDeviceAddressInfo bi{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO}; bi.buffer = d->stBuf; d->stBda = d->GetBufferDeviceAddress(d->dev, &bi); }
   d->st = (volatile uint32_t*)p;
   for (Slot& s : d->slots) {
     VkEventCreateInfo ec{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
-    if (d->CreateEvent(d->dev, &ec, nullptr, &s.e1) != VK_SUCCESS || d->CreateEvent(d->dev, &ec, nullptr, &s.e2) != VK_SUCCESS) return false;
+    if (d->CreateEvent(d->dev, &ec, nullptr, &s.e1) != VK_SUCCESS || d->CreateEvent(d->dev, &ec, nullptr, &s.e2) != VK_SUCCESS) {
+      cleanupPartial(); return false;
+    }
   }
   for (int i = 0; i < NSLOT; i++) { d->st[i * 16 + 0] = VELA_NPU_ACK_ERROR_TIMEOUT; d->st[i * 16 + 1] = 0; d->st[i * 16 + 4] = 0; d->st[i * 16 + 5] = 1; d->st[i * 16 + 6] = 1; }   // build 26: status NOT-OK until a worker job completes (a slot nobody wrote used to read as OK); indirect dispatch args (x, 1, 1)
-  bw_init(d);             // bounded wait setup
   install_exit_hooks();   // E2 release at process end
   g_poll = g_poll_env = npu_poll_cfg(getenv("VELA_NPU_E1_SLEEP_PCT"), getenv("VELA_NPU_E1_STEP_US"));   // CPUW (PWR1 row 5)
-  vlog("worker E1 poll: async sleep %.0f %% of the low submit->E1 (%s), then %d tight polls and %ld us steps (%s); exact: %.0f %%, %d tight, %ld us",
-       g_poll.asyncShare * 100.0, g_poll.shareSet ? "VELA_NPU_E1_SLEEP_PCT" : "default", g_poll.asyncTight, g_poll.asyncStepNs / 1000L,
+  vlog("worker E1 poll: async sleep %.0f %% of the low submit->E1 (%s), then %d tight polls and %s (%s); exact: %.0f %%, %d tight, %ld us",
+       g_poll.asyncShare * 100.0, g_poll.shareSet ? "VELA_NPU_E1_SLEEP_PCT" : "default", npu_tight_polls_prog(g_poll, true),
+       g_poll.stepSet ? "fixed us steps" : "100/200/400 us progressive steps",
        g_poll.stepSet ? "VELA_NPU_E1_STEP_US" : "default", NpuPollCfg::kExactShare * 100.0, NpuPollCfg::kExactTight, NpuPollCfg::kExactStepNs / 1000L);
   d->worker = std::thread(worker_main, d);
   pthread_setname_np(d->worker.native_handle(), "vela-npu-w");   // visible in /proc/<pid>/task/*/comm for per-thread CPU
-  if (const char* cpus = getenv("VELA_NPU_WORKER_CPUS")) {
+  if (const char* cpus = getenv("VELA_NPU_WORKER_CPUS"); cpus && *cpus) {
     cpu_set_t cs; CPU_ZERO(&cs); int a = -1, n = 0; char* e = nullptr;
     for (const char* q = cpus; *q;) { long v = strtol(q, &e, 10); if (e == q) break; q = e;
       if (a >= 0) { for (long c = a; c <= v && c < CPU_SETSIZE; c++) { CPU_SET(c, &cs); n++; } a = -1; } else if (*q == '-') { a = int(v); } else { CPU_SET(v, &cs); n++; }
       if (*q == '-' || *q == ',') q++; }
     if (n) vlog("worker pinned to %s: %s", cpus, pthread_setaffinity_np(d->worker.native_handle(), sizeof cs, &cs) ? "failed" : "ok");
+  } else {
+    pinWorkerOffPrime(d->worker.native_handle());
   }
   return true;
 }
@@ -600,13 +619,15 @@ static void retired_sweep(Dev* d, uint32_t provenGen) {
     const uint32_t g = r.gen; const double age = n - r.tRet; set_free(d, r); d->retired.erase(d->retired.begin() + i); d->retFreed++;
     vlog("retired gen %u freed after %.1f s (%s), %zu still retired", g, age / 1e3, provenGen && g < provenGen ? "a newer job passed the GPU" : "unused", d->retired.size()); }
 }
+static int reconnect_base_ms() { return std::max(50, env_int("VELA_NPU_RECONNECT_MS", 500)); }
 static void go_down(Dev* d, const char* why) {  // d->mtx held: retire the set (GPU work may still use it: freed by retired_sweep or at vkDestroyDevice)
   if (d->state != 1) return;
   vlog("NPU DOWN (%s): gen %u retired, GPU path until fsr4npud is back", why, d->gen);
   if (d->set.npu) { fsr4npu_close(d->set.npu); d->set.npu = nullptr; }
   d->set.gen = d->gen; d->set.tRet = d->set.tUse = now_ms(); d->retired.push_back(d->set); d->set = TSet{};
   if (d->lastKick >= 0) { slot_unref(d, d->lastKick); d->lastKick = -1; }
-  d->state = -1; d->nextRetry = now_ms() + env_int("VELA_NPU_RECONNECT_MS", 150);
+  d->state = -1; d->connFails = 0; d->nextRetry = now_ms() + reconnect_base_ms();
+  d->cv.notify_one();
 }
 static void try_up(Dev* d, int connect_ms) {  // d->mtx NOT held
   TSet ns; uint32_t nt = 0; uint64_t off[3], bytes[3]; char nm[64];
@@ -614,11 +635,18 @@ static void try_up(Dev* d, int connect_ms) {  // d->mtx NOT held
   double t0 = now_ms(); int st = set_open(d, nm, connect_ms, ns, &nt, off, bytes);
   std::lock_guard<std::mutex> l(d->mtx);
   if (st) {
-    if (d->connFails++ % 200 == 0) vline("daemon not reachable (%s)", fsr4npu_strerror(st));   // about every 30 s
+    const long fails = d->connFails++;
+    if (fails == 0 || fails % 20 == 0) vline("daemon not reachable (%s)", fsr4npu_strerror(st));
     if (d->state == 0) d->state = -1;
-    d->nextRetry = now_ms() + env_int("VELA_NPU_RECONNECT_MS", 150); return;
+    // Exponential backoff: 0.5s -> 1s -> 2s -> 4s -> 8s cap
+    const int baseMs = reconnect_base_ms();
+    const int shift = (int)std::min<long>(fails, 4L);
+    const int backoffMs = std::min(8000, baseMs << shift);
+    d->nextRetry = now_ms() + backoffMs;
+    d->cv.notify_one();
+    return;
   }
-  if (d->state == -2 || npu_retire_hold(d->retired.size())) { set_free(d, ns); d->nextRetry = now_ms() + NpuRetire::kHoldMs; return; }   // A1: a brake with a retry (was: > 64 and never again)
+  if (d->state == -2 || npu_retire_hold(d->retired.size())) { set_free(d, ns); d->nextRetry = now_ms() + NpuRetire::kHoldMs; d->cv.notify_one(); return; }   // A1: a brake with a retry (was: > 64 and never again)
   d->set = ns; d->nt = nt; for (int k = 0; k < 3; k++) { d->off[k] = off[k]; d->bytes[k] = bytes[k]; }
   if (d->state == -1) d->reconnects++;
   d->gen++; d->set.gen = d->gen; d->state = 1; d->connFails = 0; d->held = false;
@@ -662,11 +690,31 @@ static void put_release(Dev* d, int slot) { put_status(d, slot, VELA_NPU_ACK_ERR
 #include <sys/prctl.h>
 static void worker_main(Dev* d) {
   prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0);
-  const double e1Tmo = env_int("VELA_NPU_E1_TIMEOUT_MS", 200); const int npuTmo = std::max(1, env_int("VELA_NPU_NPU_TIMEOUT_MS", 400));
-  const int slowMs = std::min(npuTmo, std::max(1, env_int("VELA_NPU_SLOW_MS", 20)));
+  const double e1Tmo = env_int("VELA_NPU_E1_TIMEOUT_MS", 400);
+  const int npuTmo = std::max(1, env_int("VELA_NPU_NPU_TIMEOUT_MS", 400));
+  const char* slowEnv = getenv("VELA_NPU_SLOW_MS");
+  const bool slowUserSet = slowEnv && *slowEnv;
+  const int slowBaseMs = std::min(npuTmo, std::max(1, slowUserSet ? atoi(slowEnv) : 30));
+  double emaPeriodMs = 0.0, lastJobSubmitMs = 0.0;
+  int thermalSlowStreak = 0;
   std::unique_lock<std::mutex> lk(d->mtx);
   for (;;) {
-    d->cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return d->quit.load(std::memory_order_acquire) || !d->q.empty(); });
+    auto wakePred = [&] { return d->quit.load(std::memory_order_acquire) || !d->q.empty(); };
+    if (!wakePred()) {
+      bool anyQuar = false;
+      for (int i = 0; i < NSLOT; i++) if (d->slots[i].quarantine) { anyQuar = true; break; }
+      int waitMs = -1;   // 0 Hz idle: sleep indefinitely when no retry/quarantine/retired timer is pending!
+      if (anyQuar) waitMs = 50;
+      if (d->state == -1) {
+        int rem = std::max(50, int(d->nextRetry - now_ms()) + 1);
+        waitMs = (waitMs < 0) ? rem : std::min(waitMs, rem);
+      }
+      if (!d->retired.empty()) {
+        waitMs = (waitMs < 0) ? 1000 : std::min(waitMs, 1000);
+      }
+      if (waitMs < 0) d->cv.wait(lk, wakePred);
+      else d->cv.wait_for(lk, std::chrono::milliseconds(waitMs), wakePred);
+    }
     if (d->quit.load(std::memory_order_acquire)) {
       for (Job& rj : d->q) put_release(d, rj.slot);
       d->q.clear();
@@ -679,7 +727,7 @@ static void worker_main(Dev* d) {
       if (d->state == -1 && now_ms() >= d->nextRetry) {
         if (npu_retire_hold(d->retired.size())) { d->nextRetry = now_ms() + NpuRetire::kHoldMs;   // A1: no new buffer while this many old ones are still held
           if (!d->held) { d->held = true; vlog("NPU held off: %zu retired buffers are still in use by the GPU or the provider; next try every %.0f s", d->retired.size(), NpuRetire::kHoldMs / 1e3); } }
-        else { d->nextRetry = now_ms() + 1e9; lk.unlock(); try_up(d, 20); lk.lock(); } }
+        else { d->nextRetry = now_ms() + 1e9; lk.unlock(); try_up(d, 0); lk.lock(); } }
       continue;
     }
     Job j = d->q.front(); d->q.pop_front();
@@ -688,21 +736,41 @@ static void worker_main(Dev* d) {
     const long jobsNow = d->jobs;
     lk.unlock();
     worker_live(jobsNow);   // CPUW2: test settings from VELA_NPU_LIVE_FILE (nothing without the variable)
+    if (lastJobSubmitMs > 0.0) {
+      double dt = j.tSubmit - lastJobSubmitMs;
+      if (dt >= 4.0 && dt <= 120.0) emaPeriodMs = emaPeriodMs > 0.0 ? (0.9 * emaPeriodMs + 0.1 * dt) : dt;
+    }
+    lastJobSubmitMs = j.tSubmit;
+    int curSlowMs = slowBaseMs;
+    if (!slowUserSet) {
+      int periodSlow = emaPeriodMs > 0.0 ? std::clamp(int(1.3 * emaPeriodMs), 30, 60) : 30;
+      if (thermalSlowStreak >= 3) periodSlow = std::max(periodSlow, 45);
+      if (thermalSlowStreak >= 6) periodSlow = 60;
+      curSlowMs = std::min(npuTmo, std::clamp(periodSlow, 30, 60));
+    }
     double t0 = now_ms(), deadline = t0 + e1Tmo; bool seen = false, overslept = false; VkResult er = VK_SUCCESS;
     // Check E1 once (~150 ns) BEFORE sleeping so an already-ready GPU never waits for an outdated e1Low estimate.
     const double wake = e1_wake(j.tSubmit, d->e1Low, j.async); long polls = 0; double slept = 0.0;
     er = d->GetEventStatus(d->dev, s.e1); polls++;
     if (er == VK_EVENT_SET) { seen = true; }
     else if (er >= 0) {
+      double tWake = t0;
       if (wake > t0 && !d->quit.load(std::memory_order_acquire)) {
         sleep_until_ms(std::min(wake, deadline));
-        slept = std::max(0.0, now_ms() - t0);
+        tWake = now_ms();
+        slept = std::max(0.0, tWake - t0);
       }
+      const int tightN = npu_tight_polls_prog(g_poll, j.async);
       for (int spin = 0; !d->quit.load(std::memory_order_acquire) && now_ms() < deadline; ++spin) {
         er = d->GetEventStatus(d->dev, s.e1); polls++;
-        if (er == VK_EVENT_SET) { seen = true; if (slept > 0.0 && spin == 0) overslept = true; break; }
+        if (er == VK_EVENT_SET) {
+          seen = true;
+          // Only mark overslept when OS timer woke on time (< 1.0 ms lag), not on CPU scheduling jitter.
+          if (slept > 0.0 && spin == 0 && (tWake - wake) < 1.0) overslept = true;
+          break;
+        }
         if (er < 0) break;                                                          // device lost
-        if (spin > npu_tight_polls(g_poll, j.async)) { timespec ts{0, npu_step_ns(g_poll, j.async)}; nanosleep(&ts, nullptr); }   // tight, then steps (CPUW: async step VELA_NPU_E1_STEP_US)
+        if (spin >= tightN) { timespec ts{0, npu_step_ns_prog(g_poll, j.async, spin)}; nanosleep(&ts, nullptr); }
       }
     }
     double tE1 = now_ms(); int st = S_OK; uint32_t ack; bool slow = false;
@@ -711,10 +779,10 @@ static void worker_main(Dev* d) {
     else if (!npu) { d->ResetEvent(d->dev, s.e1); ack = VELA_NPU_ACK_NODAEMON; }
     else { st = j.phase >= 0 ? fsr4npu_kick_phase(npu, j.in, j.out, j.phase) : (j.in || j.out) ? fsr4npu_kick_slots(npu, j.in, j.out) : fsr4npu_kick(npu);
            d->ResetEvent(d->dev, s.e1);   // reset while HTP runs in parallel (hides Turnip ResetEvent latency!)
-           if (st == S_OK) st = fsr4npu_wait(npu, slowMs);
-           // the poll ran out (the daemon's own E_TIMEOUT comes earlier): slow execute. Its frame and every queued one go to the GPU
-           // network now; the wait for this execute goes on up to npuTmo on the same connection, so its "done" pairs with this kick.
-           if (st == E_TIMEOUT && slowMs < npuTmo && now_ms() - tE1 >= slowMs - 0.5) {
+           if (st == S_OK) st = fsr4npu_wait(npu, curSlowMs);
+           // If wait hits curSlowMs (< npuTmo), release this frame + queued frames to GPU and close/reconnect on E_TIMEOUT
+           // if the daemon does not complete cleanly before npuTmo (eliminates permanent 1-frame eventfd desync!).
+           if (st == E_TIMEOUT && curSlowMs < npuTmo && now_ms() - tE1 >= curSlowMs - 0.5) {
              slow = true; put_release(d, j.slot);
              lk.lock(); d->slow = true; for (Job& o : d->q) if (!o.released) { put_release(d, o.slot); o.released = true; } lk.unlock();
              st = fsr4npu_wait(npu, std::max(1, int(tE1 + npuTmo - now_ms())));
@@ -724,6 +792,10 @@ static void worker_main(Dev* d) {
                : (st == E_DISCONNECTED || st == E_PROTO) ? VELA_NPU_ACK_NODAEMON
                : VELA_NPU_ACK_ERROR_TIMEOUT; }
     double tDone = now_ms(), np = tDone - tE1;
+    if (st == S_OK) {
+      if (np > 18.0) thermalSlowStreak = std::min(10, thermalSlowStreak + 1);
+      else if (np < 14.0 && thermalSlowStreak > 0) thermalSlowStreak--;
+    }
     if (jl_seq(j.seq) || (ack != VELA_NPU_ACK_OK && jl_bad())) vlog("job seq %llu slot %d: kick sent, daemon %s after %.3f ms, ack %u (%s)", (unsigned long long)j.seq, j.slot, st == S_OK ? "exec done" : fsr4npu_strerror(st), np, ack, ack == VELA_NPU_ACK_OK ? "OK, status written" : "NOT OK");
     put_status(d, j.slot, ack, ack == VELA_NPU_ACK_OK ? uint32_t(np * 1000.0) : 0);   // coherent host memory, before the event
     put_done(d, j.slot);                                                          // the bounded wait's x = 0 (after the status)
@@ -743,14 +815,14 @@ static void worker_main(Dev* d) {
     else if (j.released) d->relJobs++;
     else if (!npu) d->noDaemon++;
     else if (slow && st == S_OK) { d->slowJobs++;
-      vlog("job seq %llu: slow NPU execute %.1f ms: frame on the GPU network from %d ms, connection kept", (unsigned long long)j.seq, np, slowMs); }
+      vlog("job seq %llu: slow NPU execute %.1f ms: frame on the GPU network from %d ms, connection kept", (unsigned long long)j.seq, np, curSlowMs); }
     else if (st == E_BUSY) {
       // Transiently busy (e.g. ANF 32-graph family lazy load): GPU fallback this frame, keep healthy socket + dma-buf.
       static std::atomic<long> busyLogs{0};
       if (busyLogs.fetch_add(1, std::memory_order_relaxed) % 30 == 0)
         vlog("job seq %llu: NPU %s after %.1f ms -> GPU fallback, connection kept", (unsigned long long)j.seq, fsr4npu_strerror(st), np); }
-    else { d->npuErrors++; vlog("job seq %llu: NPU %s after %.1f ms -> fallback", (unsigned long long)j.seq, fsr4npu_strerror(st), np);
-      if (j.gen == d->gen) go_down(d, fsr4npu_strerror(st)); }   // fresh connection: a late "done" must never pair with the next kick
+    else { d->npuErrors++; vlog("job seq %llu: NPU %s after %.1f ms -> close & reconnect", (unsigned long long)j.seq, fsr4npu_strerror(st), np);
+      if (j.gen == d->gen) go_down(d, fsr4npu_strerror(st)); }   // immediate close + fresh connection: prevents 1-frame eventfd desync!
     slot_unref(d, j.slot);
     if (d->jobs - d->l4At >= 600) { d->l4At = d->jobs; line_l4(d); line_diag(d); line_bw(d); line_slow(d); }
   }
@@ -847,12 +919,16 @@ static void record_marker(Dev* d, VkCommandBuffer cb, const VelaNpuCmd* c, VkBuf
   int copySlot = -1;
   if (c->version != VELA_NPU_VERSION) a.status = VELA_NPU_ACK_BADARGS;
   else if (c->op == VELA_NPU_OP_PROBE) {
-    char nm[64]; probe_name(c, nm); bool first, sw = false, hold = false;
+    char nm[64]; probe_name(c, nm); bool first, sw = false, hold = false, needBw = false;
     { std::lock_guard<std::mutex> l(d->mtx); first = d->state == 0 && d->extOk && ctx_init(d); if (!d->extOk) d->state = -2;
+      needBw = (d->stBuf != VK_NULL_HANDLE && !d->bwAttempted);
       if (strcmp(nm, d->want)) { const bool had = d->want[0] != 0; memcpy(d->want, nm, sizeof nm);   // another daemon (graph)
+        d->connFails = 0;
         if (had && d->state == 1) go_down(d, "graph switch");
         sw = had && d->state == -1; }
       hold = npu_retire_hold(d->retired.size()); }   // A1
+    // Compile bounded-wait pipelines OUTSIDE d->mtx so other render threads are never blocked!
+    if (needBw) bw_init(d);
     // A2: the connect retries (20 ms steps up to the budget) only at the device's FIRST probe, where a daemon may still be starting. A probe for
     // another graph tries once: with no daemon it used to stall the recording thread 100 ms per graph name, twice every 300 frames; the worker
     // keeps retrying in the background.
@@ -861,24 +937,32 @@ static void record_marker(Dev* d, VkCommandBuffer cb, const VelaNpuCmd* c, VkBuf
     a.status = d->state == 1 ? VELA_NPU_ACK_OK : d->state == -2 ? VELA_NPU_ACK_ERROR_TIMEOUT : VELA_NPU_ACK_NODAEMON;
     if (a.status == VELA_NPU_ACK_OK) zc_info(d, a);
   } else if (c->op == VELA_NPU_OP_WAIT) {
+    char nm[64] = {}; bool graphMismatch = false;
+    if (c->flags & VELA_NPU_F_GRAPH) probe_name(c, nm);
     std::lock_guard<std::mutex> l(d->mtx);
+    graphMismatch = nm[0] && d->want[0] && strcmp(nm, d->want) != 0;
     int si = d->lastKick;
-    if (si < 0 || d->slots[si].seq != c->seq || d->slots[si].gen != d->gen || d->state != 1) { a.status = VELA_NPU_ACK_NODAEMON;   // nothing kicked for this seq
-      if (jl_bad()) vlog("WAIT seq %llu in cb %p: nothing kicked for it (lastKick %d, state %d) -> NODAEMON", (unsigned long long)c->seq, (void*)cb, si, d->state); }
-    else {
+    if (graphMismatch || si < 0 || d->slots[si].seq != c->seq || d->slots[si].gen != d->gen || d->state != 1) {
+      a.status = graphMismatch ? VELA_NPU_ACK_BADARGS : VELA_NPU_ACK_NODAEMON;   // nothing kicked for this seq or graph switched
+      if (jl_bad()) vlog("WAIT seq %llu in cb %p: nothing kicked for it (lastKick %d, state %d, mismatch %d) -> %s",
+                         (unsigned long long)c->seq, (void*)cb, si, d->state, (int)graphMismatch, graphMismatch ? "BADARGS" : "NODAEMON");
+    } else {
       CbRec& rec = d->recs[cb]; if (rec.jobs.empty() && rec.cons.empty()) d->nRec++;
       wait_and_copy_out(d, cb, si); rec.cons.push_back(Consumer{si, c->seq});
       if (jl_seq(c->seq)) vlog("job seq %llu slot %d: WAIT recorded in cb %p", (unsigned long long)c->seq, si, (void*)cb);
       d->lastKick = -1; slot_unref(d, si);                                    // the GPU order now holds the slot (E2 hold)
       a.slot = si; a.status = kPending; copySlot = si;
     }
-    zc_info(d, a);
+    if (!graphMismatch) zc_info(d, a);
   } else if (c->op != VELA_NPU_OP_UPSCALE) a.status = VELA_NPU_ACK_BADARGS;
   else {
+    char nm[64] = {}; bool graphMismatch = false;
+    if (c->flags & VELA_NPU_F_GRAPH) probe_name(c, nm);
     std::lock_guard<std::mutex> l(d->mtx);
+    graphMismatch = nm[0] && d->want[0] && strcmp(nm, d->want) != 0;
     const bool async = c->flags & VELA_NPU_F_ASYNC, zc = c->flags & VELA_NPU_F_ZEROCOPY; int si = -1;
     if (zc && !d->retired.empty()) { const double n = now_ms(); for (TSet& r : d->retired) if (r.gen == c->pad0) r.tUse = n; }   // A1: the provider still packs into that buffer
-    if (!(c->flags & VELA_NPU_F_TENSORS) || !img_ok(c->color) || !img_ok(c->output) || (c->motion.image && !img_ok(c->motion)) ||
+    if (graphMismatch || !(c->flags & VELA_NPU_F_TENSORS) || !img_ok(c->color) || !img_ok(c->output) || (c->motion.image && !img_ok(c->motion)) ||
         c->output.width != c->color.width || c->output.height != c->color.height) a.status = VELA_NPU_ACK_BADARGS;
     else if (d->state == -2 || !d->stBuf) a.status = d->state == -2 ? VELA_NPU_ACK_ERROR_TIMEOUT : VELA_NPU_ACK_NODAEMON;
     else if (d->state != 1) { a.status = VELA_NPU_ACK_NODAEMON; d->noDaemon++; }
@@ -907,7 +991,7 @@ static void record_marker(Dev* d, VkCommandBuffer cb, const VelaNpuCmd* c, VkBuf
       if (!async) { wait_and_copy_out(d, cb, si); a.status = kPending; copySlot = si; rec.cons.push_back(Consumer{si, c->seq}); }
       else { a.status = VELA_NPU_ACK_OK; d->lastKick = si; s.refs++; }        // "kicked"; hold until its OP_WAIT
     }
-    zc_info(d, a);
+    if (!graphMismatch) zc_info(d, a);
   }
   if (mk) {
     d->CmdUpdateBuffer(cb, mk, off, sizeof a, &a);
@@ -968,6 +1052,7 @@ static VKAPI_ATTR void VKAPI_CALL vl_FreeCommandBuffers(VkDevice dev, VkCommandP
   Dev* d = dev_of(dev);
   { std::lock_guard<std::mutex> l(d->mtx); for (uint32_t i = 0; i < n; i++) if (cbs[i]) { d->cbPool.erase(cbs[i]); if (d->nRec) drop_rec(d, cbs[i]); } }
   { std::lock_guard<std::mutex> l(d->pipeMtx); for (uint32_t i = 0; i < n; i++) if (cbs[i]) d->cbPipes.erase(cbs[i]); }
+  if (trace_on()) { std::lock_guard<std::mutex> l(g_dgm); for (uint32_t i = 0; i < n; i++) if (cbs[i]) g_cbst.erase(cbs[i]); }
   d->FreeCommandBuffers(dev, pool, n, cbs);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL vl_ResetCommandPool(VkDevice dev, VkCommandPool pool, VkCommandPoolResetFlags f) {
@@ -985,6 +1070,31 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_ResetCommandPool(VkDevice dev, VkComman
     for (auto cb : poolCbs) d->cbPipes.erase(cb);
   }
   return d->ResetCommandPool(dev, pool, f);
+}
+static VKAPI_ATTR void VKAPI_CALL vl_DestroyCommandPool(VkDevice dev, VkCommandPool pool, const VkAllocationCallbacks* alloc) {
+  Dev* d = dev_of(dev);
+  if (pool != VK_NULL_HANDLE) {
+    std::vector<VkCommandBuffer> poolCbs;
+    {
+      std::lock_guard<std::mutex> l(d->mtx);
+      for (auto it = d->cbPool.begin(); it != d->cbPool.end(); ) {
+        if (it->second == pool) {
+          poolCbs.push_back(it->first);
+          it = d->cbPool.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      if (d->nRec.load(std::memory_order_relaxed)) {
+        for (auto cb : poolCbs) drop_rec(d, cb);
+      }
+    }
+    if (!poolCbs.empty()) {
+      { std::lock_guard<std::mutex> l(d->pipeMtx); for (auto cb : poolCbs) d->cbPipes.erase(cb); }
+      if (trace_on()) { std::lock_guard<std::mutex> l(g_dgm); for (auto cb : poolCbs) g_cbst.erase(cb); }
+    }
+  }
+  d->DestroyCommandPool(dev, pool, alloc);
 }
 // Build 26: the Unity Vulkan path records the provider's markers into a SECONDARY command buffer that a primary one executes; the jobs and consumers
 // were keyed by the secondary and never seen at vkQueueSubmit (kit e2ehc: daemon frames 0, status slot never written = OK). vkCmdExecuteCommands moves
@@ -1059,20 +1169,30 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueueSubmit2KHR(VkQueue q, uint32_t n, 
 
 static VKAPI_ATTR void VKAPI_CALL vl_DestroyDevice(VkDevice dev, const VkAllocationCallbacks* alloc) {
   Dev* d = nullptr;
+  DevEnt* slotEnt = nullptr;
   {
     std::lock_guard<std::mutex> l(g_mtx);
     void* k = key_of(dev);
     for (auto& e : g_dev) {
       if (e.key.load(std::memory_order_relaxed) == k) {
         d = e.d;
-        e.key.store(nullptr, std::memory_order_release);
-        e.d = nullptr;
+        slotEnt = &e;
+        e.key.store(nullptr, std::memory_order_seq_cst);
         break;
       }
     }
   }
   if (!d) return;
   d->live.store(0, std::memory_order_seq_cst);
+  // Dekker-ordered wait: ensure no concurrent async-signal release_all() still holds a pointer to `d`
+  // before destroying Vulkan events/buffers or deleting `d`.
+  while (g_inRelease.load(std::memory_order_seq_cst) > 0) {
+    sched_yield();
+  }
+  if (slotEnt) {
+    std::lock_guard<std::mutex> l(g_mtx);
+    if (slotEnt->d == d) slotEnt->d = nullptr;
+  }
   if (d->worker.joinable()) {
     { std::lock_guard<std::mutex> l(d->mtx); d->quit.store(true, std::memory_order_release); }
     d->cv.notify_all();
@@ -1088,7 +1208,7 @@ static VKAPI_ATTR void VKAPI_CALL vl_DestroyDevice(VkDevice dev, const VkAllocat
   }
   if (d->DeviceWaitIdle) d->DeviceWaitIdle(dev);
   for (Slot& s : d->slots) { if (s.e1) d->DestroyEvent(dev, s.e1, nullptr); if (s.e2) d->DestroyEvent(dev, s.e2, nullptr); }
-  bw_free(d);   // bounded wait resources
+  { std::lock_guard<std::mutex> bl(d->bwMtx); bw_free(d); }   // bounded wait resources (serialized against bw_init)
   set_free(d, d->set);
   for (auto& s : d->retired) set_free(d, s);
   if (d->stBuf) d->DestroyBuffer(dev, d->stBuf, nullptr);
@@ -1492,14 +1612,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateDevice(VkPhysicalDevice pd, const
   Dev* d = new Dev; d->fsr4 = fsr4; for (uint32_t k = 0; k < made.enabledExtensionCount; k++) d->exts.push_back(made.ppEnabledExtensionNames[k]);
   d->dev = *out; d->gdpa = gdpa; d->on = on; d->extOk = have == 2; d->bda = fsr4 || bda_enabled(&made);   // build 24: the FSR 4 device set always enables bufferDeviceAddress (undoAll had put the app's bits back)
   ((PFN_vkGetPhysicalDeviceMemoryProperties)gipa(in->inst, "vkGetPhysicalDeviceMemoryProperties"))(pd, &d->mp);
+  if (auto gpdp = (PFN_vkGetPhysicalDeviceProperties)gipa(in->inst, "vkGetPhysicalDeviceProperties")) gpdp(pd, &d->pdProps);
 #define F(n) d->n = (PFN_vk##n)gdpa(*out, "vk" #n);
   F(DestroyDevice) F(CreateBuffer) F(DestroyBuffer) F(GetBufferMemoryRequirements) F(AllocateMemory) F(FreeMemory)
   F(BindBufferMemory) F(MapMemory) F(GetMemoryFdPropertiesKHR) F(CreateEvent) F(DestroyEvent) F(SetEvent) F(ResetEvent)
   F(GetEventStatus) F(CmdSetEvent) F(CmdResetEvent) F(CmdWaitEvents) F(CmdPipelineBarrier) F(CmdUpdateBuffer) F(CmdCopyBuffer)
   F(CmdCopyImageToBuffer) F(CmdCopyBufferToImage)
   F(QueueSubmit) F(QueueSubmit2) F(QueueSubmit2KHR) F(BeginCommandBuffer) F(ResetCommandBuffer) F(AllocateCommandBuffers) F(FreeCommandBuffers)
-  F(ResetCommandPool) F(DeviceWaitIdle) F(GetBufferDeviceAddress)
+  F(ResetCommandPool) F(DestroyCommandPool) F(DeviceWaitIdle) F(GetBufferDeviceAddress)
   F(CreateShaderModule) F(DestroyShaderModule) F(CreatePipelineLayout) F(DestroyPipelineLayout) F(CreateComputePipelines) F(DestroyPipeline)
+  F(CreatePipelineCache) F(DestroyPipelineCache) F(GetPipelineCacheData)
   F(CmdBindPipeline) F(CmdDispatchIndirect) F(CmdExecuteCommands)
   F(CmdDispatch) F(EndCommandBuffer) F(CmdBeginRenderPass) F(CmdBeginRenderPass2) F(CmdBeginRenderPass2KHR) F(CmdEndRenderPass) F(CmdEndRenderPass2) F(CmdEndRenderPass2KHR)
   F(CmdBeginRendering) F(CmdBeginRenderingKHR) F(CmdEndRendering) F(CmdEndRenderingKHR) F(CmdPipelineBarrier2) F(CmdPipelineBarrier2KHR) F(UpdateDescriptorSets) F(CmdPushDescriptorSetKHR)
@@ -1625,6 +1747,7 @@ static PFN_vkVoidFunction gdpa_impl(VkDevice dev, const char* name) {
     H("vkCmdBindPipeline", vl_CmdBindPipeline)   // remembers the app's compute pipeline
     if (d->CmdExecuteCommands && !strcmp(name, "vkCmdExecuteCommands")) return (PFN_vkVoidFunction)vl_CmdExecuteCommands;   // build 26
     H("vkAllocateCommandBuffers", vl_AllocateCommandBuffers) H("vkFreeCommandBuffers", vl_FreeCommandBuffers) H("vkResetCommandPool", vl_ResetCommandPool)
+    if (d->DestroyCommandPool && !strcmp(name, "vkDestroyCommandPool")) return (PFN_vkVoidFunction)vl_DestroyCommandPool;
     if (!strcmp(name, "vkQueueSubmit2")) return d->QueueSubmit2 ? (PFN_vkVoidFunction)vl_QueueSubmit2 : nullptr;
     if (!strcmp(name, "vkQueueSubmit2KHR")) return d->QueueSubmit2KHR ? (PFN_vkVoidFunction)vl_QueueSubmit2KHR : nullptr;
 #undef H

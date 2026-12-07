@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.22.0 (2026-12-07, with NPU Package 37)
+
+- **Longer battery life, cooler play, and new NPU Power Mode:**
+  - Fixed a standby power drain where the NPU kept running at high power even when no game was active, saving roughly 1 to 2 watts while idle or in menus.
+  - Lowered active power draw during gameplay across FSR 4, Universal NPU Upscaling, and Frame Generation without losing smoothness.
+  - Added a global **NPU Power Mode** (`Auto`, `Eco`, `Performance`) in the System tab, along with an **Auto-Eco below 25% battery** toggle that automatically lowers NPU power when unplugged and running low.
+- **Faster, sharper upscaling and live Low Latency mode:**
+  - Added a live **Low Latency** toggle for FSR 4 and FSR 4 Fast right in the Upscale tab so you can prioritize snappier controls without restarting the game.
+  - Cut memory usage and sped up startup, live switching, and resolution changes across FSR 4 and Universal NPU Upscaling, while preventing occasional stutter spikes during scene transitions and fixing screen lines or heavy shimmering when switching **FSR 4 Fast** presets live (such as `Auto` to `Performance`).
+  - Added full `16:10` and `1440p` support for **CuNNy HQ** with cleaner detail and lighter memory bandwidth across Snapdragon 8 Gen 2, 8 Gen 3, 8 Elite, and 8 Elite Gen 5.
+- **Smoother Frame Generation with Target FPS and high-refresh VRR polish:**
+  - Added a **Target FPS** selector (`Off`, `60`, `90`, `120`, `144`) in the FrameGen tab that paces generated frames evenly to match your chosen target, even when your base framerate is not an exact fraction of your display refresh rate.
+  - Improved high-refresh OLED and VRR frame pacing (`120 Hz` and `144 Hz`) with steadier `1%` lows, cleaner motion edges, sharper HUD preservation, and faster FrameGen models in NPU Package 37.
+  - Smart defaults now pick **Quality** FrameGen automatically on Snapdragon 8 Elite and 8 Elite Gen 5 handhelds, and highlight `Auto 2×/3×` as best for `120 Hz+` screens.
+- **Actionable live advisor, live stats bar, and faster Quick Access menu:**
+  - Upgraded the live bottleneck hint into an **actionable 1-click advisor** below the tab bar (for example, switching to Fast FrameGen, FSR 4 Fast, `720p`/`648p`, or CuNNy in one tap, or warning when a game is rendering too low at `360p`), alongside a compact one-line live stats readout (`FPS`, NPU time, and GPU load) in the header while a game is running.
+  - Made the Quick Access menu open and respond noticeably faster with zero dropped button presses, added `B`-button drawer closing, and added 1-click **Reset This Game** and global **Pause Vela for All Games** controls in the System tab.
+  - Tightened pill layouts and labels across all 11 supported interface languages so nothing clips on handheld screens.
+- **Crash-proof NPU updates, smaller download, and broad compatibility fixes:**
+  - NPU Package 37 is significantly smaller to download and now installs with **automatic rollback**: if a new package ever fails to start or pass its startup check, Vela automatically restores your previous working NPU package and explains what happened in plain language.
+  - Added a 1-click **Switch to Password-Free NPU** option for users moving from older system-extension installs, plus an update indicator dot on the System tab when a newer NPU package is ready.
+  - Fixed a bug where having an anti-cheat game installed in the same Steam library folder could falsely block neighboring single-player games, expanded anti-cheat safety detection (including *Helldivers 2*, *Call of Duty*, *THE FINALS*, *Marvel Rivals*, *Destiny 2*, and *Lost Ark*), and added automatic recovery if Steam clears Vela launch options.
+  - Improved compatibility with *Cyberpunk 2077* on `armada-proton`, *Caravan SandWitch*, *Wo Long: Fallen Dynasty*, *Shadow of the Tomb Raider*, CryEngine and Unity games, DirectX 11 games with XeSS or FSR 2, Heroic and non-Steam shortcuts, OpenGL games, and Armada game tweaks, while upgrading diagnostic reports so NPU logs are always captured cleanly without needing root permissions.
+
 ## 0.21.0 (2026-12-07, with NPU Package 36)
 
 - **Faster, lighter Frame Generation and new Auto `2×`/`3×` mode:**
