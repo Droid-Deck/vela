@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 492" width="980" height="492" role="img" aria-label="Vela power draw and battery efficiency on Retroid Pocket 6">
+<rect width="980" height="492" rx="14" fill="#f6f8fa"/>
+<text x="26" y="38" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="18.5" font-weight="700" fill="#1f2328">Power Draw &amp; Battery Life on Retroid Pocket 6</text>
+<text x="26" y="59" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" fill="#59636e">Measured system power on RP6 · Battery estimates include ~1.5 W OLED display (24.1 Wh / 6,000 mAh pack)</text>
+<rect x="22" y="76" width="496" height="394" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2"/>
+<text x="42" y="104" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="700" fill="#1f2328">System Power Draw (Watts, Lower = Longer Battery)</text>
+<text x="42" y="122" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" fill="#59636e">Rendering 540p cuts TUNIC GPU power by 2.4 W; FrameGen 2x adds +0.15 W</text>
+<text x="42" y="148" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.2" font-weight="700" fill="#1f2328">Idle / Standby</text>
+<text x="288" y="148" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" fill="#59636e">NPU sleeps between games</text>
+<rect x="42" y="155" width="236" height="11" rx="5.5" fill="#e6edf3"/>
+<rect x="42" y="155" width="40.8" height="11" rx="5.5" fill="#1a7f37"/>
+<text x="288" y="164" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" font-weight="700" fill="#1a7f37">1.7 W</text>
+<rect x="440" y="151" width="62" height="18" rx="9" fill="#f0f7ff" stroke="#d0d7de" stroke-width="0.9"/>
+<text x="471" y="163" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="600" fill="#1f2328" text-anchor="middle">~7.5 h*</text>
+<text x="42" y="191" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.2" font-weight="700" fill="#1f2328">TUNIC · 540p Render</text>
+<text x="288" y="191" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" fill="#59636e">79.9 FPS (3D Overworld)</text>
+<rect x="42" y="198" width="236" height="11" rx="5.5" fill="#e6edf3"/>
+<rect x="42" y="198" width="127.7" height="11" rx="5.5" fill="#8250df"/>
+<text x="288" y="207" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" font-weight="700" fill="#8250df">5.4 W</text>
+<rect x="440" y="194" width="62" height="18" rx="9" fill="#f0f7ff" stroke="#d0d7de" stroke-width="0.9"/>
+<text x="471" y="206" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="600" fill="#1f2328" text-anchor="middle">~3.5 h</text>
+<text x="42" y="234" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.2" font-weight="700" fill="#1f2328">TUNIC · Native 1080p</text>
+<text x="288" y="234" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" fill="#59636e">58.9 FPS (3D Overworld)</text>
+<rect x="42" y="241" width="236" height="11" rx="5.5" fill="#e6edf3"/>
+<rect x="42" y="241" width="184.6" height="11" rx="5.5" fill="#8c959f"/>
+<text x="288" y="250" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" font-weight="700" fill="#8c959f">7.8 W</text>
+<rect x="440" y="237" width="62" height="18" rx="9" fill="#f0f7ff" stroke="#d0d7de" stroke-width="0.9"/>
+<text x="471" y="249" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="600" fill="#1f2328" text-anchor="middle">~2.6 h</text>
+<text x="42" y="277" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.2" font-weight="700" fill="#1f2328">Cyberpunk · Native 1080p</text>
+<text x="288" y="277" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" fill="#59636e">15.1 FPS (Vela Off)</text>
+<rect x="42" y="284" width="236" height="11" rx="5.5" fill="#e6edf3"/>
+<rect x="42" y="284" width="174.6" height="11" rx="5.5" fill="#8c959f"/>
+<text x="288" y="293" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" font-weight="700" fill="#8c959f">7.4 W</text>
+<rect x="440" y="280" width="62" height="18" rx="9" fill="#f0f7ff" stroke="#d0d7de" stroke-width="0.9"/>
+<text x="471" y="292" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="600" fill="#1f2328" text-anchor="middle">~2.7 h</text>
+<text x="42" y="320" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.2" font-weight="700" fill="#1f2328">Cyberpunk · FSR 4 on GPU</text>
+<text x="288" y="320" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" fill="#59636e">17.1 FPS (No NPU)</text>
+<rect x="42" y="327" width="236" height="11" rx="5.5" fill="#e6edf3"/>
+<rect x="42" y="327" width="193.8" height="11" rx="5.5" fill="#cf222e"/>
+<text x="288" y="336" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" font-weight="700" fill="#cf222e">8.2 W</text>
+<rect x="440" y="323" width="62" height="18" rx="9" fill="#f0f7ff" stroke="#d0d7de" stroke-width="0.9"/>
+<text x="471" y="335" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="600" fill="#1f2328" text-anchor="middle">~2.5 h</text>
+<text x="42" y="363" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.2" font-weight="700" fill="#1f2328">Cyberpunk · Vela FSR 4 Fast</text>
+<text x="288" y="363" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" fill="#59636e">25.5 FPS (+50% vs GPU)</text>
+<rect x="42" y="370" width="236" height="11" rx="5.5" fill="#e6edf3"/>
+<rect x="42" y="370" width="191.9" height="11" rx="5.5" fill="#0969da"/>
+<text x="288" y="379" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" font-weight="700" fill="#0969da">8.1 W</text>
+<rect x="440" y="366" width="62" height="18" rx="9" fill="#f0f7ff" stroke="#d0d7de" stroke-width="0.9"/>
+<text x="471" y="378" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="600" fill="#1f2328" text-anchor="middle">~2.5 h</text>
+<text x="42" y="406" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.2" font-weight="700" fill="#1f2328">Cyberpunk · FSR 4 + FG 2x</text>
+<text x="288" y="406" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" fill="#59636e">48.2 shown FPS (+0.15 W)</text>
+<rect x="42" y="413" width="236" height="11" rx="5.5" fill="#e6edf3"/>
+<rect x="42" y="413" width="195.4" height="11" rx="5.5" fill="#1a7f37"/>
+<text x="288" y="422" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" font-weight="700" fill="#1a7f37">8.3 W</text>
+<rect x="440" y="409" width="62" height="18" rx="9" fill="#f0f7ff" stroke="#d0d7de" stroke-width="0.9"/>
+<text x="471" y="421" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="600" fill="#1f2328" text-anchor="middle">~2.5 h</text>
+<text x="42" y="458" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.6" fill="#6e7781">*With screen active. Screen-off standby measured at 1.73 W (NPU automatically sleeps when idle).</text>
+<rect x="534" y="76" width="424" height="394" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2"/>
+<text x="554" y="104" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="700" fill="#1f2328">Smoothness per Watt (Cyberpunk 2077)</text>
+<text x="554" y="122" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" fill="#59636e">Higher FPS per Watt = far better handheld efficiency</text>
+<text x="554" y="154" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#1f2328">Native 1080p</text>
+<rect x="862" y="142" width="78" height="18" rx="9" fill="#e6edf3"/>
+<text x="901" y="154" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="700" fill="#8c959f" text-anchor="middle">Baseline</text>
+<rect x="554" y="162" width="202" height="13" rx="6.5" fill="#e6edf3"/>
+<rect x="554" y="162" width="63.4" height="13" rx="6.5" fill="#8c959f"/>
+<text x="766" y="173" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#8c959f">2.0 FPS / W</text>
+<text x="554" y="202" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#1f2328">FSR 4 on GPU (No NPU)</text>
+<rect x="862" y="190" width="78" height="18" rx="9" fill="#ffebe9"/>
+<text x="901" y="202" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="700" fill="#cf222e" text-anchor="middle">+2%</text>
+<rect x="554" y="210" width="202" height="13" rx="6.5" fill="#e6edf3"/>
+<rect x="554" y="210" width="64.7" height="13" rx="6.5" fill="#cf222e"/>
+<text x="766" y="221" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#cf222e">2.1 FPS / W</text>
+<text x="554" y="250" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#1f2328">Vela FSR 4 Fast (NPU)</text>
+<rect x="862" y="238" width="78" height="18" rx="9" fill="#ddf4ff"/>
+<text x="901" y="250" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="700" fill="#0969da" text-anchor="middle">1.54x</text>
+<rect x="554" y="258" width="202" height="13" rx="6.5" fill="#e6edf3"/>
+<rect x="554" y="258" width="97.6" height="13" rx="6.5" fill="#0969da"/>
+<text x="766" y="269" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#0969da">3.1 FPS / W</text>
+<text x="554" y="298" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#1f2328">Vela FSR 4 Fast + FG 2x</text>
+<rect x="862" y="286" width="78" height="18" rx="9" fill="#dafbe1"/>
+<text x="901" y="298" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="700" fill="#1a7f37" text-anchor="middle">2.85x eff.</text>
+<rect x="554" y="306" width="202" height="13" rx="6.5" fill="#e6edf3"/>
+<rect x="554" y="306" width="180.9" height="13" rx="6.5" fill="#1a7f37"/>
+<text x="766" y="317" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#1a7f37">5.8 FPS / W</text>
+<rect x="554" y="352" width="384" height="102" rx="10" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
+<text x="570" y="376" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="13" font-weight="700" fill="#1a7f37">Built-In Handheld Battery Controls</text>
+<text x="570" y="397" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.4" fill="#1f2328">• NPU Power Mode: Eco / Auto / Performance live</text>
+<text x="570" y="416" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.4" fill="#1f2328">• Auto-Eco under 25% battery cuts NPU power</text>
+<text x="570" y="435" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.4" fill="#1f2328">• Base FPS Cap (30 + FG 2x = 60) extends playtime</text>
+</svg>

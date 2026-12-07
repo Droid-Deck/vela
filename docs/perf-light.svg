@@ -1,86 +1,99 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="Vela 0.15.7 and NPU Package 26 performance on Retroid Pocket 6">
-<rect width="960" height="440" rx="12" fill="#ffffff"/>
-<text x="24" y="38" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="18" font-weight="700" fill="#1f2328">Performance on Retroid Pocket 6 (Snapdragon 8 Gen 2)</text>
-<text x="24" y="58" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" fill="#59636e">Measured on real hardware · Vela 0.15.7 + NPU Package 26 · lower time (ms) is faster</text>
-<rect x="642" y="24" width="12" height="12" rx="3" fill="#afb8c1"/>
-<text x="660" y="34" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" fill="#59636e">Previous</text>
-<rect x="726" y="24" width="12" height="12" rx="3" fill="#1a7f37"/>
-<text x="744" y="34" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" fill="#59636e">New (Pkg 26)</text>
-<rect x="836" y="24" width="12" height="12" rx="3" fill="#0969da"/>
-<text x="854" y="34" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" fill="#59636e">GPU time</text>
-<rect x="20" y="76" width="452" height="344" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.2"/>
-<text x="38" y="104" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14" font-weight="700" fill="#1f2328">Vela 0.15.7 + Package 26 Speedup</text>
-<text x="38" y="122" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" fill="#59636e">Zero quality loss vs previous release</text>
-<text x="38" y="148" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#1f2328">FSR 4 · 1080p Full</text>
-<text x="196" y="148" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#59636e">NPU execute</text>
-<rect x="400" y="135" width="54" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-<text x="427.0" y="148" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" font-weight="700" fill="#116329" text-anchor="middle">−45%</text>
-<rect x="38" y="157" width="278" height="10" rx="5" fill="#eaeef2"/>
-<rect x="38" y="157" width="256.9" height="10" rx="5" fill="#afb8c1"/>
-<text x="326" y="166" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#59636e">6.93 ms</text>
-<rect x="38" y="172" width="278" height="12" rx="6" fill="#eaeef2"/>
-<rect x="38" y="172" width="140.1" height="12" rx="6" fill="#1a7f37"/>
-<text x="326" y="182" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#2da44e">3.78 ms</text>
-<text x="38" y="212" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#1f2328">FSR 4 · 720p Full</text>
-<text x="196" y="212" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#59636e">NPU execute</text>
-<rect x="400" y="199" width="54" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-<text x="427.0" y="212" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" font-weight="700" fill="#116329" text-anchor="middle">−43%</text>
-<rect x="38" y="221" width="278" height="10" rx="5" fill="#eaeef2"/>
-<rect x="38" y="221" width="119.0" height="10" rx="5" fill="#afb8c1"/>
-<text x="326" y="230" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#59636e">3.21 ms</text>
-<rect x="38" y="236" width="278" height="12" rx="6" fill="#eaeef2"/>
-<rect x="38" y="236" width="68.2" height="12" rx="6" fill="#1a7f37"/>
-<text x="326" y="246" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#2da44e">1.84 ms</text>
-<text x="38" y="276" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#1f2328">GameMV FrameGen</text>
-<text x="196" y="276" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#59636e">NPU execute</text>
-<rect x="372" y="263" width="82" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-<text x="413.0" y="276" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" font-weight="700" fill="#116329" text-anchor="middle">2.3× faster</text>
-<rect x="38" y="285" width="278" height="10" rx="5" fill="#eaeef2"/>
-<rect x="38" y="285" width="81.5" height="10" rx="5" fill="#afb8c1"/>
-<text x="326" y="294" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#59636e">2.20 ms</text>
-<rect x="38" y="300" width="278" height="12" rx="6" fill="#eaeef2"/>
-<rect x="38" y="300" width="35.2" height="12" rx="6" fill="#1a7f37"/>
-<text x="326" y="310" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#2da44e">0.95 ms</text>
-<text x="38" y="340" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#1f2328">FrameGen Warp + HUD</text>
-<text x="196" y="340" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#59636e">GPU 1080p</text>
-<rect x="400" y="327" width="54" height="19" rx="9.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
-<text x="427.0" y="340" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" font-weight="700" fill="#116329" text-anchor="middle">−25%</text>
-<rect x="38" y="349" width="278" height="10" rx="5" fill="#eaeef2"/>
-<rect x="38" y="349" width="37.1" height="10" rx="5" fill="#afb8c1"/>
-<text x="326" y="358" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#59636e">1.00 ms</text>
-<rect x="38" y="364" width="278" height="12" rx="6" fill="#eaeef2"/>
-<rect x="38" y="364" width="27.8" height="12" rx="6" fill="#1a7f37"/>
-<text x="326" y="374" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#2da44e">0.75 ms</text>
-<text x="38" y="406" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#59636e">Same image quality &amp; HUD protection — verified on device</text>
-<rect x="488" y="76" width="452" height="344" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.2"/>
-<text x="506" y="104" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14" font-weight="700" fill="#1f2328">Upscaler Cost at 1080p (GPU vs NPU)</text>
-<text x="506" y="122" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" fill="#59636e">NPU runs in parallel — GPU time is what impacts FPS</text>
-<text x="506" y="152" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">SGSR 2</text>
-<text x="598" y="152" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#59636e">Lightest</text>
-<rect x="506" y="162" width="266" height="14" rx="7" fill="#eaeef2"/>
-<rect x="506" y="162" width="53.2" height="14" rx="7" fill="#0969da"/>
-<text x="782" y="173" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#218bff">GPU 0.9 ms</text>
-<text x="506" y="193" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" fill="#59636e">No neural network · GPU only</text>
-<text x="506" y="214" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">FSR 4 Fast</text>
-<text x="598" y="214" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#59636e">Best speed / quality</text>
-<rect x="506" y="224" width="266" height="14" rx="7" fill="#eaeef2"/>
-<rect x="506" y="224" width="106.4" height="14" rx="7" fill="#0969da"/>
-<text x="782" y="235" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#218bff">GPU 1.8 ms</text>
-<rect x="506" y="243" width="174" height="17" rx="8.5" fill="#dafbe1"/>
-<text x="515" y="255" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#116329">NPU 2.0 ms (runs in parallel)</text>
-<text x="506" y="276" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">ANF</text>
-<text x="598" y="276" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#59636e">Qualcomm NPU</text>
-<rect x="506" y="286" width="266" height="14" rx="7" fill="#eaeef2"/>
-<rect x="506" y="286" width="159.6" height="14" rx="7" fill="#0969da"/>
-<text x="782" y="297" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#218bff">GPU 2.7 ms</text>
-<rect x="506" y="305" width="174" height="17" rx="8.5" fill="#dafbe1"/>
-<text x="515" y="317" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#116329">NPU 2.0 ms (runs in parallel)</text>
-<text x="506" y="338" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">FSR 4 Full</text>
-<text x="598" y="338" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#59636e">Best image quality</text>
-<rect x="506" y="348" width="266" height="14" rx="7" fill="#eaeef2"/>
-<rect x="506" y="348" width="218.7" height="14" rx="7" fill="#0969da"/>
-<text x="782" y="359" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#218bff">GPU 3.7 ms</text>
-<rect x="506" y="367" width="174" height="17" rx="8.5" fill="#dafbe1"/>
-<text x="515" y="379" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#116329">NPU 3.8 ms (runs in parallel)</text>
-<text x="506" y="406" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#59636e">FSR 4 Fast is within ~0.9 ms GPU of SGSR 2 with FSR 4 quality</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 486" width="980" height="486" role="img" aria-label="Vela real hardware performance on Retroid Pocket 6">
+<rect width="980" height="486" rx="14" fill="#f6f8fa"/>
+<text x="26" y="38" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="18.5" font-weight="700" fill="#1f2328">Real-Hardware Performance on Retroid Pocket 6 (Snapdragon 8 Gen 2)</text>
+<text x="26" y="59" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" fill="#59636e">Measured live on armadaOS at 1920x1080 · Offloading FSR 4 to the Hexagon NPU beats GPU FSR 4 by +44-50%</text>
+<rect x="22" y="76" width="466" height="388" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2"/>
+<text x="42" y="104" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="700" fill="#1f2328">Cyberpunk 2077 (1080p Built-In Benchmark)</text>
+<text x="42" y="122" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" fill="#59636e">Higher FPS is smoother · 360p -> 1080p for all upscaled modes</text>
+<text x="42" y="148" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#1f2328">Native 1080p</text>
+<text x="218" y="148" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" fill="#59636e">No upscaling</text>
+<rect x="42" y="156" width="272" height="12" rx="6" fill="#e6edf3"/>
+<rect x="42" y="156" width="79.0" height="12" rx="6" fill="#8c959f"/>
+<text x="324" y="166" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#8c959f">15.1 FPS</text>
+<text x="42" y="180" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.4" fill="#6e7781">1% low 10.4</text>
+<text x="42" y="198" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#1f2328">FSR 4 on GPU (No NPU)</text>
+<text x="218" y="198" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" fill="#59636e">Adreno GPU overloaded</text>
+<rect x="414" y="186" width="54" height="17" rx="8.5" fill="#ffebe9" stroke="#ff8182" stroke-width="1"/>
+<text x="441" y="198" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="700" fill="#cf222e" text-anchor="middle">+13%</text>
+<rect x="42" y="206" width="272" height="12" rx="6" fill="#e6edf3"/>
+<rect x="42" y="206" width="89.4" height="12" rx="6" fill="#cf222e"/>
+<text x="324" y="216" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#cf222e">17.1 FPS</text>
+<text x="42" y="230" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.4" fill="#6e7781">1% low 12.4</text>
+<text x="42" y="248" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#1f2328">Built-in FSR 3.1</text>
+<text x="218" y="248" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" fill="#59636e">GPU only (blurry)</text>
+<rect x="414" y="236" width="54" height="17" rx="8.5" fill="#fff8c5" stroke="#d4a72c" stroke-width="1"/>
+<text x="441" y="248" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="700" fill="#9a6700" text-anchor="middle">+69%</text>
+<rect x="42" y="256" width="272" height="12" rx="6" fill="#e6edf3"/>
+<rect x="42" y="256" width="133.9" height="12" rx="6" fill="#9a6700"/>
+<text x="324" y="266" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#9a6700">25.6 FPS</text>
+<text x="42" y="280" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.4" fill="#6e7781">1% low 15.6</text>
+<text x="42" y="298" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#1f2328">Vela FSR 4 (NPU)</text>
+<text x="218" y="298" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" fill="#59636e">Near-native clarity</text>
+<rect x="414" y="286" width="54" height="17" rx="8.5" fill="#ddf4ff" stroke="#54aeff" stroke-width="1"/>
+<text x="441" y="298" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="700" fill="#0969da" text-anchor="middle">+63%</text>
+<rect x="42" y="306" width="272" height="12" rx="6" fill="#e6edf3"/>
+<rect x="42" y="306" width="128.7" height="12" rx="6" fill="#0969da"/>
+<text x="324" y="316" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#0969da">24.6 FPS</text>
+<text x="42" y="330" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.4" fill="#6e7781">+44% vs GPU FSR 4</text>
+<text x="42" y="348" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#1f2328">Vela FSR 4 Fast (NPU)</text>
+<text x="218" y="348" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" fill="#59636e">Best speed + clarity</text>
+<rect x="414" y="336" width="54" height="17" rx="8.5" fill="#ddf4ff" stroke="#54aeff" stroke-width="1"/>
+<text x="441" y="348" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="700" fill="#0969da" text-anchor="middle">+69%</text>
+<rect x="42" y="356" width="272" height="12" rx="6" fill="#e6edf3"/>
+<rect x="42" y="356" width="133.4" height="12" rx="6" fill="#0969da"/>
+<text x="324" y="366" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#0969da">25.5 FPS</text>
+<text x="42" y="380" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.4" fill="#6e7781">Med 28.7 (+50% vs GPU)</text>
+<text x="42" y="398" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#1f2328">FSR 4 Fast + FG 2x</text>
+<text x="218" y="398" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" fill="#59636e">NPU + FrameGen</text>
+<rect x="414" y="386" width="54" height="17" rx="8.5" fill="#dafbe1" stroke="#4ac26b" stroke-width="1"/>
+<text x="441" y="398" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="700" fill="#1a7f37" text-anchor="middle">3.2x</text>
+<rect x="42" y="406" width="272" height="12" rx="6" fill="#e6edf3"/>
+<rect x="42" y="406" width="252.1" height="12" rx="6" fill="#1a7f37"/>
+<text x="324" y="416" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#1a7f37">48.2 FPS</text>
+<text x="42" y="430" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.4" fill="#6e7781">24.1 base x 2</text>
+<text x="42" y="452" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" fill="#59636e">FSR 4 on GPU hits only 17.1 FPS; Hexagon NPU unlocks 24.6-25.5 FPS and 48.2 FPS w/ FG.</text>
+<rect x="504" y="76" width="454" height="154" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2"/>
+<text x="524" y="103" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="700" fill="#1f2328">TUNIC · Real 3D Gameplay (No Upscaler)</text>
+<text x="524" y="121" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" fill="#59636e">Universal NPU Upscale boosts Overworld FPS +28% with crisp 1080p detail</text>
+<text x="524" y="148" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#1f2328">Native 1080p</text>
+<text x="680" y="148" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" fill="#59636e">3D Overworld baseline</text>
+<rect x="876" y="136" width="62" height="17" rx="8.5" fill="#e6edf3"/>
+<text x="907" y="148" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="700" fill="#8c959f" text-anchor="middle">Baseline</text>
+<rect x="524" y="156" width="240" height="12" rx="6" fill="#e6edf3"/>
+<rect x="524" y="156" width="166.3" height="12" rx="6" fill="#8c959f"/>
+<text x="774" y="166" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#8c959f">58.9 FPS</text>
+<text x="524" y="190" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="700" fill="#1f2328">Vela Universal NPU</text>
+<text x="680" y="190" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" fill="#59636e">540p -&gt; 1080p crisp</text>
+<rect x="876" y="178" width="62" height="17" rx="8.5" fill="#fbefff"/>
+<text x="907" y="190" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.8" font-weight="700" fill="#8250df" text-anchor="middle">+28%</text>
+<rect x="524" y="198" width="240" height="12" rx="6" fill="#e6edf3"/>
+<rect x="524" y="198" width="213.2" height="12" rx="6" fill="#8250df"/>
+<text x="774" y="208" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" font-weight="700" fill="#8250df">75.5 FPS</text>
+<rect x="504" y="244" width="454" height="220" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2"/>
+<text x="524" y="271" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="14.5" font-weight="700" fill="#1f2328">Hexagon NPU Frame Time (Parallel to GPU)</text>
+<text x="524" y="289" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" fill="#59636e">Lower ms is faster · 16.6 ms = 60 FPS frame budget</text>
+<text x="524" y="316" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.2" font-weight="700" fill="#1f2328">FSR 4 Fast (1080p)</text>
+<rect x="844" y="304" width="94" height="17" rx="8.5" fill="#ddf4ff"/>
+<text x="891" y="316" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.4" font-weight="600" fill="#0969da" text-anchor="middle">Fastest FSR 4</text>
+<rect x="524" y="323" width="228" height="11" rx="5.5" fill="#e6edf3"/>
+<rect x="524" y="323" width="93.5" height="11" rx="5.5" fill="#0969da"/>
+<text x="762" y="332" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" font-weight="700" fill="#0969da">2.05 ms</text>
+<text x="524" y="353" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.2" font-weight="700" fill="#1f2328">FSR 4 Standard (1080p)</text>
+<rect x="844" y="341" width="94" height="17" rx="8.5" fill="#ddf4ff"/>
+<text x="891" y="353" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.4" font-weight="600" fill="#0969da" text-anchor="middle">Best detail</text>
+<rect x="524" y="360" width="228" height="11" rx="5.5" fill="#e6edf3"/>
+<rect x="524" y="360" width="166.4" height="11" rx="5.5" fill="#0969da"/>
+<text x="762" y="369" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" font-weight="700" fill="#0969da">3.65 ms</text>
+<text x="524" y="390" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.2" font-weight="700" fill="#1f2328">FrameGen 2x / 3x / 4x</text>
+<rect x="844" y="378" width="94" height="17" rx="8.5" fill="#dafbe1"/>
+<text x="891" y="390" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.4" font-weight="600" fill="#1a7f37" text-anchor="middle">HUD Shield</text>
+<rect x="524" y="397" width="228" height="11" rx="5.5" fill="#e6edf3"/>
+<rect x="524" y="397" width="123.1" height="11" rx="5.5" fill="#1a7f37"/>
+<text x="762" y="406" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" font-weight="700" fill="#1a7f37">2.70 ms</text>
+<text x="524" y="427" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.2" font-weight="700" fill="#1f2328">Universal NPU (540p -&gt; 1080p)</text>
+<rect x="844" y="415" width="94" height="17" rx="8.5" fill="#fbefff"/>
+<text x="891" y="427" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.4" font-weight="600" fill="#8250df" text-anchor="middle">CuNNy HQ</text>
+<rect x="524" y="434" width="228" height="11" rx="5.5" fill="#e6edf3"/>
+<rect x="524" y="434" width="180.6" height="11" rx="5.5" fill="#8250df"/>
+<text x="762" y="443" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.8" font-weight="700" fill="#8250df">3.96 ms</text>
 </svg>
