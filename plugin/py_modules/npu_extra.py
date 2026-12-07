@@ -62,11 +62,13 @@ SR_GRAPHS = SR_CUNNY_GRAPHS + ("qsr_m2x_540_d2s2.bin", "qsr_m2x_360_d2s2.bin", "
 SR_SOCKETS = SR_CUNNY_SOCKETS + ("fsr4npud_qsr_m2x_540_d2s2", "fsr4npud_qsr_m2x_360_d2s2", "fsr4npud_qsr_m2x_540_qat", "fsr4npud_qsr_m2x_360_qat", "fsr4npud_qsr_m15x_720_v2", "fsr4npud_qsr_m15x_720")
 SR_ULTRA_GRAPHS = ("sesr_m11_540_d2s2_fast.bin", "sesr_xl_540_aimet_c64.bin", "sesr_xl_540.bin", "qsr_l2x_360_qat.bin")
 SR_ULTRA_SOCKETS = ("fsr4npud_sesr_m11_540_d2s2_fast", "fsr4npud_sesr_xl_540_aimet_c64", "fsr4npud_sesr_xl_540", "fsr4npud_qsr_l2x_360_qat")
-SR_MODELS = ("off", "cunny", "cunny_hq", "qsr")
-SR_LEGACY_MODES = ("off", "quality", "ultra", "performance", "sesr")
+SR_MODELS = ("off", "cunny", "cunny_hq")
+SR_LEGACY_MODES = ("off", "quality", "ultra", "performance", "sesr", "qsr")
 SR_MODES = ("off", "cunny", "cunny_hq", "qsr", "sesr", "quality", "ultra", "performance")
 SR_SHARP_LEVELS = (0, 1, 2, 3)
-SR_SHARP_DEFAULT = 2
+SR_SHARP_DEFAULT = 0
+SR_EDGE_AA_LEVELS = (0, 1, 2)
+SR_EDGE_AA_DEFAULT = 2
 SR_IN_RESES = ("auto", "540p", "600p", "720p", "800p", "960p")
 SR_IN_RES_DEFAULT = "auto"
 SR_RESOLUTIONS = ("game", "480p", "540p", "600p", "648p", "720p", "800p")
@@ -83,7 +85,7 @@ V015_STEAM_RESES = frozenset(v for k, v in SR_RES_TO_STEAM.items() if k != "game
 
 
 def normalize_sr_sharp(val):
-    """Normalize Universal NPU SR live sharpness (0=Off, 1=Low, 2=Medium [default], 3=High)."""
+    """Normalize Universal NPU SR live sharpness (0=Off [default with Pre+Post AA], 1=Low, 2=Medium, 3=High)."""
     if val is None or isinstance(val, bool):
         return SR_SHARP_DEFAULT
     try:
@@ -91,6 +93,17 @@ def normalize_sr_sharp(val):
     except (TypeError, ValueError):
         return SR_SHARP_DEFAULT
     return n if n in SR_SHARP_LEVELS else SR_SHARP_DEFAULT
+
+
+def normalize_sr_edge_aa(val):
+    """Normalize Universal NPU SR live edge smoothing (0=Off, 1=Pre-AA, 2=Pre+Post AA [default])."""
+    if val is None or isinstance(val, bool):
+        return SR_EDGE_AA_DEFAULT
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return SR_EDGE_AA_DEFAULT
+    return n if n in SR_EDGE_AA_LEVELS else SR_EDGE_AA_DEFAULT
 
 
 def normalize_sr_in_res(val):
@@ -145,12 +158,10 @@ def normalize_fg_target_fps(val):
 
 
 def normalize_sr_state(sr, sr_res=None):
-    """Normalize legacy modes (performance/quality/ultra/sesr) into (model, sr_res). Default sr_res='game' (do not alter Steam resolution)."""
+    """Normalize legacy modes (qsr/performance/quality/ultra/sesr) into (model, sr_res). Default sr_res='game' (do not alter Steam resolution)."""
     raw = str(sr or "off").strip().lower()
     res = str(sr_res or "").strip().lower()
-    if raw in ("quality", "performance"):
-        model = "qsr"
-    elif raw in ("ultra", "sesr"):
+    if raw in ("qsr", "quality", "performance", "ultra", "sesr"):
         model = "cunny"
     elif raw in SR_MODELS:
         model = raw
@@ -603,12 +614,11 @@ class NpuExtra:
 
     def sr_models(self):
         """Return list of Universal NPU SR neural models available for selection on this device."""
-        models = []
-        if self.sr_cunny_installed():
-            models.append({"id": "cunny", "name": "CuNNy", "tag": "Recommended · ~1.7 ms", "ready": self.sr_cunny_ready()})
+        models = [
+            {"id": "cunny", "name": "CuNNy", "tag": "Recommended · ~1.7 ms", "ready": self.sr_cunny_ready()},
+        ]
         if self.sr_cunny_hq_installed():
             models.append({"id": "cunny_hq", "name": "CuNNy Quality", "tag": "Best quality · ~3.3 ms", "ready": self.sr_cunny_hq_ready()})
-        models.append({"id": "qsr", "name": "QuickSRNet", "tag": "Extra sharp · ~2.4 ms", "ready": self.sr_ready()})
         return models
 
     def fg_ready(self):
@@ -669,6 +679,8 @@ class NpuExtra:
         q = normalize_fg_quality(quality)
         lfg = 1 if (lowfps_guard is None or bool(lowfps_guard)) else 0
         tfps = normalize_fg_target_fps(target_fps)
+        if tfps > 0 and c > 0:
+            c = 0
         try:
             os.makedirs(self._live_dir, exist_ok=True)
             tmp = path + ".new"
@@ -686,11 +698,13 @@ class NpuExtra:
             self.log(f"npu_extra: live file {path}: {e}")
             return False
 
-    def write_live_sr(self, appid, mode, res="auto", temporal=False, sharp=SR_SHARP_DEFAULT, in_res=SR_IN_RES_DEFAULT):
+    def write_live_sr(self, appid, mode, res="auto", temporal=False, sharp=SR_SHARP_DEFAULT,
+                      in_res=SR_IN_RES_DEFAULT, edge_aa=SR_EDGE_AA_DEFAULT):
         path = self.live_sr_path(appid)
         m, r = normalize_sr_state(mode, res)
         t_on = 1 if bool(temporal) else 0
         sh = normalize_sr_sharp(sharp)
+        ea = normalize_sr_edge_aa(edge_aa)
         ir = normalize_sr_in_res(in_res)
         try:
             os.makedirs(self._live_dir, exist_ok=True)
@@ -701,6 +715,7 @@ class NpuExtra:
                     f.write(f"res={r}\n")
                     f.write(f"temporal={t_on}\n")
                     f.write(f"sharp={sh}\n")
+                    f.write(f"edgeaa={ea}\n")
                     f.write(f"in_res={ir}\n")
             os.replace(tmp, path)
             return True
@@ -731,6 +746,7 @@ class NpuExtra:
                         appid, sr_m, sr_r, bool(st.get("sr_temporal")),
                         normalize_sr_sharp(st.get("sr_sharp")),
                         in_res=normalize_sr_in_res(st.get("sr_in_res")),
+                        edge_aa=normalize_sr_edge_aa(st.get("sr_edge_aa")),
                     ):
                         did = True
             if did:
@@ -834,10 +850,12 @@ class NpuExtra:
         return out
 
     def tokens_for(self, sr, fg, appid=None, fg_mult=2, sr_res="auto", sr_sharp=SR_SHARP_DEFAULT,
-                   fg_quality=FG_QUALITY_DEFAULT, sr_in_res=SR_IN_RES_DEFAULT, fg_target_fps=0):
+                   fg_quality=FG_QUALITY_DEFAULT, sr_in_res=SR_IN_RES_DEFAULT, fg_target_fps=0,
+                   sr_edge_aa=SR_EDGE_AA_DEFAULT):
         out = []
         sr_m, sr_r = normalize_sr_state(sr, sr_res)
         sh = normalize_sr_sharp(sr_sharp)
+        ea = normalize_sr_edge_aa(sr_edge_aa)
         ir = normalize_sr_in_res(sr_in_res)
         fq = normalize_fg_quality(fg_quality)
         tfps = normalize_fg_target_fps(fg_target_fps)
@@ -849,6 +867,7 @@ class NpuExtra:
                 f"VELA_NPUSR_MODEL={sr_m}",
                 f"VELA_NPUSR_RES={sr_r}",
                 f"VELA_NPUSR_SHARP={sh}",
+                f"VELA_NPUSR_EDGEAA={ea}",
             ])
             if ir != SR_IN_RES_DEFAULT:
                 out.append(f"VELA_NPUSR_IN_RES={ir}")
@@ -931,8 +950,9 @@ class NpuExtra:
 
     def apply(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None,
               sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None,
-              sr_in_res=None, fg_lowfps_guard=None, npu_upscaler_active=False, fg_target_fps=None):
-        """Update per-game Universal NPU Upscaler (sr, sr_res, sr_temporal, sr_sharp=0..3, sr_in_res) and/or NPU FrameGen (fg, fg_mult=auto|2|3|4, fg_cap=0|30|36|40|45|60, fg_quality=ultra|quality|fast, fg_lowfps_guard=bool, fg_target_fps=0|60|90|120|144)."""
+              sr_in_res=None, fg_lowfps_guard=None, npu_upscaler_active=False, fg_target_fps=None,
+              sr_edge_aa=None):
+        """Update per-game Universal NPU Upscaler (sr, sr_res, sr_temporal, sr_sharp=0..3, sr_edge_aa=0..2, sr_in_res) and/or NPU FrameGen (fg, fg_mult=auto|2|3|4, fg_cap=0|30|36|40|45|60, fg_quality=ultra|quality|fast, fg_lowfps_guard=bool, fg_target_fps=0|60|90|120|144)."""
         appid = str(appid)
         st = self.read(appid) or {}
         cur_sr, cur_res = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
@@ -951,6 +971,15 @@ class NpuExtra:
                 raise ValueError(f"unknown npu_sr sharp {sr_sharp}") from exc
             if sharp_int not in SR_SHARP_LEVELS:
                 raise ValueError(f"unknown npu_sr sharp {sr_sharp}")
+        if sr_edge_aa is not None:
+            if isinstance(sr_edge_aa, bool):
+                raise ValueError(f"unknown npu_sr edge_aa {sr_edge_aa}")
+            try:
+                ea_int = int(sr_edge_aa)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"unknown npu_sr edge_aa {sr_edge_aa}") from exc
+            if ea_int not in SR_EDGE_AA_LEVELS:
+                raise ValueError(f"unknown npu_sr edge_aa {sr_edge_aa}")
         if fg_quality is not None and str(fg_quality).strip().lower() not in FG_QUALITIES:
             raise ValueError(f"unknown npu_fg quality {fg_quality}")
         if fg_target_fps is not None:
@@ -965,6 +994,7 @@ class NpuExtra:
         new_sr, new_res = normalize_sr_state(cur_sr if sr is None else sr, cur_res if sr_res is None else sr_res)
         new_temporal = bool(st.get("sr_temporal")) if sr_temporal is None else bool(sr_temporal)
         new_sharp = normalize_sr_sharp(st.get("sr_sharp")) if sr_sharp is None else normalize_sr_sharp(sr_sharp)
+        new_edge_aa = normalize_sr_edge_aa(st.get("sr_edge_aa")) if sr_edge_aa is None else normalize_sr_edge_aa(sr_edge_aa)
         new_in_res = normalize_sr_in_res(st.get("sr_in_res")) if sr_in_res is None else normalize_sr_in_res(sr_in_res)
         was_fg = bool(st.get("fg"))
         new_fg = was_fg if fg is None else bool(fg)
@@ -974,6 +1004,13 @@ class NpuExtra:
         new_cap = cur_cap if fg_cap is None else normalize_fg_cap(fg_cap)
         cur_tfps = normalize_fg_target_fps(st.get("fg_target_fps"))
         new_tfps = cur_tfps if fg_target_fps is None else normalize_fg_target_fps(fg_target_fps)
+        # Base FPS Cap and Target FPS (Fractional PLL) are mutually exclusive so they never fight each other
+        if fg_target_fps is not None and new_tfps > 0 and (fg_cap is None or normalize_fg_cap(fg_cap) == cur_cap):
+            new_cap = 0
+        elif fg_cap is not None and new_cap > 0 and (fg_target_fps is None or normalize_fg_target_fps(fg_target_fps) == cur_tfps):
+            new_tfps = 0
+        if new_tfps > 0 and new_cap > 0:
+            new_cap = 0
         pinned = bool(st.get("fg_quality_pinned"))
         if fg_quality is not None:
             new_fg_quality = normalize_fg_quality(fg_quality)
@@ -998,13 +1035,13 @@ class NpuExtra:
         if (fg is not None or fg_mult is not None or fg_cap is not None or fg_quality is not None
                 or fg_lowfps_guard is not None or fg_target_fps is not None):
             self.write_live_fg(appid, new_fg, new_mult, new_cap, new_fg_quality, lowfps_guard=new_lfg, target_fps=new_tfps)
-        if sr is not None or sr_res is not None or sr_temporal is not None or sr_sharp is not None or sr_in_res is not None:
-            self.write_live_sr(appid, new_sr, new_res, new_temporal, new_sharp, in_res=new_in_res)
+        if sr is not None or sr_res is not None or sr_temporal is not None or sr_sharp is not None or sr_in_res is not None or sr_edge_aa is not None:
+            self.write_live_sr(appid, new_sr, new_res, new_temporal, new_sharp, in_res=new_in_res, edge_aa=new_edge_aa)
 
         tokens = self.tokens_for(
             new_sr, new_fg, appid=appid, fg_mult=new_mult, sr_res=new_res,
             sr_sharp=new_sharp, fg_quality=new_fg_quality, sr_in_res=new_in_res,
-            fg_target_fps=new_tfps,
+            fg_target_fps=new_tfps, sr_edge_aa=new_edge_aa,
         )
         had = bool(st.get("tokens"))
         if not tokens:
@@ -1037,6 +1074,7 @@ class NpuExtra:
             "sr_in_res": new_in_res,
             "sr_temporal": new_temporal,
             "sr_sharp": new_sharp,
+            "sr_edge_aa": new_edge_aa,
             "fg": new_fg,
             "fg_mult": new_mult,
             "fg_cap": new_cap,
@@ -1091,7 +1129,8 @@ class NpuExtra:
         sr, sr_res = normalize_sr_state(st.get("sr", "off"), st.get("sr_res"))
         fg = bool(st.get("fg"))
         fg_mult = normalize_fg_mult(st.get("fg_mult"))
-        fg_cap = normalize_fg_cap(st.get("fg_cap"))
+        fg_target_fps = normalize_fg_target_fps(st.get("fg_target_fps"))
+        fg_cap = 0 if fg_target_fps > 0 else normalize_fg_cap(st.get("fg_cap"))
         rt = self._running_state(appid, running)
         fg_live = bool(rt["fg_live"])
         fg_loaded = bool(rt["fg_loaded"])
@@ -1128,11 +1167,12 @@ class NpuExtra:
             "sr_in_res": normalize_sr_in_res(st.get("sr_in_res")),
             "sr_temporal": bool(st.get("sr_temporal")),
             "sr_sharp": normalize_sr_sharp(st.get("sr_sharp")),
+            "sr_edge_aa": normalize_sr_edge_aa(st.get("sr_edge_aa")),
             "sr_models": self.sr_models(),
             "fg": fg,
             "fg_mult": fg_mult,
             "fg_cap": fg_cap,
-            "fg_target_fps": normalize_fg_target_fps(st.get("fg_target_fps")),
+            "fg_target_fps": fg_target_fps,
             "fg_quality": normalize_fg_quality(st.get("fg_quality")),
             "fg_quality_pinned": bool(st.get("fg_quality_pinned")),
             "fg_lowfps_guard": bool(st.get("fg_lowfps_guard", True)),

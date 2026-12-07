@@ -1410,7 +1410,7 @@ class Plugin:
 
     def _apply_npu_extra(self, appid, launch_options, sr=None, fg=None, fg_mult=None, fg_cap=None,
                          sr_res=None, sr_temporal=None, sr_sharp=None, fg_quality=None,
-                         sr_in_res=None, fg_lowfps_guard=None, fg_target_fps=None):
+                         sr_in_res=None, fg_lowfps_guard=None, fg_target_fps=None, sr_edge_aa=None):
         if launch_options is None:
             raise RuntimeError(sgsr3.NOT_READ)
         nx = getattr(self, "npu_extra", None)
@@ -1424,12 +1424,13 @@ class Plugin:
         s3_st = self.s3.status(appid)
         s3_on = bool(s3_st.get("installed"))
         live_m = (self.live.get(appid) or {}).get("model") if s3_on else None
-        npu_upscaler_active = bool(s3_on and live_m in ("fsr4", "fsr4fast", "anf"))
+        npu_upscaler_active = bool(s3_on and live_m in ("fsr4", "fsr4fast"))
         new_launch = nx.apply(
             appid, launch_options, sr=sr, fg=fg, fg_mult=fg_mult, fg_cap=fg_cap,
             sr_res=sr_res, sr_temporal=sr_temporal, sr_sharp=sr_sharp, fg_quality=fg_quality,
             sr_in_res=sr_in_res, fg_lowfps_guard=fg_lowfps_guard,
             npu_upscaler_active=npu_upscaler_active, fg_target_fps=fg_target_fps,
+            sr_edge_aa=sr_edge_aa,
         )
         if isinstance(new_launch, str):
             self._launch_seen = {**getattr(self, "_launch_seen", {}), appid: new_launch}
@@ -1452,7 +1453,7 @@ class Plugin:
             adv.clear_streak(appid)
         return {"launch_options": new_launch, "npu_extra": st, "resolution": resolution}
 
-    async def apply_npu_sr(self, appid, mode, launch_options, res=None, temporal=None, sharp=None, in_res=None):
+    async def apply_npu_sr(self, appid, mode, launch_options, res=None, temporal=None, sharp=None, in_res=None, edge_aa=None):
         return await self._run(
             self._apply_npu_extra, str(appid), launch_options,
             None if mode is None else str(mode), None, None, None,
@@ -1463,6 +1464,7 @@ class Plugin:
             None if in_res is None else str(in_res),
             None,
             None,
+            None if edge_aa is None else int(edge_aa),
         )
 
     async def apply_npu_fg(self, appid, on, launch_options, mult=None, cap=None, quality=None, lowfps_guard=None, target_fps=None):

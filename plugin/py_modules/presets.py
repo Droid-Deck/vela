@@ -19,13 +19,13 @@ Pure functions; main.py applies them.
 # ANF network on the NPU, one graph family per canvas, 32 jitter-phase graphs each). Offered only where the NPU is ready, the system package carries
 # the ANF families (npu.Npu.service()["anf_graphs"]), the plugin's DLL has the model (VERSION.json "anf_live") and the chip is the SM8550 (SM8650: after the installer's family check, npu.read_anf_check)
 # the families were measured on; hidden otherwise. DX12 / DX11 (the bridge) games of OptiScaler kits only: not in a Vulkan or static game.
-MODELS = ("fsr4", "fsr4fast", "anf", "fsr3", "dittosr", "sgsr2")
+MODELS = ("fsr4", "fsr4fast", "fsr3", "sgsr2")
 FSR4_MODELS = ("fsr4", "fsr4fast")
 VK_DLSS_MODELS = FSR4_MODELS  # the models whose native-Vulkan route is the game's DLSS (NGX) hook: they need the GPU spoof  # the NPU, exact mode
-ANF_MODELS = ("anf",)               # the NPU too (live npu=2, npuexact=1), but its own graphs: never the FSR 4 ones
-NPU_MODELS = FSR4_MODELS + ANF_MODELS
-# 0.8.15: a model the panel no longer has -> the one that replaces it (stored settings, a stale panel's pick); never written again
-RETIRED_MODELS = {"fsr4lite": "fsr4"}
+ANF_MODELS = ()
+NPU_MODELS = FSR4_MODELS
+# Retired models auto-migrate cleanly on load (stored settings, stale panel pick); never offered or written again
+RETIRED_MODELS = {"fsr4lite": "fsr4", "anf": "fsr4fast", "dittosr": "fsr3"}
 # Vela AI / Vela SR / Vela AI P2b / the any-game layer (0.8.12 and older): out of the panel. A game that had one of them
 # gets FSR 4 when its FSR 2 is inside the exe (RE4: the interceptor), SGSR 2 in an OptiScaler game (always there)
 LEGACY_MODELS = ("ai", "p2b", "sr", "sany", "student", "v1f", "v1")
@@ -67,13 +67,8 @@ def models_for(kind, fsr4=True, fsr3=True, dittosr=True, vulkan=False, anf=False
     (FSR 2 inside the exe) game: the interceptor has no DittoSR."""
     if kind not in KINDS:
         return []
-    # VK1: a native Vulkan game (gamecheck vulkan): FSR 3, DittoSR and SGSR 2 on the game's Vulkan device (fork patch
-    # 0040); FSR 4 / FSR 4 Fast are offered too (2026-11-24): in Vulkan they ride the game's DLSS path (npu.VK_TOKENS)
-    # ANF: a native Vulkan game and a static (FSR 2 inside the exe, the interceptor) game have no ANF
-    out = [("fsr4", bool(fsr4)), ("fsr4fast", bool(fsr4)), ("anf", bool(anf) and not vulkan and kind != "static"), ("fsr3", bool(fsr3))]
-    if kind != "static":
-        out.append(("dittosr", bool(fsr3) and bool(dittosr)))
-    return out + [("sgsr2", True)]
+    # Clean v0.23 roster: FSR 4, FSR 4 Fast, FSR 3, SGSR 2 (ANF & DittoSR retired and auto-migrated via RETIRED_MODELS)
+    return [("fsr4", bool(fsr4)), ("fsr4fast", bool(fsr4)), ("fsr3", bool(fsr3)), ("sgsr2", True)]
 
 
 def is_ultra(render, output):

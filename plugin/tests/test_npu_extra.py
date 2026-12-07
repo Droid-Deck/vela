@@ -94,7 +94,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "VELA_NPUSR=1" in lo1 and "VELA_NPUSR_LIVE_FILE=" in lo1 and "VELA_NPUSR_LOG_FILE=" in lo1
     assert "MANGOHUD=1" in lo1 and "-dx12" in lo1
     assert nx.status("12345")["sr_tokens_stale"] is False
-    assert "sr=qsr" in open(nx.live_sr_path("12345")).read().strip()
+    live_sr0 = open(nx.live_sr_path("12345")).read().strip()
+    assert "sr=cunny" in live_sr0 and "edgeaa=2" in live_sr0
+    assert nx.status("12345")["sr_edge_aa"] == 2
+    assert "VELA_NPUSR_EDGEAA=2" in lo1
     assert os.path.isfile(sr_man_path)
     m_sr = json.load(open(sr_man_path))
     assert m_sr["layer"]["library_path"] == os.path.join(os.path.abspath(assets), npu_extra.SR_LIB)
@@ -227,13 +230,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert st_un["fg_needs_restart"] is True and st_un["fg_live"] is False and st_un["fg_running"] is False
     assert st_un["sr_needs_restart"] is True and st_un["sr_running"] == "off"
 
-    # Simulate running game WITH standby live FG + qsr SR attached -> no restart needed!
+    # Simulate running game WITH standby live FG + cunny SR attached -> no restart needed!
     open(os.path.join(p1, "environ"), "wb").write(
-        b"SteamAppId=12345\x00VELA_NPUFG=1\x00VELA_NPUFG_LIVE_FILE=/tmp/vela-live/npufg-12345.ini\x00VELA_NPUSR=1\x00"
+        b"SteamAppId=12345\x00VELA_NPUFG=1\x00VELA_NPUFG_LIVE_FILE=/tmp/vela-live/npufg-12345.ini\x00VELA_NPUSR=1\x00VELA_NPUSR_MODEL=cunny\x00"
     )
     st_live = nx.status("12345", running=True)
     assert st_live["fg_live"] is True and st_live["fg_running"] is True and st_live["fg_needs_restart"] is False
-    assert st_live["sr_running"] == "qsr" and st_live["sr_needs_restart"] is False
+    assert st_live["sr_running"] == "cunny" and st_live["sr_needs_restart"] is False
 
     # Turn SR off while keeping FG on -> SR manifest remains in zero-restart standby, static SR without LIVE_FILE asks restart
     lo3 = nx.apply("12345", lo2, sr="off")
@@ -248,7 +251,7 @@ with tempfile.TemporaryDirectory() as tmp:
     open(os.path.join(p1, "maps"), "w").write(f"7f000000-7f080000 r-xp 00000000 00:00 1 /var/home/armada/homebrew/plugins/upscale/assets/npu/{npu_extra.SR_LIB}\n")
     lo_zr = nx.apply("12345", orig, sr="qsr")
     st_zr = nx.status("12345", running=True)
-    assert st_zr["sr_live"] is True and st_zr["sr_needs_restart"] is False and st_zr["sr_running"] == "qsr"
+    assert st_zr["sr_live"] is True and st_zr["sr_needs_restart"] is False and st_zr["sr_running"] == "cunny"
     os.remove(os.path.join(p1, "maps"))
     lo3 = nx.apply("12345", lo_zr, sr="off", fg=True)
 
@@ -278,10 +281,10 @@ with tempfile.TemporaryDirectory() as tmp:
     st_sr_l = nx.status("12345", running=True)
     assert st_sr_l["sr_live"] is True and st_sr_l["sr_needs_restart"] is False and st_sr_l["sr_running"] == "cunny"
     assert st_sr_l["sr_telemetry"] and st_sr_l["sr_telemetry"]["state"] == "active" and st_sr_l["sr_telemetry"]["npuMs"] == 2.49
-    # Verify sr_models() puts CuNNy, CuNNy Quality, QuickSRNet in order when Pkg 32 graphs are present, and hides SESR-M11
+    # Verify sr_models() puts CuNNy, CuNNy Quality in order (QuickSRNet & SESR-M11 retired in v0.23)
     open(os.path.join(gdir, "cunny_m2x_540_d2s2.bin"), "wb").write(b"CUNNY")
     mods = nx.sr_models()
-    assert [m["id"] for m in mods] == ["cunny", "cunny_hq", "qsr"], mods
+    assert [m["id"] for m in mods] == ["cunny", "cunny_hq"], mods
     assert mods[0]["name"] == "CuNNy" and mods[0]["ready"] is True
     assert mods[1]["name"] == "CuNNy Quality" and mods[1]["ready"] is True
     assert nx.status("12345")["sr_cunny_hq_ready"] is True
@@ -295,7 +298,7 @@ with tempfile.TemporaryDirectory() as tmp:
                                 proc_net_unix=os.path.join(tmp, "no_proc"), graph_dir=gdir_p31,
                                 live_dir=live_dir, proc_root=proc_root)
     assert nx_p31.sr_cunny_ready() is True and nx_p31.sr_cunny_hq_ready() is False
-    assert [m["id"] for m in nx_p31.sr_models()] == ["cunny", "qsr"]
+    assert [m["id"] for m in nx_p31.sr_models()] == ["cunny"]
 
     # Socket-only detection for cunny_8x32_540_d2s2 -> sr_cunny_hq_ready=True
     proc_hq = os.path.join(tmp, "proc_net_unix_hq")
@@ -307,7 +310,7 @@ with tempfile.TemporaryDirectory() as tmp:
                                     proc_net_unix=proc_hq, graph_dir=gdir_p31,
                                     live_dir=live_dir, proc_root=proc_root)
     assert nx_hq_sock.sr_cunny_hq_ready() is True
-    assert [m["id"] for m in nx_hq_sock.sr_models()] == ["cunny", "cunny_hq", "qsr"]
+    assert [m["id"] for m in nx_hq_sock.sr_models()] == ["cunny", "cunny_hq"]
 
     # CuNNy Quality ("cunny_hq") live .ini + launch option + running_layer_state detection
     lo_hq = nx.apply("12345", lo_sr_l, sr="cunny_hq")
@@ -325,10 +328,10 @@ with tempfile.TemporaryDirectory() as tmp:
     lo_sr_0 = nx.apply("12345", lo_sr_q, sr="off")
     assert lo_sr_0 == orig and nx.status("12345", running=True)["sr_needs_restart"] is False
 
-    # ensure_live restores missing live file for enabled games (including temporal=1!)
+    # ensure_live restores missing live file for enabled games (including temporal=1 and edgeaa=2!)
     nx.apply("99999", "", sr="quality", fg=True, sr_temporal=True)
     live99_sr = open(nx.live_sr_path("99999")).read()
-    assert "sr=qsr\n" in live99_sr and "temporal=1\n" in live99_sr, live99_sr
+    assert "sr=cunny\n" in live99_sr and "temporal=1\n" in live99_sr and "edgeaa=2\n" in live99_sr, live99_sr
     assert nx.status("99999")["sr_temporal"] is True
     # Live toggle temporal off -> writes temporal=0 immediately with zero restart
     nx.apply("99999", "", sr_temporal=False)
@@ -341,7 +344,7 @@ with tempfile.TemporaryDirectory() as tmp:
     live99 = open(nx.live_fg_path("99999")).read().strip()
     assert "fg=1" in live99 and "mult=2" in live99, live99
     live99_sr_r = open(nx.live_sr_path("99999")).read()
-    assert "sr=qsr\n" in live99_sr_r and "temporal=1\n" in live99_sr_r, live99_sr_r
+    assert "sr=cunny\n" in live99_sr_r and "temporal=1\n" in live99_sr_r and "edgeaa=2\n" in live99_sr_r, live99_sr_r
     # 1200p/1440p/1600p + Wave 2 720p/1712 CuNNy graphs & sockets recognized
     assert "cunny_m2x_720_d2s2.bin" in npu_extra.SR_CUNNY_GRAPHS and "cunny_m2x_800_d2s2.bin" in npu_extra.SR_CUNNY_GRAPHS
     assert "cunny4x32_m2x_600_d2s2.bin" in npu_extra.SR_CUNNY_GRAPHS and "cunny4x32_m15x_800_d2s3.bin" in npu_extra.SR_CUNNY_GRAPHS
@@ -367,11 +370,23 @@ with tempfile.TemporaryDirectory() as tmp:
     assert npu_extra.steam_resolution_for("cunny_hq", "600p") == "960x600"
     assert npu_extra.steam_resolution_for("cunny", "800p") == "1280x800"
 
-    # Feature 2: NPU SR live sharpness (0=Off, 1=Low, 2=Medium [default], 3=High)
-    assert nx.status("88888")["sr_sharp"] == 2
+    # Feature 2: NPU SR live sharpness (0=Off [default with Pre+Post AA], 1=Low, 2=Medium, 3=High) & edge smoothing (0|1|2)
+    assert nx.status("88888")["sr_sharp"] == 0
+    assert nx.status("88888")["sr_edge_aa"] == 2
     lo_sh = nx.apply("88888", orig, sr="cunny")
-    assert "VELA_NPUSR_SHARP=2" in lo_sh
-    assert "sharp=2\n" in open(nx.live_sr_path("88888")).read()
+    assert "VELA_NPUSR_SHARP=0" in lo_sh and "VELA_NPUSR_EDGEAA=2" in lo_sh
+    assert "sharp=0\n" in open(nx.live_sr_path("88888")).read()
+    assert "edgeaa=2\n" in open(nx.live_sr_path("88888")).read()
+    for ea in (0, 1, 2):
+        lo_sh = nx.apply("88888", lo_sh, sr_edge_aa=ea)
+        assert f"VELA_NPUSR_EDGEAA={ea}" in lo_sh
+        assert f"edgeaa={ea}\n" in open(nx.live_sr_path("88888")).read()
+        assert nx.status("88888")["sr_edge_aa"] == ea
+    try:
+        nx.apply("88888", lo_sh, sr_edge_aa=5)
+        raise AssertionError("expected ValueError for sr_edge_aa=5")
+    except ValueError:
+        pass
     for lvl in (0, 1, 2, 3):
         lo_sh = nx.apply("88888", lo_sh, sr_sharp=lvl)
         assert f"VELA_NPUSR_SHARP={lvl}" in lo_sh, (lvl, lo_sh)

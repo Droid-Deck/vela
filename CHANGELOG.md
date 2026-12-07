@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.23.0 (2026-12-07)
+
+- **Smoother edges and cleaner image in Universal NPU Upscaling:**
+  - Added a new live **Edge smoothing** control (`Off`, `Pre-AA`, `Pre + Post`) in the Upscale tab for Universal NPU Upscaling. `Pre + Post` is enabled by default for `2×` modes (`540p` to `1080p`, `360p` to `720p`, `720p` to `1440p`) to remove sawtooth stair-stepping on diagonal lines, stairs, foliage, and fine edges while keeping textures sharp and adding a small FPS boost.
+  - Default sharpness for Universal NPU Upscaling is now set to `Off` so edges stay natural out of the box (you can still turn sharpness up live anytime).
+- **Cleaner, focused upscaler list:**
+  - Simplified the Upscale tab to focus on the strongest models: **FSR 4**, **FSR 4 Fast**, **FSR 3**, and **SGSR 2** for games with built-in upscalers, and **CuNNy** / **CuNNy HQ** for Universal NPU Upscaling.
+  - Games previously configured with retired models (`ANF`, `DittoSR`, `QuickSRNet`, or `SESR-M11`) automatically migrate to their faster, sharper replacements without losing your setup.
+- **Frame Generation pacing and stability fixes (from player reports):**
+  - Fixed **Auto `2×`/`3×`** dropping base FPS to `20 FPS` when an external `60 FPS` frame limit or VSync is active: FrameGen now detects when output is capped and stays smoothly at `2×` (`30` to `60 FPS`) instead of over-multiplying.
+  - Fixed **Target FPS** and **Base FPS Cap** being active at the same time (which could cause heavy input delay and excessive frame synthesis during dips): selecting one now automatically clears the other, and Target FPS stays capped to smooth pacing even when framerate drops.
+  - Fixed a frame-sync issue on newer Armada / Mesa builds where some DirectX 12 games with Frame Generation active could stall at `1` to `2 FPS` on startup.
+- *Uses NPU Package 37 (no NPU reinstall needed if you already have Package 37).*
+
 ## 0.22.0 (2026-12-07, with NPU Package 37)
 
 - **Longer battery life, cooler play, and new NPU Power Mode:**

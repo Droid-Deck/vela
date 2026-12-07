@@ -419,6 +419,9 @@ struct FgSwapState {
   int activeAutoMult = 2;
   double lastAutoMultSwitchMs = 0.0;
   double autoMultCondStartMs = 0.0;
+  double autoMultPrePromoShownFps = 0.0;
+  double autoMultPromoCheckMs = 0.0;
+  bool autoMultExtCapLock = false; // Latched when 2x->3x fails to raise shown FPS (external 60 FPS cap)
   int targetFps = 0; // Fractional Target FPS (0 = integer mult, 60 | 90 | 120 | 144 = PLL fractional synthesis)
   double pllVirtRealMs = 0.0;
   double pllCursorMs = 0.0;
@@ -3864,12 +3867,17 @@ static bool pollLiveFg(FgSwapState* s, bool force) {
         s->fgMult = s->activeAutoMult;
         s->autoMultCondStartMs = 0.0;
         s->lastAutoMultSwitchMs = 0.0;
+        s->autoMultPrePromoShownFps = 0.0;
+        s->autoMultPromoCheckMs = 0.0;
+        s->autoMultExtCapLock = false;
         LOGF("LIVE MULT = auto (2x/3x adaptive, starting at %dx)", s->fgMult);
       }
     } else if (ml >= 2) {
       s->autoMult = false;
       s->fgMult = std::clamp(ml, 2, 4);
       s->activeAutoMult = std::clamp(s->fgMult, 2, 3);
+      s->autoMultPromoCheckMs = 0.0;
+      s->autoMultExtCapLock = false;
     }
     if (hd >= 0 && (hd != 0) != s->hudGuardEnabled) {
       s->hudGuardEnabled = (hd != 0);
@@ -3882,7 +3890,15 @@ static bool pollLiveFg(FgSwapState* s, bool force) {
       s->lastCapWakeMs = 0.0;
       LOGF("LIVE BASE FPS CAP = %d (target shown: %d FPS)", cp, cp > 0 ? cp * s->fgMult : 0);
     }
-    /* User touched live config -> clear low-FPS guard & retry backoff so new settings take effect immediately */
+    if (s->targetFps > 0 && s->baseFpsCap > 0) {
+      /* Target FPS (Fractional PLL) and Base FPS Cap are mutually exclusive: never let both fight! */
+      s->baseFpsCap = 0;
+      s->lastCapWakeMs = 0.0;
+      LOGF("LIVE BASE FPS CAP cleared (Target FPS %d active)", s->targetFps);
+    }
+    /* User touched live config -> clear low-FPS guard, auto-cap lock & retry backoff so new settings take effect immediately */
+    s->autoMultExtCapLock = false;
+    s->autoMultPromoCheckMs = 0.0;
     s->lowFpsBypass = false;
     s->lowFpsConsecSlow = 0;
     s->lowFpsConsecFast = 0;
@@ -6445,7 +6461,14 @@ static void markDirectPresentSubmitted(FgSwapState* s, const VkPresentInfoKHR* p
     } else if (n->sType == kStPresentId2) {
       const auto* pid2 = (const VelaPresentId2Khr*)n;
       if (pid2->swapchainCount >= 1 && pid2->pPresentIds && pid2->pPresentIds[0] != 0) {
-        s->lastSubmittedPid2.store(pid2->pPresentIds[0], std::memory_order_release);
+        uint64_t p2 = pid2->pPresentIds[0];
+        s->lastSubmittedPid2.store(p2, std::memory_order_release);
+        {
+          std::lock_guard<std::mutex> plk(s->pidMu);
+          if (p2 > s->nextLayerPid2) s->nextLayerPid2 = p2;
+          s->pid2Map[s->pid2MapHead & 31u] = {p2, p2};
+          s->pid2MapHead++;
+        }
         updated = true;
       }
     }
@@ -6455,6 +6478,85 @@ static void markDirectPresentSubmitted(FgSwapState* s, const VkPresentInfoKHR* p
     s->presentSeq++;
   }
   if (updated || s) s->outCv.notify_all();
+}
+
+/* Direct-present wrapper that preserves strict VK_KHR_present_id2 monotonicity (VUID-10819)
+ * across seed -> active -> lowFpsBypass -> standby transitions on Gamescope 3.17 / Mesa 26.3+. */
+static VkResult lockedDirectPresentMonotonic(DevData* d, FgSwapState* s, VkQueue q, const VkPresentInfoKHR* pPI) {
+  if (!s || !pPI || !pPI->pNext) {
+    VkResult pr = lockedPresent(d, s, q, pPI);
+    markDirectPresentSubmitted(s, pPI);
+    return pr;
+  }
+  struct VelaPresentId2Khr { VkStructureType sType; const void* pNext; uint32_t swapchainCount; const uint64_t* pPresentIds; };
+  constexpr VkStructureType kStPresentId2 = (VkStructureType)1000479001;
+  uint64_t appP2 = 0;
+  for (const auto* n = (const VkBaseInStructure*)pPI->pNext; n; n = n->pNext) {
+    if (n->sType == kStPresentId2) {
+      const auto* pid2 = (const VelaPresentId2Khr*)n;
+      if (pid2->swapchainCount >= 1 && pid2->pPresentIds && pid2->pPresentIds[0] != 0) {
+        appP2 = pid2->pPresentIds[0];
+      }
+      break;
+    }
+  }
+  if (appP2 == 0) {
+    VkResult pr = lockedPresent(d, s, q, pPI);
+    markDirectPresentSubmitted(s, pPI);
+    return pr;
+  }
+  uint64_t effP2 = appP2;
+  bool needRemap = false;
+  {
+    std::lock_guard<std::mutex> plk(s->pidMu);
+    if (appP2 <= s->nextLayerPid2) {
+      effP2 = ++s->nextLayerPid2;
+      needRemap = true;
+    } else {
+      s->nextLayerPid2 = appP2;
+    }
+    s->pid2Map[s->pid2MapHead & 31u] = {appP2, effP2};
+    s->pid2MapHead++;
+  }
+  if (!needRemap) {
+    VkResult pr = lockedPresent(d, s, q, pPI);
+    s->lastSubmittedPid2.store(appP2, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> olk(s->outMu);
+      s->presentSeq++;
+    }
+    s->outCv.notify_all();
+    return pr;
+  }
+  /* Clone pNext chain with strictly increasing presentId2 (preserves presentFence and all other structs) */
+  VkPresentInfoKHR piMod = *pPI;
+  VelaPresentId2Khr pid2Mod{};
+  VkSwapchainPresentFenceInfoEXT pfMod{};
+  VkPresentIdKHR pid1Mod{};
+  void* tail = nullptr;
+  for (const auto* n = (const VkBaseInStructure*)pPI->pNext; n; n = n->pNext) {
+    if (n->sType == kStPresentId2) {
+      pid2Mod = {kStPresentId2, tail, 1, &effP2};
+      tail = &pid2Mod;
+    } else if (n->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT) {
+      pfMod = *(const VkSwapchainPresentFenceInfoEXT*)n;
+      pfMod.pNext = tail;
+      tail = &pfMod;
+    } else if (n->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR) {
+      pid1Mod = *(const VkPresentIdKHR*)n;
+      pid1Mod.pNext = tail;
+      tail = &pid1Mod;
+    }
+  }
+  piMod.pNext = tail;
+  VkResult pr = lockedPresent(d, s, q, &piMod);
+  s->lastSubmittedPid2.store(appP2, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> olk(s->outMu);
+    s->presentSeq++;
+  }
+  s->outCv.notify_all();
+  return pr;
 }
 
 static uint64_t adjustWaitPid(FgSwapState* s, uint64_t reqPid, bool isV2, bool* skipWait) {
@@ -6669,8 +6771,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       if (!s->createdWithFg && !s->recreateRequested && !s->isUpscaledSwap) {
         s->recreateRequested = true;
         LOGF("LIVE ON from standby swapchain -> requesting 1-shot OUT_OF_DATE recreate for direct-warp & full buffer pool");
-        VkResult pr = lockedPresent(d, s, q, pPI);
-        markDirectPresentSubmitted(s, pPI);
+        VkResult pr = lockedDirectPresentMonotonic(d, s, q, pPI);
         return (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) ? VK_ERROR_OUT_OF_DATE_KHR : pr;
       }
       if (now_ms() >= s->retryAfterMs) {
@@ -6759,9 +6860,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     } else {
       s->passFrames = 0;
     }
-    VkResult pr = lockedPresent(d, s, q, pPI);
-    markDirectPresentSubmitted(s, pPI);
-    return pr;
+    return lockedDirectPresentMonotonic(d, s, q, pPI);
   }
   s->presentQ = q;
   if (s->useHeldReal) flushPacer(s);
@@ -6800,21 +6899,45 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
   }
   s->lastPresEntryMs = c0;
 
-  /* FrameGen 2.4 Adaptive Multiplier Tier 1 (Auto 2x/3x with thermal GPU throttle guard!):
-   * - Never promote 2x -> 3x when GPU is thermally throttled (emaGpuQueueMs > 0.75*emaFrameMs or emaWarpMs > 3.5 ms)! */
+  /* FrameGen 2.4 Adaptive Multiplier Tier 1 (Auto 2x/3x with thermal GPU throttle & external 60-FPS-cap guards!):
+   * - Never promote 2x -> 3x when GPU is thermally throttled (emaGpuQueueMs > 0.75*emaFrameMs or emaWarpMs > 3.5 ms)!
+   * - Never promote 2x -> 3x into an external 60 FPS cap (e.g. Steam QAM 60 cap / VSync: 30->60 would drop to 20->60!).
+   * - Post-promotion feedback: if 3x fails to raise shown FPS by >=15% after 1.8s, immediately revert to 2x & lock. */
   if (s->autoMult && s->targetFps == 0 && !s->lowFpsBypass && s->realFrames > 45 && !wasLoadingHitch && s->realImgs.size() >= 7) {
     uint64_t effR = (s->refreshDurationNs >= 2000000ULL && s->refreshDurationNs <= 50000000ULL) ? s->refreshDurationNs : 8333333ULL;
     if (s->obsRefreshNs >= 5000000ULL && (double)s->obsRefreshNs < (double)effR * 0.80) effR = s->obsRefreshNs;
     double refreshHz = 1e9 / (double)effR;
     double baseFps = (s->rawBaseEmaMs > 1.0) ? (1000.0 / s->rawBaseEmaMs) : 60.0;
+    double curShownFps = baseFps * (double)s->activeAutoMult;
+    /* Post-promotion check: catch external FPS caps (e.g. Gamescope 60 FPS limit cutting 30->20 base FPS!) */
+    if (s->activeAutoMult == 3 && s->autoMultPromoCheckMs > 0.0 && c0 >= s->autoMultPromoCheckMs) {
+      s->autoMultPromoCheckMs = 0.0;
+      if (curShownFps < s->autoMultPrePromoShownFps * 1.15) {
+        s->activeAutoMult = 2;
+        s->fgMult = 2;
+        s->autoMultExtCapLock = true;
+        s->lastAutoMultSwitchMs = c0;
+        s->autoMultCondStartMs = 0.0;
+        LOGF("AUTO MULT: external FPS cap detected (shown %.1f -> %.1f, base %.1f) -> reverting 3x -> 2x",
+             s->autoMultPrePromoShownFps, curShownFps, baseFps);
+      }
+    }
     bool gpuThrottled = (s->emaGpuQueueMs > s->emaFrameMs * 0.75) || (s->emaWarpMs > 3.5);
-    bool wantPromote = (!gpuThrottled) && (s->activeAutoMult == 2) && (baseFps < std::min(refreshHz * 0.28, 34.0)) && (baseFps >= 19.0);
-    bool wantDemote  = (s->activeAutoMult == 3) && ((baseFps > std::min(refreshHz * 0.34, 41.0)) || (baseFps < 17.5));
+    bool looks60Capped = (s->baseFpsCap == 0) && (s->activeAutoMult == 2) && (baseFps >= 28.5 && baseFps <= 31.5);
+    bool wantPromote = (!gpuThrottled) && (!s->autoMultExtCapLock) && (!looks60Capped) &&
+                       (s->activeAutoMult == 2) && (baseFps < std::min(refreshHz * 0.28, 34.0)) && (baseFps >= 20.5);
+    bool wantDemote  = (s->activeAutoMult == 3) && ((baseFps > std::min(refreshHz * 0.34, 41.0)) || (baseFps < 18.5));
     if (wantPromote || wantDemote) {
       if (s->autoMultCondStartMs <= 0.0) s->autoMultCondStartMs = c0;
       if ((c0 - s->autoMultCondStartMs) >= 2500.0 &&
           (s->lastAutoMultSwitchMs <= 0.0 || (c0 - s->lastAutoMultSwitchMs) >= 2500.0)) {
         int prevM = s->activeAutoMult;
+        if (wantPromote) {
+          s->autoMultPrePromoShownFps = curShownFps;
+          s->autoMultPromoCheckMs = c0 + 1800.0;
+        } else {
+          s->autoMultPromoCheckMs = 0.0;
+        }
         s->activeAutoMult = wantPromote ? 3 : 2;
         s->fgMult = s->activeAutoMult;
         s->lastAutoMultSwitchMs = c0;
@@ -7008,8 +7131,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       s->needSeedHist = true;
       s->hudMaskValid = false;
       s->flowValid = false;
-      VkResult pr = lockedPresent(d, s, q, pPI);
-      markDirectPresentSubmitted(s, pPI);
+      VkResult pr = lockedDirectPresentMonotonic(d, s, q, pPI);
       s->realFrames++;
       applyBaseCapOrJit(s, 0.0);
       return pr;
@@ -7554,8 +7676,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       VkPresentInfoKHR piR = *pPI;
       piR.waitSemaphoreCount = 1;
       piR.pWaitSemaphores = &s->semReal[p];
-      VkResult pr = lockedPresent(d, s, q, &piR);
-      markDirectPresentSubmitted(s, pPI);
+      VkResult pr = lockedDirectPresentMonotonic(d, s, q, &piR);
       s->packInFlight[p] = true;
       s->realFrames++;
       s->curSlot = (cur + 1) % 4;
@@ -7614,7 +7735,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         if (s->pllCursorMs < tPrev) s->pllCursorMs = tPrev;
         if (s->pllCursorMs > s->pllVirtRealMs + tOutMs) s->pllCursorMs = tPrev;
         int kCnt = 0;
-        while (s->pllCursorMs <= s->pllVirtRealMs + 0.001 && kCnt < 4) {
+        /* Cap fractional synthesis to <= 3 total outputs/real frame (<= 2 gen) so dips never explode to 4x & 200ms hold! */
+        while (s->pllCursorMs <= s->pllVirtRealMs + 0.001 && kCnt < 3) {
           float tNorm = (float)std::clamp((s->pllCursorMs - tPrev) / std::max(dtBase, 1.0), 0.01, 1.0);
           job.fracT[kCnt++] = tNorm;
           s->pllCursorMs += tOutMs;

@@ -81,18 +81,19 @@ type NpuConflict = {
   detail: string;
   tokens: string[];
 };
-type SrModelId = "off" | "cunny" | "cunny_hq" | "qsr";
+type SrModelId = "off" | "cunny" | "cunny_hq";
 type SrResId = "game" | "480p" | "540p" | "600p" | "648p" | "720p" | "800p";
 type SrInResId = "auto" | "540p" | "600p" | "720p" | "800p" | "960p";
 type FgMultId = "auto" | 2 | 3 | 4;
 type FgQualityId = "ultra" | "quality" | "fast";
-type SrModelInfo = { id: "cunny" | "cunny_hq" | "qsr"; name: string; tag: string; ready: boolean };
+type SrModelInfo = { id: "cunny" | "cunny_hq"; name: string; tag: string; ready: boolean };
 type NpuExtraState = {
-  sr: SrModelId | "sesr" | "quality" | "ultra" | "performance";
+  sr: SrModelId | "qsr" | "sesr" | "quality" | "ultra" | "performance";
   sr_res?: SrResId;
   sr_in_res?: SrInResId;
   sr_temporal?: boolean;
   sr_sharp?: number;
+  sr_edge_aa?: number;
   sr_models?: SrModelInfo[];
   fg: boolean;
   fg_mult?: FgMultId;
@@ -200,7 +201,7 @@ const api = {
   setNpuExact: wrap<[appid: string, exact: boolean], { npuexact: number }>("set_npu_exact"),
   resetGame: wrap<[appid: string, launch: string | null], Switched>("reset_game"),
   setTargetOverride: wrap<[appid: string, exe: string | null, proxyDll: string | null, launch: string | null, resolution: string | null], { launch_options: string | null; resolution?: string | null; changed: boolean; reapplied: boolean }>("set_target_override"),
-  applyNpuSr: wrap<[appid: string, mode: string | null, launch: string | null, res?: string | null, temporal?: boolean | null, sharp?: number | null, inRes?: SrInResId | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_npu_sr"),
+  applyNpuSr: wrap<[appid: string, mode: string | null, launch: string | null, res?: string | null, temporal?: boolean | null, sharp?: number | null, inRes?: SrInResId | null, edgeAa?: number | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_npu_sr"),
   applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: FgMultId | null, cap?: number | null, quality?: FgQualityId | null, lowfpsGuard?: boolean | null, targetFps?: number | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
   getSettings: wrap<[], UserSettings>("get_settings"),
   setLang: wrap<[code: LangPref], { lang: LangPref }>("set_lang"),
@@ -1198,10 +1199,10 @@ function Content() {
     setResetConfirm(false);
     setResetDone(true);
   });
-  const pickNpuSr = (mode: SrModelId | null, srRes?: SrResId, srTemporal?: boolean, srSharp?: number, srInRes?: SrInResId | null) => run(async () => {
+  const pickNpuSr = (mode: SrModelId | null, srRes?: SrResId, srTemporal?: boolean, srSharp?: number, srInRes?: SrInResId | null, srEdgeAa?: number | null) => run(async () => {
     if (!game) return;
     const launch = await launchOptions(game.appid);
-    const r = await api.applyNpuSr(game.appid, mode, launch, srRes ?? null, srTemporal ?? null, srSharp ?? null, srInRes ?? null);
+    const r = await api.applyNpuSr(game.appid, mode, launch, srRes ?? null, srTemporal ?? null, srSharp ?? null, srInRes ?? null, srEdgeAa ?? null);
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
     if (r.resolution) await setOverride(r.resolution);
   });
@@ -1323,8 +1324,7 @@ function Content() {
     ];
     const hasConflict = allConflicts.length > 0 || launchWarnings.length > 0;
     const srModel: SrModelId = nx?.sr === "cunny_hq" ? "cunny_hq"
-      : nx?.sr === "cunny" || nx?.sr === "sesr" || nx?.sr === "ultra" ? "cunny"
-      : nx?.sr && nx.sr !== "off" ? "qsr" : "off";
+      : nx?.sr && nx.sr !== "off" ? "cunny" : "off";
     const srRes: SrResId = (nx?.sr_res && nx.sr_res !== ("auto" as any)) ? nx.sr_res : "game";
     const srSurfCap = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "surf_cap");
     const srNpuErr = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "npu_err");
@@ -1556,23 +1556,24 @@ function Content() {
     const renderUniversalSr = (compact: boolean): ReactNode => {
       if (!nx) return null;
       const availModels: SrModelInfo[] = nx.sr_models && nx.sr_models.length > 0
-        ? nx.sr_models
+        ? nx.sr_models.filter((m): m is SrModelInfo => m.id === "cunny" || m.id === "cunny_hq")
         : [
-            ...(nx.sr_cunny_ready ? [{ id: "cunny" as const, name: "CuNNy", tag: t("npu_extra.sr.cunnyTag"), ready: true }] : []),
+            { id: "cunny" as const, name: "CuNNy", tag: t("npu_extra.sr.cunnyTag"), ready: !!nx.sr_cunny_ready },
             ...(nx.sr_cunny_hq_ready ? [{ id: "cunny_hq" as const, name: t("npu_extra.sr.cunnyHq"), tag: t("npu_extra.sr.cunnyHqTag"), ready: true }] : []),
-            { id: "qsr", name: "QuickSRNet", tag: t("npu_extra.sr.qsrTag"), ready: !!nx.sr_ready },
           ];
       const modelTiles: { id: SrModelId; name: string; tag: string; ok: boolean }[] = [
         { id: "off", name: t("off_title"), tag: modelTag("off"), ok: true },
         ...availModels.map((m) => ({
           id: m.id as SrModelId,
           name: m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : m.name,
-          tag: m.id === "cunny" ? t("npu_extra.sr.cunnyTag") : m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHqTag") : m.id === "qsr" ? t("npu_extra.sr.qsrTag") : m.tag,
+          tag: m.id === "cunny" ? t("npu_extra.sr.cunnyTag") : m.id === "cunny_hq" ? t("npu_extra.sr.cunnyHqTag") : m.tag,
           ok: m.ready,
         })),
       ];
-      const curSharp = typeof nx.sr_sharp === "number" ? nx.sr_sharp : 2;
+      const curSharp = typeof nx.sr_sharp === "number" ? nx.sr_sharp : 0;
+      const curEdgeAa = typeof nx.sr_edge_aa === "number" ? nx.sr_edge_aa : 2;
       const sharpLevels: readonly number[] = [0, 1, 2, 3];
+      const edgeAaLevels: readonly number[] = [0, 1, 2];
       return (
         <Focusable style={{ display: "flex", flexDirection: "column", gap: compact ? 6 : 7 }} flow-children="column">
           {compact && (
@@ -1619,9 +1620,29 @@ function Content() {
                   const lit = curSharp === lvl;
                   return (
                     <VelaBtn key={lvl} variant="tile" active={lit} busy={busy}
-                      onClick={() => !lit && pickNpuSr(srModel, srRes, !!nx.sr_temporal, lvl)}
+                      onClick={() => !lit && pickNpuSr(srModel, srRes, !!nx.sr_temporal, lvl, nx.sr_in_res ?? "auto", curEdgeAa)}
                       style={{ padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
                       {t(`npu_extra.sr.sharp.${lvl}` as Key)}
+                    </VelaBtn>
+                  );
+                })}
+              </Focusable>
+            </Focusable>
+          )}
+          {srModel !== "off" && !nx.sr_temporal && (
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+                <span style={SECTION_LABEL}>{t("npu_extra.sr.edgeAa")}</span>
+                <span style={{ fontSize: 10.5, color: "#94a3b8" }}>{t("npu_extra.sr.sharpLive")}</span>
+              </div>
+              <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
+                {edgeAaLevels.map((lvl) => {
+                  const lit = curEdgeAa === lvl;
+                  return (
+                    <VelaBtn key={lvl} variant="tile" active={lit} busy={busy}
+                      onClick={() => !lit && pickNpuSr(srModel, srRes, !!nx.sr_temporal, curSharp, nx.sr_in_res ?? "auto", lvl)}
+                      style={{ padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
+                      {t(`npu_extra.sr.edgeAa.${lvl}` as Key)}
                     </VelaBtn>
                   );
                 })}
@@ -1950,8 +1971,8 @@ function Content() {
     }
 
     const noBuiltinInputs = !blocked && gs.check.reason !== "non_steam" && (gs.check.reason === "no_inputs" || (gs.scan?.inputs?.length ?? 0) === 0);
-    const bestUniversalModel: SrModelId = nx?.sr_cunny_ready ? "cunny" : "qsr";
-    const bestUniversalLabel = bestUniversalModel === "cunny" ? "CuNNy" : "QuickSRNet";
+    const bestUniversalModel: SrModelId = "cunny";
+    const bestUniversalLabel = "CuNNy";
 
     if (!nx || blocked || (!nx.sr_layer && nx.sr === "off")) {
       return (
@@ -2132,7 +2153,7 @@ function Content() {
                 const lit = curCap === c;
                 return (
                   <VelaBtn key={c} variant="tile" active={lit} busy={busy}
-                    onClick={() => !lit && toggleNpuFg(true, curMult, c)}
+                    onClick={() => !lit && toggleNpuFg(true, curMult, c, curQual, nx.fg_lowfps_guard ?? true, c > 0 ? 0 : curTargetFps)}
                     style={{ flex: c === 0 ? 1.35 : 1, padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600, ...ELLIPSIS }}>
                     {c === 0 ? t("npu_extra.sr.sharp.0") : String(c)}
                   </VelaBtn>
@@ -2157,7 +2178,7 @@ function Content() {
                 const lit = curTargetFps === tfps;
                 return (
                   <VelaBtn key={tfps} variant="tile" active={lit} busy={busy}
-                    onClick={() => !lit && toggleNpuFg(true, curMult, curCap, curQual, nx.fg_lowfps_guard ?? true, tfps)}
+                    onClick={() => !lit && toggleNpuFg(true, curMult, tfps > 0 ? 0 : curCap, curQual, nx.fg_lowfps_guard ?? true, tfps)}
                     style={{ flex: tfps === 0 ? 1.25 : 1, padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600, ...ELLIPSIS }}>
                     {tfps === 0 ? t("npu_extra.sr.sharp.0") : String(tfps)}
                   </VelaBtn>

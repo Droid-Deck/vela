@@ -129,13 +129,36 @@ with tempfile.TemporaryDirectory(prefix="v022_") as tmp:
     check("TF4: tokens_lost detects wiped VELA_NPUFG token",
           nx.tokens_lost("1091500", "%command%") is True
           and nx.tokens_lost("1091500", lo) is False)
+    # Mutual exclusion: Base FPS Cap and Target FPS must never be active at the same time (VELA-V5N5CN)
+    lo2 = nx.apply("1091500", lo, fg=True, fg_mult=2, fg_cap=40)
+    st2 = nx.read("1091500") or {}
+    fg_live_2 = open(os.path.join(nx_live, "npufg-1091500.ini"), encoding="utf-8").read()
+    check("TF5: setting fg_cap=40 clears fg_target_fps to 0",
+          st2.get("fg_cap") == 40 and st2.get("fg_target_fps") == 0
+          and "cap=40" in fg_live_2 and "target_fps=0" in fg_live_2
+          and "VELA_NPUFG_TARGET_FPS" not in lo2)
+    lo3 = nx.apply("1091500", lo2, fg=True, fg_mult=2, fg_target_fps=90)
+    st3 = nx.read("1091500") or {}
+    fg_live_3 = open(os.path.join(nx_live, "npufg-1091500.ini"), encoding="utf-8").read()
+    check("TF6: setting fg_target_fps=90 clears fg_cap to 0",
+          st3.get("fg_cap") == 0 and st3.get("fg_target_fps") == 90
+          and "cap=0" in fg_live_3 and "target_fps=90" in fg_live_3
+          and "VELA_NPUFG_TARGET_FPS=90" in lo3)
+    # Legacy state with both non-zero sanitizes fg_cap -> 0 in game_state()
+    st_both = dict(st3)
+    st_both["fg_cap"] = 45
+    st_both["fg_target_fps"] = 90
+    nx._write("1091500", st_both)
+    gs_san = nx.status("1091500", running=False)
+    check("TF7: legacy state with both fg_cap=45 and fg_target_fps=90 sanitizes fg_cap to 0",
+          gs_san.get("fg_target_fps") == 90 and gs_san.get("fg_cap") == 0)
 
     # Low Latency npuexact=0 preserved in live_wanted
     npu_ok = {"service": {"installed": True, "running": True}, "layer_found": True}
     lw0 = presets.live_wanted("fsr4", npu_ok, cur_live={"model": "fsr4", "npuexact": 0})
-    lw_anf = presets.live_wanted("anf", npu_ok, cur_live={"model": "anf", "npuexact": 0})
-    check("LL1: live_wanted preserves npuexact=0 on fsr4, keeps 1 on anf",
-          lw0["npuexact"] == 0 and lw_anf["npuexact"] == 1)
+    lw_fast = presets.live_wanted("fsr4fast", npu_ok, cur_live={"model": "fsr4fast", "npuexact": 0})
+    check("LL1: live_wanted preserves npuexact=0 on fsr4 and fsr4fast",
+          lw0["npuexact"] == 0 and lw_fast["npuexact"] == 0)
 
     # NPU Power Mode & Auto-Eco <25% battery
     pw_dir = os.path.join(tmp, "pw_runtime")
