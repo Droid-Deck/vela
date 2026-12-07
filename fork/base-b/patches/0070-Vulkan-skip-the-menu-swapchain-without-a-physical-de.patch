@@ -1,0 +1,35 @@
+From 61fab6dd2c1afa52e7acdeb9b3e79c6bfa81abd9 Mon Sep 17 00:00:00 2001
+From: virtudude <virtudude@protonmail.com>
+Date: Sun, 6 Dec 2026 19:41:08 -0500
+Subject: [PATCH] Vulkan: skip the menu swapchain without a physical device
+
+_PD is only captured outside a D3D device creation, so it is NULL for
+dxvk and vkd3d-proton devices, whose swapchains IsDxgiBackedCaller is
+meant to skip. On ARM64EC that check fails when winevulkan's functions
+are hybrid patchable: Detours patches their x64 thunks, the hook is
+reached through an entry thunk inside OptiScaler, and _ReturnAddress()
+points at OptiScaler. The menu setup then calls
+vkGetPhysicalDeviceQueueFamilyProperties with a NULL physical device
+and the driver faults (Cyberpunk 2077 on Armada Proton).
+
+Check _PD first, as the hook's other _PD uses do.
+---
+ OptiScaler/hooks/Vulkan_Hooks.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/OptiScaler/hooks/Vulkan_Hooks.cpp b/OptiScaler/hooks/Vulkan_Hooks.cpp
+index e08f5ba..c676e79 100644
+--- a/OptiScaler/hooks/Vulkan_Hooks.cpp
++++ b/OptiScaler/hooks/Vulkan_Hooks.cpp
+@@ -1217,7 +1217,7 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
+         VulkanHooks::SetLowLatencySwapchain(*pSwapchain);
+ 
+     if (result == VK_SUCCESS && device != VK_NULL_HANDLE && pCreateInfo != nullptr && *pSwapchain != VK_NULL_HANDLE &&
+-        !State::Instance().vulkanSkipHooks && !dxgiBacked)
++        !State::Instance().vulkanSkipHooks && !dxgiBacked && _PD != VK_NULL_HANDLE)
+     {
+         State::Instance().screenWidth = static_cast<float>(pCreateInfo->imageExtent.width);
+         State::Instance().screenHeight = static_cast<float>(pCreateInfo->imageExtent.height);
+-- 
+2.56.0
+

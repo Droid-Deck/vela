@@ -68,3 +68,4 @@ bcd7b7d313d4e7f134bdd8dd5a6c4ad6 *0065-round-8-link-fixes-CRT_UUID_DECL-for-Flip
 375a916670aa9b3a9f4eb038850c8289 *0067-base-b-restore-gameEngine-Unreal-in-the-UE-resource-.patch
 540ae83fecd8c0e920e6d055684a8311 *0068-base-b-scrub-the-stack-below-the-nvngx-probe-hooks-C.patch
 b41c0562ef478c3a1df22a3fcf11041f *0069-base-b-stack-scrub-as-a-wrapper-body-in-a-noinline-I.patch
+bfd1157cb0f0f3f53bdaf8428d412990 *0070-Vulkan-skip-the-menu-swapchain-without-a-physical-de.patch

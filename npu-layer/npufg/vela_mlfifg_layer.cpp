@@ -395,6 +395,7 @@ struct FgSwapState {
   bool swapHasMutable = false;
   bool createdWithFg = true;
   bool recreateRequested = false;
+  bool offRecreateRequested = false;
   bool canDirectWarp = false;
   bool useDedicatedWarpQ = false;
   bool warpQCanPresent = false;
@@ -800,6 +801,7 @@ struct FgSwapState {
   bool ptDomainIsMonotonic = false;
   uint64_t ptAutoPid2 = 0;
   bool vrrNativeRefreshInterval = false;
+  bool fixedRefreshConfirmed = false;
   uint64_t obsRefreshNs = 0;
   uint64_t obsWin[5]{};
   int obsWinCnt = 0;
@@ -2939,6 +2941,17 @@ static void presenterLoop(FgSwapState* s) {
   }
 }
 
+/* Per VK_EXT_present_timing spec:
+ *   refreshInterval == 0                  -> unknown refresh dynamics (NOT VRR)
+ *   refreshInterval == refreshDuration    -> fixed refresh rate (FRR, NOT VRR!)
+ *   refreshInterval == UINT64_MAX         -> continuous VRR
+ *   0 < refreshInterval < refreshDuration -> discrete-step VRR */
+static inline bool isPresentTimingVrr(uint64_t refreshDuration, uint64_t refreshInterval) {
+  if (refreshInterval == 0ULL) return false;
+  if (refreshInterval == UINT64_MAX) return true;
+  return (refreshDuration > 0ULL && refreshInterval < refreshDuration);
+}
+
 static void outPresenterLoop(FgSwapState* s) {
   pinWorkerOffPrime();
   prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0);
@@ -2963,12 +2976,13 @@ static void outPresenterLoop(FgSwapState* s) {
     if (ready && job.imgIdx != UINT32_MAX && presQ != VK_NULL_HANDLE) {
       /* Gamescope 3.17+: re-poll display cycle on presents 1, 4, 12 + every 60 in case compositor commits real refresh after frame 0 */
       if (s->outPresCount == 1u || s->outPresCount == 4u || s->outPresCount == 12u || (s->outPresCount % 60u) == 0u) {
-        if (s->presentTimingActive && d->getSwapchainTimingPropertiesEXT) {
+        if ((s->presentTimingActive || (d->hasPresentTiming && s->swapHasPresentTiming)) && d->getSwapchainTimingPropertiesEXT) {
           VelaSwapchainTimingPropsEXT tp{kStSwapchainTimingPropsExt, nullptr, 0, 0};
           uint64_t tpCtr = 0;
           std::lock_guard<std::mutex> slk(s->swapMu);
           if (d->getSwapchainTimingPropertiesEXT(d->dev, s->sc, &tp, &tpCtr) == VK_SUCCESS &&
               tp.refreshDuration >= 2000000ULL && tp.refreshDuration <= 50000000ULL) {
+            s->presentTimingActive = true;
             if (tp.refreshDuration != s->refreshDurationNs) {
               s->refreshDurationNs = tp.refreshDuration;
               s->obsRefreshNs = 0;
@@ -2978,13 +2992,20 @@ static void outPresenterLoop(FgSwapState* s) {
             }
             s->refreshIntervalNs = tp.refreshInterval;
             if (s->vrrEnvOverride < 0) {
-              bool natVrr = (tp.refreshInterval > 0ULL);
+              bool natVrr = isPresentTimingVrr(tp.refreshDuration, tp.refreshInterval);
+              bool natFixed = (tp.refreshInterval > 0ULL && tp.refreshInterval == tp.refreshDuration);
+              s->fixedRefreshConfirmed = natFixed;
+              if (natFixed && !s->vrrEnvForced) {
+                s->vrrDetected = false;
+              }
               if (natVrr != s->vrrNativeRefreshInterval) {
                 s->vrrNativeRefreshInterval = natVrr;
                 if (natVrr && !s->vrrDetected) {
                   s->vrrDetected = true;
                   LOGF("VK_EXT_present_timing native VRR enabled (R=%.2fms interval=%.2fms)",
                        (double)tp.refreshDuration * 1e-6, (double)tp.refreshInterval * 1e-6);
+                } else if (!natVrr && !s->vrrEnvForced) {
+                  s->vrrDetected = false;
                 }
               }
             }
@@ -3036,8 +3057,8 @@ static void outPresenterLoop(FgSwapState* s) {
               }
             }
           }
-          /* VRR detection fallback (when refreshInterval == 0): off-grid inter-present deltas > 0.6ms */
-          if (s->vrrEnvOverride < 0 && !s->vrrNativeRefreshInterval && delta >= 4000000ULL && delta <= 50000000ULL) {
+          /* VRR detection fallback (when refreshInterval == 0 and not confirmed fixed-refresh): off-grid inter-present deltas > 0.6ms */
+          if (s->vrrEnvOverride < 0 && !s->vrrNativeRefreshInterval && !s->fixedRefreshConfirmed && delta >= 4000000ULL && delta <= 50000000ULL) {
             uint64_t gridR = (s->refreshDurationNs >= 2000000ULL && s->refreshDurationNs <= 50000000ULL)
                              ? s->refreshDurationNs : 8333333ULL;
             if (s->obsRefreshNs >= 5000000ULL && (double)s->obsRefreshNs < (double)gridR * 0.80) {
@@ -3067,8 +3088,8 @@ static void outPresenterLoop(FgSwapState* s) {
         s->lastActualPresentNs = apt;
       };
 
-      /* Poll hardware VBlank feedback from compositor (prefer VK_EXT_present_timing, fallback VK_GOOGLE_display_timing) */
-      if (s->presentTimingActive && d->getPastPresentationTimingEXT) {
+      /* Poll hardware VBlank feedback from compositor (only poll EXT queue when useHwPresentTime armed it; else GOOGLE) */
+      if (s->presentTimingActive && s->useHwPresentTime && d->getPastPresentationTimingEXT) {
         VelaPresentStageTimeEXT stageBuf[8][4]{};
         VelaPastPresTimingEXT pts[8]{};
         for (int k = 0; k < 8; k++) {
@@ -3337,10 +3358,10 @@ static void outPresenterLoop(FgSwapState* s) {
         pfCopy = {VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT, tail, 1, &job.presentFence};
         tail = &pfCopy;
       }
-      if (s->presentTimingActive) {
+      if (useExtPt) {
         VkFlags ptFlags = 0u;
         uint64_t ptTarget = 0ULL;
-        if (useExtPt && !hardDrain) {
+        if (!hardDrain) {
           if (vrrActive && d->hasPresentAtRelTime && dtVrrOutNs > 0ULL) {
             ptFlags = kVelaPresTimingRelativeBit;
             ptTarget = dtVrrOutNs;
@@ -4229,6 +4250,7 @@ static void teardownFgResources(DevData* d, FgSwapState* s) {
   s->lastPresEntryMs = 0.0;
   s->lastPresExitMs = 0.0;
   s->lastJitSleptMs = 0.0;
+  s->emaFrameMs = 16.67; s->rawBaseEmaMs = 16.67; s->guardEmaMs = 16.67; s->lastBasePresMs = 0.0;
   s->prevCpuMs = 8.0; s->cpuJitterEma = 0.5; s->jitBackoffBumpMs = 0.0;
   s->packSubmitMs[0] = s->packSubmitMs[1] = s->packSubmitMs[2] = 0.0;
   for (int i = 0; i < 4; i++) s->submitRing[i] = {};
@@ -4252,6 +4274,7 @@ static void teardownFgResources(DevData* d, FgSwapState* s) {
   s->deadGameMvConsec = 0; s->deadGameMvCooldown = 0; s->deadGameMvFallbacks = 0;
   s->displayTimingActive = false; s->presentTimingActive = false;
   s->refreshDurationNs = 0; s->refreshIntervalNs = 0; s->ptTimeDomainId = 0; s->ptDomainIsMonotonic = false; s->ptAutoPid2 = 0;
+  s->fixedRefreshConfirmed = false;
   s->obsRefreshNs = 0;
   s->obsWinCnt = 0; s->obsWinIdx = 0; s->obsHigherCnt = 0;
   s->nextDtPresentId = 1; s->lastActualPresentNs = 0; s->lastTargetPresentNs = 0;
@@ -5668,7 +5691,7 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
     d->createSem(d->dev, &smci, nullptr, &s->semGen2[i]);
   }
 
-  /* Probe VK_EXT_present_timing (preferred on Mesa 26.1+ / Gamescope 3.17+), fallback VK_GOOGLE_display_timing */
+  /* Probe VK_EXT_present_timing (read-only refreshDuration/VRR query by default; HW present-time scheduling strictly opt-in via VELA_NPUFG_HW_PRESENT_TIME=1!) */
   s->displayTimingActive = false;
   s->presentTimingActive = false;
   s->refreshDurationNs = 0;
@@ -5677,6 +5700,7 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
   s->ptDomainIsMonotonic = false;
   s->ptAutoPid2 = 0;
   s->vrrNativeRefreshInterval = false;
+  s->fixedRefreshConfirmed = false;
   s->obsRefreshNs = 0;
   s->obsWinCnt = 0;
   s->obsWinIdx = 0;
@@ -5685,9 +5709,10 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
   s->lastActualPresentNs = 0;
   s->lastTargetPresentNs = 0;
   if (d->hasPresentTiming && s->swapHasPresentTiming &&
-      d->setSwapchainPresentTimingQueueSizeEXT && d->getSwapchainTimingPropertiesEXT &&
-      d->getPastPresentationTimingEXT && s->sc != VK_NULL_HANDLE) {
-    d->setSwapchainPresentTimingQueueSizeEXT(d->dev, s->sc, 16u);
+      d->getSwapchainTimingPropertiesEXT && s->sc != VK_NULL_HANDLE) {
+    if (s->useHwPresentTime && d->setSwapchainPresentTimingQueueSizeEXT) {
+      d->setSwapchainPresentTimingQueueSizeEXT(d->dev, s->sc, 16u);
+    }
     VelaSwapchainTimingPropsEXT tp{kStSwapchainTimingPropsExt, nullptr, 0, 0};
     uint64_t tpCtr = 0;
     if (d->getSwapchainTimingPropertiesEXT(d->dev, s->sc, &tp, &tpCtr) == VK_SUCCESS &&
@@ -5695,12 +5720,18 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
       s->refreshDurationNs = tp.refreshDuration;
       s->refreshIntervalNs = tp.refreshInterval;
       s->presentTimingActive = true;
-      s->displayTimingActive = true;
-      if (tp.refreshInterval > 0ULL && s->vrrEnvOverride < 0) {
-        s->vrrDetected = true;
-        s->vrrNativeRefreshInterval = true;
+      if (s->vrrEnvOverride < 0) {
+        bool natVrr = isPresentTimingVrr(tp.refreshDuration, tp.refreshInterval);
+        bool natFixed = (tp.refreshInterval > 0ULL && tp.refreshInterval == tp.refreshDuration);
+        s->fixedRefreshConfirmed = natFixed;
+        if (natVrr) {
+          s->vrrDetected = true;
+          s->vrrNativeRefreshInterval = true;
+        } else if (natFixed && !s->vrrEnvForced) {
+          s->vrrDetected = false;
+        }
       }
-      if (d->getSwapchainTimeDomainPropertiesEXT) {
+      if (s->useHwPresentTime && d->getSwapchainTimeDomainPropertiesEXT) {
         VelaSwapchainTimeDomainPropsEXT tdProps{kStSwapchainTimeDomainPropsExt, nullptr, 0, nullptr, nullptr};
         uint64_t tdCtr = 0;
         if (d->getSwapchainTimeDomainPropertiesEXT(d->dev, s->sc, &tdProps, &tdCtr) == VK_SUCCESS && tdProps.timeDomainCount > 0) {
@@ -5730,17 +5761,13 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
           }
         }
       }
-      const char* hwPtEnv = getenv("VELA_NPUFG_HW_PRESENT_TIME");
-      if (!hwPtEnv || !hwPtEnv[0]) {
-        s->useHwPresentTime = d->hasPresentAtRelTime;
-      }
     }
   }
-  if (!s->presentTimingActive && d->hasDisplayTiming && d->getRefreshCycleDuration && d->getPastPresentationTiming && s->sc != VK_NULL_HANDLE) {
+  if (d->hasDisplayTiming && d->getRefreshCycleDuration && d->getPastPresentationTiming && s->sc != VK_NULL_HANDLE) {
     VkRefreshCycleDurationGOOGLE rcd{};
     if (d->getRefreshCycleDuration(d->dev, s->sc, &rcd) == VK_SUCCESS &&
         rcd.refreshDuration >= 2000000ULL && rcd.refreshDuration <= 50000000ULL) {
-      s->refreshDurationNs = rcd.refreshDuration;
+      if (s->refreshDurationNs == 0) s->refreshDurationNs = rcd.refreshDuration;
       s->displayTimingActive = true;
     }
   }
@@ -6118,6 +6145,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkS
     s->swapHasPresentWait2 = addedPw2Flag || ((pCI->flags & kSwapchainCreatePresentWait2BitKhr) != 0);
     s->createdWithFg = fgEnabledAtCreate;
     s->recreateRequested = false;
+    s->offRecreateRequested = false;
     s->canRun = true;
     uint32_t cnt = 0; d->getSwapchainImages(dev, *pSC, &cnt, nullptr);
     s->realImgs.resize(cnt); d->getSwapchainImages(dev, *pSC, &cnt, s->realImgs.data());
@@ -6800,6 +6828,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         s->lastStatusWrite = now_ms();
         writeFgStatus(s->statusPath, "standby", s->W, s->H, s->fgMult, 0.0, 0.0, 0.0, false);
         s->standbyStatusWritten = true;
+      }
+      if (s->createdWithFg && !s->offRecreateRequested && !s->isUpscaledSwap) {
+        s->offRecreateRequested = true;
+        LOGF("LIVE OFF from FG swapchain -> requesting 1-shot OUT_OF_DATE recreate to restore app native presentMode & pool");
+        VkResult pr = lockedDirectPresentMonotonic(d, s, q, pPI);
+        return (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR) ? VK_ERROR_OUT_OF_DATE_KHR : pr;
       }
     } else if (want && s->active) {
       bool want1F = (s->live1FrameOpt != 0) && s->asyncMode && (s->realImgs.size() >= 5);

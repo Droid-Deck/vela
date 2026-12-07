@@ -425,7 +425,25 @@ with tempfile.TemporaryDirectory(prefix="v022_") as tmp:
         banned = ["—", "QAIRT", "VTCM", "Crouton", "Wave64", "DMA-buf", "SubOutJob", "PresentId", "/proc/net/unix", ".comp", "VkSwapchain"]
         bad_hits = [b for b in banned if b in v22_section]
         check(f"DOC1: CHANGELOG.md v0.22.0 has zero em-dashes and zero jargon ({bad_hits})",
-              "## 0.22.0" in v22_section and not bad_hits)
+              "## 0.22.0" in v22_section and "## 0.23.1" in v22_section and not bad_hits)
+
+    # ---- 8. v0.23.1 FrameGen present_timing VRR fix, opt-in hwPt, LIVE OFF restore, PR #15 patch 0070 ----
+    npufg_cpp_path = os.path.join(ROOT, "..", "npu-layer", "npufg", "vela_mlfifg_layer.cpp")
+    if os.path.isfile(npufg_cpp_path):
+        npufg_src = open(npufg_cpp_path, encoding="utf-8").read()
+        check("FG1: isPresentTimingVrr rejects refreshInterval == refreshDuration (FRR != VRR)",
+              "isPresentTimingVrr(tp.refreshDuration, tp.refreshInterval)" in npufg_src
+              and "if (tp.refreshInterval > 0ULL && s->vrrEnvOverride < 0)" not in npufg_src)
+        check("FG2: useHwPresentTime is strictly opt-in (no auto-enable via d->hasPresentAtRelTime)",
+              "s->useHwPresentTime = d->hasPresentAtRelTime;" not in npufg_src
+              and "if (useExtPt) {" in npufg_src)
+        check("FG3: LIVE OFF triggers 1-shot OUT_OF_DATE recreate to restore app native presentMode",
+              "LIVE OFF from FG swapchain -> requesting 1-shot OUT_OF_DATE recreate" in npufg_src
+              and "s->offRecreateRequested = true;" in npufg_src)
+    patch70 = os.path.join(ROOT, "..", "fork", "base-b", "patches",
+                           "0070-Vulkan-skip-the-menu-swapchain-without-a-physical-de.patch")
+    check("PR15: fork/base-b patch 0070 present with _PD != VK_NULL_HANDLE guard",
+          os.path.isfile(patch70) and "_PD != VK_NULL_HANDLE" in open(patch70, encoding="utf-8").read())
 
 print(f"test_v022_wave5a: {checks} checks, {len(fails)} failed")
 raise SystemExit(1 if fails else 0)

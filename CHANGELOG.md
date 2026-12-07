@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.23.1 (2026-12-07)
+
+- **Fixed Frame Generation locking games to 60 FPS (or 30/15 FPS base) on 120 Hz handheld screens:**
+  - Fixed a display-timing bug where fixed-refresh 120 Hz screens (such as AYN Odin 3 and Retroid Pocket 6) were misdetected as variable-refresh displays when toggling Frame Generation modes live (for example, switching from Quality to Fast), causing output to be held back to 60 FPS or 30 FPS and base FPS to drop to 15 to 30 FPS.
+  - Turning Frame Generation off live now cleanly restores the game's original presentation mode so framerate returns to full speed right away without needing to toggle your upscaler.
+  - Reset frame-timing history on live Quality/Fast switches so brief reconnect pauses never distort frame pacing.
+- **Armada Proton compatibility fix (thanks to @virtudude, PR #15):**
+  - Included the upstream patch preventing black screens or startup crashes in games like Cyberpunk 2077 on newer Armada Proton builds.
+- *Uses NPU Package 37 (no NPU reinstall needed if you already have Package 37).*
+
 ## 0.23.0 (2026-12-07)
 
 - **Smoother edges and cleaner image in Universal NPU Upscaling:**
