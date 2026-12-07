@@ -355,5 +355,19 @@
   "npu_upd.uninstallConfirm": "アンインストールを確定",
   "npu_upd.uninstalled": "NPU パッケージを削除しました",
   "npu_upd.canMigrate": "お使いの OS はパスワード不要のユーザー NPU インストールに対応しています。",
-  "up.managedByStore": "Armada Store で管理"
+  "up.managedByStore": "Armada Store で管理",
+  "npu_extra.fg.multAuto": "自動 2×/3×",
+  "npu_extra.fg.multAutoNote": "FPSに応じて切替",
+  "npu_extra.fg.ultra": "ウルトラ",
+  "npu_extra.fg.ultraNote": "RIFE 320×192 · 最高精細",
+  "adv.npu_try_fg_fast": "NPU高負荷 · FrameGenを高速にするとフレーム間隔が安定します。",
+  "adv.npu_try_fsr4fast": "NPU高負荷 · FSR 4 FastでNPU負荷を下げられます。",
+  "adv.npu_try_cunny": "NPU高負荷 · UpscaleをCuNNyにするとフレーム間隔が安定します。",
+  "adv.gpu_try_fsr4fast": "GPU制限 · FSR 4 Fastを試すか、ゲームの画質を下げてください。",
+  "adv.gpu_try_648p": "GPU制限 · FSR 4 Fast 648pを試すか、ゲームの画質を下げてください。",
+  "adv.gpu_generic": "GPU制限 · FPSを上げるにはゲームの画質や描画スケールを下げてください。",
+  "adv.cpu_try_fg": "CPU制限 · 画質を下げても基礎FPSはあまり上がりません。FrameGenをお試しください。",
+  "adv.cpu_fg_on": "CPU制限 · 画質を下げても基礎FPSはあまり上がりません。群衆や影の設定を下げてみてください。",
+  "warn.vkd3d_fl12_2_a740": "起動オプションの VKD3D_FEATURE_LEVEL=12_2 により、Adreno 740でDirectX 12ゲームが起動しない場合があります。",
+  "warn.manual_latency_1": "起動オプションのフレーム遅延上限=1により、CPUとGPUの並列処理が妨げられFPSが低下する場合があります。"
 }

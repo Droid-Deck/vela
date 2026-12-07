@@ -1,7 +1,9 @@
 #version 450
-// T-NPUSR v2: Edge-aware spatial candidate selection on upsampled coarse flow (levels L2, L1, L0).
-// Evaluates 9-tap strided 5x5 patch SAD for mv_up, vec2(0) (static HUD lock), and +-2px cardinal neighbors.
-// Adreno 740/750/830 Wave128 (16x8 = 128 threads): FP16 LM (480 B), squared-distance checks, subgroupAll early exit.
+// T-NPUSR v3: Edge-aware spatial candidate selection on upsampled coarse flow (levels L2, L1, L0).
+// - Exact odd-dim coarseUv & mvScale (fixes +36..48 px vertical flow drift on 720p/800p pyramids).
+// - Center-weighted 9-tap diamond+cross SAD (weight 2 center, 1 on +-1 cross, 0.5 on +-2 corners -> catches thin 1-2px HUDs!).
+// - Relaxed static HUD snap gate (bestS > 0.008, s0 < 0.72 * bestS) + subgroup-guarded diagonal +-2 candidates.
+// - mediump sampler2D (sam.f16 writeback) + 480 B LM.
 #if defined(GL_AMD_gpu_shader_half_float)
 #extension GL_AMD_gpu_shader_half_float : require
 #elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
@@ -13,9 +15,9 @@
 
 layout(local_size_x = 16, local_size_y = 8) in;
 
-layout(set = 0, binding = 0) uniform sampler2D uCurLuma;
-layout(set = 0, binding = 1) uniform sampler2D uPrevLuma;
-layout(set = 0, binding = 2) uniform sampler2D uFlowCoarse;
+layout(set = 0, binding = 0) uniform mediump sampler2D uCurLuma;
+layout(set = 0, binding = 1) uniform mediump sampler2D uPrevLuma;
+layout(set = 0, binding = 2) uniform mediump sampler2D uFlowCoarse;
 layout(set = 0, binding = 3, rg16f) writeonly uniform image2D uFlowOut;
 
 layout(push_constant) uniform PC {
@@ -28,18 +30,26 @@ layout(push_constant) uniform PC {
 // 16x8 workgroup + 2px border on all sides = 20x12 FP16 luma tile (480 bytes LM)
 shared float16_t sCur[12][20];
 
+float16_t sadTap(float16_t c, vec2 pUv, float16_t w) {
+    bool oob = (pUv.x < 0.0 || pUv.x > 1.0 || pUv.y < 0.0 || pUv.y > 1.0);
+    float16_t p = float16_t(textureLod(uPrevLuma, pUv, 0.0).r);
+    return (abs(c - p) + (oob ? float16_t(0.5) : float16_t(0.0))) * w;
+}
+
+// Center-weighted 9-tap diamond+cross patch SAD (total weight = 8.0)
 float16_t evalPatchSad(int lx, int ly, vec2 uv, vec2 invSize, vec2 cand) {
-    float16_t sum = float16_t(0.0);
-    for (int dy = -2; dy <= 2; dy += 2) {
-        for (int dx = -2; dx <= 2; dx += 2) {
-            float16_t c = sCur[ly + 2 + dy][lx + 2 + dx];
-            vec2 pUv = uv + vec2(float(dx) * invSize.x, float(dy) * invSize.y) + cand;
-            bool oob = (pUv.x < 0.0 || pUv.x > 1.0 || pUv.y < 0.0 || pUv.y > 1.0);
-            float16_t p = float16_t(textureLod(uPrevLuma, pUv, 0.0).r);
-            sum += abs(c - p) + (oob ? float16_t(0.5) : float16_t(0.0));
-        }
-    }
-    return sum * float16_t(1.0 / 9.0);
+    vec2 base = uv + cand;
+    float16_t sum = sadTap(sCur[ly + 2][lx + 2], base, float16_t(2.0));
+    sum += sadTap(sCur[ly + 2][lx + 1], base + vec2(-invSize.x, 0.0), float16_t(1.0));
+    sum += sadTap(sCur[ly + 2][lx + 3], base + vec2( invSize.x, 0.0), float16_t(1.0));
+    sum += sadTap(sCur[ly + 1][lx + 2], base + vec2(0.0, -invSize.y), float16_t(1.0));
+    sum += sadTap(sCur[ly + 3][lx + 2], base + vec2(0.0,  invSize.y), float16_t(1.0));
+    vec2 d2 = invSize * 2.0;
+    sum += sadTap(sCur[ly + 0][lx + 0], base + vec2(-d2.x, -d2.y), float16_t(0.5));
+    sum += sadTap(sCur[ly + 0][lx + 4], base + vec2( d2.x, -d2.y), float16_t(0.5));
+    sum += sadTap(sCur[ly + 4][lx + 0], base + vec2(-d2.x,  d2.y), float16_t(0.5));
+    sum += sadTap(sCur[ly + 4][lx + 4], base + vec2( d2.x,  d2.y), float16_t(0.5));
+    return sum * float16_t(0.125);
 }
 
 void main() {
@@ -54,7 +64,7 @@ void main() {
         int ty = int(idx / 20u);
         int tx = int(idx - uint(ty) * 20u);
         ivec2 p = clamp(wgOrigin + ivec2(tx - 2, ty - 2), ivec2(0), maxCoord);
-        sCur[ty][tx] = float16_t(textureLod(uCurLuma, (vec2(p) + 0.5) * invSize, 0.0).r);
+        sCur[ty][tx] = float16_t(texelFetch(uCurLuma, p, 0).r);
     }
     barrier();
 
@@ -63,27 +73,32 @@ void main() {
 
     int lx = int(gl_LocalInvocationID.x);
     int ly = int(gl_LocalInvocationID.y);
-    vec2 uv = (vec2(min(gid, maxCoord)) + 0.5) * invSize;
-    vec2 mvUp = inBounds ? textureLod(uFlowCoarse, uv, 0.0).rg : vec2(0.0);
+    vec2 pos = vec2(min(gid, maxCoord)) + 0.5;
+    vec2 uv = pos * invSize;
+    vec2 cSz = vec2(textureSize(uFlowCoarse, 0));
+    vec2 inv2cSz = 0.5 / cSz;
+    vec2 coarseUv = pos * inv2cSz;
+    vec2 mvScale = (2.0 * cSz) * invSize;
+    vec2 mvUp = inBounds ? (textureLod(uFlowCoarse, coarseUv, 0.0).rg * mvScale) : vec2(0.0);
 
     float16_t bestS = inBounds ? evalPatchSad(lx, ly, uv, invSize, mvUp) : float16_t(0.0);
     vec2 bestM = mvUp;
 
-    // Wave-uniform early exit: skips all 45 candidate texture fetches on ~85-90% of static/smooth waves
-    bool needCand = inBounds && (bestS > float16_t(0.012));
+    // Wave-uniform early exit: skips all candidate texture fetches on static/smooth waves
+    bool needCand = inBounds && (bestS > float16_t(0.008));
     if (!subgroupAll(!needCand)) {
         if (needCand) {
-            // Candidate 1: zero motion (snaps static HUD / UI back to 0 on real mismatch)
+            // Candidate 1: zero motion (snaps static HUD / thin bars back to 0 on real mismatch)
             vec2 mvPx = mvUp * size;
-            if (bestS > float16_t(0.015) && dot(mvPx, mvPx) > 0.0625) {
+            if (bestS > float16_t(0.008) && dot(mvPx, mvPx) > 0.04) {
                 float16_t s0 = evalPatchSad(lx, ly, uv, invSize, vec2(0.0));
-                if (s0 < bestS * float16_t(0.60)) {
+                if (s0 < bestS * float16_t(0.72)) {
                     bestS = s0;
                     bestM = vec2(0.0);
                 }
             }
 
-            // Candidates 2..5: +-2px cardinal neighbors (sharpens moving object silhouettes)
+            // Candidates 2..5: +-2px cardinal coarse neighbors (sharpens moving object silhouettes)
             const vec2 kOffs[4] = vec2[4](
                 vec2(-2.0,  0.0),
                 vec2( 2.0,  0.0),
@@ -91,13 +106,35 @@ void main() {
                 vec2( 0.0,  2.0)
             );
             for (int i = 0; i < 4; i++) {
-                vec2 cand = textureLod(uFlowCoarse, uv + kOffs[i] * invSize, 0.0).rg;
+                vec2 cand = textureLod(uFlowCoarse, coarseUv + kOffs[i] * inv2cSz, 0.0).rg * mvScale;
                 vec2 dPx = (cand - bestM) * size;
                 if (dot(dPx, dPx) > 0.0625) {
                     float16_t sc = evalPatchSad(lx, ly, uv, invSize, cand);
                     if (bestS > float16_t(0.012) && sc < bestS * float16_t(0.80) && (bestS - sc) > float16_t(0.004)) {
                         bestS = sc;
                         bestM = cand;
+                    }
+                }
+            }
+        }
+
+        // Candidates 6..7: diagonal +-2px coarse neighbors only when cardinal residual still high (guarded by subgroupAll)
+        bool needDiag = inBounds && (bestS > float16_t(0.018));
+        if (!subgroupAll(!needDiag)) {
+            if (needDiag) {
+                const vec2 kDiag[2] = vec2[2](
+                    vec2(-2.0, -2.0),
+                    vec2( 2.0,  2.0)
+                );
+                for (int i = 0; i < 2; i++) {
+                    vec2 cand = textureLod(uFlowCoarse, coarseUv + kDiag[i] * inv2cSz, 0.0).rg * mvScale;
+                    vec2 dPx = (cand - bestM) * size;
+                    if (dot(dPx, dPx) > 0.0625) {
+                        float16_t sc = evalPatchSad(lx, ly, uv, invSize, cand);
+                        if (sc < bestS * float16_t(0.80) && (bestS - sc) > float16_t(0.004)) {
+                            bestS = sc;
+                            bestM = cand;
+                        }
                     }
                 }
             }

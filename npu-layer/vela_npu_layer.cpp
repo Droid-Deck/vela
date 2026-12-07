@@ -102,8 +102,8 @@ static void worker_live(long jobs) {
 #define VL_BUILD 26u   /* layer build number: reported in every ack and in the log; the manifest's implementation_version is the same number */
 #define VL_BUILD_PREV 12u   /* previous shipped layer build number (13 = PUB/lay13, not shipped) */
 #define NSLOT 8
-#define KSTEP 4  /* 4-step exponential bounded wait ladder + per-step UCHE invalidate (173k iters total: ~40-55 ms @ 680 MHz, ~120-165 ms @ 220 MHz; 8 barriers / 4 L2 flushes vs 20/10) */
-static const uint32_t kWaitSteps[KSTEP] = {1024u, 8192u, 32768u, 131072u};
+#define KSTEP 7  /* 7-step smooth bounded wait ladder (CP reads x from DRAM without per-step UCHE flushes; 180k iters total: ~40-56 ms @ 680 MHz, ~125-170 ms @ 220 MHz) */
+static const uint32_t kWaitSteps[KSTEP] = {512u, 1024u, 2048u, 4096u, 8192u, 32768u, 131072u};
 
 static double now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static int env_int(const char* n, int def) { const char* v = getenv(n); return v && *v ? atoi(v) : def; }
@@ -534,7 +534,7 @@ static void bw_init(Dev* d) {
     if (d->CreateComputePipelines(d->dev, VK_NULL_HANDLE, NSLOT * KSTEP, ciArr, nullptr, &d->wp[0][0]) != VK_SUCCESS) { why = "compute pipeline"; goto fail; }
   }
   d->bw = true;
-  vlog("bounded GPU wait on: %d steps (per-step UCHE invalidate + 64-atomic early-exit poll, DEVICE_LOCAL scratch), %u iterations in all (~55 ms at 680 MHz, ~165 ms at 220 MHz)", KSTEP, total);
+  vlog("bounded GPU wait on: %d steps (smooth ladder, no per-step UCHE flush, 64-atomic early-exit poll, DEVICE_LOCAL scratch), %u iterations in all (~56 ms at 680 MHz, ~170 ms at 220 MHz)", KSTEP, total);
   return;
 fail:
   vlog("bounded GPU wait setup failed (%s): host-event wait", why); bw_free(d);
@@ -781,15 +781,11 @@ static void tensor_copy(Dev* d, VkCommandBuffer cb, bool toImage, VkImage im, ui
 // the HTP's output and the worker's status line are read fresh). If x never turned 0 (process gone, worker late), the status
 // stays the armed TIMEOUT -> the fork's select runs the GPU network for that frame. The app's compute pipeline is rebound.
 static void bounded_wait(Dev* d, VkCommandBuffer cb, int si, VkPipelineStageFlags ds, VkAccessFlags da) {
-  VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-  hb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-  hb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   VkMemoryBarrier ib{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
   ib.srcAccessMask = 0;
   ib.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
   for (int k = 0; k < KSTEP; k++) {
-    // Invalidate Adreno UCHE L2 before each step so the compute shader observes CPU writes to the slot done word.
-    d->CmdPipelineBarrier(cb, HOST, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &hb, 0, nullptr, 0, nullptr);
+    // Adreno CP CmdDispatchIndirect reads x directly from DRAM (no per-step UCHE L2 invalidate needed).
     d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, d->wp[si][k]);
     d->CmdDispatchIndirect(cb, d->stBuf, uint64_t(si) * 64 + 16);
     d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &ib, 0, nullptr, 0, nullptr);
@@ -1159,6 +1155,12 @@ static VKAPI_ATTR void VKAPI_CALL vl_GetPhysicalDeviceProperties2KHR(VkPhysicalD
 // module in Haste Demo stops after NGX init without them). Same three names and the same idea as OptiScaler's own Vulkan
 // extension spoof (Vulkan_Spoofing.cpp:599-727 lists them, 443-446 removes them again in vkCreateDevice): listed here when
 // the driver lacks them, never passed to the driver.
+static const char kDescHeapExtName[] = "VK_EXT_descriptor_heap";
+static int g_hideDescHeap = -1;
+static bool hide_desc_heap_on() {
+  if (g_hideDescHeap < 0) { const char* v = getenv("VELA_HIDE_DESC_HEAP"); g_hideDescHeap = !is_excluded_process() && v && !strcmp(v, "1"); }
+  return g_hideDescHeap != 0;
+}
 static const VkExtensionProperties kNvxExt[] = {
   {VK_NVX_BINARY_IMPORT_EXTENSION_NAME, VK_NVX_BINARY_IMPORT_SPEC_VERSION},
   {VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME, VK_NVX_IMAGE_VIEW_HANDLE_SPEC_VERSION},
@@ -1169,9 +1171,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_EnumerateDeviceExtensionProperties(VkPh
   if (layer) return in->edep(pd, layer, cnt, props);
   uint32_t n = 0; VkResult r = in->edep(pd, nullptr, &n, nullptr); if (r != VK_SUCCESS) return r;
   std::vector<VkExtensionProperties> all(n); r = in->edep(pd, nullptr, &n, all.data()); if (r < 0) return r; all.resize(n);
-  for (auto& e : kNvxExt) { bool have = false; for (auto& a : all) have |= !strcmp(a.extensionName, e.extensionName); if (!have) all.push_back(e); }
-  static std::atomic<bool> once{false};
-  if (!once.exchange(true)) vline("GPU identity override: device extensions %u -> %u (NVX binary_import, image_view_handle, multiview_per_view_attributes listed)", n, uint32_t(all.size()));
+  if (spoof_on()) {
+    for (auto& e : kNvxExt) { bool have = false; for (auto& a : all) have |= !strcmp(a.extensionName, e.extensionName); if (!have) all.push_back(e); }
+    static std::atomic<bool> once{false};
+    if (!once.exchange(true)) vline("GPU identity override: device extensions %u -> %u (NVX binary_import, image_view_handle, multiview_per_view_attributes listed)", n, uint32_t(all.size()));
+  }
+  if (hide_desc_heap_on()) {
+    const size_t before = all.size();
+    all.erase(std::remove_if(all.begin(), all.end(), [](const VkExtensionProperties& e) { return !strcmp(e.extensionName, kDescHeapExtName); }), all.end());
+    static std::atomic<bool> onceHide{false};
+    if (all.size() != before && !onceHide.exchange(true)) vline("descriptor_heap shield: hid %s (VELA_HIDE_DESC_HEAP=1)", kDescHeapExtName);
+  }
   if (!props) { *cnt = uint32_t(all.size()); return VK_SUCCESS; }
   uint32_t w = *cnt < all.size() ? *cnt : uint32_t(all.size());
   for (uint32_t i = 0; i < w; i++) props[i] = all[i];
@@ -1198,6 +1208,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateInstance(const VkInstanceCreateIn
     ni->gpdp = (PFN_vkGetPhysicalDeviceProperties)gipa(*out, "vkGetPhysicalDeviceProperties");
     ni->gpdp2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(*out, "vkGetPhysicalDeviceProperties2");
     ni->gpdp2khr = (PFN_vkGetPhysicalDeviceProperties2KHR)gipa(*out, "vkGetPhysicalDeviceProperties2KHR");
+  }
+  if (spoof_on() || hide_desc_heap_on()) {
     ni->edep = (PFN_vkEnumerateDeviceExtensionProperties)gipa(*out, "vkEnumerateDeviceExtensionProperties");
   }
   { std::lock_guard<std::mutex> l(g_mtx); g_inst[key_of(*out)] = ni; }
@@ -1402,13 +1414,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateDevice(VkPhysicalDevice pd, const
     }
     vline("GPU identity override: vkCreateDevice gets OptiScaler's upscaler extensions: %s", added.empty() ? "none missing" : added.c_str());
   }
+  std::vector<VkExtensionProperties> devEp;
   if (on) {  // add the dma-buf import extensions when the driver has them and the app did not enable them (vkd3d does not)
     auto enumExt = (PFN_vkEnumerateDeviceExtensionProperties)gipa(in->inst, "vkEnumerateDeviceExtensionProperties");
-    uint32_t ne = 0; enumExt(pd, nullptr, &ne, nullptr); std::vector<VkExtensionProperties> ep(ne); enumExt(pd, nullptr, &ne, ep.data());
+    uint32_t ne = 0; enumExt(pd, nullptr, &ne, nullptr); devEp.resize(ne); enumExt(pd, nullptr, &ne, devEp.data()); devEp.resize(ne);
     const char* want[] = {VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME};
     for (const char* w : want) {
       bool sup = false, en = false;
-      for (auto& e : ep) sup |= !strcmp(e.extensionName, w);
+      for (auto& e : devEp) sup |= !strcmp(e.extensionName, w);
       for (auto* e : exts) en |= !strcmp(e, w);
       if (sup && !en) exts.push_back(w);
       have += sup;
@@ -1429,7 +1442,52 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateDevice(VkPhysicalDevice pd, const
       } else vline("FSR 4 device set refused by the driver (vkCreateDevice %d); retrying with the app's own create info: no FSR 4 on this device (extensions %s; features %s)", (int)r, fs.addedExt.c_str(), fs.setFeat.c_str());
     } else { fs.undoAll(); vline("FSR 4 device set not available: %s", why.c_str()); }
   }
-  if (!fsr4) { r = create(pd, &dci, a, out); if (r != VK_SUCCESS) return r; }
+  // Turnip 27.x / VKD3D-Proton 3.2+ Layer 2 shield: if the app enables VK_EXT_descriptor_heap without VK_EXT_descriptor_buffer,
+  // co-enable VK_EXT_descriptor_buffer + descriptorBuffer=VK_TRUE (spec-valid simultaneously on the same VkDevice) so FSR 4 interop keeps working.
+  bool coDescBuf = false;
+  if (!fsr4 && on) {
+    bool hasHeap = false, hasBuf = false, supBuf = false;
+    for (auto* e : exts) { hasHeap |= !strcmp(e, kDescHeapExtName); hasBuf |= !strcmp(e, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME); }
+    for (auto& e : devEp) supBuf |= !strcmp(e.extensionName, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+    if (hasHeap && !hasBuf && supBuf) {
+      auto gpdf2 = (PFN_vkGetPhysicalDeviceFeatures2)gipa(in->inst, "vkGetPhysicalDeviceFeatures2");
+      if (!gpdf2) gpdf2 = (PFN_vkGetPhysicalDeviceFeatures2)gipa(in->inst, "vkGetPhysicalDeviceFeatures2KHR");
+      VkPhysicalDeviceFeatures2 qf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+      VkPhysicalDeviceDescriptorBufferFeaturesEXT qdb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
+      qf.pNext = &qdb;
+      if (gpdf2) gpdf2(pd, &qf);
+      if (qdb.descriptorBuffer) {
+        std::vector<const char*> extsDb = exts;
+        extsDb.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+        VkDeviceCreateInfo dciDb = dci;
+        dciDb.enabledExtensionCount = uint32_t(extsDb.size());
+        dciDb.ppEnabledExtensionNames = extsDb.data();
+        VkPhysicalDeviceDescriptorBufferFeaturesEXT coDb{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
+        VkBool32* mutatedDb = nullptr; VkBool32 oldDb = VK_FALSE;
+        for (auto* n = (VkBaseOutStructure*)dciDb.pNext; n; n = n->pNext) {
+          if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT) {
+            auto* x = (VkPhysicalDeviceDescriptorBufferFeaturesEXT*)n;
+            mutatedDb = &x->descriptorBuffer; oldDb = x->descriptorBuffer;
+            x->descriptorBuffer = VK_TRUE;
+            break;
+          }
+        }
+        if (!mutatedDb) { coDb.descriptorBuffer = VK_TRUE; coDb.pNext = const_cast<void*>(dciDb.pNext); dciDb.pNext = &coDb; }
+        r = create(pd, &dciDb, a, out);
+        if (mutatedDb) *mutatedDb = oldDb;
+        if (r == VK_SUCCESS) {
+          coDescBuf = true;
+          exts = std::move(extsDb);
+          dci.enabledExtensionCount = uint32_t(exts.size());
+          dci.ppEnabledExtensionNames = exts.data();
+          vline("device %p: %s active -> co-enabled %s for FSR 4 interop", (void*)*out, kDescHeapExtName, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+        } else {
+          vline("descriptor_heap shield: co-enabling %s refused (vkCreateDevice %d); retrying app create info", VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME, (int)r);
+        }
+      }
+    }
+  }
+  if (!fsr4 && !coDescBuf) { r = create(pd, &dci, a, out); if (r != VK_SUCCESS) return r; }
   const VkDeviceCreateInfo& made = fsr4 ? dciF : dci;
   Dev* d = new Dev; d->fsr4 = fsr4; for (uint32_t k = 0; k < made.enabledExtensionCount; k++) d->exts.push_back(made.ppEnabledExtensionNames[k]);
   d->dev = *out; d->gdpa = gdpa; d->on = on; d->extOk = have == 2; d->bda = fsr4 || bda_enabled(&made);   // build 24: the FSR 4 device set always enables bufferDeviceAddress (undoAll had put the app's bits back)
@@ -1592,6 +1650,8 @@ static PFN_vkVoidFunction gipa_impl(VkInstance inst, const char* name) {
     if (!strcmp(name, "vkGetPhysicalDeviceProperties")) return in->gpdp ? (PFN_vkVoidFunction)vl_GetPhysicalDeviceProperties : nullptr;
     if (!strcmp(name, "vkGetPhysicalDeviceProperties2")) return in->gpdp2 ? (PFN_vkVoidFunction)vl_GetPhysicalDeviceProperties2 : nullptr;
     if (!strcmp(name, "vkGetPhysicalDeviceProperties2KHR")) return in->gpdp2khr ? (PFN_vkVoidFunction)vl_GetPhysicalDeviceProperties2KHR : nullptr;
+  }
+  if (in && (spoof_on() || hide_desc_heap_on())) {
     if (!strcmp(name, "vkEnumerateDeviceExtensionProperties")) return in->edep ? (PFN_vkVoidFunction)vl_EnumerateDeviceExtensionProperties : nullptr;
   }
   return in ? in->gipa(inst, name) : nullptr;

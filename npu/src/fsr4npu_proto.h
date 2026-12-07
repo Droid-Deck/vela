@@ -57,6 +57,15 @@ enum { F_PINGPONG_OUT = 32u };
 enum { F_PHASE = 64u };
 #define FSR4NPU_KICK_PHASE(p) (((uint64_t)((p) & 0xff) << 40) | 1ull)
 #define FSR4NPU_KICK_IN1 ((1ull << 32) | 1ull)
+/* 3-deep input ring (in0/in1/in2): ALLOC flag; implies F_PINGPONG (v[4] = in1) and returns input slot 2 byte offset in SETUP_OK v[3]
+ * (0 = not granted / old daemon). Kick bit 35 (FSR4NPU_KICK_IN2) or RUN (F_PINGPONG|F_PINGPONG3) + v[0] bit 3 selects input slot 2.
+ * Full kick input slot encoding: in_slot = ((v >> 32) & 1) | (((v >> 35) & 1) << 1) in {0, 1, 2}. Old daemons ignore bit 35. */
+enum { F_PINGPONG3 = 128u };
+#define FSR4NPU_KICK_IN2 ((1ull << 35) | 1ull)
+/* Skip daemon-side input dc civac on CPU-written inputs already cleaned/invalidated by the caller (cDSP snoops CPU writes).
+ * Kick bit 34 (OR into any eventfd kick value) or RUN flag F_NOCIVAC (also RUN F_PINGPONG + v[0] bit 2). Old daemons ignore bit 34. */
+enum { F_NOCIVAC = 256u };
+#define FSR4NPU_KICK_NOCIVAC (1ull << 34)
 enum fsr4npu_status {
   S_OK = 0, E_PROTO = -1, E_SIZE = -2, E_FD = -3, E_STATE = -4, E_EXEC = -5, E_BUSY = -6, E_FENCE = -7,
   E_PERM = -8, E_ALLOC = -9, E_DISCONNECTED = -10, E_TIMEOUT = -11, E_SYS = -12, E_REGISTER = -13

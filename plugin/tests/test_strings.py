@@ -20,6 +20,7 @@ ROOT = os.path.join(HERE, "..")
 SRC = os.path.join(ROOT, "src")
 I18N_DIR = os.path.join(SRC, "i18n")
 sys.path.insert(0, os.path.join(ROOT, "py_modules"))
+import advisor  # noqa: E402
 import device  # noqa: E402
 import ui_settings as settings  # noqa: E402
 import sgsr3  # noqa: E402
@@ -81,7 +82,9 @@ for fam, ids in {
              "npu_service", "npu_failed", "npu_unknown", "npu_no_cdsp", "game_res", "chip_v79", "chip_other", "chip_unknown"],
     "npu_reason": ["nolayer", "nodaemon", "no_cdsp", "size", "busy", "timeout", "other"],
     "npu_extra.sr.sharp": ["0", "1", "2", "3"],
-    "npu_extra.fg": ["mult2", "mult3", "mult4", "quality", "qualityNote", "fast", "fastNote"],
+    "npu_extra.fg": ["multAuto", "multAutoNote", "mult2", "mult3", "mult4", "ultra", "ultraNote", "quality", "qualityNote", "fast", "fastNote"],
+    "adv": list(advisor.VALID_IDS),
+    "warn": ["vkd3d_fl12_2_a740", "manual_latency_1"],
 }.items():
     for i in ids:
         assert f"{fam}.{i}" in en, f"{fam}.{i}"

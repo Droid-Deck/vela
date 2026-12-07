@@ -7,6 +7,7 @@ import time
 import decky
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "py_modules"))
+import advisor  # noqa: E402
 import anygame  # noqa: E402
 import cpuboost  # noqa: E402
 import device  # noqa: E402
@@ -134,10 +135,13 @@ class Plugin:
         self.floor = gpufloor.GpuFloor(settings, log=decky.logger.info)
         # 0.8.3: "CPU for the game": cpu7's cap raised inside Balanced while a chosen game runs (py_modules/cpuboost.py)
         self.cpu = cpuboost.CpuBoost(settings, log=decky.logger.info)
+        # 0.21.0: Live Bottleneck Advisor (QAM-open-only telemetry; 0 overhead when closed)
+        self.advisor = advisor.Advisor()
         # 0.8.16: "Report a problem" -- the run's logs in one anonymised zip, sent to our relay only on "Send"
         self.rep = report.Reporter(settings, home, os.path.dirname(os.path.abspath(__file__)), s3=self.s3, npu=self.npu,
                                    live=self.live, log=decky.logger.info,
-                                   plugin_log_dir=getattr(decky, "DECKY_PLUGIN_LOG_DIR", None))
+                                   plugin_log_dir=getattr(decky, "DECKY_PLUGIN_LOG_DIR", None),
+                                   advisor=self.advisor)
         # 0.8.9: what the game allows (gamecheck.py); 0.8.13: the model by hand, the window pick (presets.py)
         self.check = gamecheck.GameCheck(settings, log=decky.logger.info)
         # the update check: GitHub's latest Vela release, once a day at most (py_modules/updater.py)
@@ -510,6 +514,22 @@ class Plugin:
         chip = getattr(self, "chip", None)
         if chip is not None:  # 0.8.16: device: {soc, gpu, npu_arch, ...}
             out["device"] = device.state(self.dev, chip)
+        adv = getattr(self, "advisor", None)
+        if adv is not None:
+            if appid in running:
+                rt_hit = nx._rt_cache.get(str(appid)) if nx is not None and hasattr(nx, "_rt_cache") else None
+                rt_pid = rt_hit[1] if isinstance(rt_hit, tuple) and len(rt_hit) >= 2 else None
+                try:
+                    out["advisor"] = adv.evaluate(appid, out, pid=rt_pid)
+                    snap = adv.last_metrics(appid)
+                    if snap:
+                        out["advisor_metrics"] = snap
+                except Exception:
+                    decky.logger.exception("advisor: evaluate")
+                    out["advisor"] = None
+            else:
+                adv.reset(appid)
+                out["advisor"] = None
         us = getattr(self, "user_settings", None)
         out["lang"] = us.get_lang() if us is not None else user_settings_mod.DEFAULT_LANG
         return out
@@ -1247,9 +1267,10 @@ class Plugin:
         )
 
     async def apply_npu_fg(self, appid, on, launch_options, mult=None, cap=None, quality=None, lowfps_guard=None):
+        norm_mult = None if mult is None else npu_extra.normalize_fg_mult(mult)
         return await self._run(
             self._apply_npu_extra, str(appid), launch_options, None, bool(on),
-            None if mult is None else int(mult),
+            norm_mult,
             None if cap is None else int(cap),
             None, None, None,
             None if quality is None else str(quality),

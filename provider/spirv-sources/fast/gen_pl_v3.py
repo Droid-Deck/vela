@@ -81,11 +81,12 @@ layout(set = 3, binding = 0) uniform sampler gSamp;
 layout(set = 1, binding = 1) uniform writeonly mediump image2D gImg16[];
 
 vec4 cb0, cb1, cb2, cb5f, cb7f;
-uvec4 cb4u, cb5u;
+uvec4 cb4u, cb5u, cb8u;
 float gScale150, gCurExp, gPrevExp;
 float16_t gHistStoreScale, gHistLoadScale;
 bool gSameExp;
-vec2 gInvRender, gInvOut;
+uint gColorSpace;
+vec2 gInvDepTex, gInvOut;
 int gRwMax, gRhMax;
 
 const float kLogScale = 0.08137547969818115234375;
@@ -115,7 +116,30 @@ f16vec3 loadRenderLog(int x, int y)
 {
     vec3 raw = texelFetch(gTex32[pc.srvBase + 3u], ivec2(x, y), 0).xyz;
     raw = clamp(mix(raw, vec3(0.0), isnan(raw)), vec3(0.0), vec3(65024.0));
-    vec3 lg = log2(raw * gScale150 + 1.0) * kLogScale;
+    vec3 lg;
+    if (gColorSpace == 0u)
+    {
+        lg = log2(raw * gScale150 + 1.0) * kLogScale;
+    }
+    else if (gColorSpace == 1u)
+    {
+        lg = raw;
+    }
+    else if (gColorSpace == 2u)
+    {
+        vec3 s = min(raw, vec3(1.0));
+        vec3 lin = mix(exp2(log2(max((s + 0.055) * 0.947867333889007568359375, vec3(1e-10))) * 2.4),
+                       s * 0.077399380505084991455078125, lessThan(s, vec3(0.04045)));
+        lg = log2(max(lin, vec3(0.0)) * 150.0 + 1.0) * kLogScale;
+    }
+    else
+    {
+        vec3 p = exp2(log2(max(min(raw, vec3(1.0)), vec3(1e-10))) * 0.0126833133399486541748046875);
+        vec3 num = max(p - 0.8359375, vec3(0.0));
+        vec3 den = max(18.8515625 - p * 18.6875, vec3(1e-6));
+        vec3 lin = exp2(log2(max(num / den, vec3(1e-10))) * 6.277394771575927734375) * 33.333332061767578125;
+        lg = log2(max(lin, vec3(0.0)) * 150.0 + 1.0) * kLogScale;
+    }
     return f16vec3(clamp(mix(lg, vec3(0.0), isnan(lg)), vec3(0.0), vec3(2.0)));
 }
 
@@ -123,6 +147,21 @@ f16vec3 fetchHistBil(float rx, float ry)
 {
     vec3 h = textureLod(sampler2D(gTex16[pc.srvBase], gSamp), vec2(rx + 0.5, ry + 0.5) * gInvOut, 0.0).xyz;
     return f16vec3(clamp(mix(h, vec3(0.0), isnan(h)), vec3(0.0), vec3(2.0)));
+}
+
+f16vec3 fetchHistH(float rx, float ry, float16_t ax)
+{
+    f16vec3 bc = fetchHistBil(rx, ry);
+    if (ax > float16_t(1e-4))
+    {
+        f16vec3 bl = fetchHistBil(rx - 1.0, ry);
+        f16vec3 br = fetchHistBil(rx + 1.0, ry);
+        f16vec3 mn = min(bc, min(bl, br));
+        f16vec3 mx = max(bc, max(bl, br));
+        f16vec3 pad = float16_t(0.03) * (mx - mn);
+        return clamp(bc - ax * (bl - float16_t(2.0) * bc + br), mn - pad, mx + pad);
+    }
+    return bc;
 }
 
 uvec3 pack2x3(f16vec3 a, f16vec3 b)
@@ -268,6 +307,7 @@ void main()
     cb4u = CBVu(pc.cbAddr).value[4u];
     cb5u = CBVu(pc.cbAddr).value[5u];
     cb7f = CBVf(pc.cbAddr).value[7u];
+    cb8u = CBVu(pc.cbAddr).value[8u];
 
     uint wy = gl_WorkGroupID.y << 1u;
     uint wgX0 = gl_WorkGroupID.x << 4u;
@@ -283,19 +323,28 @@ void main()
     uint y0 = wgY0 + (qy << 1u);
     bool inBounds = (x0 < ex && y0 < ey);
 
+    gColorSpace = (cb8u.z >> 4u) & 3u;
+    bool writeDlLog = (cb8u.z & 2u) != 0u;
+
     float fpE0 = 0.0, fpE1 = 0.0;
+    vec2 depTexSize = vec2(1.0);
     if (subgroupElect())
     {
         fpE0 = texelFetch(gTex32[pc.srvBase + 17u], ivec2(0, 0), 0).x;
         fpE1 = texelFetch(gTex32[pc.srvBase + 17u], ivec2(1, 0), 0).x;
+        depTexSize = vec2(textureSize(gTex32[pc.srvBase + 2u], 0));
     }
     fpE0 = subgroupBroadcastFirst(fpE0);
     fpE1 = subgroupBroadcastFirst(fpE1);
-    gCurExp = subgroupBroadcastFirst(fpE0 / cb5f.y);
-    gPrevExp = subgroupBroadcastFirst(fpE1 / cb5f.z);
+    float safeE0 = (fpE0 > 1e-8 && !isinf(fpE0)) ? fpE0 : 1.0;
+    float safeE1 = (fpE1 > 1e-8 && !isinf(fpE1)) ? fpE1 : safeE0;
+    float safePre0 = (cb5f.y > 1e-8 && !isinf(cb5f.y)) ? cb5f.y : 1.0;
+    float safePre1 = (cb5f.z > 1e-8 && !isinf(cb5f.z)) ? cb5f.z : safePre0;
+    gCurExp = subgroupBroadcastFirst(max(safeE0 / safePre0, 1e-8));
+    gPrevExp = subgroupBroadcastFirst(max(safeE1 / safePre1, 1e-8));
     gScale150 = subgroupBroadcastFirst(gCurExp * 150.0);
-    gSameExp = abs(gCurExp - gPrevExp) <= (1e-6 * max(abs(gCurExp), 1e-6));
-    gInvRender = vec2(1.0 / float(cb4u.w), 1.0 / float(cb5u.x));
+    gSameExp = (gColorSpace != 0u) || (abs(gCurExp - gPrevExp) <= (1e-6 * max(abs(gCurExp), 1e-6)));
+    gInvDepTex = subgroupBroadcastFirst(1.0 / max(depTexSize, vec2(1.0)));
     gInvOut = vec2(1.0 / cb2.z, 1.0 / cb2.w);
     gRwMax = int(cb4u.w - 1u);
     gRhMax = int(cb5u.x - 1u);
@@ -321,12 +370,26 @@ void main()
 
     if (useLm)
     {
+        uint numWgX = (ex + 15u) >> 4u;
+        uint numWgY = (ey + 31u) >> 5u;
+        int ownX0 = (gl_WorkGroupID.x == 0u) ? 0 : clamp(int(floor(wgSxMin)), 0, gRwMax + 1);
+        int ownX1 = (gl_WorkGroupID.x + 1u == numWgX) ? gRwMax : clamp(int(floor(s116 + cb1.x * float(wgX0 + 16u) + cb1.z)) - 1, -1, gRwMax);
+        int ownY0 = (gl_WorkGroupID.y == 0u) ? 0 : clamp(int(floor(wgSyMin)), 0, gRhMax + 1);
+        int ownY1 = (gl_WorkGroupID.y + 1u == numWgY) ? gRhMax : clamp(int(floor(s118 + cb1.y * float(wgY0 + 32u) + cb1.w)) - 1, -1, gRhMax);
         uint total = uint(rlW * rlH);
         for (uint idx = lid; idx < total; idx += 128u)
         {
             uint ly = idx / uint(rlW);
             uint lx = idx - ly * uint(rlW);
-            sRenderLog[ly][lx] = packLogH(loadRenderLog(rlMinX + int(lx), rlMinY + int(ly)));
+            int rx = rlMinX + int(lx);
+            int ry = rlMinY + int(ly);
+            f16vec3 lg = loadRenderLog(rx, ry);
+            sRenderLog[ly][lx] = packLogH(lg);
+            if (writeDlLog && rx >= ownX0 && rx <= ownX1 && ry >= ownY0 && ry <= ownY1)
+            {
+                f16vec3 st = clamp(lg * gHistStoreScale, f16vec3(0.0), f16vec3(2.0));
+                imageStore(gImg16[pc.uavBase + 4u], ivec2(rx, ry), vec4(st.x, st.y, st.z, st.x));
+            }
         }
         barrier();
     }
@@ -347,13 +410,13 @@ void main()
         int yMax = clamp(int(roundEven(s118 + cb1.y * (fy0 + 2.0))), 0, gRhMax);
 
         uint tDep = pc.srvBase + 2u;
-        vec4 g00 = textureGather(sampler2D(gTex32[tDep], gSamp), (vec2(float(xMin),     float(yMin))     + 1.0) * gInvRender, 0);
+        vec4 g00 = textureGather(sampler2D(gTex32[tDep], gSamp), (vec2(float(xMin),     float(yMin))     + 1.0) * gInvDepTex, 0);
         vec4 g10 = g00, g01 = g00, g11 = g00;
         bool needX2 = (xMax > xMin + 1);
         bool needY2 = (yMax > yMin + 1);
-        if (needX2) g10 = textureGather(sampler2D(gTex32[tDep], gSamp), (vec2(float(xMin + 2), float(yMin))     + 1.0) * gInvRender, 0);
-        if (needY2) g01 = textureGather(sampler2D(gTex32[tDep], gSamp), (vec2(float(xMin),     float(yMin + 2)) + 1.0) * gInvRender, 0);
-        if (needX2 && needY2) g11 = textureGather(sampler2D(gTex32[tDep], gSamp), (vec2(float(xMin + 2), float(yMin + 2)) + 1.0) * gInvRender, 0);
+        if (needX2) g10 = textureGather(sampler2D(gTex32[tDep], gSamp), (vec2(float(xMin + 2), float(yMin))     + 1.0) * gInvDepTex, 0);
+        if (needY2) g01 = textureGather(sampler2D(gTex32[tDep], gSamp), (vec2(float(xMin),     float(yMin + 2)) + 1.0) * gInvDepTex, 0);
+        if (needX2 && needY2) g11 = textureGather(sampler2D(gTex32[tDep], gSamp), (vec2(float(xMin + 2), float(yMin + 2)) + 1.0) * gInvDepTex, 0);
 
         ivec2 mp0 = dilate3x3Cached(fx0,       fy0,       s116, s118, xMin, yMin, g00, g10, g01, g11);
         ivec2 mp1 = dilate3x3Cached(fx0 + 1.0, fy0,       s116, s118, xMin, yMin, g00, g10, g01, g11);
@@ -385,7 +448,7 @@ void main()
 
     // Wave64 Algebraic Bilinear-Laplacian Exact Catmull-Rom via subgroupShuffle!
     uint sid  = gl_SubgroupInvocationID;
-    uint subH = min(gl_SubgroupSize >> 3u, 8u);
+    uint subH = clamp(gl_SubgroupSize >> 3u, 1u, 16u);
     uint sx   = sid & 7u;
     uint sy   = (sid >> 3u) & (subH - 1u);
     uint sL   = (sx > 0u) ? (sid - 1u) : sid;
@@ -398,7 +461,7 @@ void main()
     vec2 m2Ok = ok2 ? mv2 : vec2(1e9);
     vec2 m3Ok = ok3 ? mv3 : vec2(1e9);
 
-    // Pass 1: Horizontal Catmull-Rom (unconditional shuffles for all lanes)
+    // Pass 1: Horizontal Catmull-Rom (unconditional shuffles for all lanes + soft anti-ringing clamp)
     uvec3 shL  = subgroupShuffle(pack2x3(B1, B3), sL);
     uvec3 shR  = subgroupShuffle(pack2x3(B0, B2), sR);
     vec2  m1_L = subgroupShuffle(m1Ok, sL);
@@ -415,34 +478,49 @@ void main()
     vec2 f3 = r3 - floor(r3); float16_t ax3 = float16_t(0.5 * f3.x * (1.0 - f3.x)), ay3 = float16_t(0.5 * f3.y * (1.0 - f3.y));
 
     f16vec3 H0 = B0, H1 = B1, H2 = B2, H3 = B3;
+    f16vec3 hMin0 = B0, hMax0 = B0, hMin1 = B1, hMax1 = B1;
+    f16vec3 hMin2 = B2, hMax2 = B2, hMin3 = B3, hMax3 = B3;
+    const float16_t kRingHeadroom = float16_t(0.03);
     bool eq01 = ok0 && ok1 && mvClose(mv0, mv1);
     bool eq23 = ok2 && ok3 && mvClose(mv2, mv3);
     if (ok0 && ax0 > float16_t(1e-4))
     {
         f16vec3 bl = (sx > 0u && mvClose(mv0, m1_L)) ? B1_L : fetchHistBil(r0.x - 1.0, r0.y);
         f16vec3 br = eq01 ? B1 : fetchHistBil(r0.x + 1.0, r0.y);
-        H0 = B0 - ax0 * (bl - float16_t(2.0) * B0 + br);
+        hMin0 = min(B0, min(bl, br));
+        hMax0 = max(B0, max(bl, br));
+        f16vec3 pad = kRingHeadroom * (hMax0 - hMin0);
+        H0 = clamp(B0 - ax0 * (bl - float16_t(2.0) * B0 + br), hMin0 - pad, hMax0 + pad);
     }
     if (ok1 && ax1 > float16_t(1e-4))
     {
         f16vec3 bl = eq01 ? B0 : fetchHistBil(r1.x - 1.0, r1.y);
         f16vec3 br = (sx < 7u && mvClose(mv1, m0_R)) ? B0_R : fetchHistBil(r1.x + 1.0, r1.y);
-        H1 = B1 - ax1 * (bl - float16_t(2.0) * B1 + br);
+        hMin1 = min(B1, min(bl, br));
+        hMax1 = max(B1, max(bl, br));
+        f16vec3 pad = kRingHeadroom * (hMax1 - hMin1);
+        H1 = clamp(B1 - ax1 * (bl - float16_t(2.0) * B1 + br), hMin1 - pad, hMax1 + pad);
     }
     if (ok2 && ax2 > float16_t(1e-4))
     {
         f16vec3 bl = (sx > 0u && mvClose(mv2, m3_L)) ? B3_L : fetchHistBil(r2.x - 1.0, r2.y);
         f16vec3 br = eq23 ? B3 : fetchHistBil(r2.x + 1.0, r2.y);
-        H2 = B2 - ax2 * (bl - float16_t(2.0) * B2 + br);
+        hMin2 = min(B2, min(bl, br));
+        hMax2 = max(B2, max(bl, br));
+        f16vec3 pad = kRingHeadroom * (hMax2 - hMin2);
+        H2 = clamp(B2 - ax2 * (bl - float16_t(2.0) * B2 + br), hMin2 - pad, hMax2 + pad);
     }
     if (ok3 && ax3 > float16_t(1e-4))
     {
         f16vec3 bl = eq23 ? B2 : fetchHistBil(r3.x - 1.0, r3.y);
         f16vec3 br = (sx < 7u && mvClose(mv3, m2_R)) ? B2_R : fetchHistBil(r3.x + 1.0, r3.y);
-        H3 = B3 - ax3 * (bl - float16_t(2.0) * B3 + br);
+        hMin3 = min(B3, min(bl, br));
+        hMax3 = max(B3, max(bl, br));
+        f16vec3 pad = kRingHeadroom * (hMax3 - hMin3);
+        H3 = clamp(B3 - ax3 * (bl - float16_t(2.0) * B3 + br), hMin3 - pad, hMax3 + pad);
     }
 
-    // Pass 2: Vertical Catmull-Rom on H0..H3 (full 16-tap separable CR!)
+    // Pass 2: Vertical Catmull-Rom on H0..H3 (full 16-tap separable CR, seamless at subgroup/WG boundaries + soft anti-ringing!)
     uvec3 shT  = subgroupShuffle(pack2x3(H2, H3), sT);
     uvec3 shB  = subgroupShuffle(pack2x3(H0, H1), sB);
     vec2  m2_T = subgroupShuffle(m2Ok, sT);
@@ -460,27 +538,43 @@ void main()
     bool eq13 = ok1 && ok3 && mvClose(mv1, mv3);
     if (ok0 && ay0 > float16_t(1e-4))
     {
-        f16vec3 bt = (sy > 0u && mvClose(mv0, m2_T)) ? H2_T : fetchHistBil(r0.x, r0.y - 1.0);
-        f16vec3 bb = eq02 ? H2 : fetchHistBil(r0.x, r0.y + 1.0);
-        C0 = H0 - ay0 * (bt - float16_t(2.0) * H0 + bb);
+        f16vec3 bt = (sy > 0u && mvClose(mv0, m2_T)) ? H2_T : fetchHistH(r0.x, r0.y - 1.0, ax0);
+        f16vec3 bb = eq02 ? H2 : fetchHistH(r0.x, r0.y + 1.0, ax0);
+        f16vec3 vMin = min(hMin0, min(bt, bb));
+        f16vec3 vMax = max(hMax0, max(bt, bb));
+        f16vec3 pad = kRingHeadroom * (vMax - vMin);
+        C0 = clamp(H0 - ay0 * (bt - float16_t(2.0) * H0 + bb),
+                   max(vMin - pad, f16vec3(0.0)), min(vMax + pad, f16vec3(2.0)));
     }
     if (ok1 && ay1 > float16_t(1e-4))
     {
-        f16vec3 bt = (sy > 0u && mvClose(mv1, m3_T)) ? H3_T : fetchHistBil(r1.x, r1.y - 1.0);
-        f16vec3 bb = eq13 ? H3 : fetchHistBil(r1.x, r1.y + 1.0);
-        C1 = H1 - ay1 * (bt - float16_t(2.0) * H1 + bb);
+        f16vec3 bt = (sy > 0u && mvClose(mv1, m3_T)) ? H3_T : fetchHistH(r1.x, r1.y - 1.0, ax1);
+        f16vec3 bb = eq13 ? H3 : fetchHistH(r1.x, r1.y + 1.0, ax1);
+        f16vec3 vMin = min(hMin1, min(bt, bb));
+        f16vec3 vMax = max(hMax1, max(bt, bb));
+        f16vec3 pad = kRingHeadroom * (vMax - vMin);
+        C1 = clamp(H1 - ay1 * (bt - float16_t(2.0) * H1 + bb),
+                   max(vMin - pad, f16vec3(0.0)), min(vMax + pad, f16vec3(2.0)));
     }
     if (ok2 && ay2 > float16_t(1e-4))
     {
-        f16vec3 bt = eq02 ? H0 : fetchHistBil(r2.x, r2.y - 1.0);
-        f16vec3 bb = (sy < subH - 1u && mvClose(mv2, m0_B)) ? H0_B : fetchHistBil(r2.x, r2.y + 1.0);
-        C2 = H2 - ay2 * (bt - float16_t(2.0) * H2 + bb);
+        f16vec3 bt = eq02 ? H0 : fetchHistH(r2.x, r2.y - 1.0, ax2);
+        f16vec3 bb = (sy < subH - 1u && mvClose(mv2, m0_B)) ? H0_B : fetchHistH(r2.x, r2.y + 1.0, ax2);
+        f16vec3 vMin = min(hMin2, min(bt, bb));
+        f16vec3 vMax = max(hMax2, max(bt, bb));
+        f16vec3 pad = kRingHeadroom * (vMax - vMin);
+        C2 = clamp(H2 - ay2 * (bt - float16_t(2.0) * H2 + bb),
+                   max(vMin - pad, f16vec3(0.0)), min(vMax + pad, f16vec3(2.0)));
     }
     if (ok3 && ay3 > float16_t(1e-4))
     {
-        f16vec3 bt = eq13 ? H1 : fetchHistBil(r3.x, r3.y - 1.0);
-        f16vec3 bb = (sy < subH - 1u && mvClose(mv3, m1_B)) ? H1_B : fetchHistBil(r3.x, r3.y + 1.0);
-        C3 = H3 - ay3 * (bt - float16_t(2.0) * H3 + bb);
+        f16vec3 bt = eq13 ? H1 : fetchHistH(r3.x, r3.y - 1.0, ax3);
+        f16vec3 bb = (sy < subH - 1u && mvClose(mv3, m1_B)) ? H1_B : fetchHistH(r3.x, r3.y + 1.0, ax3);
+        f16vec3 vMin = min(hMin3, min(bt, bb));
+        f16vec3 vMax = max(hMax3, max(bt, bb));
+        f16vec3 pad = kRingHeadroom * (vMax - vMin);
+        C3 = clamp(H3 - ay3 * (bt - float16_t(2.0) * H3 + bb),
+                   max(vMin - pad, f16vec3(0.0)), min(vMax + pad, f16vec3(2.0)));
     }
 
     // Deferred recurrent fetches (after Catmull-Rom completes -> cuts 8 full regs off peak CR pressure; r0..r3 die here!)

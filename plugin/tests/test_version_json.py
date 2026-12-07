@@ -1,7 +1,7 @@
 """VERJ1 (2026-11-22, fx38): assets/sgsr3/VERSION.json describes the OptiScaler DLL the plugin ships (md5, build date,
 the fork's patch list, the live-model booleans). Checks: the file parses; the md5 is 32 lowercase hex characters; the
 patch list has no duplicates, every entry matches ^\\d{4}[a-z]?$ and is in ascending order (string compare); it holds
-0001-0059 and 0062 (0009 and 0022 not in the build; 0062 = the Wine wintrust stack scrub, 0.10.0) with 0024b-d and 0043a-c instead of 0043; vk_live / dittosr_live / fsr3_live / anf_live (0.9.0) are booleans;
+0001-0059 and 0060-0063 (0009 and 0022 not in the build; 0062 = the Wine wintrust stack scrub; 0063 = Dead Space / descriptor-heap / hotpath) with 0024b-d and 0043a-c instead of 0043; vk_live / dittosr_live / fsr3_live / anf_live (0.9.0) are booleans;
 when OptiScaler.dll is present its md5 equals the one the file claims (the check is skipped when the binary is not
 in this checkout).
 Run: python3 -I tests/test_version_json.py"""
@@ -32,7 +32,7 @@ patches = data["patches"]
 ok(isinstance(patches, list) and len(set(patches)) == len(patches), "patches: no duplicates")
 ok(all(re.fullmatch(r"\d{4}[a-z]?", p) for p in patches), [p for p in patches if not re.fullmatch(r"\d{4}[a-z]?", p)])
 ok(patches == sorted(patches), "patches in ascending order")
-expected = {f"{n:04d}" for n in range(1, 60) if n not in (9, 22, 43)} | {"0024b", "0024c", "0024d", "0043a", "0043b", "0043c", "0060", "0061", "0062"}
+expected = {f"{n:04d}" for n in range(1, 60) if n not in (9, 22, 43)} | {"0024b", "0024c", "0024d", "0043a", "0043b", "0043c", "0060", "0061", "0062", "0063"}
 ok(set(patches) == expected, sorted(set(patches) ^ expected))
 
 ok(all(isinstance(data[k], bool) for k in ("vk_live", "dittosr_live", "fsr3_live", "anf_live")),

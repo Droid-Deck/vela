@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.21.0 (2026-12-07, with NPU Package 36)
+
+- **Faster, lighter Frame Generation and new Auto `2×`/`3×` mode:**
+  - Added an **Auto `2×`/`3×`** multiplier option in the FrameGen tab that adapts smoothly to your game's live frame rate on high-refresh displays.
+  - Upgraded Frame Generation with faster NPU motion models and lighter GPU processing, lowering NPU and memory load for steadier frame pacing, lower input lag, and cleaner edges around moving objects and HUD elements.
+- **Faster, lighter NPU Package 36 and higher efficiency across all modes:**
+  - Rebuilt active FSR 4, Universal NPU Upscaling, and Frame Generation models in NPU Package 36 so they run cleanly inside fast on-chip NPU memory across Snapdragon 8 Gen 2, 8 Gen 3, 8 Elite, and 8 Elite Gen 5, cutting memory traffic sharply (up to two-thirds less at `1440p` and nearly half at `810p`/`900p`) while retiring unused legacy models.
+  - Reduced GPU and CPU overhead across FSR 4, FSR 4 Fast, and Universal NPU Upscaling, with cleaner diagonal edges (fixing dark sparkle dots), sharper manual source-resolution overrides (`1.5×` and `2×`), faster HDR10 performance, and much steadier `1%` low framerates.
+- **Live Bottleneck Hint in the Vela panel:**
+  - When you open the Vela Quick Access panel during gameplay, Vela now detects whether performance is limited by the CPU, GPU, or NPU and offers a clear, one-line suggestion (staying quiet in menus, loading screens, or FPS-capped games, with zero background work while the panel is closed).
+- **Game compatibility, driver readiness, and polish:**
+  - Fixed crashes in *Dead Space* and reduced per-frame CPU overhead in DirectX 12 upscaling.
+  - Added automatic forward-compatibility protection for upcoming Mesa 26.3+ graphics driver updates so DirectX 12 upscaling keeps working out of the box.
+  - Added a launch-options warning when manual frame-latency caps (`=1`) are reducing FPS, expanded Snapdragon 8 Gen 3 chip variant detection, and updated all 11 supported interface languages.
+
 ## 0.20.0 (2026-12-07, with NPU Package 35)
 
 - **Higher FPS, faster NPU, and lighter GPU work across all modes:**

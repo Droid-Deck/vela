@@ -1283,36 +1283,54 @@ def drop_kit_env(options, kit_options):
     return launchopts.remove(options, {"env": drop, "args": [], "cmd": False}) if drop else options
 
 def detect_launch_warnings(launch_options, dev=None, appid=None):
-    """Detect conflicting manual launch flags (e.g. VKD3D_FEATURE_LEVEL=12_2 on Adreno 740 / SM8550, VELA-2WACV2)."""
+    """Detect conflicting manual launch flags (e.g. VKD3D_FEATURE_LEVEL=12_2 on Adreno 740 / SM8550,
+    or manual VKD3D_SWAPCHAIN_LATENCY_FRAMES=1 / DXVK_MAX_FRAME_LATENCY=1). Never warns on tu_enable_ssbo_emulation."""
     if not isinstance(launch_options, str) or not launch_options.strip():
         return []
     words = launchopts.words(launch_options)
     ci = next((i for i, w in enumerate(words) if w == launchopts.CMD or launchopts.CMD in w), len(words))
     before = words[:ci]
+    warnings = []
+
     soc = str((dev or {}).get("soc") or "").upper()
     gpu = str((dev or {}).get("gpu") or "")
     is_a740 = soc == "SM8550" or "740" in gpu
-    if not is_a740:
-        return []
-    profile_env = set(profiles.env_tokens(appid)) if appid else set()
-    if "VKD3D_FEATURE_LEVEL=12_2" in profile_env:
-        return []
-    bad = []
+    if is_a740:
+        profile_env = set(profiles.env_tokens(appid)) if appid else set()
+        if "VKD3D_FEATURE_LEVEL=12_2" not in profile_env:
+            bad = []
+            for tok in before:
+                name = launchopts.env_name(tok)
+                if name == "VKD3D_FEATURE_LEVEL":
+                    val = tok.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val == "12_2":
+                        bad.append(tok)
+            if bad:
+                warnings.append({
+                    "id": "vkd3d_fl12_2_a740",
+                    "scope": "upscale",
+                    "title": "VKD3D_FEATURE_LEVEL=12_2",
+                    "detail": "VKD3D_FEATURE_LEVEL=12_2 in launch options can prevent DirectX 12 games from starting on Adreno 740 (SM8550).",
+                    "tokens": bad,
+                })
+
+    lat_toks = []
     for tok in before:
         name = launchopts.env_name(tok)
-        if name == "VKD3D_FEATURE_LEVEL":
+        if name in ("VKD3D_SWAPCHAIN_LATENCY_FRAMES", "DXVK_MAX_FRAME_LATENCY"):
             val = tok.split("=", 1)[1].strip().strip('"').strip("'")
-            if val == "12_2":
-                bad.append(tok)
-    if not bad:
-        return []
-    return [{
-        "id": "vkd3d_fl12_2_a740",
-        "scope": "upscale",
-        "title": "VKD3D_FEATURE_LEVEL=12_2",
-        "detail": "VKD3D_FEATURE_LEVEL=12_2 in launch options can prevent DirectX 12 games from starting on Adreno 740 (SM8550).",
-        "tokens": bad,
-    }]
+            if val == "1":
+                lat_toks.append(tok)
+    if lat_toks:
+        warnings.append({
+            "id": "manual_latency_1",
+            "scope": "both",
+            "title": " / ".join(lat_toks),
+            "detail": "Frame latency limit = 1 in launch options can reduce FPS by keeping the CPU and GPU from overlapping.",
+            "tokens": lat_toks,
+        })
+
+    return warnings
 
 
 # ---- OptiScaler.log -------------------------------------------------------------------------------------------

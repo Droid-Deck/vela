@@ -39,7 +39,23 @@ type FgTelemetry = {
   resumeFps?: number;
   npuMs: number;
   fused?: number;
+  emaFrameMs?: number;
+  emaCpuMs?: number;
+  emaGpuQMs?: number;
   ts: number;
+};
+type AdvisorHint = {
+  id: string;
+  tone: "blue" | "amber";
+  metrics?: {
+    gpu_busy?: number;
+    cpu_max?: number;
+    npu_ms?: number;
+    gpu_clk_ratio?: number;
+    ema_frame_ms?: number;
+    ema_cpu_ms?: number;
+    ema_gpu_q_ms?: number;
+  };
 };
 type NpuConflict = {
   id: string;
@@ -51,7 +67,8 @@ type NpuConflict = {
 type SrModelId = "off" | "cunny" | "cunny_hq" | "qsr";
 type SrResId = "game" | "480p" | "540p" | "600p" | "648p" | "720p" | "800p";
 type SrInResId = "auto" | "540p" | "600p" | "720p" | "800p" | "960p";
-type FgQualityId = "quality" | "fast";
+type FgMultId = "auto" | 2 | 3 | 4;
+type FgQualityId = "ultra" | "quality" | "fast";
 type SrModelInfo = { id: "cunny" | "cunny_hq" | "qsr"; name: string; tag: string; ready: boolean };
 type NpuExtraState = {
   sr: SrModelId | "sesr" | "quality" | "ultra" | "performance";
@@ -61,12 +78,13 @@ type NpuExtraState = {
   sr_sharp?: number;
   sr_models?: SrModelInfo[];
   fg: boolean;
-  fg_mult?: number;
+  fg_mult?: FgMultId;
   fg_cap?: number;
   fg_quality?: FgQualityId;
   fg_quality_pinned?: boolean;
   fg_lowfps_guard?: boolean;
   fg_rife_ready?: boolean;
+  fg_ultra_ready?: boolean;
   gs_fps_limit?: number;
   gs_refresh?: number;
   sr_layer: boolean;
@@ -102,6 +120,7 @@ type GameState = {
   report?: ReportPanel | null;
   npu_extra?: NpuExtraState | null;
   launch_warnings?: NpuConflict[];
+  advisor?: AdvisorHint | null;
   run_secs?: number | null;
   vk_dlss?: boolean;
   dx12_choice?: boolean;
@@ -155,7 +174,7 @@ const api = {
   setFastGrid: wrap<[appid: string, grid: number], { fastgrid: number }>("set_fast_grid"),
   setTargetOverride: wrap<[appid: string, exe: string | null, proxyDll: string | null, launch: string | null, resolution: string | null], { launch_options: string | null; resolution?: string | null; changed: boolean; reapplied: boolean }>("set_target_override"),
   applyNpuSr: wrap<[appid: string, mode: string | null, launch: string | null, res?: string | null, temporal?: boolean | null, sharp?: number | null, inRes?: SrInResId | null], { launch_options: string | null; npu_extra: NpuExtraState; resolution?: string | null }>("apply_npu_sr"),
-  applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: number | null, cap?: number | null, quality?: FgQualityId | null, lowfpsGuard?: boolean | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
+  applyNpuFg: wrap<[appid: string, on: boolean, launch: string | null, mult?: FgMultId | null, cap?: number | null, quality?: FgQualityId | null, lowfpsGuard?: boolean | null], { launch_options: string | null; npu_extra: NpuExtraState }>("apply_npu_fg"),
   getSettings: wrap<[], { lang: LangPref }>("get_settings"),
   setLang: wrap<[code: LangPref], { lang: LangPref }>("set_lang"),
   fixConflict: wrap<[appid: string, tokens: string[], launch: string | null], { launch_options: string | null }>("fix_conflict"),
@@ -1037,7 +1056,7 @@ function Content() {
     if (typeof r.launch_options === "string" && r.launch_options !== launch) await setLaunch(r.launch_options);
     if (r.resolution) await setOverride(r.resolution);
   });
-  const toggleNpuFg = (fgOn: boolean, mult?: number, cap?: number, quality?: FgQualityId | null, lowfpsGuard?: boolean | null) => run(async () => {
+  const toggleNpuFg = (fgOn: boolean, mult?: FgMultId, cap?: number, quality?: FgQualityId | null, lowfpsGuard?: boolean | null) => run(async () => {
     if (!game) return;
     const launch = await launchOptions(game.appid);
     const r = await api.applyNpuFg(game.appid, fgOn, launch, mult ?? null, cap ?? null, quality ?? null, lowfpsGuard ?? null);
@@ -1146,7 +1165,11 @@ function Content() {
     const launchWarnings = (ready && gs ? gs.launch_warnings : null) ?? [];
     const allConflicts = nx?.conflicts ?? [];
     const srConflicts = allConflicts.filter((c) => c.scope === "sr" || c.scope === "both");
-    const fgConflicts = allConflicts.filter((c) => c.scope === "fg" || c.scope === "both");
+    const fgWarnExtra = launchWarnings.filter((w) => w.scope === "fg" || w.scope === "both");
+    const fgConflicts = [
+      ...allConflicts.filter((c) => c.scope === "fg" || c.scope === "both"),
+      ...fgWarnExtra.filter((w) => !allConflicts.some((c) => c.id === w.id)),
+    ];
     const hasConflict = allConflicts.length > 0 || launchWarnings.length > 0;
     const srModel: SrModelId = nx?.sr === "cunny_hq" ? "cunny_hq"
       : nx?.sr === "cunny" || nx?.sr === "sesr" || nx?.sr === "ultra" ? "cunny"
@@ -1156,12 +1179,13 @@ function Content() {
     const srNpuErr = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "npu_err");
     const srIdleRes = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && !srSurfCap && !srNpuErr && srTel.state === "idle_res");
     const gsLim = nx?.gs_fps_limit ?? 0;
-    const fgMultNow = (nx?.fg_mult ?? 2) >= 4 ? 4 : (nx?.fg_mult ?? 2) >= 3 ? 3 : 2;
+    const fgMultNow: FgMultId = nx?.fg_mult === "auto" ? "auto" : (nx?.fg_mult ?? 2) >= 4 ? 4 : (nx?.fg_mult ?? 2) >= 3 ? 3 : 2;
+    const fgMultNum = fgMultNow === "auto" ? (fgTel?.mult && fgTel.mult >= 2 ? fgTel.mult : 2) : fgMultNow;
     const fgTelShown = fgTel?.state === "active" ? (fgTel.shownFps ?? 0) : 0;
     const fgTelBase = fgTel?.state === "active" ? (fgTel.baseFps ?? 0) : 0;
     // Suppress stale GAMESCOPE_FPS_LIMIT X11 atom when live telemetry proves the game is running above it (VELA-TTCPQX)
     const fgSteamCap = !!(ready && gs?.running && nx && nx.fg && gsLim > 0 && gsLim <= 60
-      && !(fgTelShown > gsLim + 5) && !(fgTelBase > (gsLim / fgMultNow) + 5));
+      && !(fgTelShown > gsLim + 5) && !(fgTelBase > (gsLim / fgMultNum) + 5));
     let srPillText = t("ui.pill.srOff");
     let srPillTone: PillTone = "muted";
     if (ready && gs) {
@@ -1214,9 +1238,11 @@ function Content() {
     let fgPillTone: PillTone = "muted";
     if (ready && gs && nx) {
       if (nx.fg) {
-        const mult = (nx.fg_mult ?? 2) >= 4 ? 4 : (nx.fg_mult ?? 2) >= 3 ? 3 : 2;
+        const multLabel = fgMultNow === "auto"
+          ? (gs.running && fgTel?.state === "active" && fgTel.mult >= 2 ? `${t("pic.auto")} (${fgTel.mult}×)` : t("pic.auto"))
+          : `${fgMultNow}×`;
         if (fgNeedsRestart) {
-          fgPillText = `FG ${mult}× ↻`;
+          fgPillText = `FG ${multLabel} ↻`;
           fgPillTone = "amber";
         } else if (fgConflicts.length > 0) {
           fgPillText = `FG · ${t("ui.pill.conflict")}`;
@@ -1225,10 +1251,10 @@ function Content() {
           fgPillText = t("ui.pill.fgPaused", { fps: Math.round(fgTel.baseFps) });
           fgPillTone = "amber";
         } else if (gs.running && fgTel?.state === "active" && fgTel.shownFps > 0) {
-          fgPillText = `FG ${mult}× · ${Math.round(fgTel.shownFps)} FPS`;
+          fgPillText = `FG ${multLabel} · ${Math.round(fgTel.shownFps)} FPS`;
           fgPillTone = "blue";
         } else {
-          fgPillText = `FG ${mult}×`;
+          fgPillText = `FG ${multLabel}`;
           fgPillTone = "blue";
         }
       } else if (fgNeedsRestart) {
@@ -1270,7 +1296,7 @@ function Content() {
 
     return {
       s3, cdspMissing, on, supported, model, status, nx, blocked, fsr1, offered, why,
-      kitNeedsRestart, srNeedsRestart, fgNeedsRestart, needRestart,
+      kitNeedsRestart, srNeedsRestart, fgNeedsRestart, needRestart, hasConflict,
       srTel, fgTel, launchWarnings, srConflicts, fgConflicts, srModel, srRes,
       srSurfCap, srNpuErr, srIdleRes, fgSteamCap, fgLowFps,
       srPillText, srPillTone, fgPillText, fgPillTone, srTabOn, fgTabOn, headerDot, headerStatus,
@@ -1279,7 +1305,7 @@ function Content() {
 
   const {
     s3, cdspMissing, on, supported, model, status, nx, blocked, fsr1, offered, why,
-    kitNeedsRestart, srNeedsRestart, fgNeedsRestart, needRestart,
+    kitNeedsRestart, srNeedsRestart, fgNeedsRestart, needRestart, hasConflict,
     srTel, fgTel, launchWarnings, srConflicts, fgConflicts, srModel, srRes,
     srSurfCap, srNpuErr, srIdleRes, fgSteamCap, fgLowFps,
     srPillText, srPillTone, fgPillText, fgPillTone, srTabOn, fgTabOn, headerDot, headerStatus,
@@ -1294,7 +1320,7 @@ function Content() {
           <Focusable key={c.id} style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
             <div style={AMBER_PILL}>
               <div style={{ fontWeight: 700, marginBottom: 2 }}>{t("ui.conflict.title", { title: c.title })}</div>
-              <div>{c.detail}</div>
+              <div>{tOr(`warn.${c.id}`, c.detail)}</div>
               {gs?.running && c.tokens.length > 0 && (
                 <div style={{ marginTop: 3, opacity: 0.9 }}>{t("ui.conflict.restart")}</div>
               )}
@@ -1787,13 +1813,22 @@ function Content() {
               ? `${Math.round(fgTel.baseFps)} → ${Math.round(fgTel.shownFps)} FPS · ${fgTel.npuMs.toFixed(1)} ms`
               : (gs.running ? t("npu_extra.fg.desc") : t("npu_extra.st.ready")))
           : t("npu_extra.fg.descLiveOff");
-    const curMult = (nx.fg_mult ?? 2) >= 4 ? 4 : (nx.fg_mult ?? 2) >= 3 ? 3 : 2;
+    const curMult: FgMultId = nx.fg_mult === "auto" ? "auto" : (nx.fg_mult ?? 2) >= 4 ? 4 : (nx.fg_mult ?? 2) >= 3 ? 3 : 2;
+    const curMultNum = curMult === "auto" ? (fgTel?.mult && fgTel.mult >= 2 ? fgTel.mult : 2) : curMult;
     const curCap = nx.fg_cap ?? 0;
-    const curQual: FgQualityId = nx.fg_quality === "fast" ? "fast" : "quality";
+    const curQual: FgQualityId = nx.fg_quality === "fast" ? "fast" : nx.fg_quality === "ultra" ? "ultra" : "quality";
     const capOpts: readonly number[] = [0, 30, 36, 40, 45, 60];
+    const showUltra = !!(nx.fg_ultra_ready || curQual === "ultra");
     const qualOpts: readonly { id: FgQualityId; title: string; note: string }[] = [
+      ...(showUltra ? [{ id: "ultra" as const, title: t("npu_extra.fg.ultra"), note: t("npu_extra.fg.ultraNote") }] : []),
       { id: "quality", title: t("npu_extra.fg.quality"), note: t("npu_extra.fg.qualityNote") },
       { id: "fast", title: t("npu_extra.fg.fast"), note: t("npu_extra.fg.fastNote") },
+    ];
+    const multOpts: readonly { id: FgMultId; title: string; note: string }[] = [
+      { id: "auto", title: t("npu_extra.fg.multAuto"), note: t("npu_extra.fg.multAutoNote") },
+      { id: 2, title: "2×", note: t("npu_extra.fg.mult2") },
+      { id: 3, title: "3×", note: t("npu_extra.fg.mult3") },
+      { id: 4, title: "4×", note: t("npu_extra.fg.mult4") },
     ];
     return (
       <Focusable style={{ display: "flex", flexDirection: "column", gap: 7 }} flow-children="column">
@@ -1810,47 +1845,52 @@ function Content() {
           <div style={AMBER_PILL}>{t("sys.npuNoCdspNote")}</div>
         )}
         {nx.fg && (
-          <Focusable style={{ display: "flex", gap: 5 }} flow-children="row">
-            {([2, 3, 4] as const).map((m) => {
-              const lit = curMult === m;
-              const multKey: Key = m === 2 ? "npu_extra.fg.mult2" : m === 3 ? "npu_extra.fg.mult3" : "npu_extra.fg.mult4";
-              return (
-                <VelaBtn key={m} variant="tile" active={lit} busy={busy}
-                  onClick={() => !lit && toggleNpuFg(true, m)}
-                  style={{ padding: "7px 8px" }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                    <span style={{ fontSize: 13, fontWeight: 700, color: "#fff" }}>{m}×</span>
-                    {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc" }}>✓</span>}
-                  </div>
-                  <div style={{ fontSize: 10, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>
-                    {t(multKey)}
-                  </div>
-                </VelaBtn>
-              );
-            })}
+          <Focusable style={{ display: "flex", flexDirection: "column", gap: 5 }} flow-children="column">
+            {chunkPairs(multOpts).map((pair, idx) => (
+              <Focusable key={idx} style={{ display: "flex", gap: 5 }} flow-children="row">
+                {pair.map((opt) => {
+                  const lit = curMult === opt.id;
+                  return (
+                    <VelaBtn key={String(opt.id)} variant="tile" active={lit} busy={busy}
+                      onClick={() => !lit && toggleNpuFg(true, opt.id)}
+                      style={{ padding: "7px 8px" }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{opt.title}</span>
+                        {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
+                      </div>
+                      <div style={{ fontSize: 10, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 1, ...ELLIPSIS }}>
+                        {opt.note}
+                      </div>
+                    </VelaBtn>
+                  );
+                })}
+              </Focusable>
+            ))}
           </Focusable>
         )}
         {nx.fg && (
           <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
             <div style={SECTION_LABEL}>{t("npu_extra.fg.modeLabel")}</div>
-            <Focusable style={{ display: "flex", gap: 6 }} flow-children="row">
-              {qualOpts.map((q) => {
-                const lit = curQual === q.id;
-                return (
-                  <VelaBtn key={q.id} variant="tile" active={lit} busy={busy}
-                    onClick={() => !lit && toggleNpuFg(true, curMult, curCap, q.id)}
-                    style={{ padding: "7px 9px" }}>
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
-                      <span style={{ fontSize: 12.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{q.title}</span>
-                      {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
-                    </div>
-                    <div style={{ fontSize: 10, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2, lineHeight: 1.25 }}>
-                      {q.note}
-                    </div>
-                  </VelaBtn>
-                );
-              })}
-            </Focusable>
+            {chunkPairs(qualOpts).map((pair, idx) => (
+              <Focusable key={idx} style={{ display: "flex", gap: 6 }} flow-children="row">
+                {pair.map((q) => {
+                  const lit = curQual === q.id;
+                  return (
+                    <VelaBtn key={q.id} variant="tile" active={lit} busy={busy}
+                      onClick={() => !lit && toggleNpuFg(true, curMult, curCap, q.id)}
+                      style={{ padding: "7px 9px" }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 700, color: "#fff", ...ELLIPSIS }}>{q.title}</span>
+                        {lit && <span style={{ fontSize: 11, fontWeight: 700, color: "#7dd3fc", flexShrink: 0 }}>✓</span>}
+                      </div>
+                      <div style={{ fontSize: 10, color: lit ? "#e0f2fe" : "#94a3b8", marginTop: 2, lineHeight: 1.25 }}>
+                        {q.note}
+                      </div>
+                    </VelaBtn>
+                  );
+                })}
+              </Focusable>
+            ))}
           </Focusable>
         )}
         {nx.fg && (
@@ -1858,7 +1898,9 @@ function Content() {
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
               <span style={SECTION_LABEL}>{t("npu_extra.fg.baseCap")}</span>
               <span style={{ fontSize: 11, color: curCap > 0 ? "#7dd3fc" : "#94a3b8", fontWeight: curCap > 0 ? 600 : 400 }}>
-                {curCap > 0 ? `${curCap} → ${curCap * curMult} FPS` : t("npu_extra.fg.uncapped")}
+                {curCap > 0
+                  ? (curMult === "auto" ? `${curCap} → ${curCap * 2}–${curCap * 3} FPS` : `${curCap} → ${curCap * curMult} FPS`)
+                  : t("npu_extra.fg.uncapped")}
               </span>
             </div>
             <Focusable style={{ display: "flex", gap: 3 }} flow-children="row">
@@ -1884,14 +1926,14 @@ function Content() {
               ? t("npu_extra.fg.steamCapHz", {
                   lim: nx.gs_fps_limit ?? 60,
                   hz: nx.gs_refresh ?? 60,
-                  mult: curMult,
-                  real: Math.round((nx.gs_fps_limit ?? 60) / curMult),
+                  mult: curMultNum,
+                  real: Math.round((nx.gs_fps_limit ?? 60) / curMultNum),
                   target: (nx.gs_refresh ?? 0) >= 90 ? String(nx.gs_refresh) : t("off_title"),
                 })
               : t("npu_extra.fg.steamCap", {
                   lim: nx.gs_fps_limit ?? 60,
-                  mult: curMult,
-                  real: Math.round((nx.gs_fps_limit ?? 60) / curMult),
+                  mult: curMultNum,
+                  real: Math.round((nx.gs_fps_limit ?? 60) / curMultNum),
                   target: (nx.gs_refresh ?? 0) >= 90 ? String(nx.gs_refresh) : t("off_title"),
                 })}
           </div>
@@ -1917,10 +1959,10 @@ function Content() {
         )}
         {(() => {
           const npuUpscalerActive = (supported && (model === "fsr4" || model === "fsr4fast" || model === "anf")) || srModel !== "off";
-          const showFastTip = !!(nx.fg && curQual === "quality" && npuUpscalerActive && (
+          const showFastTip = !!(nx.fg && curQual !== "fast" && npuUpscalerActive && (
             fgTel?.state === "low_fps"
             || (gs.running && fgTel && fgTel.npuMs >= 3.5 && fgTel.baseFps > 0 && fgTel.baseFps < 35)
-            || curMult >= 3
+            || curMultNum >= 3
           ));
           if (!showFastTip) return null;
           return (
@@ -2057,6 +2099,11 @@ function Content() {
                   <div style={{ display: "flex", flexWrap: "nowrap", alignItems: "center", gap: 5, marginTop: 5, overflow: "hidden" }}>
                     <StatusPill text={srPillText} tone={srPillTone} />
                     <StatusPill text={fgPillText} tone={fgPillTone} />
+                  </div>
+                )}
+                {ready && gs?.running && gs.advisor && !needRestart && !hasConflict && (
+                  <div style={{ ...HINT_LINE, marginTop: 4, color: gs.advisor.tone === "amber" ? "#fcd34d" : "#93c5fd" }}>
+                    {tOr(`adv.${gs.advisor.id}`, gs.advisor.id)}
                   </div>
                 )}
               </>

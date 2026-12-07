@@ -1,10 +1,12 @@
 #version 450
 // Downsamples current frame to 480x270 R8 perceptual luma pyramid (L2-resident, 127 KB) for decode_mlfi_s1
 // and optionally 480x270 RGBA8 packed uint32 (518 KB) for legacy CPU Stage 3 bridge.
-// Supports linear scRGB HDR (isHdrFloat=1 -> perceptual Reinhard+gamma [0,1]) and HDR10 PQ (isHdrFloat=2 -> BT.2020 luma).
-layout(local_size_x = 16, local_size_y = 16) in;
+// FrameGen 2.3 Round 3 ir3: mediump sampler2D + FP16 + 16x8 WG + rsqrt scRGB HDR (-50% SFU).
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
-layout(set = 0, binding = 0) uniform sampler2D uImg;
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform mediump sampler2D uImg;
 layout(set = 0, binding = 1, std430) writeonly buffer QrgbBuf {
     uint data[];
 } uOut;
@@ -15,12 +17,12 @@ layout(push_constant) uniform PC {
     int writeQrgb;  // 0: luma pyramid only, 1: luma pyramid + qRgbBuf
 } pc;
 
-vec3 mapPercept(vec3 c) {
+f16vec3 mapPercept(f16vec3 c) {
     if (pc.isHdrFloat == 1) {
-        vec3 p = max(c, vec3(0.0));
-        return sqrt(p / (vec3(1.0) + p));
+        vec3 pf = clamp(vec3(c), vec3(0.0), vec3(32768.0));
+        return f16vec3(pf * inversesqrt(max(pf * (vec3(1.0) + pf), vec3(1e-12))));
     }
-    return clamp(c, 0.0, 1.0);
+    return clamp(c, f16vec3(0.0), f16vec3(1.0));
 }
 
 void main() {
@@ -29,19 +31,27 @@ void main() {
 
     const vec2 invDims = vec2(1.0 / 480.0, 1.0 / 270.0);
     vec2 uv = (vec2(gid) + 0.5) * invDims;
-    vec2 q = 0.25 * invDims;
+    const vec2 q = 0.25 * invDims;
 
-    // 2x2 bilinear box downsample (16 source pixels @ 1080p) -> anti-aliased 480x270 luma pyramid
-    vec3 c = (mapPercept(texture(uImg, uv + vec2(-q.x, -q.y)).rgb)
-            + mapPercept(texture(uImg, uv + vec2( q.x, -q.y)).rgb)
-            + mapPercept(texture(uImg, uv + vec2(-q.x,  q.y)).rgb)
-            + mapPercept(texture(uImg, uv + vec2( q.x,  q.y)).rgb)) * 0.25;
+    // 2x2 bilinear box downsample (issue all 4 fetches before hdr branch to hide texture latency!)
+    f16vec3 c0 = f16vec3(texture(uImg, uv + vec2(-q.x, -q.y)).rgb);
+    f16vec3 c1 = f16vec3(texture(uImg, uv + vec2( q.x, -q.y)).rgb);
+    f16vec3 c2 = f16vec3(texture(uImg, uv + vec2(-q.x,  q.y)).rgb);
+    f16vec3 c3 = f16vec3(texture(uImg, uv + vec2( q.x,  q.y)).rgb);
+    f16vec3 c;
+    if (pc.isHdrFloat == 1) {
+        c = (mapPercept(c0) + mapPercept(c1) + mapPercept(c2) + mapPercept(c3)) * float16_t(0.25);
+    } else {
+        c = (clamp(c0, f16vec3(0.0), f16vec3(1.0)) + clamp(c1, f16vec3(0.0), f16vec3(1.0))
+           + clamp(c2, f16vec3(0.0), f16vec3(1.0)) + clamp(c3, f16vec3(0.0), f16vec3(1.0))) * float16_t(0.25);
+    }
 
-    vec3 lw = (pc.isHdrFloat == 2) ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.299, 0.587, 0.114);
-    float y = clamp(dot(c, lw), 0.0, 1.0);
-    imageStore(uLumaOut, gid, vec4(y, 0.0, 0.0, 1.0));
+    f16vec3 lw = (pc.isHdrFloat == 2) ? f16vec3(float16_t(0.2627), float16_t(0.6780), float16_t(0.0593))
+                                      : f16vec3(float16_t(0.299),  float16_t(0.587),  float16_t(0.114));
+    float16_t y = clamp(dot(c, lw), float16_t(0.0), float16_t(1.0));
+    imageStore(uLumaOut, gid, vec4(float(y), 0.0, 0.0, 1.0));
 
     if (pc.writeQrgb != 0) {
-        uOut.data[gid.y * 480 + gid.x] = packUnorm4x8(vec4(c, 1.0));
+        uOut.data[gid.y * 480 + gid.x] = packUnorm4x8(vec4(vec3(c), 1.0));
     }
 }

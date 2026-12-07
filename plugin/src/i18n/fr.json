@@ -355,5 +355,19 @@
   "npu_upd.uninstallConfirm": "Confirmer la désinstallation",
   "npu_upd.uninstalled": "Paquet NPU supprimé",
   "npu_upd.canMigrate": "Votre système prend désormais en charge l'installation NPU utilisateur sans mot de passe.",
-  "up.managedByStore": "Géré par Armada Store"
+  "up.managedByStore": "Géré par Armada Store",
+  "npu_extra.fg.multAuto": "Auto 2×/3×",
+  "npu_extra.fg.multAutoNote": "S'adapte aux FPS",
+  "npu_extra.fg.ultra": "Ultra",
+  "npu_extra.fg.ultraNote": "RIFE 320×192 · Plus net",
+  "adv.npu_try_fg_fast": "NPU chargée · Passez FrameGen en Rapide pour un rythme plus fluide.",
+  "adv.npu_try_fsr4fast": "NPU chargée · Essayez FSR 4 Fast pour alléger le NPU.",
+  "adv.npu_try_cunny": "NPU chargée · Passez Upscale sur CuNNy pour un rythme plus fluide.",
+  "adv.gpu_try_fsr4fast": "Limité par le GPU · Essayez FSR 4 Fast ou baissez les graphismes du jeu.",
+  "adv.gpu_try_648p": "Limité par le GPU · Essayez FSR 4 Fast 648p ou baissez les graphismes du jeu.",
+  "adv.gpu_generic": "Limité par le GPU · Baissez les graphismes ou l'échelle de rendu pour gagner des FPS.",
+  "adv.cpu_try_fg": "Limité par le CPU · Baisser les graphismes augmentera peu les FPS de base. Essayez FrameGen.",
+  "adv.cpu_fg_on": "Limité par le CPU · Baisser les graphismes augmentera peu les FPS de base. Réduisez la foule ou les ombres.",
+  "warn.vkd3d_fl12_2_a740": "VKD3D_FEATURE_LEVEL=12_2 dans les options de lancement peut empêcher les jeux DirectX 12 de démarrer sur Adreno 740.",
+  "warn.manual_latency_1": "La limite de latence d'image = 1 dans les options de lancement peut réduire les FPS en empêchant le CPU et le GPU de se chevaucher."
 }

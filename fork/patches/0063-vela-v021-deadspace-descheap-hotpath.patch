@@ -1,0 +1,2931 @@
+diff --git a/OptiScaler/NVNGX_Parameter.cpp b/OptiScaler/NVNGX_Parameter.cpp
+index 6db76f6..508a255 100644
+--- a/OptiScaler/NVNGX_Parameter.cpp
++++ b/OptiScaler/NVNGX_Parameter.cpp
+@@ -370,14 +370,26 @@ std::vector<std::string> NVNGX_Parameters::enumerate() const
+ 
+ template <typename T> void NVNGX_Parameters::setT(const char* key, T& value)
+ {
++    if (key == nullptr)
++        return;
+     const std::lock_guard<std::mutex> lock(m_mutex);
+-    m_values[key] = value;
++    const std::string_view sv(key);
++    if (auto it = m_values.find(sv); it != m_values.end())
++        it->second = value;
++    else
++    {
++        Parameter p;
++        p = value;
++        m_values.emplace(std::string(sv), std::move(p));
++    }
+ }
+ 
+ template <typename T> NVSDK_NGX_Result NVNGX_Parameters::getT(const char* key, T* value) const
+ {
++    if (key == nullptr)
++        return NVSDK_NGX_Result_Fail;
+     const std::lock_guard<std::mutex> lock(m_mutex);
+-    auto k = m_values.find(key);
++    auto k = m_values.find(std::string_view(key));
+ 
+     if (k == m_values.end())
+     {
+diff --git a/OptiScaler/NVNGX_Parameter.h b/OptiScaler/NVNGX_Parameter.h
+index 2c65d4b..28e7d35 100644
+--- a/OptiScaler/NVNGX_Parameter.h
++++ b/OptiScaler/NVNGX_Parameter.h
+@@ -248,7 +248,17 @@ struct NVNGX_Parameters : public NVSDK_NGX_Parameter
+     std::vector<std::string> enumerate() const;
+ 
+   private:
+-    ankerl::unordered_dense::map<std::string, Parameter> m_values;
++    struct TransparentStringHash
++    {
++        using is_transparent = void;
++        using is_avalanching = void;
++        [[nodiscard]] auto operator()(std::string_view sv) const noexcept -> uint64_t
++        {
++            return ankerl::unordered_dense::hash<std::string_view> {}(sv);
++        }
++    };
++
++    ankerl::unordered_dense::map<std::string, Parameter, TransparentStringHash, std::equal_to<>> m_values;
+     mutable std::mutex m_mutex;
+ 
+     template <typename T> void setT(const char* key, T& value);
+diff --git a/OptiScaler/SysUtils.h b/OptiScaler/SysUtils.h
+index 0cba381..e8889e8 100644
+--- a/OptiScaler/SysUtils.h
++++ b/OptiScaler/SysUtils.h
+@@ -133,7 +133,12 @@ inline DWORD processId;
+ 
+ #define OPTI_SRCLOC spdlog::source_loc { __FILE__, __LINE__, __FUNCTION__ }
+ 
+-#define OPTI_LOG(lvl, msg, ...) spdlog::default_logger_raw()->log(OPTI_SRCLOC, lvl, msg, ##__VA_ARGS__)
++#define OPTI_LOG(lvl, msg, ...)                                                                                        \
++    do                                                                                                                 \
++    {                                                                                                                  \
++        if (auto* _opti_l = spdlog::default_logger_raw(); _opti_l != nullptr && _opti_l->should_log(lvl))              \
++            _opti_l->log(OPTI_SRCLOC, lvl, msg, ##__VA_ARGS__);                                                        \
++    } while (0)
+ 
+ #define LOG_TRACE(msg, ...) OPTI_LOG(spdlog::level::trace, msg, ##__VA_ARGS__)
+ 
+diff --git a/OptiScaler/hooks/D3D12_Hooks.cpp b/OptiScaler/hooks/D3D12_Hooks.cpp
+index b89721b..581fe05 100644
+--- a/OptiScaler/hooks/D3D12_Hooks.cpp
++++ b/OptiScaler/hooks/D3D12_Hooks.cpp
+@@ -278,7 +278,7 @@ static RootRestoreHook<PFN_SetGraphicsRootShaderResourceView> s_SetGraphicsRootS
+ static RootRestoreHook<PFN_SetGraphicsRootUnorderedAccessView> s_SetGraphicsRootUnorderedAccessView {};
+ 
+ static std::mutex s_lateHookMutex;
+-static bool s_lateHooksInstalled = false;
++static std::atomic<bool> s_lateHooksInstalled { false };
+ 
+ // Raised while a late hook calls down the chain and while restoring
+ static thread_local int t_suppressRecording = 0;
+@@ -1006,16 +1006,16 @@ struct CmdListHookConfig
+ 
+ void D3D12Hooks::HookToCommandListLate(ID3D12GraphicsCommandList* commandList)
+ {
+-    if (commandList == nullptr)
++    if (commandList == nullptr || s_lateHooksInstalled.load(std::memory_order_acquire))
+         return;
+ 
+     std::lock_guard<std::mutex> lock(s_lateHookMutex);
+ 
+     // Only try once, a failing transaction shouldn't be retried every frame
+-    if (s_lateHooksInstalled)
++    if (s_lateHooksInstalled.load(std::memory_order_relaxed))
+         return;
+ 
+-    s_lateHooksInstalled = true;
++    s_lateHooksInstalled.store(true, std::memory_order_release);
+ 
+     LoadCmdListHooks(*(PVOID**) commandList, true);
+ 
+diff --git a/OptiScaler/hooks/Streamline_Hooks.cpp b/OptiScaler/hooks/Streamline_Hooks.cpp
+index 73a37a7..5e9b7e9 100644
+--- a/OptiScaler/hooks/Streamline_Hooks.cpp
++++ b/OptiScaler/hooks/Streamline_Hooks.cpp
+@@ -321,6 +321,14 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
+         }
+     }
+ 
++    // To prevent mixed up OTA situations and nvngx_update.exe thread storms on Wine/ARM64EC
++    // (must run BEFORE the DLSSG early return below, and defaults to true on Wine).
++    if (Config::Instance()->DisableOTA.value_or(State::Instance().isRunningOnLinux))
++    {
++        localPref.flags &= ~sl::PreferenceFlags::eAllowOTA;
++        localPref.flags &= ~sl::PreferenceFlags::eLoadDownloadedPlugins;
++    }
++
+     if (State::Instance().activeFgInput == FGInput::DLSSG || State::Instance().activeFgOutput == FGOutput::DLSSG)
+     {
+         std::vector<sl::Feature> localFeaturesToLoad(pref.featuresToLoad, pref.featuresToLoad + pref.numFeaturesToLoad);
+@@ -333,19 +341,6 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
+         return o_slInit(localPref, sdkVersion);
+     }
+ 
+-    // bool hookSetTag =
+-    //     (State::Instance().activeFgInput == FGInput::NvngxFG || State::Instance().activeFgInput == FGInput::DLSSG);
+-
+-    // if (hookSetTag)
+-    //     localPref->flags &= ~(sl::PreferenceFlags::eAllowOTA | sl::PreferenceFlags::eLoadDownloadedPlugins);
+-
+-    // To prevent mixed up OTA situations
+-    if (Config::Instance()->DisableOTA.value_or_default())
+-    {
+-        localPref.flags &= ~sl::PreferenceFlags::eAllowOTA;
+-        localPref.flags &= ~sl::PreferenceFlags::eLoadDownloadedPlugins;
+-    }
+-
+     return o_slInit(localPref, sdkVersion);
+ }
+ 
+diff --git a/OptiScaler/inputs/FG/Upscaler_Inputs_Dx12.cpp b/OptiScaler/inputs/FG/Upscaler_Inputs_Dx12.cpp
+index 10cefb1..fb639f0 100644
+--- a/OptiScaler/inputs/FG/Upscaler_Inputs_Dx12.cpp
++++ b/OptiScaler/inputs/FG/Upscaler_Inputs_Dx12.cpp
+@@ -86,6 +86,11 @@ void UpscalerInputsDx12::UpscaleStart(ID3D12GraphicsCommandList* InCmdList, NVSD
+ {
+     Hudfix_Dx12::SetSkipStatus(true);
+ 
++    auto fg = State::Instance().currentFG;
++
++    if (fg == nullptr || State::Instance().activeFgInput != FGInput::Upscaler || _device == nullptr)
++        return;
++
+     float mvScaleX = 0.0f;
+     float mvScaleY = 0.0f;
+     float jitterX = 0.0f;
+@@ -94,11 +99,6 @@ void UpscalerInputsDx12::UpscaleStart(ID3D12GraphicsCommandList* InCmdList, NVSD
+     // FSR Camera values
+     auto camera = UpscalerInputs::GetCameraValues(*InParameters, feature);
+ 
+-    auto fg = State::Instance().currentFG;
+-
+-    if (fg == nullptr || State::Instance().activeFgInput != FGInput::Upscaler || _device == nullptr)
+-        return;
+-
+     auto fgConstants = UpscalerInputs::GetFGConstants(feature);
+ 
+     fg->EvaluateState(_device, fgConstants);
+diff --git a/OptiScaler/inputs/NVNGX_DLSS_Dx11.cpp b/OptiScaler/inputs/NVNGX_DLSS_Dx11.cpp
+index 1479aca..af1841e 100644
+--- a/OptiScaler/inputs/NVNGX_DLSS_Dx11.cpp
++++ b/OptiScaler/inputs/NVNGX_DLSS_Dx11.cpp
+@@ -615,6 +615,17 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_CreateFeature(ID3D11DeviceContext
+     return NVSDK_NGX_Result_Success;
+ }
+ 
++struct VelaHandleDx11
++{
++    VelaLive::Model model = VelaLive::Model::Unset;
++    int lossy = 1;
++    int npu = 0;
++    int tries = 0;
++    bool noDepthLogged = false;
++    bool fsr4DownLogged = false;
++};
++static ankerl::unordered_dense::map<unsigned int, VelaHandleDx11> velaHandlesDx11;
++
+ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_ReleaseFeature(NVSDK_NGX_Handle* InHandle)
+ {
+     if (!InHandle)
+@@ -673,6 +684,9 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D11_ReleaseFeature(NVSDK_NGX_Handle*
+         }
+     }
+ 
++    VelaLive::ClearFsr4Failed(handleId);
++    velaHandlesDx11.erase(handleId);
++
+     return NVSDK_NGX_Result_Success;
+ }
+ 
+@@ -721,34 +735,20 @@ static void VelaLiveDx11(IFeature_Dx11* feature, unsigned int handleId, NVSDK_NG
+ {
+     State& state = State::Instance();
+ 
+-    struct VelaHandle
+-    {
+-        VelaLive::Model model = VelaLive::Model::Unset;
+-        int lossy = 1;
+-        int npu = 0;
+-        int tries = 0;
+-        bool noDepthLogged = false;
+-    };
+-    static ankerl::unordered_dense::map<unsigned int, VelaHandle> velaHandles;
+     const VelaLive::Values& lv = VelaLive::Poll();
+     const VelaLive::Model m = lv.model;
+     const int lossy = m == VelaLive::Model::Fsr4Lite ? lv.lossy : 1;
+     const int npu = m == VelaLive::Model::Fsr4Lite || VelaLive::IsFsr4Full(m) ? lv.npu : 0;
+     static VelaLive::Model lastModel = VelaLive::Model::Unset;
+-    static bool fsr4DownLogged = false;
+     if (m != lastModel)
+     {
+-        VelaLive::Fsr4Failed() = false;
+-        fsr4DownLogged = false;
++        VelaLive::ClearAllFsr4Failed();
++        for (auto& kv : velaHandlesDx11)
++            kv.second.fsr4DownLogged = false;
+         lastModel = m;
+     }
+     const bool isFsr4 = VelaLive::IsFsr4Full(m) || m == VelaLive::Model::Fsr4Lite;
+-    const bool fsr4Down = isFsr4 && VelaLive::Fsr4Failed();
+-    if (fsr4Down && !fsr4DownLogged)
+-    {
+-        fsr4DownLogged = true;
+-        LOG_WARN("Vela live: {0} cannot run in this game; SGSR 2 instead", VelaLive::ModelName(m));
+-    }
++    const bool fsr4Down = isFsr4 && VelaLive::IsFsr4Failed(handleId);
+     ID3D11Resource* velaDepth = nullptr;
+     if (InParameters->Get(NVSDK_NGX_Parameter_Depth, &velaDepth) != NVSDK_NGX_Result_Success)
+         InParameters->Get(NVSDK_NGX_Parameter_Depth, (void**) &velaDepth);
+@@ -759,8 +759,14 @@ static void VelaLiveDx11(IFeature_Dx11* feature, unsigned int handleId, NVSDK_NG
+                           : isFsr4                                           ? Upscaler::SGSR3_on12
+                           : iniUp == Upscaler::SGSR3_on12                    ? Upscaler::SGSR2_on12
+                                                                              : iniUp;
+-    const bool seen = velaHandles.contains(handleId);
+-    auto& h = velaHandles[handleId];
++    const bool seen = velaHandlesDx11.contains(handleId);
++    auto& h = velaHandlesDx11[handleId];
++    if (fsr4Down && !h.fsr4DownLogged)
++    {
++        h.fsr4DownLogged = true;
++        LOG_WARN("Vela live: handle {0}: {1} cannot run on this context; SGSR 2 instead", handleId,
++                 VelaLive::ModelName(m));
++    }
+     if (noDepth && !h.noDepthLogged)
+     {
+         h.noDepthLogged = true;
+diff --git a/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp b/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
+index 1e14f84..7082717 100644
+--- a/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
++++ b/OptiScaler/inputs/NVNGX_DLSS_Dx12.cpp
+@@ -24,10 +24,42 @@
+ #include "detours/detours.h"
+ #include <ankerl/unordered_dense.h>
+ #include <misc/IdentifyGpu.h>
++#include <upscalers/sgsr3/Dx12Unwrap.h>
+ #include <upscalers/sgsr3/VelaLive.h>
+ 
+ static ankerl::unordered_dense::map<unsigned int, ContextData<IFeature_Dx12>> Dx12Contexts;
+ static std::unordered_map<unsigned int, NVSDK_NGX_Feature> HandleToFeature;
++static std::atomic<uint32_t> fgHandleCount { 0 };
++
++static void RecordHandleFeature(unsigned int id, NVSDK_NGX_Feature feat)
++{
++    auto it = HandleToFeature.find(id);
++    if (it != HandleToFeature.end())
++    {
++        if (it->second == NVSDK_NGX_Feature_FrameGeneration && feat != NVSDK_NGX_Feature_FrameGeneration)
++            fgHandleCount.fetch_sub(1, std::memory_order_relaxed);
++        else if (it->second != NVSDK_NGX_Feature_FrameGeneration && feat == NVSDK_NGX_Feature_FrameGeneration)
++            fgHandleCount.fetch_add(1, std::memory_order_relaxed);
++        it->second = feat;
++    }
++    else
++    {
++        HandleToFeature.emplace(id, feat);
++        if (feat == NVSDK_NGX_Feature_FrameGeneration)
++            fgHandleCount.fetch_add(1, std::memory_order_relaxed);
++    }
++}
++
++static void EraseHandleFeature(unsigned int id)
++{
++    auto it = HandleToFeature.find(id);
++    if (it != HandleToFeature.end())
++    {
++        if (it->second == NVSDK_NGX_Feature_FrameGeneration)
++            fgHandleCount.fetch_sub(1, std::memory_order_relaxed);
++        HandleToFeature.erase(it);
++    }
++}
+ 
+ static ID3D12Device* D3D12Device = nullptr;
+ 
+@@ -123,6 +155,17 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_Init_Ext(unsigned long long InApp
+     if (InFeatureInfo != nullptr && InSDKVersion > 0x0000013)
+         State::Instance().NVNGX_Logger = InFeatureInfo->LoggingInfo;
+ 
++    ID3D12Device* realInitDev = nullptr;
++    {
++        VelaDx12::UnwrappedDx12<ID3D12Device> unwrapped(InDevice);
++        realInitDev = unwrapped.get();
++        if (unwrapped.wrapped)
++            LOG_INFO("NVSDK_NGX_D3D12_Init_Ext: unwrapped proxy ID3D12Device {:X} -> {:X}", (size_t) InDevice,
++                     (size_t) realInitDev);
++    }
++    if (realInitDev != nullptr)
++        InDevice = realInitDev;
++
+     if (State::Instance().nvngxDx12Inited && InDevice == D3D12Device && !_d3d12DeviceDestroyed)
+     {
+         LOG_WARN("NVNGX already inited");
+@@ -200,6 +243,17 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_Init(unsigned long long InApplica
+         }
+     }
+ 
++    ID3D12Device* realInitDev = nullptr;
++    {
++        VelaDx12::UnwrappedDx12<ID3D12Device> unwrapped(InDevice);
++        realInitDev = unwrapped.get();
++        if (unwrapped.wrapped)
++            LOG_INFO("NVSDK_NGX_D3D12_Init_Ext: unwrapped proxy ID3D12Device {:X} -> {:X}", (size_t) InDevice,
++                     (size_t) realInitDev);
++    }
++    if (realInitDev != nullptr)
++        InDevice = realInitDev;
++
+     if (State::Instance().nvngxDx12Inited && InDevice == D3D12Device && !_d3d12DeviceDestroyed)
+     {
+         LOG_WARN("NVNGX already inited");
+@@ -268,6 +322,17 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_Init_ProjectID(const char* InProj
+     State::Instance().NVNGX_Engine = InEngineType;
+     State::Instance().NVNGX_EngineVersion = std::string(InEngineVersion);
+ 
++    ID3D12Device* realInitDev = nullptr;
++    {
++        VelaDx12::UnwrappedDx12<ID3D12Device> unwrapped(InDevice);
++        realInitDev = unwrapped.get();
++        if (unwrapped.wrapped)
++            LOG_INFO("NVSDK_NGX_D3D12_Init_Ext: unwrapped proxy ID3D12Device {:X} -> {:X}", (size_t) InDevice,
++                     (size_t) realInitDev);
++    }
++    if (realInitDev != nullptr)
++        InDevice = realInitDev;
++
+     if (State::Instance().nvngxDx12Inited && InDevice == D3D12Device && !_d3d12DeviceDestroyed)
+     {
+         LOG_WARN("NVNGX already inited");
+@@ -296,6 +361,17 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_Init_with_ProjectID(
+     State::Instance().NVNGX_Engine = InEngineType;
+     State::Instance().NVNGX_EngineVersion = std::string(InEngineVersion);
+ 
++    ID3D12Device* realInitDev = nullptr;
++    {
++        VelaDx12::UnwrappedDx12<ID3D12Device> unwrapped(InDevice);
++        realInitDev = unwrapped.get();
++        if (unwrapped.wrapped)
++            LOG_INFO("NVSDK_NGX_D3D12_Init_Ext: unwrapped proxy ID3D12Device {:X} -> {:X}", (size_t) InDevice,
++                     (size_t) realInitDev);
++    }
++    if (realInitDev != nullptr)
++        InDevice = realInitDev;
++
+     if (State::Instance().nvngxDx12Inited && InDevice == D3D12Device && !_d3d12DeviceDestroyed)
+     {
+         LOG_WARN("NVNGX already inited");
+@@ -611,8 +687,11 @@ static Upscaler GetUpscalerBackend()
+ 
+ static bool EnsureD3D12Device(ID3D12GraphicsCommandList* cmdList)
+ {
++    VelaDx12::UnwrappedDx12<ID3D12GraphicsCommandList> realCl(cmdList);
++    ID3D12GraphicsCommandList* targetCl = realCl ? realCl.get() : cmdList;
++
+     ID3D12Device* cmdListDevice = nullptr;
+-    if (FAILED(cmdList->GetDevice(IID_PPV_ARGS(&cmdListDevice))) || !cmdListDevice)
++    if (FAILED(targetCl->GetDevice(IID_PPV_ARGS(&cmdListDevice))) || !cmdListDevice)
+     {
+         if (D3D12Device)
+             return true;
+@@ -621,8 +700,17 @@ static bool EnsureD3D12Device(ID3D12GraphicsCommandList* cmdList)
+         return false;
+     }
+ 
++    // Unwrap Streamline / ReShade COM proxies so a proxy device (e.g. Frostbite direct FSR2 call
++    // on a Streamline-wrapped command list) never clobbers the real underlying vkd3d-proton D3D12Device.
++    ID3D12Device* realDev = nullptr;
++    {
++        VelaDx12::UnwrappedDx12<ID3D12Device> unwrappedDev(cmdListDevice);
++        realDev = unwrappedDev.get();
++    }
+     // Not owned, like the device from Init
+     cmdListDevice->Release();
++    if (realDev != nullptr)
++        cmdListDevice = realDev;
+ 
+     // Features have to be created on the device of the command list they're evaluated with
+     if (D3D12Device != cmdListDevice)
+@@ -641,6 +729,22 @@ static bool EnsureD3D12Device(ID3D12GraphicsCommandList* cmdList)
+ // game's own NGX call: DLSS, through Streamline when sl.dlss.dll is loaded)
+ static ankerl::unordered_dense::map<unsigned int, std::string> velaHandleApi;
+ 
++struct VelaHandleDx12
++{
++    VelaLive::Model model = VelaLive::Model::Unset;
++    int lossy = 1;
++    int npu = 0;
++    int tries = 0;
++    bool noDepthLogged = false;
++    bool fsr4DownLogged = false;
++};
++struct VelaSubDx12
++{
++    unsigned int w = 0, h = 0, held = 0;
++};
++static ankerl::unordered_dense::map<unsigned int, VelaHandleDx12> velaHandlesDx12;
++static ankerl::unordered_dense::map<unsigned int, VelaSubDx12> velaSubsDx12;
++
+ static std::string VelaCreateApiName()
+ {
+     const auto& api = State::Instance().velaCreateApi;
+@@ -763,7 +867,7 @@ static NVSDK_NGX_Result TryCreateOptiFeature(ID3D12GraphicsCommandList* InCmdLis
+     // Record feature type by handleId before publishing *OutHandle, and ALWAYS allocate a fresh
+     // NVSDK_NGX_Handle after feature->Init() completes. OutHandle is an out-only parameter in NGX
+     // and callers (e.g. Unity NVUnityPlugin) may pass an uninitialized/stale pointer in *OutHandle.
+-    HandleToFeature[handleId] = InFeatureID;
++    RecordHandleFeature(handleId, InFeatureID);
+     *OutHandle = new NVSDK_NGX_Handle { handleId };
+ 
+     return NVSDK_NGX_Result_Success;
+@@ -807,7 +911,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsComma
+         if (*OutHandle)
+         {
+             LOG_INFO("Created modded DLSSG feature with HandleId: {}", (*OutHandle)->Id);
+-            HandleToFeature[(*OutHandle)->Id] = InFeatureID;
++            RecordHandleFeature((*OutHandle)->Id, InFeatureID);
+         }
+ 
+         return res;
+@@ -826,7 +930,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsComma
+             if (*OutHandle)
+             {
+                 LOG_INFO("Native CreateFeature success, HandleId: {}", (*OutHandle)->Id);
+-                HandleToFeature[(*OutHandle)->Id] = InFeatureID;
++                RecordHandleFeature((*OutHandle)->Id, InFeatureID);
+             }
+             else
+             {
+@@ -869,6 +973,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_Handle*
+     // OptiScaler handles start after this offset. If it's outside this range, it doesn't belong to OptiScaler.
+     if (handleId < DLSS_MOD_ID_OFFSET)
+     {
++        EraseHandleFeature(handleId);
+         if (Config::Instance()->DLSSEnabled.value_or_default() && NVNGXProxy::D3D12_ReleaseFeature() != nullptr)
+         {
+             if (!shutdown)
+@@ -893,10 +998,17 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_ReleaseFeature(NVSDK_NGX_Handle*
+     // Clean up OptiScaler feature with framegen
+     else if (State::Instance().activeFgNvngx != FGNvngxReplacement::None && handleId >= NVNGX_PROVIDER_ID_OFFSET)
+     {
++        EraseHandleFeature(handleId);
+         LOG_INFO("D3D12_ReleaseFeature modded DLSSG with HandleId: {0}", handleId);
+         return Nvngx_FG::D3D12_ReleaseFeature(InHandle);
+     }
+ 
++    EraseHandleFeature(handleId);
++    VelaLive::ClearFsr4Failed(handleId);
++    velaHandlesDx12.erase(handleId);
++    velaSubsDx12.erase(handleId);
++    velaHandleApi.erase(handleId);
++
+     // Remove feature from context map
+     if (auto it = Dx12Contexts.find(handleId); it != Dx12Contexts.end())
+     {
+@@ -1166,40 +1278,25 @@ static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdL
+     // re-creates every handle once, and a backend that keeps failing is tried at most twice per model
+     if (feature != nullptr && !state.changeBackend[handleId])
+     {
+-        struct VelaHandle
+-        {
+-            VelaLive::Model model = VelaLive::Model::Unset;
+-            int lossy = 1;
+-            int npu = 0;
+-            int tries = 0;
+-            bool noDepthLogged = false;
+-        };
+-        static ankerl::unordered_dense::map<unsigned int, VelaHandle> velaHandles;
+         const VelaLive::Values& lv = VelaLive::Poll();
+         const VelaLive::Model m = lv.model;
+         const int lossy = m == VelaLive::Model::Fsr4Lite ? lv.lossy : 1;
+         // Vela 0.8.3: the NPU also for the full FSR 4.1.1 model (graph nf4_exact)
+         const int npu = m == VelaLive::Model::Fsr4Lite || VelaLive::IsFsr4Full(m) ? lv.npu : 0;  // FF2: and fsr4fast
+-        // Vela 0.8.13: fsr4 / fsr4lite run on the SGSR 3 feature (its FSR 4 VK bridge); when that cannot run here the
+-        // handles go to SGSR 2 (one line); Vela AI / Vela SR are no longer offered, an ini asking for SGSR 3 alone
+-        // (no live file) gets SGSR 2 too
++        // Vela 0.8.13 / v0.21.0: per-handle FSR 4 failure tracking so a failing secondary handle never poisons
++        // other working handles in the same game; changing models clears all per-handle failure state.
+         static VelaLive::Model lastModel = VelaLive::Model::Unset;
+-        static bool fsr4DownLogged = false;
+         if (m != lastModel)
+         {
+-            VelaLive::Fsr4Failed() = false;
+-            fsr4DownLogged = false;
++            VelaLive::ClearAllFsr4Failed();
++            for (auto& kv : velaHandlesDx12)
++                kv.second.fsr4DownLogged = false;
+             lastModel = m;
+         }
+         // FF2 (0.8.16): fsr4fast is its own model, so fsr4 <-> fsr4fast re-creates every handle (h.model != m below) and the
+         // provider reads the new mode at that context create
+         const bool isFsr4 = VelaLive::IsFsr4Full(m) || m == VelaLive::Model::Fsr4Lite;
+-        const bool fsr4Down = isFsr4 && VelaLive::Fsr4Failed();
+-        if (fsr4Down && !fsr4DownLogged)
+-        {
+-            fsr4DownLogged = true;
+-            LOG_WARN("Vela live: {0} cannot run in this game; SGSR 2 instead", VelaLive::ModelName(m));
+-        }
++        const bool fsr4Down = isFsr4 && VelaLive::IsFsr4Failed(handleId);
+         // Vela 0.8.22: a context with no depth buffer (Manor Lords: a service context next to the real one) cannot feed
+         // FSR 4. SGSR 2 for this handle only, the game's other contexts still try FSR 4. Read every frame: a handle that
+         // gets depth later goes to FSR 4, inside the limit on tries below
+@@ -1244,8 +1341,15 @@ static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdL
+                               : isFsr4                                ? Upscaler::SGSR3
+                               : iniUp == Upscaler::SGSR3              ? Upscaler::SGSR2
+                                                                       : iniUp;
+-        const bool seen = velaHandles.contains(handleId);
+-        auto& h = velaHandles[handleId];
++        const bool seen = velaHandlesDx12.contains(handleId);
++        auto& h = velaHandlesDx12[handleId];
++        if (fsr4Down && !h.fsr4DownLogged)
++        {
++            h.fsr4DownLogged = true;
++            const auto api = velaHandleApi.find(handleId);
++            LOG_WARN("Vela live: handle {0} ({1} input): {2} cannot run on this context; SGSR 2 instead", handleId,
++                     api != velaHandleApi.end() ? api->second : std::string("unknown"), VelaLive::ModelName(m));
++        }
+         if (noDepth && !h.noDepthLogged)
+         {
+             h.noDepthLogged = true;
+@@ -1291,26 +1395,26 @@ static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdL
+     if (feature != nullptr && !state.changeBackend[handleId] &&
+         (feature->GetUpscalerType() == Upscaler::SGSR3 || feature->GetUpscalerType() == Upscaler::SGSR2))
+     {
+-        struct VelaSub
+-        {
+-            unsigned int w = 0, h = 0, held = 0;
+-        };
+-        static ankerl::unordered_dense::map<unsigned int, VelaSub> velaSubs;
+-        auto& vs = velaSubs[handleId];
++        auto& vs = velaSubsDx12[handleId];
+         unsigned int sw = 0, sh = 0;
+         if (InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &sw) == NVSDK_NGX_Result_Success &&
+             InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &sh) == NVSDK_NGX_Result_Success &&
+-            sw > 0 && sh > 0 && (sw != feature->RenderWidth() || sh != feature->RenderHeight()))
++            sw > 0 && sh > 0 && (sw != feature->RenderWidth() || sh != feature->RenderHeight()) &&
++            !feature->SupportsDynamicSubrect(sw, sh))
+         {
+             vs.held = (sw == vs.w && sh == vs.h) ? vs.held + 1 : 0;
+             vs.w = sw;
+             vs.h = sh;
+             if (vs.held == 30)
+             {
+-                LOG_INFO("Vela live: the game draws {0}x{1}, {2} made for {3}x{4}: re-created", sw, sh, feature->Name(),
+-                         feature->RenderWidth(), feature->RenderHeight());
+-                VelaLive::SubW = sw;
+-                VelaLive::SubH = sh;
++                const bool growOnly = feature->GetUpscalerType() == Upscaler::SGSR3 &&
++                                      (sw > feature->RenderWidth() || sh > feature->RenderHeight());
++                const unsigned int targetW = growOnly ? std::max(feature->RenderWidth(), sw) : sw;
++                const unsigned int targetH = growOnly ? std::max(feature->RenderHeight(), sh) : sh;
++                LOG_INFO("Vela live: the game draws {0}x{1}, {2} made for {3}x{4}: re-created at {5}x{6}", sw, sh,
++                         feature->Name(), feature->RenderWidth(), feature->RenderHeight(), targetW, targetH);
++                VelaLive::SubW = targetW;
++                VelaLive::SubH = targetH;
+                 state.newBackend = feature->GetUpscalerType();
+                 state.changeBackend[handleId] = true;
+             }
+@@ -1439,10 +1543,10 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_D3D12_EvaluateFeature(ID3D12GraphicsCom
+     const State& state = State::Instance();
+     const Config& cfg = *Config::Instance();
+ 
+-    auto feature = HandleToFeature[handleId];
++    auto itFeat = HandleToFeature.find(handleId);
++    auto feature = (itFeat != HandleToFeature.end()) ? itFeat->second : NVSDK_NGX_Feature {};
+     static size_t evalWithoutFG = 0;
+-    bool fgCreated = std::any_of(HandleToFeature.begin(), HandleToFeature.end(),
+-                                 [](const auto& pair) { return pair.second == NVSDK_NGX_Feature_FrameGeneration; });
++    const bool fgCreated = fgHandleCount.load(std::memory_order_relaxed) > 0;
+ 
+     static std::optional<float> lastDlssgCameraNear {};
+     static std::optional<float> lastDlssgCameraFar {};
+diff --git a/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp b/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
+index f33bb72..7961595 100644
+--- a/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
++++ b/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
+@@ -871,6 +871,15 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_CreateFeature(VkCommandBuffer In
+     return NVSDK_NGX_VULKAN_CreateFeature1(vkDevice, InCmdBuffer, InFeatureID, InParameters, OutHandle);
+ }
+ 
++struct VelaHandleVk
++{
++    VelaLive::Model model = VelaLive::Model::Unset;
++    int tries = 0;
++    bool formatsLogged = false;
++    bool fsr4Logged = false;
++};
++static ankerl::unordered_dense::map<unsigned int, VelaHandleVk> velaHandlesVk;
++
+ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_ReleaseFeature(NVSDK_NGX_Handle* InHandle)
+ {
+     if (!InHandle)
+@@ -919,6 +928,8 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_ReleaseFeature(NVSDK_NGX_Handle*
+     }
+ 
+     State::Instance().rrHandles.erase(handleId);
++    VelaLive::ClearFsr4Failed(handleId);
++    velaHandlesVk.erase(handleId);
+ 
+     std::this_thread::sleep_for(std::chrono::milliseconds(500));
+ 
+@@ -1032,38 +1043,31 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer
+     if (contextData->feature != nullptr && !state.changeBackend[handleId])
+     {
+         auto* feature = contextData->feature.get();
+-        struct VelaHandleVk
+-        {
+-            VelaLive::Model model = VelaLive::Model::Unset;
+-            int tries = 0;
+-            bool formatsLogged = false;
+-        };
+-        static ankerl::unordered_dense::map<unsigned int, VelaHandleVk> velaHandles;
+         const VelaLive::Model m = VelaLive::Poll().model;
+         static VelaLive::Model lastModel = VelaLive::Model::Unset;
+-        static bool fsr4Logged = false;
+         if (m != lastModel)
+         {
+-            fsr4Logged = false;
++            for (auto& kv : velaHandlesVk)
++                kv.second.fsr4Logged = false;
+             lastModel = m;
+-            VelaLive::Fsr4Failed() = false; // 0050: a model change tries FSR 4 again (as the D3D12 path)
++            VelaLive::ClearAllFsr4Failed(); // 0050 / v0.21.0: a model change tries FSR 4 again (as the D3D12 path)
+         }
+         const bool isFsr4 = VelaLive::IsFsr4Full(m) || m == VelaLive::Model::Fsr4Lite;
+-        const bool fsr4Down = isFsr4 && VelaLive::Fsr4Failed();
+-        if (fsr4Down && !fsr4Logged)
+-        {
+-            fsr4Logged = true;
+-            LOG_WARN("Vela live: {0} cannot run in this Vulkan game (FSR 4 is not available here, reason logged above); SGSR 2 instead",
+-                     VelaLive::ModelName(m));
+-        }
++        const bool fsr4Down = isFsr4 && VelaLive::IsFsr4Failed(handleId);
+         const Upscaler iniUp = Config::Instance()->VulkanUpscaler.value_or_default();
+         const Upscaler want = m == VelaLive::Model::Sgsr2 || fsr4Down ? Upscaler::SGSR2
+                               : isFsr4                                ? Upscaler::SGSR3 // 0050: Fsr4FeatureVk
+                               : VelaLive::IsFfx(m)                  ? Upscaler::FFX // fsr3 and dittosr
+                               : iniUp == Upscaler::SGSR3            ? Upscaler::SGSR2
+                                                                     : iniUp;
+-        const bool seen = velaHandles.contains(handleId);
+-        auto& h = velaHandles[handleId];
++        const bool seen = velaHandlesVk.contains(handleId);
++        auto& h = velaHandlesVk[handleId];
++        if (fsr4Down && !h.fsr4Logged)
++        {
++            h.fsr4Logged = true;
++            LOG_WARN("Vela live: handle {0}: {1} cannot run on this Vulkan context (FSR 4 is not available here, reason logged above); SGSR 2 instead",
++                     handleId, VelaLive::ModelName(m));
++        }
+         if (!h.formatsLogged)
+         {
+             // which formats the game hands (FSR 4 on Vulkan will take RGBA16F / R11G11B10F / E5B9G9R9 colour only)
+diff --git a/OptiScaler/misc/DeferredRelease.cpp b/OptiScaler/misc/DeferredRelease.cpp
+index ef02923..f0a0f04 100644
+--- a/OptiScaler/misc/DeferredRelease.cpp
++++ b/OptiScaler/misc/DeferredRelease.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include <State.h>
+ 
++#include <atomic>
+ #include <mutex>
+ #include <vector>
+ 
+@@ -24,7 +25,8 @@ struct Entry
+ 
+ std::mutex mutex;
+ std::vector<Entry> entries;
+-uint64_t presentCounter = 0;
++std::atomic<uint64_t> presentCounter { 0 };
++std::atomic<uint32_t> pendingCount { 0 };
+ } // namespace
+ 
+ void DeferredRelease::Enqueue(std::function<void()> destroy, uint64_t owner)
+@@ -37,7 +39,9 @@ void DeferredRelease::Enqueue(std::function<void()> destroy, uint64_t owner)
+         return;
+ 
+     std::lock_guard lock(mutex);
+-    entries.push_back({ std::move(destroy), owner, presentCounter, std::chrono::steady_clock::now() });
++    entries.push_back({ std::move(destroy), owner, presentCounter.load(std::memory_order_relaxed),
++                        std::chrono::steady_clock::now() });
++    pendingCount.store(static_cast<uint32_t>(entries.size()), std::memory_order_release);
+ }
+ 
+ void DeferredRelease::DropOwnersExcept(const std::unordered_set<uint64_t>& keep)
+@@ -46,6 +50,7 @@ void DeferredRelease::DropOwnersExcept(const std::unordered_set<uint64_t>& keep)
+ 
+     const auto dropped =
+         std::erase_if(entries, [&keep](const Entry& entry) { return entry.owner != 0 && !keep.contains(entry.owner); });
++    pendingCount.store(static_cast<uint32_t>(entries.size()), std::memory_order_release);
+ 
+     if (dropped > 0)
+         LOG_WARN("Dropped {} deferred objects of a previous device", dropped);
+@@ -72,6 +77,7 @@ void DeferredRelease::ReleaseOwner(uint64_t owner)
+                               ready.push_back(std::move(entry.destroy));
+                               return true;
+                           });
++            pendingCount.store(static_cast<uint32_t>(entries.size()), std::memory_order_release);
+         }
+ 
+         if (ready.empty())
+@@ -92,16 +98,23 @@ static void ReleaseReady(bool present)
+     if (State::Instance().isShuttingDown)
+         return;
+ 
++    const uint64_t curPresent = present
++        ? (presentCounter.fetch_add(1, std::memory_order_relaxed) + 1)
++        : presentCounter.load(std::memory_order_relaxed);
++
++    if (pendingCount.load(std::memory_order_acquire) == 0)
++        return;
++
+     std::vector<std::function<void()>> ready;
+ 
+     {
+         std::lock_guard lock(mutex);
+ 
+-        if (present)
+-            presentCounter++;
+-
+         if (entries.empty())
++        {
++            pendingCount.store(0, std::memory_order_release);
+             return;
++        }
+ 
+         const auto now = std::chrono::steady_clock::now();
+ 
+@@ -109,7 +122,7 @@ static void ReleaseReady(bool present)
+                       [&](Entry& entry)
+                       {
+                           const auto age = now - entry.time;
+-                          const bool presentsPassed = presentCounter - entry.present >= MinPresents && age >= MinAge;
++                          const bool presentsPassed = curPresent - entry.present >= MinPresents && age >= MinAge;
+ 
+                           // Presents are only counted when the swapchain is hooked
+                           if (!presentsPassed && age < FallbackAge)
+@@ -118,6 +131,7 @@ static void ReleaseReady(bool present)
+                           ready.push_back(std::move(entry.destroy));
+                           return true;
+                       });
++        pendingCount.store(static_cast<uint32_t>(entries.size()), std::memory_order_release);
+     }
+ 
+     for (auto& destroy : ready)
+diff --git a/OptiScaler/misc/GameConfigs.cpp b/OptiScaler/misc/GameConfigs.cpp
+index 0540b9b..2239b68 100644
+--- a/OptiScaler/misc/GameConfigs.cpp
++++ b/OptiScaler/misc/GameConfigs.cpp
+@@ -711,7 +711,7 @@ const std::vector<GameConfig> gameConfigs = {
+ 
+     // SL spoof enough to unlock everything DLSS/No spoof needed for DLSS inputs
+     //
+-    // Crysis 3 Remastered, Warhammer 40,000: Darktide, Rise of the Ronin, DYNASTY WARRIORS: ORIGINS, Crysis Remastered,
++    // Crysis 3 Remastered, Warhammer 40,000: Darktide, Rise of the Ronin, DYNASTY WARRIORS: ORIGINS, Wo Long: Fallen Dynasty, Crysis Remastered,
+     // Crysis 2 Remastered, Sekiro: Shadows Die Twice (SekiroTSR mod required for upscalers), God of War (2018),
+     // Europa Universalis V, Need for Speed Unbound, Deathloop, FINAL FANTASY VII REMAKE INTERGRADE (Luma mod required
+     // for upscalers), Farming Simulator 2025, Nioh 3, FATAL FRAME II: Crimson Butterfly REMAKE, MOUSE: P.I. For Hire,
+@@ -721,6 +721,7 @@ const std::vector<GameConfig> gameConfigs = {
+                   "darktide.exe",
+                   "ronin.exe",
+                   "dworigins.exe",
++                  "wolong.exe",
+                   "crysisremastered.exe",
+                   "crysis2remastered.exe",
+                   "sekiro.exe",
+diff --git a/OptiScaler/spoofing/Vulkan_Spoofing.cpp b/OptiScaler/spoofing/Vulkan_Spoofing.cpp
+index d86d902..4c7e8d3 100644
+--- a/OptiScaler/spoofing/Vulkan_Spoofing.cpp
++++ b/OptiScaler/spoofing/Vulkan_Spoofing.cpp
+@@ -577,6 +577,9 @@ struct VulkanDeviceFeatureState::Impl
+     VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR fifoLatestReady {
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR
+     };
++    VkPhysicalDeviceAntiLagFeaturesAMD antiLag {
++        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD
++    };
+ 
+     Impl(VkDeviceCreateInfo* pCreateInfo, PFN_vkGetPhysicalDeviceFeatures2 getFeatures2)
+         : pCreateInfo(pCreateInfo), getFeatures2(getFeatures2)
+@@ -596,7 +599,7 @@ struct VulkanDeviceFeatureState::Impl
+             CopyFeatureChain(pCreateInfo->pNext, features2, vulkan12Features, vulkan13Features, shaderFloat16Int8,
+                              storage8Bit, descriptorIndexing, bufferDeviceAddress, vulkanMemoryModel, synchronization2,
+                              subgroupSizeControl, timelineSemaphore, descriptorBuffer, shaderFloat8, cooperativeMatrix,
+-                             cooperativeMatrix2, computeShaderDerivatives, integerDotProduct, fifoLatestReady);
++                             cooperativeMatrix2, computeShaderDerivatives, integerDotProduct, fifoLatestReady, antiLag);
+     }
+ 
+     bool CanUpgradeExtBufferDeviceAddress(VkPhysicalDevice physicalDevice)
+@@ -903,6 +906,12 @@ struct VulkanDeviceFeatureState::Impl
+             HasExtension(pCreateInfo, VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME))
+             EnableFeatureStruct(pCreateInfo, getFeatures2, physicalDevice, modifiedFeatures, fifoLatestReady,
+                                 &VkPhysicalDevicePresentModeFifoLatestReadyFeaturesKHR::presentModeFifoLatestReady);
++
++        // Upstream bb537f52: enable VkPhysicalDeviceAntiLagFeaturesAMD::antiLag when VK_AMD_anti_lag is active
++        // (required on Mesa 26.3.1+ where calling vkAntiLagUpdateAMD without the feature enabled crashes).
++        if (HasExtension(pCreateInfo, VK_AMD_ANTI_LAG_EXTENSION_NAME))
++            EnableFeatureStruct(pCreateInfo, getFeatures2, physicalDevice, modifiedFeatures, antiLag,
++                                &VkPhysicalDeviceAntiLagFeaturesAMD::antiLag);
+     }
+ 
+     void EnableFeatures(VkPhysicalDevice physicalDevice)
+@@ -1259,7 +1268,7 @@ VkResult VulkanSpoofing::hkvkCreateDevice(VkPhysicalDevice physicalDevice, VkDev
+         !addExtension(VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME))
+         addExtension(VK_EXT_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME);
+ 
+-    if (State::Instance().vkAntiLagSupported)
++    if (State::Instance().vkAntiLagSupported && featureState != nullptr)
+     {
+         LOG_INFO("Adding AntiLag extension");
+         addExtension(VK_AMD_ANTI_LAG_EXTENSION_NAME);
+diff --git a/OptiScaler/upscalers/IFeature.h b/OptiScaler/upscalers/IFeature.h
+index 24fe1b1..709f394 100644
+--- a/OptiScaler/upscalers/IFeature.h
++++ b/OptiScaler/upscalers/IFeature.h
+@@ -230,6 +230,7 @@ class IFeature
+     virtual bool SharpenEnabled() { return _initFlags.SharpenEnabled; }
+ 
+     virtual bool CallsUpscalerEndByItself() { return false; }
++    virtual bool SupportsDynamicSubrect(uint32_t rw, uint32_t rh) const { return false; }
+ 
+     IFeature(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters) { SetHandle(InHandleId); }
+ 
+diff --git a/OptiScaler/upscalers/IFeature_Dx12.cpp b/OptiScaler/upscalers/IFeature_Dx12.cpp
+index 65a4a5a..ba82440 100644
+--- a/OptiScaler/upscalers/IFeature_Dx12.cpp
++++ b/OptiScaler/upscalers/IFeature_Dx12.cpp
+@@ -332,14 +332,13 @@ bool IFeature_Dx12::Init(ID3D12Device* InDevice, ID3D12GraphicsCommandList* InCo
+             Config::Instance()->ShortcutKey.value_or_default() != -1 && (Imgui == nullptr || Imgui.get() == nullptr))
+             Imgui = std::make_unique<Menu_Dx12>(Util::GetProcessWindow(), InDevice);
+ 
+-        OutputScaler = std::make_unique<OS_Dx12>("Output Scaling", InDevice, (TargetWidth() < DisplayWidth()));
+-        RCAS = std::make_unique<RCAS_Dx12>("RCAS", InDevice);
+-        // DLSS/DLSSD take the bias mask as is
+-        if (GetUpscalerType() != Upscaler::DLSS && GetUpscalerType() != Upscaler::DLSSD)
++        // Lazy-allocate OutputScaler, RCAS, Magnifier, and UpscalerTime on first actual use to avoid
++        // shader compilation and VRAM waste on feature creation/DRS recreates.
++        // DLSS/DLSSD/SGSR2/SGSR3 never use Bias_Dx12.
++        const auto upscaler = GetUpscalerType();
++        if (upscaler != Upscaler::DLSS && upscaler != Upscaler::DLSSD && upscaler != Upscaler::SGSR2 &&
++            upscaler != Upscaler::SGSR2_on12 && upscaler != Upscaler::SGSR3 && upscaler != Upscaler::SGSR3_on12)
+             Bias = std::make_unique<Bias_Dx12>("Bias", InDevice);
+-        Magnifier = std::make_unique<Magnifier_Dx12>("Magnifier", InDevice);
+-
+-        UpscalerTime = std::make_unique<GpuTime_Dx12>(InDevice);
+     }
+ 
+     return result;
+@@ -389,14 +388,24 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+         useRcas = true;
+     }
+ 
+-    if (!RCAS->IsInit())
+-        useRcas = false;
++    if (useRcas)
++    {
++        if (RCAS == nullptr)
++            RCAS = std::make_unique<RCAS_Dx12>("RCAS", Device);
++        if (!RCAS->IsInit())
++            useRcas = false;
++    }
+ 
+     bool useOutputScaling =
+         Config::Instance()->OutputScalingEnabled.value_or_default() && (LowResMV() || RenderWidth() == DisplayWidth());
+ 
+-    if (!OutputScaler->IsInit())
+-        useOutputScaling = false;
++    if (useOutputScaling)
++    {
++        if (OutputScaler == nullptr)
++            OutputScaler = std::make_unique<OS_Dx12>("Output Scaling", Device, (TargetWidth() < DisplayWidth()));
++        if (!OutputScaler->IsInit())
++            useOutputScaling = false;
++    }
+ 
+     // Smaller upscale sizes run at the max one, padded inputs and the upscale size cropped from the output
+     PadRestore padRestore;
+@@ -464,13 +473,13 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+         InParameters->Set(NVSDK_NGX_Parameter_Output, gameOutput);
+     };
+ 
+-    // Order is important as that's the order of shader dispatch
+-    std::vector<ShaderPass> pipeline;
++    // Order is important as that's the order of shader dispatch (fixed stack array avoids per-frame heap allocs)
++    ShaderPass pipeline[5];
++    size_t pipelineCount = 0;
+ 
+     if (useOutputScaling)
+     {
+-        pipeline.push_back(
+-            { // Setup
++        pipeline[pipelineCount++] = { // Setup
+               [&](ID3D12Resource* nextOutput) -> ID3D12Resource*
+               {
+                   if (OutputScaler->CreateBufferResource(Device, nextOutput, TargetWidth(), TargetHeight(),
+@@ -495,14 +504,13 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+                       return false;
+                   }
+                   return true;
+-              } });
++              } };
+     }
+ 
+     _actualSharpness.reset();
+     if (useRcas)
+     {
+-        pipeline.push_back(
+-            { // Setup
++        pipeline[pipelineCount++] = { // Setup
+               [&](ID3D12Resource* nextOutput) -> ID3D12Resource*
+               {
+                   // Same checks as Dispatch, a skipped pass must not take over the output
+@@ -574,13 +582,18 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+                       return false;
+                   }
+                   return true;
+-              } });
++              } };
++    }
++
++    if (Config::Instance()->MagnifierEnabled.value_or_default())
++    {
++        if (Magnifier == nullptr)
++            Magnifier = std::make_unique<Magnifier_Dx12>("Magnifier", Device);
+     }
+ 
+-    if (Magnifier->ShouldRun())
++    if (Magnifier != nullptr && Magnifier->ShouldRun())
+     {
+-        pipeline.push_back(
+-            { // Setup
++        pipeline[pipelineCount++] = { // Setup
+               [&](ID3D12Resource* nextOutput) -> ID3D12Resource*
+               {
+                   // Same checks as Dispatch, a skipped pass must not take over the output
+@@ -604,18 +617,18 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+                   Magnifier->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+ 
+                   return Magnifier->Dispatch(InCommandList, input, output);
+-              } });
++              } };
+     }
+ 
+     bool placeOutput = false;
+ 
+-    if (paramOutput && PlacesOutput(outputRect, !pipeline.empty()) &&
++    if (paramOutput && PlacesOutput(outputRect, pipelineCount != 0) &&
+         CheckSubrect(SubrectSlot::Output, outputRect, paramOutput))
+     {
+         // By value, the lambdas run after this scope
+         RC_Dx12* copy = SubrectCopy[(size_t) SubrectSlot::Output].get();
+ 
+-        pipeline.push_back({ // Setup
++        pipeline[pipelineCount++] = { // Setup
+                              [&, copy](ID3D12Resource* nextOutput) -> ID3D12Resource*
+                              {
+                                  // Exact, output scaling and RCAS size their work by it
+@@ -637,7 +650,7 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+                                  copy->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                                  return copy->Dispatch(InCommandList, input, output, 0, 0, outputRect.X, outputRect.Y,
+                                                        outputRect.Width, outputRect.Height);
+-                             } });
++                             } };
+     }
+ 
+     if (padded && paramOutput)
+@@ -645,7 +658,7 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+         // By value, the lambdas run after this scope. PadInputs checked it's ready.
+         RC_Dx12* copy = PadCopy[PadOutput].get();
+ 
+-        pipeline.push_back({ // Setup
++        pipeline[pipelineCount++] = { // Setup
+                              [&, copy](ID3D12Resource* nextOutput) -> ID3D12Resource*
+                              {
+                                  // Exact, output scaling and RCAS size their work by it
+@@ -665,7 +678,7 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+                                  copy->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                                  return copy->Dispatch(InCommandList, input, output, 0, 0, 0, 0, padUpscaleWidth,
+                                                        padUpscaleHeight);
+-                             } });
++                             } };
+     }
+ 
+     // RCAS setup and DLSS zero the game's sharpness, restored after EvaluateInternal
+@@ -675,13 +688,14 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+ 
+     // Iterate BACKWARDS to establish where each shader needs to pull its input from
+     ID3D12Resource* currentTarget = paramOutput;
+-    for (auto it = pipeline.rbegin(); it != pipeline.rend(); ++it)
++    for (size_t i = pipelineCount; i > 0; --i)
+     {
+-        ID3D12Resource* requiredInput = it->Setup(currentTarget);
++        auto& pass = pipeline[i - 1];
++        ID3D12Resource* requiredInput = pass.Setup(currentTarget);
+         if (requiredInput)
+         {
+-            it->outputBuffer = currentTarget;
+-            it->inputBuffer = requiredInput;
++            pass.outputBuffer = currentTarget;
++            pass.inputBuffer = requiredInput;
+             currentTarget = requiredInput; // Shift the target back for the next previous stage
+         }
+     }
+@@ -692,7 +706,19 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+     if (placeOutput)
+         SetSubrectBase(InParameters, SubrectSlot::Output, 0, 0);
+ 
+-    UpscalerTime->Start(InCommandList);
++    static const bool envTiming = []
++    {
++        const char* e = std::getenv("OPTI_SGSR3_TIMING");
++        return e != nullptr && e[0] == '1';
++    }();
++    if (envTiming || Config::Instance()->ShowFps.value_or(false))
++    {
++        if (UpscalerTime == nullptr)
++            UpscalerTime = std::make_unique<GpuTime_Dx12>(Device);
++    }
++
++    if (UpscalerTime != nullptr)
++        UpscalerTime->Start(InCommandList);
+ 
+     // Game's real output, our pass buffers track their own state
+     std::optional<int32_t> outputBarrier = Config::Instance()->OutputResourceBarrier;
+@@ -704,7 +730,8 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+ 
+     auto evalResult = EvaluateInternal(InCommandList, InParameters);
+ 
+-    UpscalerTime->End(InCommandList);
++    if (UpscalerTime != nullptr)
++        UpscalerTime->End(InCommandList);
+ 
+     InParameters->Set(NVSDK_NGX_Parameter_Output, paramOutput);
+ 
+@@ -727,8 +754,9 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+     }
+ 
+     // Iterate FORWARDS to execute the shaders in the defined order
+-    for (auto& pass : pipeline)
++    for (size_t i = 0; i < pipelineCount; ++i)
+     {
++        auto& pass = pipeline[i];
+         if (pass.inputBuffer && pass.outputBuffer)
+         {
+             if (!pass.Dispatch(pass.inputBuffer, pass.outputBuffer))
+@@ -771,14 +799,11 @@ bool IFeature_Dx12::Evaluate(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX
+ 
+ std::optional<double> IFeature_Dx12::ReadUpscalerTime(void* commandQueueVoid)
+ {
+-    if (!UpscalerTime || !RCAS || !OutputScaler)
+-        return std::nullopt;
+-
+     ID3D12CommandQueue* commandQueue = (ID3D12CommandQueue*) commandQueueVoid;
+ 
+-    lastUpscalerTime = UpscalerTime->ReadGpuTime(commandQueue);
+-    lastRcasTime = RCAS->ReadGpuTime(commandQueue);
+-    lastOutputScalingTime = OutputScaler->ReadGpuTime(commandQueue);
++    lastUpscalerTime = UpscalerTime ? UpscalerTime->ReadGpuTime(commandQueue) : std::nullopt;
++    lastRcasTime = RCAS ? RCAS->ReadGpuTime(commandQueue) : std::nullopt;
++    lastOutputScalingTime = OutputScaler ? OutputScaler->ReadGpuTime(commandQueue) : std::nullopt;
+ 
+     return sumOpts(lastUpscalerTime, lastRcasTime, lastOutputScalingTime);
+ }
+@@ -793,16 +818,19 @@ void IFeature_Dx12::ReadDetailedGpuTimes(void* commandQueueVoid, std::vector<Det
+     if (lastUpscalerTime)
+         detailedGpuTimes.emplace_back(DetailedGpuTime { ShortName(), lastUpscalerTime.value(), true });
+ 
+-    if (lastRcasTime)
++    if (lastRcasTime && RCAS)
+         detailedGpuTimes.emplace_back(DetailedGpuTime { RCAS->TimedShaderName(), lastRcasTime.value(), true });
+ 
+-    if (lastOutputScalingTime)
++    if (lastOutputScalingTime && OutputScaler)
+         detailedGpuTimes.emplace_back(DetailedGpuTime { OutputScaler->Name(), lastOutputScalingTime.value(), true });
+ 
+-    auto magnifierTime = Magnifier->ReadGpuTime(commandQueue);
++    if (Magnifier)
++    {
++        auto magnifierTime = Magnifier->ReadGpuTime(commandQueue);
+ 
+-    if (magnifierTime)
+-        detailedGpuTimes.emplace_back(DetailedGpuTime { Magnifier->Name(), magnifierTime.value(), false });
++        if (magnifierTime)
++            detailedGpuTimes.emplace_back(DetailedGpuTime { Magnifier->Name(), magnifierTime.value(), false });
++    }
+ }
+ 
+ IFeature_Dx12::IFeature_Dx12(unsigned int InHandleId, NVSDK_NGX_Parameter* InParameters) {}
+@@ -816,4 +844,6 @@ IFeature_Dx12::~IFeature_Dx12()
+     OutputScaler.reset();
+     RCAS.reset();
+     Bias.reset();
++    Magnifier.reset();
++    UpscalerTime.reset();
+ }
+diff --git a/OptiScaler/upscalers/VelaFgMetaEmitter.h b/OptiScaler/upscalers/VelaFgMetaEmitter.h
+index c999742..3b8438c 100644
+--- a/OptiScaler/upscalers/VelaFgMetaEmitter.h
++++ b/OptiScaler/upscalers/VelaFgMetaEmitter.h
+@@ -12,6 +12,7 @@
+ #include <vulkan/vulkan.h>
+ 
+ #ifdef VELA_FG_META_DX12
++#include <upscalers/sgsr3/Dx12Unwrap.h>
+ #include <upscalers/sgsr3/SGSR3Student_Vk.h> // ID3D12DXVKInteropDevice1
+ #endif
+ 
+@@ -238,11 +239,13 @@ struct Dx12InteropCache
+ 
+     bool Ensure(ID3D12Device* dev) noexcept
+     {
++        VelaDx12::UnwrappedDx12<ID3D12Device> realDev(dev);
++        ID3D12Device* udev = realDev.get();
+         std::lock_guard<std::mutex> lock(mtx);
+-        if (probed && d3dDev == dev)
++        if (probed && d3dDev == udev)
+             return ok;
+ 
+-        d3dDev = dev;
++        d3dDev = udev;
+         probed = true;
+         ok = false;
+         interop = nullptr;
+@@ -250,10 +253,10 @@ struct Dx12InteropCache
+         vk = VK_NULL_HANDLE;
+         flush[0] = flush[1] = nullptr;
+ 
+-        if (!dev)
++        if (!udev)
+             return false;
+ 
+-        if (FAILED(dev->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), (void**) &interop)) || !interop)
++        if (FAILED(udev->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), (void**) &interop)) || !interop)
+             return false;
+ 
+         VkInstance inst = VK_NULL_HANDLE;
+@@ -277,9 +280,9 @@ struct Dx12InteropCache
+         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+         for (int i = 0; i < 2; ++i)
+         {
+-            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+-                                                    i == 0 ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST,
+-                                                    nullptr, IID_PPV_ARGS(&flush[i]))))
++            if (FAILED(udev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
++                                                     i == 0 ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST,
++                                                     nullptr, IID_PPV_ARGS(&flush[i]))))
+             {
+                 if (flush[0]) { flush[0]->Release(); flush[0] = nullptr; }
+                 if (flush[1]) { flush[1]->Release(); flush[1] = nullptr; }
+@@ -331,11 +334,15 @@ inline void EmitDx12(ID3D12Device* dev, ID3D12GraphicsCommandList* cl,
+     const auto mvDesc = mvRes->GetDesc();
+     const auto dpDesc = depthRes->GetDesc();
+ 
++    VelaDx12::UnwrappedDx12<ID3D12GraphicsCommandList> realCl(cl);
++    if (!realCl)
++        return;
++
+     // Flush batched D3D12 barriers in vkd3d-proton so MV/Depth are in their target layouts before the marker.
+-    cl->CopyBufferRegion(c.flush[1], 0, c.flush[0], 0, 4);
++    realCl->CopyBufferRegion(c.flush[1], 0, c.flush[0], 0, 4);
+ 
+     VkCommandBuffer cb = VK_NULL_HANDLE;
+-    if (FAILED(c.interop->BeginVkCommandBufferInterop(cl, &cb)) || cb == VK_NULL_HANDLE)
++    if (FAILED(c.interop->BeginVkCommandBufferInterop(realCl.get(), &cb)) || cb == VK_NULL_HANDLE)
+         return;
+ 
+     Params p {};
+@@ -360,7 +367,7 @@ inline void EmitDx12(ID3D12Device* dev, ID3D12GraphicsCommandList* cl,
+     p.flags       = flags;
+ 
+     EmitVk(c.phys, c.vk, cb, p);
+-    c.interop->EndVkCommandBufferInterop(cl);
++    c.interop->EndVkCommandBufferInterop(realCl.get());
+ }
+ #endif // VELA_FG_META_DX12
+ 
+diff --git a/OptiScaler/upscalers/dlss/DLSSFeature.cpp b/OptiScaler/upscalers/dlss/DLSSFeature.cpp
+index ef3059f..9f7157d 100644
+--- a/OptiScaler/upscalers/dlss/DLSSFeature.cpp
++++ b/OptiScaler/upscalers/dlss/DLSSFeature.cpp
+@@ -258,6 +258,16 @@ void DLSSFeature::ProcessInitParams(NVSDK_NGX_Parameter* InParameters)
+         InParameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, NVSDK_NGX_PerfQuality_Value_MaxQuality);
+     }
+ 
++    // Clear Streamline-injected allocator callbacks so recreated DLSS contexts never invoke stale SL callbacks (upstream dfea6a4d)
++    InParameters->Set(NVSDK_NGX_Parameter_ResourceAllocCallback, (void*) nullptr);
++    InParameters->Set(NVSDK_NGX_Parameter_BufferAllocCallback, (void*) nullptr);
++    InParameters->Set(NVSDK_NGX_Parameter_Tex2DAllocCallback, (void*) nullptr);
++    InParameters->Set(NVSDK_NGX_Parameter_ResourceReleaseCallback, (void*) nullptr);
++    InParameters->Set(NVSDK_NGX_EParameter_ResourceAllocCallback, (void*) nullptr);
++    InParameters->Set(NVSDK_NGX_EParameter_BufferAllocCallback, (void*) nullptr);
++    InParameters->Set(NVSDK_NGX_EParameter_Tex2DAllocCallback, (void*) nullptr);
++    InParameters->Set(NVSDK_NGX_EParameter_ResourceReleaseCallback, (void*) nullptr);
++
+     LOG_FUNC_RESULT(0);
+ }
+ 
+diff --git a/OptiScaler/upscalers/dlssd/DLSSDFeature.cpp b/OptiScaler/upscalers/dlssd/DLSSDFeature.cpp
+index e29b5fa..f5c1a62 100644
+--- a/OptiScaler/upscalers/dlssd/DLSSDFeature.cpp
++++ b/OptiScaler/upscalers/dlssd/DLSSDFeature.cpp
+@@ -250,6 +250,16 @@ void DLSSDFeature::ProcessInitParams(NVSDK_NGX_Parameter* InParameters)
+     if (InParameters->Get("DLSS.Roughness.Mode", &paramValue) == NVSDK_NGX_Result_Success)
+         LOG_DEBUG("DLSS.Roughness.Mode: {}", paramValue);
+ 
++    // Clear Streamline-injected allocator callbacks so recreated DLSSD contexts never invoke stale SL callbacks (upstream dfea6a4d)
++    InParameters->Set(NVSDK_NGX_Parameter_ResourceAllocCallback, (void*) nullptr);
++    InParameters->Set(NVSDK_NGX_Parameter_BufferAllocCallback, (void*) nullptr);
++    InParameters->Set(NVSDK_NGX_Parameter_Tex2DAllocCallback, (void*) nullptr);
++    InParameters->Set(NVSDK_NGX_Parameter_ResourceReleaseCallback, (void*) nullptr);
++    InParameters->Set(NVSDK_NGX_EParameter_ResourceAllocCallback, (void*) nullptr);
++    InParameters->Set(NVSDK_NGX_EParameter_BufferAllocCallback, (void*) nullptr);
++    InParameters->Set(NVSDK_NGX_EParameter_Tex2DAllocCallback, (void*) nullptr);
++    InParameters->Set(NVSDK_NGX_EParameter_ResourceReleaseCallback, (void*) nullptr);
++
+     LOG_FUNC_RESULT(0);
+ }
+ 
+diff --git a/OptiScaler/upscalers/sgsr2/SGSR2Dumper.cpp b/OptiScaler/upscalers/sgsr2/SGSR2Dumper.cpp
+index 9cf8d6a..50b4b69 100644
+--- a/OptiScaler/upscalers/sgsr2/SGSR2Dumper.cpp
++++ b/OptiScaler/upscalers/sgsr2/SGSR2Dumper.cpp
+@@ -13,6 +13,15 @@ SGSR2Dumper::~SGSR2Dumper() { StopWriter(); }
+ 
+ void SGSR2Dumper::BeginFrame(ID3D12Device* device, long frame)
+ {
++    static const bool dumpEnabled = []
++    {
++        const char* a = std::getenv("VELA_ALLOW_DUMP");
++        const char* b = std::getenv("OPTI_SGSR3_DUMP");
++        return (a != nullptr && a[0] == '1') || (b != nullptr && b[0] == '1');
++    }();
++    if (!dumpEnabled)
++        return;
++
+     _device = device;
+     _frame = frame;
+     FlushReady(false);
+diff --git a/OptiScaler/upscalers/sgsr3/AnfVkBridge.h b/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
+index 0f7ac9a..b5e6ff9 100644
+--- a/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
++++ b/OptiScaler/upscalers/sgsr3/AnfVkBridge.h
+@@ -22,6 +22,7 @@
+ #include <vector>
+ 
+ #include "AnfSpv.h"
++#include "Dx12Unwrap.h"
+ #include "vela_npu_abi.h"
+ #include "vela_npu_ext.h"
+ #include "../VelaFgMetaEmitter.h"
+@@ -78,7 +79,11 @@ class AnfVkBridge
+             return false;
+         }
+         _family = "anf" + std::to_string(_ch) + "s32";
+-        if (FAILED(device->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), (void**) &_interop)) || !_interop)
++        VelaDx12::UnwrappedDx12<ID3D12Device> realDev(device);
++        ID3D12Device* dev = realDev.get();
++        if (!dev)
++            return false;
++        if (FAILED(dev->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), (void**) &_interop)) || !_interop)
+         {
+             LOG_ERROR("Vela ANF: no vkd3d-proton interop");
+             return false;
+@@ -89,7 +94,7 @@ class AnfVkBridge
+             LOG_ERROR("Vela ANF: GetVulkanHandles failed");
+             return false;
+         }
+-        if (!MakeFlush(device) || !MakeGpu())
++        if (!MakeFlush(dev) || !MakeGpu())
+             return false;
+         ProfInit();
+         _hdr = hdr;
+@@ -108,9 +113,12 @@ class AnfVkBridge
+     }
+ 
+     bool Evaluate(ID3D12GraphicsCommandList* cl, const Tex& color, const Tex& depth, const Tex& mv, const Tex& output,
+-                  const Frame& f)
++                  const Frame& f, bool emitFgMeta = true)
+     {
+-        if (!_ready || !color.res || !depth.res || !mv.res || !output.res)
++        if (!_ready || !cl || !color.res || !depth.res || !mv.res || !output.res)
++            return false;
++        VelaDx12::UnwrappedDx12<ID3D12GraphicsCommandList> realCl(cl);
++        if (!realCl)
+             return false;
+         Img in[3], out;
+         if (!Get(color, in[0], false) || !Get(depth, in[1], true) || !Get(mv, in[2], false) || !Get(output, out, false))
+@@ -129,18 +137,21 @@ class AnfVkBridge
+                           (int) in[2].fmt, (int) out.fmt);
+             return false;
+         }
+-        const auto cpu0 = std::chrono::steady_clock::now();
+-        cl->CopyBufferRegion(_flush[1], 0, _flush[0], 0, 4);
++        std::chrono::steady_clock::time_point cpu0 {}, cpu1 {};
++        if (_prof)
++            cpu0 = std::chrono::steady_clock::now();
++        realCl->CopyBufferRegion(_flush[1], 0, _flush[0], 0, 4);
+         VkCommandBuffer cb = VK_NULL_HANDLE;
+-        if (FAILED(_interop->BeginVkCommandBufferInterop(cl, &cb)) || cb == VK_NULL_HANDLE)
++        if (FAILED(_interop->BeginVkCommandBufferInterop(realCl.get(), &cb)) || cb == VK_NULL_HANDLE)
+         {
+             LOG_ERROR("Vela ANF: BeginVkCommandBufferInterop failed");
+             return false;
+         }
+-        const auto cpu1 = std::chrono::steady_clock::now();
++        if (_prof)
++            cpu1 = std::chrono::steady_clock::now();
+         ProfBegin(cb);
+         Transition(cb, in, 3, out, true);
+-        if (VelaFgMeta::IsEnabled() && _rw && _rh)
++        if (emitFgMeta && VelaFgMeta::IsEnabled() && _rw && _rh)
+         {
+             const auto mvDesc = mv.res->GetDesc();
+             const auto dpDesc = depth.res->GetDesc();
+@@ -176,7 +187,7 @@ class AnfVkBridge
+         Record(cb, vc, vd, vm, vo, f);
+         Transition(cb, in, 3, out, false);
+         Ts(cb, 6);
+-        _interop->EndVkCommandBufferInterop(cl);
++        _interop->EndVkCommandBufferInterop(realCl.get());
+         HandHeapsBack(cl);
+         if (_prof)
+         {
+@@ -264,6 +275,11 @@ class AnfVkBridge
+                 h->Release();
+                 h = nullptr;
+             }
++        if (_dummyRs)
++        {
++            _dummyRs->Release();
++            _dummyRs = nullptr;
++        }
+         if (_interop)
+         {
+             _interop->Release();
+@@ -693,14 +709,17 @@ class AnfVkBridge
+             if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&_dummyHeap[i]))))
+                 return Fail("descriptor heaps");
+         }
++        _dummyRs = VelaDx12::CreateDummyRootSignature(device);
+         return true;
+     }
+-    // vkd3d-proton binds the game's descriptor heaps again only when SetDescriptorHeaps names other heaps (Fsr4VkBridge::HandHeapsBack)
++    // vkd3d-proton binds the game's descriptor heaps + root signature again only when both change (Fsr4VkBridge::HandHeapsBack)
+     void HandHeapsBack(ID3D12GraphicsCommandList* cl)
+     {
+         ID3D12DescriptorHeap* h[2] = { _dummyHeap[0], _dummyHeap[1] };
+         if (h[0] && h[1])
+             cl->SetDescriptorHeaps(2, h);
++        if (_dummyRs)
++            cl->SetComputeRootSignature(_dummyRs);
+     }
+ 
+     // ---- NPU markers (the layer's vkCmdUpdateBuffer route)
+@@ -931,11 +950,10 @@ class AnfVkBridge
+     static void Bar(VkCommandBuffer cb)
+     {
+         VkMemoryBarrier mb { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
+-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+-                           VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+-        const VkPipelineStageFlags stages =
+-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
++        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++        mb.dstAccessMask =
++            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++        const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+         vkCmdPipelineBarrier(cb, stages, stages, 0, 1, &mb, 0, nullptr, 0, nullptr);
+     }
+ 
+@@ -1184,6 +1202,7 @@ class AnfVkBridge
+     VkPhysicalDevice _physical = VK_NULL_HANDLE;
+     ID3D12Resource* _flush[2] = { nullptr, nullptr };
+     ID3D12DescriptorHeap* _dummyHeap[2] = { nullptr, nullptr };
++    ID3D12RootSignature* _dummyRs = nullptr;
+     uint32_t _rw = 0, _rh = 0, _dw = 0, _dh = 0, _cw = 0, _ch = 0;
+     bool _depthInverted = true, _lowResMv = true, _hdr = false, _ready = false, _cleared = false;
+     std::string _family;
+diff --git a/OptiScaler/upscalers/sgsr3/Dx12Unwrap.h b/OptiScaler/upscalers/sgsr3/Dx12Unwrap.h
+new file mode 100644
+index 0000000..fc69f3e
+--- /dev/null
++++ b/OptiScaler/upscalers/sgsr3/Dx12Unwrap.h
+@@ -0,0 +1,120 @@
++#pragma once
++// Zero-alloc Streamline & ReShade COM unwrapping + shared dummy root-signature helper
++// for vkd3d-proton D3D12<->Vulkan interop bridges (Vela v0.21.0).
++//
++// Streamline (sl.interposer.dll) wraps ID3D12Device / ID3D12GraphicsCommandList in COM proxies
++// that vkd3d-proton's BeginVkCommandBufferInterop rejects with E_INVALIDARG (e.g. Dead Space
++// 2023 when switching from SL-unwrapped DLSS to Frostbite's direct FSR 2.X dispatch).
++// Querying the Streamline / ReShade unwrap IIDs returns the real underlying vkd3d-proton object
++// with zero heap allocations and zero log spam.
++
++#include <d3d12.h>
++#include <guiddef.h>
++
++namespace VelaDx12
++{
++
++// NVIDIA Streamline proxy unwrap IID: {ADEC44E2-61F0-45C3-AD9F-1B37379284FF}
++inline constexpr GUID kStreamlineUnwrapIID = {
++    0xadec44e2, 0x61f0, 0x45c3, { 0xad, 0x9f, 0x1b, 0x37, 0x37, 0x92, 0x84, 0xff }
++};
++
++// ReShade 6.7+ proxy unwrap IID: {7F2C9A11-3B4E-4D6A-812F-5E9CD37A1B42}
++inline constexpr GUID kReShadeUnwrapIID = {
++    0x7f2c9a11, 0x3b4e, 0x4d6a, { 0x81, 0x2f, 0x5e, 0x9c, 0xd3, 0x7a, 0x1b, 0x42 }
++};
++
++// Returns an owned (AddRef'd) pointer to the real underlying D3D12 object, unwrapping up to 4
++// Streamline / ReShade proxy layers. Caller must Release() the returned pointer.
++template <typename T>
++inline T* UnwrapDx12ObjectOwned(T* obj, bool* wasWrapped = nullptr) noexcept
++{
++    if (wasWrapped)
++        *wasWrapped = false;
++    if (!obj)
++        return nullptr;
++
++    T* cur = obj;
++    cur->AddRef();
++    for (int hop = 0; hop < 4; ++hop)
++    {
++        IUnknown* next = nullptr;
++        if (cur->QueryInterface(kStreamlineUnwrapIID, reinterpret_cast<void**>(&next)) == S_OK && next && next != cur)
++        {
++            if (wasWrapped)
++                *wasWrapped = true;
++            cur->Release();
++            cur = static_cast<T*>(next); // QueryInterface already AddRef'd next
++            continue;
++        }
++        if (cur->QueryInterface(kReShadeUnwrapIID, reinterpret_cast<void**>(&next)) == S_OK && next && next != cur)
++        {
++            if (wasWrapped)
++                *wasWrapped = true;
++            cur->Release();
++            cur = static_cast<T*>(next); // QueryInterface already AddRef'd next
++            continue;
++        }
++        break;
++    }
++    return cur;
++}
++
++// RAII guard for an owned unwrapped D3D12 COM pointer.
++template <typename T>
++struct UnwrappedDx12
++{
++    T* ptr = nullptr;
++    bool wrapped = false;
++
++    explicit UnwrappedDx12(T* obj) noexcept { ptr = UnwrapDx12ObjectOwned(obj, &wrapped); }
++    ~UnwrappedDx12() noexcept
++    {
++        if (ptr)
++            ptr->Release();
++    }
++
++    UnwrappedDx12(const UnwrappedDx12&) = delete;
++    UnwrappedDx12& operator=(const UnwrappedDx12&) = delete;
++
++    T* get() const noexcept { return ptr; }
++    T* operator->() const noexcept { return ptr; }
++    explicit operator bool() const noexcept { return ptr != nullptr; }
++};
++
++// Creates a 0-parameter empty dummy root signature used inside HandHeapsBack(cl) to force
++// vkd3d-proton to dirty cached root signature / vkCmdPushDataEXT state after Vulkan interop
++// (critical for VK_EXT_descriptor_heap forward-compatibility on VKD3D-Proton 3.2+ / Turnip).
++inline ID3D12RootSignature* CreateDummyRootSignature(ID3D12Device* device) noexcept
++{
++    if (!device)
++        return nullptr;
++
++    D3D12_ROOT_SIGNATURE_DESC desc {};
++    desc.NumParameters = 0;
++    desc.pParameters = nullptr;
++    desc.NumStaticSamplers = 0;
++    desc.pStaticSamplers = nullptr;
++    desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
++
++    ID3DBlob* blob = nullptr;
++    ID3DBlob* err = nullptr;
++    if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)))
++    {
++        if (err)
++            err->Release();
++        if (blob)
++            blob->Release();
++        return nullptr;
++    }
++    if (err)
++        err->Release();
++
++    ID3D12RootSignature* rs = nullptr;
++    const HRESULT hr =
++        device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rs));
++    blob->Release();
++    return SUCCEEDED(hr) ? rs : nullptr;
++}
++
++} // namespace VelaDx12
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp b/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp
+index b276eba..667f941 100644
+--- a/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp
++++ b/OptiScaler/upscalers/sgsr3/Fsr4Feature_Vk.cpp
+@@ -25,7 +25,8 @@ bool Fsr4FeatureVk::Refuse(const char* why)
+     if (!_refused)
+         LOG_WARN("Vela FSR 4 (Vulkan): not available here: {}; SGSR 2 instead", why);
+     _refused = true;
+-    VelaLive::Fsr4Failed() = true;
++    if (Handle() != nullptr)
++        VelaLive::MarkFsr4Failed(Handle()->Id);
+     return false;
+ }
+ 
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4VkBridge.h b/OptiScaler/upscalers/sgsr3/Fsr4VkBridge.h
+index a643002..8dfe66e 100644
+--- a/OptiScaler/upscalers/sgsr3/Fsr4VkBridge.h
++++ b/OptiScaler/upscalers/sgsr3/Fsr4VkBridge.h
+@@ -7,6 +7,7 @@
+ // (SHADER_READ_ONLY_OPTIMAL inputs, GENERAL output) and moved back afterwards, inside the game's command list.
+ // The provider, MV pass, formats and dispatch are in Fsr4VkCore.h (round 11, 0049: shared with the native Vulkan feature);
+ // this class is the D3D12 / vkd3d-proton part. Included after pch.h and SGSR3Student_Vk.h (interop interface).
++#include "Dx12Unwrap.h"
+ #include "Fsr4VkCore.h"
+ #include <shaders/depth_invert/DI_Dx12.h>
+ 
+@@ -36,9 +37,15 @@ class Fsr4VkBridge : public Fsr4VkCore
+         // the same near / far. Jittered or display-size motion vectors are still refused (SGSR 2 then)
+         _flipDepth = !depthInverted;
+         _copyForce = EnvOn("VELA_DEPTH_COPY");
++        VelaDx12::UnwrappedDx12<ID3D12Device> realDev(device);
++        ID3D12Device* dev = realDev.get();
++        if (!dev)
++            return false;
++        if (realDev.wrapped)
++            LOG_INFO("Vela FSR 4 VK: unwrapped proxy ID3D12Device {:p} -> {:p}", (void*) device, (void*) dev);
+         if (_flipDepth)
+         {
+-            _di = std::make_unique<DI_Dx12>("VelaFsr4DepthFlip", device);
++            _di = std::make_unique<DI_Dx12>("VelaFsr4DepthFlip", dev);
+             if (!_di->IsInit())
+             {
+                 LOG_ERROR("Vela FSR 4 VK: the depth flip (1 - d) shader did not start");
+@@ -47,7 +54,7 @@ class Fsr4VkBridge : public Fsr4VkCore
+             }
+             LOG_INFO("Vela FSR 4 VK: the game's depth is not inverted: the provider gets a 1 - d copy (R32F)");
+         }
+-        if (FAILED(device->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), (void**) &_interop)) || !_interop)
++        if (FAILED(dev->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), (void**) &_interop)) || !_interop)
+         {
+             LOG_ERROR("Vela FSR 4 VK: no vkd3d-proton interop");
+             return false;
+@@ -58,8 +65,8 @@ class Fsr4VkBridge : public Fsr4VkCore
+             LOG_ERROR("Vela FSR 4 VK: GetVulkanHandles failed");
+             return false;
+         }
+-        // the provider records with descriptor buffers: vkd3d-proton must have enabled the extension on its device
+-        bool descBuf = false, sync2 = false;
++        // the provider records with descriptor buffers: vkd3d-proton (or VK_LAYER_VELA_npu) must have enabled the extension
++        bool descBuf = false, descHeap = false, sync2 = false;
+         UINT n = 0;
+         if (SUCCEEDED(_interop->GetDeviceExtensions(&n, nullptr)) && n > 0)
+         {
+@@ -68,20 +75,31 @@ class Fsr4VkBridge : public Fsr4VkCore
+                 for (auto* e : ext)
+                 {
+                     descBuf |= e && !strcmp(e, "VK_EXT_descriptor_buffer");
++                    descHeap |= e && !strcmp(e, "VK_EXT_descriptor_heap");
+                     sync2 |= e && !strcmp(e, "VK_KHR_synchronization2");
+                 }
+         }
+-        LOG_INFO("Vela FSR 4 VK: vkd3d device extensions: descriptor_buffer {}, synchronization2 {}", descBuf, sync2);
++        LOG_INFO("Vela FSR 4 VK: vkd3d device extensions: descriptor_buffer {}, descriptor_heap {}, synchronization2 {}",
++                 descBuf, descHeap, sync2);
++        if (descHeap)
++            LOG_WARN("Vela FSR 4 VK: VK_EXT_descriptor_heap active on vkd3d-proton device; co-using descriptor_buffer with full state hand-back");
+         if (!descBuf)
+         {
+-            LOG_ERROR("Vela FSR 4 VK: vkd3d-proton's device has no VK_EXT_descriptor_buffer, the provider cannot run");
+-            return false;
++            // When VK_LAYER_VELA_npu co-enables VK_EXT_descriptor_buffer underneath vkd3d-proton, GetDeviceExtensions()
++            // still reports vkd3d's pre-layer list; probe vkGetDeviceProcAddr directly before giving up.
++            const bool hasDescBufProc = vkGetDeviceProcAddr(_vk, "vkCmdBindDescriptorBuffersEXT") != nullptr;
++            if (!hasDescBufProc)
++            {
++                LOG_ERROR("Vela FSR 4 VK: vkd3d-proton's device has no VK_EXT_descriptor_buffer, the provider cannot run");
++                return false;
++            }
++            LOG_INFO("Vela FSR 4 VK: VK_EXT_descriptor_buffer detected via vkGetDeviceProcAddr (layer-injected)");
+         }
+         if (!LoadProvider())
+             return false;
+         if (!CreateContext(rw, rh, dw, dh, hdr, autoExposure))
+             return false;
+-        if (!MakeFlush(device))
++        if (!MakeFlush(dev))
+             return false;
+         return FinishInit(hdr);
+     }
+@@ -91,27 +109,52 @@ class Fsr4VkBridge : public Fsr4VkCore
+     bool Evaluate(ID3D12GraphicsCommandList* cl, const Tex& color, const Tex& depth, const Tex& mv, const Tex& output,
+                   const Frame& f, const Tex* exposure = nullptr)
+     {
+-        if (!_ready || !color.res || !depth.res || !mv.res || !output.res)
++        if (!_ready || !cl || !color.res || !depth.res || !mv.res || !output.res)
++            return false;
++        VelaDx12::UnwrappedDx12<ID3D12GraphicsCommandList> realCl(cl);
++        if (!realCl)
+             return false;
++        if (realCl.wrapped && !_unwrapLogged)
++        {
++            _unwrapLogged = true;
++            LOG_INFO("Vela FSR 4 VK: unwrapped proxy ID3D12GraphicsCommandList {:p} -> {:p}", (void*) cl,
++                     (void*) realCl.get());
++        }
+         Tex dep = depth;
++        Img in[3], out, expImg;
++        bool hasDepthImg = false;
+         if (_flipDepth)
+         {
+-            if (!FlipDepth(cl, depth))
++            if (!FlipDepth(realCl.get(), depth))
+                 return false;
+             dep = { _flip, _flipState };
+         }
+-        else if (NeedsDepthCopy(depth))
++        else if (Get(depth, in[1], true))
+         {
+-            // 0025 (VELA-H78NGE, Kingdom Come II: depth VkFormat 129 = D24_UNORM_S8_UINT): the provider takes R32F / D32
+-            // depth only. Inverted depth (no flip wanted) is copied as 1 - (1 - d): two passes of the same DI_Dx12 shader
+-            // into R32F; VELA_DEPTH_COPY=1 forces this path for a D32 game (test of the copy on the console)
+-            if (!CopyDepth(cl, depth))
+-                return false;
+-            dep = { _flip2, _flip2State };
++            const bool needCopy = FfxFormat(in[1].fmt) == 0 || _copyForce;
++            if (needCopy)
++            {
++                if (!_copyLogged)
++                {
++                    _copyLogged = true;
++                    LOG_INFO("Vela FSR 4 VK: depth VkFormat {} goes to the provider as an R32F copy (1 - (1 - d)){}",
++                             (int) in[1].fmt, _copyForce ? " (VELA_DEPTH_COPY)" : "");
++                }
++                // 0025 (VELA-H78NGE, Kingdom Come II: depth VkFormat 129 = D24_UNORM_S8_UINT): the provider takes R32F / D32
++                // depth only. Inverted depth (no flip wanted) is copied as 1 - (1 - d): two passes of the same DI_Dx12 shader
++                // into R32F; VELA_DEPTH_COPY=1 forces this path for a D32 game (test of the copy on the console)
++                if (!CopyDepth(realCl.get(), depth))
++                    return false;
++                dep = { _flip2, _flip2State };
++            }
++            else
++                hasDepthImg = true;
+         }
+-        Img in[3], out, expImg;
++        else
++            return false;
+         const Img* expPtr = nullptr;
+-        if (!Get(color, in[0], false) || !Get(dep, in[1], true) || !Get(mv, in[2], false) || !Get(output, out, false))
++        if (!Get(color, in[0], false) || (!hasDepthImg && !Get(dep, in[1], true)) || !Get(mv, in[2], false) ||
++            !Get(output, out, false))
+             return false;
+         if (!UsesAutoExposure())
+         {
+@@ -126,15 +169,15 @@ class Fsr4VkBridge : public Fsr4VkCore
+         // VELA_NO_DUMMY_COPY=1 allows opt-in A/B testing on vkd3d-proton versions that flush barriers on BeginVkCommandBufferInterop.
+         static const bool skipFlushCopy = EnvOn("VELA_NO_DUMMY_COPY");
+         if (!skipFlushCopy)
+-            cl->CopyBufferRegion(_flush[1], 0, _flush[0], 0, 4);
++            realCl->CopyBufferRegion(_flush[1], 0, _flush[0], 0, 4);
+         VkCommandBuffer cb = VK_NULL_HANDLE;
+-        if (FAILED(_interop->BeginVkCommandBufferInterop(cl, &cb)) || cb == VK_NULL_HANDLE)
++        if (FAILED(_interop->BeginVkCommandBufferInterop(realCl.get(), &cb)) || cb == VK_NULL_HANDLE)
+         {
+             LOG_ERROR("Vela FSR 4 VK: BeginVkCommandBufferInterop failed");
+             return false;
+         }
+         const auto r = Record(cb, in, out, f, p, true, expPtr);
+-        _interop->EndVkCommandBufferInterop(cl);
++        _interop->EndVkCommandBufferInterop(realCl.get());
+         HandHeapsBack(cl);
+         return Done(r, in, out, p);
+     }
+@@ -154,6 +197,11 @@ class Fsr4VkBridge : public Fsr4VkCore
+                 h->Release();
+                 h = nullptr;
+             }
++        if (_dummyRs)
++        {
++            _dummyRs->Release();
++            _dummyRs = nullptr;
++        }
+         if (_flip)
+         {
+             _flip->Release();
+@@ -169,6 +217,7 @@ class Fsr4VkBridge : public Fsr4VkCore
+         _copyLogged = false;
+         _flipDepth = false;
+         _heapLogged = false;
++        _unwrapLogged = false;
+         if (_interop)
+         {
+             _interop->Release();
+@@ -226,15 +275,16 @@ class Fsr4VkBridge : public Fsr4VkCore
+                 return false;
+             }
+         }
++        _dummyRs = VelaDx12::CreateDummyRootSignature(device);
+         return true;
+     }
+ 
+     // Vela 0.8.13 (the RE4 hang of, here in the fork): the provider binds its own descriptor buffers inside
+     // the interop, vkd3d-proton's EndVkCommandBufferInterop does nothing, and vkd3d-proton binds heaps again only when a
+     // SetDescriptorHeaps names another heap than the one it last bound -- a game that re-sets its own (same) heaps after
+-    // the upscaler kept drawing with the provider's descriptors. Two dummy heaps set here make the game's next
+-    // SetDescriptorHeaps a change, so vkd3d-proton binds the game's heaps again (the NGX contract: the game restores its
+-    // state after Evaluate). VELA_FSR4_NOREBIND=1: the 0.8.12 behaviour (negative control)
++    // the upscaler kept drawing with the provider's descriptors. Two dummy heaps + a 0-param dummy root signature set
++    // here force vkd3d-proton to dirty both descriptor heaps AND root-signature / vkCmdPushDataEXT state (essential
++    // under VK_EXT_descriptor_heap on VKD3D-Proton 3.2+). VELA_FSR4_NOREBIND=1: negative control.
+     void HandHeapsBack(ID3D12GraphicsCommandList* cl)
+     {
+         static const bool off = []
+@@ -251,9 +301,10 @@ class Fsr4VkBridge : public Fsr4VkCore
+         }
+         ID3D12DescriptorHeap* h[2] = { _dummyHeap[0], _dummyHeap[1] };
+         cl->SetDescriptorHeaps(2, h);
++        if (_dummyRs)
++            cl->SetComputeRootSignature(_dummyRs);
+         if (!_heapLogged)
+-            LOG_INFO("Vela FSR 4 VK: descriptor heaps handed back to vkd3d-proton after the provider (the game's next "
+-                     "SetDescriptorHeaps binds its heaps again)");
++            LOG_INFO("Vela FSR 4 VK: descriptor heaps + root signature handed back to vkd3d-proton after the provider");
+         _heapLogged = true;
+     }
+ 
+@@ -378,6 +429,7 @@ class Fsr4VkBridge : public Fsr4VkCore
+     ID3D12Resource* _flush[2] = { nullptr, nullptr };
+     bool _flipDepth = false;
+     bool _heapLogged = false;
++    bool _unwrapLogged = false;
+     std::unique_ptr<DI_Dx12> _di;
+     std::unique_ptr<DI_Dx12> _di2;  // 0025: second pass of the depth copy
+     ID3D12Resource* _flip = nullptr;
+@@ -387,4 +439,5 @@ class Fsr4VkBridge : public Fsr4VkCore
+     bool _copyLogged = false;
+     D3D12_RESOURCE_STATES _flipState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+     ID3D12DescriptorHeap* _dummyHeap[2] = { nullptr, nullptr };
++    ID3D12RootSignature* _dummyRs = nullptr;
+ };
+diff --git a/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h b/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
+index 58b00df..a7de6fd 100644
+--- a/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
++++ b/OptiScaler/upscalers/sgsr3/Fsr4VkCore.h
+@@ -324,6 +324,10 @@ class Fsr4VkCore
+     {
+         return rw == _rw && rh == _rh && dw == _dw && dh == _dh;
+     }
++    bool FitsDynamicRender(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh) const
++    {
++        return rw > 0 && rh > 0 && rw <= _rw && rh <= _rh && dw == _dw && dh == _dh;
++    }
+ 
+     // former Init, lines 300-327: the sizes, the model, the MV flags (the caller sets _vk / _physical itself)
+     void Config(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh, bool depthInverted, bool lowResMv, bool jitteredMv,
+@@ -994,20 +998,25 @@ class Fsr4VkCore
+         pc.rsize[1] = (int32_t) curRh;
+         pc.display = _mvDisplay ? 1u : 0u;
+ 
+-        const VkDescriptorSet set = _mvSet[_mvCalls % MvRing];
+-        const VkDescriptorImageInfo ii[2] = { { _mvSampler, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+-                                              { VK_NULL_HANDLE, _mvOutView, VK_IMAGE_LAYOUT_GENERAL } };
+-        VkWriteDescriptorSet w[2] {};
+-        for (uint32_t i = 0; i < 2; i++)
++        const uint32_t mvSlot = (uint32_t) (_mvCalls % MvRing);
++        const VkDescriptorSet set = _mvSet[mvSlot];
++        if (_mvLastBoundView[mvSlot] != src)
+         {
+-            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+-            w[i].dstSet = set;
+-            w[i].dstBinding = i;
+-            w[i].descriptorCount = 1;
+-            w[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+-            w[i].pImageInfo = &ii[i];
++            const VkDescriptorImageInfo ii[2] = { { _mvSampler, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
++                                                  { VK_NULL_HANDLE, _mvOutView, VK_IMAGE_LAYOUT_GENERAL } };
++            VkWriteDescriptorSet w[2] {};
++            for (uint32_t i = 0; i < 2; i++)
++            {
++                w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++                w[i].dstSet = set;
++                w[i].dstBinding = i;
++                w[i].descriptorCount = 1;
++                w[i].descriptorType = i ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
++                w[i].pImageInfo = &ii[i];
++            }
++            vkUpdateDescriptorSets(_vk, 2, w, 0, nullptr);
++            _mvLastBoundView[mvSlot] = src;
+         }
+-        vkUpdateDescriptorSets(_vk, 2, w, 0, nullptr);
+         VkImageMemoryBarrier b { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+         b.srcAccessMask = 0;  // every texel is rewritten: the old contents are dropped (the previous frame's reads: WAR)
+         b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+@@ -1072,6 +1081,8 @@ class Fsr4VkCore
+         _mvMem = VK_NULL_HANDLE;
+         for (auto& set : _mvSet)
+             set = VK_NULL_HANDLE;
++        for (auto& v : _mvLastBoundView)
++            v = VK_NULL_HANDLE;
+         _mvPrevJitter[0] = _mvPrevJitter[1] = 0.0f;  // FFX: previousJitterOffset starts at 0 (context memset)
+         _mvCalls = 0;
+         _mvLogged = false;
+@@ -1102,6 +1113,7 @@ class Fsr4VkCore
+     VkPipeline _mvPipe = VK_NULL_HANDLE;
+     VkDescriptorPool _mvPool = VK_NULL_HANDLE;
+     VkDescriptorSet _mvSet[MvRing] = {};
++    VkImageView _mvLastBoundView[MvRing] = {};
+     Img _mvOut;
+     VkImageView _mvOutView = VK_NULL_HANDLE;
+     VkDeviceMemory _mvMem = VK_NULL_HANDLE;
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp b/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp
+index d5913db..c0a61ae 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.cpp
+@@ -1,5 +1,6 @@
+ #include "pch.h"
+ #include "SGSR3Fast_Vk.h"
++#include "Dx12Unwrap.h"
+ #include "SGSR3Feature.h"
+ #include "SGSR3_V1f_spv.h"
+ #include "../VelaFgMetaEmitter.h"
+@@ -182,7 +183,11 @@ bool SGSR3FastVk::Init(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32_t
+     const bool hpJump = variant == Variant::LockHpJ;
+     _lock = variant == Variant::Lock || variant == Variant::LockHp || variant == Variant::LockHpJ;
+     const bool exactV1 = variant == Variant::ExactV1;
+-    _device = device;
++    VelaDx12::UnwrappedDx12<ID3D12Device> realDev(device);
++    ID3D12Device* dev = realDev.get();
++    if (!dev)
++        return false;
++    _device = dev;
+     _rw = rw;
+     _rh = rh;
+     _dw = dw;
+@@ -190,7 +195,7 @@ bool SGSR3FastVk::Init(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32_t
+     _compute = GetFileAttributesA("Z:\\tmp\\sgsr3_fcs") != INVALID_FILE_ATTRIBUTES;
+     bitSet = std::clamp(bitSet, 0, 2);
+ 
+-    if (FAILED(device->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), (void**) &_interop)) || _interop == nullptr)
++    if (FAILED(dev->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), (void**) &_interop)) || _interop == nullptr)
+     {
+         LOG_ERROR("SGSR3 v1f: no ID3D12DXVKInteropDevice1 (not vkd3d-proton, or too old)");
+         return false;
+@@ -268,9 +273,9 @@ bool SGSR3FastVk::Init(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32_t
+     if (vkCreateQueryPool(_vk, &qi, nullptr, &_queries) != VK_SUCCESS)
+         _queries = VK_NULL_HANDLE;
+ 
+-    _ubo = FastCreateBuf(device, 256 * Ring, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+-    _flush[0] = FastCreateBuf(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+-    _flush[1] = FastCreateBuf(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
++    _ubo = FastCreateBuf(dev, 256 * Ring, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
++    _flush[0] = FastCreateBuf(dev, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    _flush[1] = FastCreateBuf(dev, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+     if (_ubo == nullptr || _flush[0] == nullptr || _flush[1] == nullptr)
+         return false;
+     {
+@@ -282,9 +287,10 @@ bool SGSR3FastVk::Init(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32_t
+             hd.Type = types[i];
+             hd.NumDescriptors = 1;
+             hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+-            if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&_dummyHeap[i]))))
++            if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&_dummyHeap[i]))))
+                 _dummyHeap[i] = nullptr;
+         }
++        _dummyRs = VelaDx12::CreateDummyRootSignature(dev);
+     }
+     D3D12_RANGE noRead { 0, 0 };
+     if (FAILED(_ubo->Map(0, &noRead, (void**) &_uboMapped)))
+@@ -511,10 +517,14 @@ bool SGSR3FastVk::Evaluate(ID3D12GraphicsCommandList* cl, const Input& color, co
+         put(us, 7, I, _hist[1 - k].view, OWN, VK_NULL_HANDLE);
+     vkUpdateDescriptorSets(_vk, (uint32_t) wr.size(), wr.data(), 0, nullptr);
+ 
++    VelaDx12::UnwrappedDx12<ID3D12GraphicsCommandList> realCl(cl);
++    if (!realCl)
++        return false;
++
+     // vkd3d-proton batches D3D12 barriers until the next command; a 4-byte copy flushes them
+-    cl->CopyBufferRegion(_flush[1], 0, _flush[0], 0, 4);
++    realCl->CopyBufferRegion(_flush[1], 0, _flush[0], 0, 4);
+     VkCommandBuffer cb = VK_NULL_HANDLE;
+-    if (FAILED(_interop->BeginVkCommandBufferInterop(cl, &cb)) || cb == VK_NULL_HANDLE)
++    if (FAILED(_interop->BeginVkCommandBufferInterop(realCl.get(), &cb)) || cb == VK_NULL_HANDLE)
+     {
+         LOG_ERROR("SGSR3 v1f: BeginVkCommandBufferInterop failed");
+         return false;
+@@ -702,7 +712,7 @@ bool SGSR3FastVk::Evaluate(ID3D12GraphicsCommandList* cl, const Input& color, co
+                                  VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 1, &mbCopy, 0, nullptr, 0, nullptr);
+     }
+-    _interop->EndVkCommandBufferInterop(cl);
++    _interop->EndVkCommandBufferInterop(realCl.get());
+     HandHeapsBack(cl);
+     _parity ^= 1;
+     _frame++;
+@@ -711,10 +721,18 @@ bool SGSR3FastVk::Evaluate(ID3D12GraphicsCommandList* cl, const Input& color, co
+ 
+ void SGSR3FastVk::HandHeapsBack(ID3D12GraphicsCommandList* cl)
+ {
+-    if (cl == nullptr || _dummyHeap[0] == nullptr || _dummyHeap[1] == nullptr)
++    if (cl == nullptr)
+         return;
+-    ID3D12DescriptorHeap* h[2] = { _dummyHeap[0], _dummyHeap[1] };
+-    cl->SetDescriptorHeaps(2, h);
++    if (_dummyHeap[0] != nullptr && _dummyHeap[1] != nullptr)
++    {
++        ID3D12DescriptorHeap* h[2] = { _dummyHeap[0], _dummyHeap[1] };
++        cl->SetDescriptorHeaps(2, h);
++    }
++    if (_dummyRs != nullptr)
++    {
++        cl->SetComputeRootSignature(_dummyRs);
++        cl->SetGraphicsRootSignature(_dummyRs);
++    }
+ }
+ 
+ bool SGSR3FastVk::LastTiming(double out[2])
+@@ -798,6 +816,11 @@ void SGSR3FastVk::Release()
+             h->Release();
+             h = nullptr;
+         }
++    if (_dummyRs)
++    {
++        _dummyRs->Release();
++        _dummyRs = nullptr;
++    }
+     if (_interop)
+         _interop->Release();
+     _interop = nullptr;
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.h b/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.h
+index 7ec8245..7cc4ecd 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.h
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Fast_Vk.h
+@@ -132,6 +132,7 @@ class SGSR3FastVk
+     uint64_t _uboOffset = 0;
+     ID3D12Resource* _flush[2] = {};
+     ID3D12DescriptorHeap* _dummyHeap[2] = {};
++    ID3D12RootSignature* _dummyRs = nullptr;
+ 
+     VkSampler _point = VK_NULL_HANDLE, _linear = VK_NULL_HANDLE;
+     VkDescriptorPool _pool = VK_NULL_HANDLE;
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Feature.cpp b/OptiScaler/upscalers/sgsr3/SGSR3Feature.cpp
+index a8b08f7..35d8f9e 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Feature.cpp
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Feature.cpp
+@@ -53,8 +53,23 @@ bool SGSR3Feature::UpdateSharedConstants(NVSDK_NGX_Parameter* InParameters)
+     const float mvh = LowResMV() ? rh : (float) DisplayHeight();
+     _constants.mvToUv[0] = mvScaleX / mvw;
+     _constants.mvToUv[1] = mvScaleY / mvh;
+-    if (const char* e = std::getenv("OPTI_SGSR3_MVTOUV"))
+-        sscanf(e, "%f,%f", &_constants.mvToUv[0], &_constants.mvToUv[1]);
++    struct MvToUvEnv
++    {
++        bool set = false;
++        float x = 0.0f, y = 0.0f;
++    };
++    static const MvToUvEnv mvToUvEnv = []
++    {
++        MvToUvEnv r {};
++        if (const char* e = std::getenv("OPTI_SGSR3_MVTOUV"))
++            r.set = sscanf(e, "%f,%f", &r.x, &r.y) == 2;
++        return r;
++    }();
++    if (mvToUvEnv.set)
++    {
++        _constants.mvToUv[0] = mvToUvEnv.x;
++        _constants.mvToUv[1] = mvToUvEnv.y;
++    }
+ 
+     const float sx = dw / rw, sy = dh / rh;
+     _constants.scaleRatio[0] = std::min(sx, 1.99f);
+@@ -165,8 +180,12 @@ bool SGSR3Feature::UpdateSharedConstants(NVSDK_NGX_Parameter* InParameters)
+     if (DepthInverted())
+         _constants.flags |= SGSR3Flags::DepthInverted;
+ 
+-    const char* dbg = std::getenv("OPTI_SGSR3_DEBUG");
+-    _constants.debugMode = dbg != nullptr ? (uint32_t) atoi(dbg) : 0u;
++    static const uint32_t debugModeEnv = []
++    {
++        const char* dbg = std::getenv("OPTI_SGSR3_DEBUG");
++        return dbg != nullptr ? (uint32_t) atoi(dbg) : 0u;
++    }();
++    _constants.debugMode = debugModeEnv;
+ 
+     int reset = 0;
+     InParameters->Get(NVSDK_NGX_Parameter_Reset, &reset);
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp b/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
+index fb33c75..6e7ac69 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.cpp
+@@ -157,7 +157,8 @@ bool SGSR3FeatureDx12::InitModeAndBackends(ID3D12Device* device)
+         {
+             LOG_WARN("SGSR3: FSR 4.1 Lite runs only from 645x360 to 1920x1080 render -> 1920x1080, not {0}x{1} -> {2}x{3}; SGSR 2 instead",
+                      RenderWidth(), RenderHeight(), TargetWidth(), TargetHeight());
+-            VelaLive::Fsr4Failed() = true;
++            if (Handle() != nullptr)
++                VelaLive::MarkFsr4Failed(Handle()->Id);
+             if (VelaLive::St().cur.npu != 0)
+             {
+                 LOG_INFO("Vela NPU: fallback size, GPU path");
+@@ -170,7 +171,8 @@ bool SGSR3FeatureDx12::InitModeAndBackends(ID3D12Device* device)
+                            JitteredMV()))
+             {
+                 LOG_WARN("SGSR3: ANF is not available here; SGSR 2 instead");
+-                VelaLive::Fsr4Failed() = true;
++                if (Handle() != nullptr)
++                    VelaLive::MarkFsr4Failed(Handle()->Id);
+             }
+         }
+         else if ((VelaLive::IsFsr4Full(lm) || lm == VelaLive::Model::Fsr4Lite) &&
+@@ -179,7 +181,8 @@ bool SGSR3FeatureDx12::InitModeAndBackends(ID3D12Device* device)
+                              (uint32_t) VelaLive::St().cur.lossy, (uint32_t) VelaLive::St().cur.npu, AutoExposure()))
+         {
+             LOG_WARN("SGSR3: FSR 4 VK is not available here; SGSR 2 instead");
+-            VelaLive::Fsr4Failed() = true;
++            if (Handle() != nullptr)
++                VelaLive::MarkFsr4Failed(Handle()->Id);
+         }
+     }
+ 
+@@ -730,10 +733,13 @@ bool SGSR3FeatureDx12::InitInternal(ID3D12GraphicsCommandList* InCommandList, NV
+ }
+ 
+ bool SGSR3FeatureDx12::EvaluateFsr4(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Parameter* p, ID3D12Resource* color,
+-                                    ID3D12Resource* depth, ID3D12Resource* mv, ID3D12Resource* output)
++                                    ID3D12Resource* depth, ID3D12Resource* mv, ID3D12Resource* output,
++                                    uint32_t activeRw, uint32_t activeRh)
+ {
+     auto& cfg = *Config::Instance();
+     Fsr4VkBridge::Frame f;
++    f.renderW = activeRw;
++    f.renderH = activeRh;
+     p->Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &f.jitterX);
+     p->Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &f.jitterY);
+     if (p->Get(NVSDK_NGX_Parameter_MV_Scale_X, &f.mvScaleX) != NVSDK_NGX_Result_Success ||
+@@ -745,7 +751,7 @@ bool SGSR3FeatureDx12::EvaluateFsr4(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Par
+     f.sharpness = _sharpness;
+     int reset = 0;
+     p->Get(NVSDK_NGX_Parameter_Reset, &reset);
+-    f.reset = reset != 0 || _constants.reset != 0.0f;
++    f.reset = reset != 0 || !_historyValid;
+     if (p->Get(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, &f.frameTimeMs) != NVSDK_NGX_Result_Success ||
+         f.frameTimeMs < 1.0f)
+         f.frameTimeMs = 16.6f;
+@@ -758,8 +764,12 @@ bool SGSR3FeatureDx12::EvaluateFsr4(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Par
+     constexpr auto UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+     // Vela 0.8.22: no depth says nothing about FSR 4 in this game, so no global failure and the context stays. The handle
+     // normally went to SGSR 2 before this frame (TryEvaluateOptiFeature); this is the case where its tries ran out
+-    const char* flatEnv = std::getenv("VELA_NODEPTH_FLAT");
+-    if (depth == nullptr && flatEnv != nullptr && flatEnv[0] == '1')
++    static const bool flatDepthEnv = []
++    {
++        const char* e = std::getenv("VELA_NODEPTH_FLAT");
++        return e != nullptr && e[0] == '1';
++    }();
++    if (depth == nullptr && flatDepthEnv)
+         depth = FlatDepth(cl);  // 0039, test only
+     if (depth == nullptr)
+     {
+@@ -801,7 +811,8 @@ bool SGSR3FeatureDx12::EvaluateFsr4(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Par
+                             true))
+             {
+                 LOG_ERROR("SGSR3: FSR 4 VK auto-exposure recreate failed; SGSR 2 from the next frame");
+-                VelaLive::Fsr4Failed() = true;
++                if (Handle() != nullptr)
++                    VelaLive::MarkFsr4Failed(Handle()->Id);
+                 _fsr4.Release();
+                 return false;
+             }
+@@ -813,7 +824,8 @@ bool SGSR3FeatureDx12::EvaluateFsr4(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Par
+     if (!ok)
+     {
+         LOG_ERROR("SGSR3: FSR 4 VK frame failed; SGSR 2 from the next frame");
+-        VelaLive::Fsr4Failed() = true;
++        if (Handle() != nullptr)
++            VelaLive::MarkFsr4Failed(Handle()->Id);
+         _fsr4.Release();
+         return false;
+     }
+@@ -821,8 +833,9 @@ bool SGSR3FeatureDx12::EvaluateFsr4(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Par
+ }
+ 
+ // anf1: ANF (AnfVkBridge.h): same inputs as FSR 4, own passes + the NPU layer
+-bool SGSR3FeatureDx12::EvaluateAnf(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Parameter* p, ID3D12Resource* color, ID3D12Resource* depth,
+-                                   ID3D12Resource* mv, ID3D12Resource* output)
++bool SGSR3FeatureDx12::EvaluateAnf(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Parameter* p, ID3D12Resource* color,
++                                   ID3D12Resource* depth, ID3D12Resource* mv, ID3D12Resource* output,
++                                   bool emitFgMeta)
+ {
+     AnfVkBridge::Frame f;
+     p->Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &f.jitterX);
+@@ -835,7 +848,7 @@ bool SGSR3FeatureDx12::EvaluateAnf(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Para
+         f.preExposure = _constants.preExposure > 0.0f ? _constants.preExposure : 1.0f;
+     int reset = 0;
+     p->Get(NVSDK_NGX_Parameter_Reset, &reset);
+-    f.reset = reset != 0 || _constants.reset != 0.0f;
++    f.reset = reset != 0 || !_historyValid;
+     constexpr auto SRV = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+     constexpr auto UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+     if (depth == nullptr)
+@@ -844,10 +857,11 @@ bool SGSR3FeatureDx12::EvaluateAnf(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Para
+             LOG_WARN("SGSR3: no depth buffer on this frame; ANF skipped on this context");
+         return false;
+     }
+-    if (!_anf.Evaluate(cl, { color, SRV }, { depth, SRV }, { mv, SRV }, { output, UAV }, f))
++    if (!_anf.Evaluate(cl, { color, SRV }, { depth, SRV }, { mv, SRV }, { output, UAV }, f, emitFgMeta))
+     {
+         LOG_ERROR("SGSR3: ANF frame failed; SGSR 2 from the next frame");
+-        VelaLive::Fsr4Failed() = true;
++        if (Handle() != nullptr)
++            VelaLive::MarkFsr4Failed(Handle()->Id);
+         _anf.Release();
+         return false;
+     }
+@@ -948,11 +962,6 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+     ID3D12Resource* paramDepth = getRes(NVSDK_NGX_Parameter_Depth);
+     ID3D12Resource* paramVelocity = getRes(NVSDK_NGX_Parameter_MotionVectors);
+     ID3D12Resource* paramOutput = getRes(NVSDK_NGX_Parameter_Output);
+-    ID3D12Resource* paramReactive = nullptr;
+-    if (!Config::Instance()->DisableReactiveMask.value_or(true))
+-        paramReactive = getRes(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask);
+-    // FFX's transparency-and-composition mask, forwarded by OptiScaler's FSR inputs under this NGX key.
+-    ID3D12Resource* paramTc = getRes(OptiKeys::FSR_TransparencyAndComp);
+ 
+     if (paramColor == nullptr || paramVelocity == nullptr || paramOutput == nullptr)
+     {
+@@ -966,54 +975,25 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+     _hasMV = true;
+     _hasOutput = true;
+ 
+-    if (!UpdateSharedConstants(InParameters))
+-        return false;
+-
++    // Fetch each D3D12_RESOURCE_DESC once per frame (reused for fit checks, logging, constants, and D3D12 fallback).
++    const auto cd = paramColor->GetDesc();
+     const auto vd = paramVelocity->GetDesc();
+-    const uint32_t mvW = LowResMV() ? RenderWidth() : (uint32_t) vd.Width;
+-    const uint32_t mvH = LowResMV() ? RenderHeight() : vd.Height;
+-    _constants.mvTexSize[0] = (float) mvW;
+-    _constants.mvTexSize[1] = (float) mvH;
+-    _constants.mvTexSizeU[0] = mvW;
+-    _constants.mvTexSizeU[1] = mvH;
+-
+-    if (paramDepth != nullptr)
+-    {
+-        auto dd = paramDepth->GetDesc();
+-        _constants.depthSizeRcp[0] = 1.0f / (float) dd.Width;
+-        _constants.depthSizeRcp[1] = 1.0f / (float) dd.Height;
+-        _constants.flags |= SGSR3Flags::HasDepth;
+-    }
+-    else
+-    {
+-        _constants.depthSizeRcp[0] = _constants.renderSizeRcp[0];
+-        _constants.depthSizeRcp[1] = _constants.renderSizeRcp[1];
+-    }
+-    if (paramReactive != nullptr)
+-        _constants.flags |= SGSR3Flags::HasReactive;
+-    _constants.tcUvScale[0] = 1.0f;
+-    _constants.tcUvScale[1] = 1.0f;
+-    if (paramTc != nullptr)
+-    {
+-        auto td = paramTc->GetDesc();
+-        _constants.tcUvScale[0] = (float) RenderWidth() / (float) td.Width;
+-        _constants.tcUvScale[1] = (float) RenderHeight() / (float) td.Height;
+-        _constants.flags |= SGSR3Flags::HasTc;
+-    }
+-
+-    if (const char* off = std::getenv("OPTI_SGSR3_OFF"))
+-    {
+-        const std::string s = std::string(",") + off + ",";
+-        auto has = [&](const char* w) { return s.find(std::string(",") + w + ",") != std::string::npos; };
+-        if (has("dilate"))
+-            _constants.flags &= ~SGSR3Flags::DilateMv;
+-        if (has("masks"))
+-            _constants.flags &= ~(SGSR3Flags::HasReactive | SGSR3Flags::HasTc);
+-        if (has("depth"))
+-            _constants.flags &= ~SGSR3Flags::HasDepth;
+-    }
+-    // This frame's mode (fixed, or rotating every 300 frames with /tmp/sgsr3_ab). The heuristics are compiled into
+-    // the kernel's pipelines; its bits go to the constants for the capture / replay.
++    const auto od = paramOutput->GetDesc();
++    const D3D12_RESOURCE_DESC dd = paramDepth != nullptr ? paramDepth->GetDesc() : D3D12_RESOURCE_DESC {};
++
++    // Read dynamic render subrect if the game provides one (e.g. Dead Space DRS); non-Lite FSR 4 handles
++    // rwNow <= _rw && rhNow <= _rh directly in place without fallback or context recreation.
++    unsigned int subW = 0, subH = 0;
++    InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &subW);
++    InParameters->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &subH);
++    const uint32_t rwNow = (subW > 0 && subH > 0) ? subW : RenderWidth();
++    const uint32_t rhNow = (subW > 0 && subH > 0) ? subH : RenderHeight();
++    const uint32_t dwNow = TargetWidth(), dhNow = TargetHeight();
++
++    const uint32_t mvW = LowResMV() ? rwNow : (uint32_t) vd.Width;
++    const uint32_t mvH = LowResMV() ? rhNow : vd.Height;
++
++    // This frame's mode (fixed, or rotating every 300 frames with /tmp/sgsr3_ab).
+     static const Mode rotation[] = { Mode::V1Cs, Mode::V1Ps, Mode::V0Cs, Mode::V0Ps, Mode::Blit };
+     static const Mode rotationSt[] = { Mode::V1Cs, Mode::V0Cs, Mode::Student, Mode::Blit };
+     static const Mode rotationF[] = { Mode::V1Cs, Mode::V1Fast, Mode::V1Fast16, Mode::Blit };
+@@ -1025,25 +1005,21 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+         _frameMode = stAb ? rotationSt[(_frameCount / 300) % 4] : rotation[(_frameCount / 300) % 5];
+     else
+         _frameMode = _fixedMode;
+-    // The Vulkan paths read and write the game's textures with fixed sizes: the frame goes there only when the
+-    // textures are at least the render / display size and the sizes are the ones the images were made for
+-    // (otherwise a resolution change between feature re-creation could index outside them).
+-    auto fits = [](ID3D12Resource* r, uint32_t w, uint32_t h)
+-    {
+-        if (r == nullptr)
+-            return true;
+-        const auto d = r->GetDesc();
+-        return d.Width >= w && d.Height >= h;
+-    };
+-    const uint32_t rwNow = RenderWidth(), rhNow = RenderHeight(), dwNow = TargetWidth(), dhNow = TargetHeight();
+-    const bool vkFits = fits(paramColor, rwNow, rhNow) && fits(paramDepth, rwNow, rhNow) &&
+-                        fits(paramVelocity, mvW, mvH) && fits(paramOutput, dwNow, dhNow) &&
+-                        (paramOutput->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
++
++    const bool directToOutput = (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
++    const bool vkFits = (cd.Width >= rwNow && cd.Height >= rhNow) &&
++                        (paramDepth == nullptr || (dd.Width >= rwNow && dd.Height >= rhNow)) &&
++                        (vd.Width >= mvW && vd.Height >= mvH) && (od.Width >= dwNow && od.Height >= dhNow) &&
++                        directToOutput;
+     const bool stFits = vkFits && _student.SizesMatch(rwNow, rhNow, dwNow, dhNow);
++    const bool fsr4Ok = _fsr4.Ready() &&
++                        (_fsr4.IsLite() ? _fsr4.SizesMatch(rwNow, rhNow, dwNow, dhNow)
++                                        : _fsr4.FitsDynamicRender(rwNow, rhNow, dwNow, dhNow));
++    const bool anfOk = _anf.Ready() && _anf.SizesMatch(rwNow, rhNow, dwNow, dhNow);
+     // anf2: ANF's family is not up yet (probe in flight, family loading 0.2-0.4 s, no daemon): SGSR 2 (v1f) shows the frame
+     // instead of the plain upscale; the ANF passes still run first on the same frame (they send the probe and read the acks)
+-    const bool anfWait = _frameMode == Mode::Student && _anf.Ready() && _anf.SizesMatch(rwNow, rhNow, dwNow, dhNow) &&
+-                         !_anf.NpuUp() && vkFits && !_studentFailed && (_fast.Ready() || !_fastTried);
++    const bool anfWait = _frameMode == Mode::Student && anfOk && !_anf.NpuUp() && vkFits && !_studentFailed &&
++                         (_fast.Ready() || !_fastTried);
+     if (anfWait)
+     {
+         ++_anfWaitFrames;
+@@ -1059,10 +1035,75 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+         LOG_INFO("Vela ANF: NPU up after {} SGSR 2 frames, ANF from this frame", _anfWaitFrames);
+         _anfWaitFrames = 0;
+     }
+-    const bool fsr4Ok = _fsr4.Ready() && _fsr4.SizesMatch(rwNow, rhNow, dwNow, dhNow);
+-    const bool anfOk = _anf.Ready() && _anf.SizesMatch(rwNow, rhNow, dwNow, dhNow);
+     const bool vkPath = (_frameMode == Mode::Student || _frameMode == Mode::VkBlit) && vkFits &&
+                         (fsr4Ok || anfOk || (_student.Ready() && stFits)) && !_studentFailed && !anfWait;
++
++    static const uint32_t sgsr3OffMask = []
++    {
++        uint32_t mask = 0;
++        if (const char* off = std::getenv("OPTI_SGSR3_OFF"))
++        {
++            const std::string s = std::string(",") + off + ",";
++            auto has = [&](const char* w) { return s.find(std::string(",") + w + ",") != std::string::npos; };
++            if (has("dilate"))
++                mask |= SGSR3Flags::DilateMv;
++            if (has("masks"))
++                mask |= (SGSR3Flags::HasReactive | SGSR3Flags::HasTc);
++            if (has("depth"))
++                mask |= SGSR3Flags::HasDepth;
++        }
++        return mask;
++    }();
++
++    _dumper.BeginFrame(Device, _frameCount);
++
++    // Fast-path: when FSR 4 or ANF is handling the frame (and capture dumper is inactive), skip dead
++    // UpdateSharedConstants() (pow/tanf + 7x param Gets) and unused reactive/TC mask lookups.
++    const bool fastSkipLegacy = vkPath && (fsr4Ok || anfOk) && !_dumper.Active();
++    ID3D12Resource* paramReactive = nullptr;
++    ID3D12Resource* paramTc = nullptr;
++    if (!fastSkipLegacy)
++    {
++        if (!Config::Instance()->DisableReactiveMask.value_or(true))
++            paramReactive = getRes(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask);
++        // FFX's transparency-and-composition mask, forwarded by OptiScaler's FSR inputs under this NGX key.
++        paramTc = getRes(OptiKeys::FSR_TransparencyAndComp);
++
++        if (!UpdateSharedConstants(InParameters))
++            return false;
++
++        _constants.mvTexSize[0] = (float) mvW;
++        _constants.mvTexSize[1] = (float) mvH;
++        _constants.mvTexSizeU[0] = mvW;
++        _constants.mvTexSizeU[1] = mvH;
++
++        if (paramDepth != nullptr)
++        {
++            _constants.depthSizeRcp[0] = 1.0f / (float) dd.Width;
++            _constants.depthSizeRcp[1] = 1.0f / (float) dd.Height;
++            _constants.flags |= SGSR3Flags::HasDepth;
++        }
++        else
++        {
++            _constants.depthSizeRcp[0] = _constants.renderSizeRcp[0];
++            _constants.depthSizeRcp[1] = _constants.renderSizeRcp[1];
++        }
++        if (paramReactive != nullptr)
++            _constants.flags |= SGSR3Flags::HasReactive;
++        _constants.tcUvScale[0] = 1.0f;
++        _constants.tcUvScale[1] = 1.0f;
++        if (paramTc != nullptr)
++        {
++            const auto td = paramTc->GetDesc();
++            _constants.tcUvScale[0] = (float) RenderWidth() / (float) td.Width;
++            _constants.tcUvScale[1] = (float) RenderHeight() / (float) td.Height;
++            _constants.flags |= SGSR3Flags::HasTc;
++        }
++        _constants.flags &= ~sgsr3OffMask;
++        _constants.colorSizeRcp[0] = 1.0f / (float) cd.Width;
++        _constants.colorSizeRcp[1] = 1.0f / (float) cd.Height;
++    }
++
+     if ((_frameMode == Mode::Student || _frameMode == Mode::VkBlit) && !vkPath)
+     {
+         if ((_student.Ready() || _fsr4.Ready() || _anf.Ready()) && !stFits && !fsr4Ok && !anfOk && !_loggedVkSize)
+@@ -1108,7 +1149,7 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+     const int kernel = (_frameMode == Mode::V0Cs || _frameMode == Mode::V0Ps) ? 0 : 1;
+     const bool ps = _frameMode == Mode::V0Ps || _frameMode == Mode::V1Ps;
+     const bool blit = _frameMode == Mode::Blit || vkPath || fastPath;  // (Vulkan paths skip both D3D12 passes)
+-    if (!blit || fastPath)
++    if (!fastSkipLegacy && (!blit || fastPath))
+         _constants.flags |= _kBits[fastPath ? 1 : kernel];
+     // the student's model name in the capture's "kernel" key
+     const char* kernelName = fastPath ? (fast.Compact() ? "v1f" : "v1f16")
+@@ -1118,24 +1159,20 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+                                                                     : _student.ModelName())
+                              : blit ? "blit"
+                                     : _kName[kernel];
+-    {
+-        auto cd = paramColor->GetDesc();
+-        _constants.colorSizeRcp[0] = 1.0f / (float) cd.Width;
+-        _constants.colorSizeRcp[1] = 1.0f / (float) cd.Height;
+-    }
+-    const bool useDepth = (_constants.flags & SGSR3Flags::HasDepth) != 0;
++    const bool useDepth = fastSkipLegacy
++        ? (paramDepth != nullptr && (sgsr3OffMask & SGSR3Flags::HasDepth) == 0)
++        : ((_constants.flags & SGSR3Flags::HasDepth) != 0);
+ 
+     if (!_loggedInputs)
+     {
+         _loggedInputs = true;
+-        auto cd = paramColor->GetDesc();
+         LOG_INFO("SGSR3 inputs: color {0}x{1} fmt {2}, mv {3}x{4} fmt {5} (sampled as {6}x{7}), depth {8}, "
+                  "reactive {9}, T&C {10}, output fmt {11} UAV {12} RT {14}, flags 0x{13:x}",
+                  cd.Width, cd.Height, (int) cd.Format, vd.Width, vd.Height, (int) vd.Format, mvW, mvH,
+-                 paramDepth != nullptr ? (int) paramDepth->GetDesc().Format : -1, paramReactive != nullptr,
+-                 paramTc != nullptr, (int) paramOutput->GetDesc().Format,
+-                 (paramOutput->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0, _constants.flags,
+-                 (paramOutput->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0);
++                 paramDepth != nullptr ? (int) dd.Format : -1, paramReactive != nullptr,
++                 paramTc != nullptr, (int) od.Format,
++                 directToOutput, _constants.flags,
++                 (od.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0);
+     }
+ 
+     const bool useD3D12 = !vkPath && !fastPath;
+@@ -1203,7 +1240,6 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+                         SRV);
+ 
+     // ------------------------------------------------------------------ capture of the inputs for the replay
+-    _dumper.BeginFrame(Device, _frameCount);
+     SGSR2Dumper::Meta dumpMeta;
+     if (_dumper.Active())
+     {
+@@ -1277,9 +1313,10 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+     ID3D12Resource* prevHistory = useD3D12 ? _history[_historyIndex] : nullptr;
+     ID3D12Resource* nextHistory = useD3D12 ? _history[_historyIndex ^ 1] : nullptr;
+ 
+-    const DXGI_FORMAT maskFormatR = paramReactive ? ResolveFormat(paramReactive->GetDesc().Format)
+-                                                  : DXGI_FORMAT_R8_UNORM;
+-    const DXGI_FORMAT maskFormatT = paramTc ? ResolveFormat(paramTc->GetDesc().Format) : DXGI_FORMAT_R8_UNORM;
++    const DXGI_FORMAT maskFormatR = (useD3D12 && paramReactive) ? ResolveFormat(paramReactive->GetDesc().Format)
++                                                                : DXGI_FORMAT_R8_UNORM;
++    const DXGI_FORMAT maskFormatT = (useD3D12 && paramTc) ? ResolveFormat(paramTc->GetDesc().Format)
++                                                          : DXGI_FORMAT_R8_UNORM;
+ 
+     // ---------------------------------------------------------------- pass 1: convert (D3D12 SGSR3 fallback only)
+     if (useD3D12)
+@@ -1292,7 +1329,7 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+ 
+         ID3D12Resource* srvs[SRV_Count] = { paramDepth, paramVelocity, paramReactive, nullptr, nullptr };
+         DXGI_FORMAT srvFormats[SRV_Count] = {
+-            paramDepth != nullptr ? ResolveFormat(paramDepth->GetDesc().Format) : DXGI_FORMAT_R32_FLOAT,
++            paramDepth != nullptr ? ResolveFormat(dd.Format) : DXGI_FORMAT_R32_FLOAT,
+             ResolveFormat(vd.Format), maskFormatR, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8_UNORM
+         };
+         ID3D12Resource* uavs[UAV_Count] = { _mdr, nullptr };
+@@ -1317,7 +1354,6 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+     }
+ 
+     // ---------------------------------------------------------------- pass 2: upscale
+-    const bool directToOutput = (paramOutput->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+     ID3D12Resource* finalTarget = directToOutput ? paramOutput : _outputBuffer;
+     const auto histState = ps ? RT : UAV;  // where the new history is between the pass and the capture
+     {
+@@ -1329,13 +1365,13 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+         if (useD3D12)
+         {
+             ID3D12Resource* srvs[SRV_Count] = { paramColor, _mdr, prevHistory, paramTc, nullptr };
+-            DXGI_FORMAT srvFormats[SRV_Count] = { ResolveFormat(paramColor->GetDesc().Format),
++            DXGI_FORMAT srvFormats[SRV_Count] = { ResolveFormat(cd.Format),
+                                                   DXGI_FORMAT_R16G16B16A16_FLOAT, _histFormat,
+                                                   maskFormatT, DXGI_FORMAT_R8_UNORM };
+             // the pixel shader writes the history as a render target; its UAV slot stays empty
+             ID3D12Resource* uavs[UAV_Count] = { ps ? nullptr : nextHistory, finalTarget };
+             DXGI_FORMAT uavFormats[UAV_Count] = { _histFormat,
+-                                                  directToOutput ? ResolveFormat(paramOutput->GetDesc().Format)
++                                                  directToOutput ? ResolveFormat(od.Format)
+                                                                  : DXGI_FORMAT_R16G16B16A16_FLOAT };
+             table = BindPass(Device, 1, srvs, srvFormats, uavs, uavFormats);
+             uavTable = table;
+@@ -1349,8 +1385,8 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+             if (_timingEnabled)
+                 InCommandList->EndQuery(_timestampHeap, D3D12_QUERY_TYPE_TIMESTAMP,
+                                         _ringIndex * TimestampsPerFrame + 2);
+-            if (anfWait)  // anf2: the ANF passes first (probe, acks, history), then SGSR 2 writes the frame over their stand-in
+-                EvaluateAnf(InCommandList, InParameters, paramColor, useDepth ? paramDepth : nullptr, paramVelocity, paramOutput);
++            if (anfWait)  // anf2: the ANF passes first (probe, acks, history), then SGSR 2 writes the frame over their stand-in; suppress duplicate VELAFGM1 since fast.Evaluate emits it below
++                EvaluateAnf(InCommandList, InParameters, paramColor, useDepth ? paramDepth : nullptr, paramVelocity, paramOutput, false);
+             const uint32_t fastFgFlags =
+                 (!LowResMV() ? VelaFgMeta::F_DISPLAY_RES_MV : 0u) |
+                 (JitteredMV() ? VelaFgMeta::F_JITTERED_MV : 0u);
+@@ -1374,90 +1410,94 @@ bool SGSR3FeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList
+         }
+         else if (vkPath)
+         {
+-            SGSR3StudentVk::Params sp {};
+-            sp.renderSize[0] = (int32_t) RenderWidth();
+-            sp.renderSize[1] = (int32_t) RenderHeight();
+-            sp.displaySize[0] = (int32_t) TargetWidth();
+-            sp.displaySize[1] = (int32_t) TargetHeight();
+-            sp.jitter[0] = _constants.jitter[0];
+-            sp.jitter[1] = _constants.jitter[1];
+-            sp.mvToUv[0] = _constants.mvToUv[0];
+-            sp.mvToUv[1] = _constants.mvToUv[1];
+-            sp.renderRcp[0] = _constants.renderSizeRcp[0];
+-            sp.renderRcp[1] = _constants.renderSizeRcp[1];
+-            sp.displayRcp[0] = _constants.displaySizeRcp[0];
+-            sp.displayRcp[1] = _constants.displaySizeRcp[1];
+-            sp.preExposure = _constants.preExposure;
+-            sp.invScale = (float) (1.0 / ((double) TargetWidth() / (double) RenderWidth()));
+-            // OPTI_SGSR3_ALPHAK=<k>: the nearest current sample damped by k (game profile; Control 0.75)
+-            static const float alphaK = []
+-            {
+-                const char* e = std::getenv("OPTI_SGSR3_ALPHAK");
+-                const float k = e != nullptr ? std::clamp((float) atof(e), 0.25f, 1.0f) : 1.0f;
+-                if (e != nullptr)
+-                    LOG_INFO("SGSR3 student: alphaK {0}", k);
+-                return k;
+-            }();
+-            sp.alphaK = VelaLive::Cur().alphaK > 0.0f ? VelaLive::Cur().alphaK : alphaK;
+-            // OPTI_SGSR3_MK=<m>: the accumulation cap's motion term (game profile; Manor Lords, DRG 4), else the recipe's
+-            // (the recipe's: the one Init picked, INT8 or fp16)
+-            static const float mkEnv = []
++            const bool stReset = !_historyValid || _constants.reset != 0.0f || _frameMode != _lastVkMode;
++            _lastVkMode = _frameMode;
++            if (_timingEnabled)
++                InCommandList->EndQuery(_timestampHeap, D3D12_QUERY_TYPE_TIMESTAMP,
++                                        _ringIndex * TimestampsPerFrame + 2);
++            bool ok = false;
++            if (anfOk)
+             {
+-                const char* e = std::getenv("OPTI_SGSR3_MK");
+-                const float m = e != nullptr ? std::clamp((float) atof(e), 1.0f, 64.0f) : -1.0f;
+-                if (e != nullptr)
+-                    LOG_INFO("SGSR3 student: mk {0} (OPTI_SGSR3_MK)", m);
+-                return m;
+-            }();
+-            const float mk = VelaLive::Cur().mk > 0.0f ? VelaLive::Cur().mk
+-                           : mkEnv > 0.0f              ? mkEnv
+-                           : _student.Ready()          ? _student.DefaultMk()
+-                                                       : 1.0f;
+-            sp.mk = mk;
+-            // amax: the current sample's weight capped, w <= amax (report 37). One function of the upscale ratio for
+-            // every game (Vela 0.4.13), the formula of the Vela AI training: min(C, 0.6 (2 / r)^2.2), C <= 0.6 --
+-            // x2 0.6 (0.4.11: 8 game captures vs DLSS M, PSNR +0.12 dB, stairs x0.79), x2.25 0.463, x3 0.246. Off
+-            // (AMAX_BY_RATIO, .h): AMAX_FIXED at every ratio -- 0 = no cut since 0.4.14 (S4s4P2b limits alpha inside;
+-            // L6acw had 0.6). OPTI_SGSR3_AMAX=<a> fixes it, 0 = none
+-            static const float amaxEnv = []
++                ok = EvaluateAnf(InCommandList, InParameters, paramColor, useDepth ? paramDepth : nullptr, paramVelocity,
++                                 paramOutput, true);
++            }
++            else if (fsr4Ok)
+             {
+-                const char* e = std::getenv("OPTI_SGSR3_AMAX");
+-                const float a = e == nullptr ? -1.0f : (float) atof(e) <= 0.0f ? 0.0f : std::clamp((float) atof(e), 0.05f, 1.0f);
+-                if (e != nullptr)
+-                    LOG_INFO("SGSR3 student: amax {0} (OPTI_SGSR3_AMAX)", a);
+-                return a;
+-            }();
+-            float amax = VelaLive::Cur().amax >= 0.0f ? VelaLive::Cur().amax : amaxEnv;
+-            if (amax < 0.0f && !AMAX_BY_RATIO)
+-                amax = AMAX_FIXED;
+-            if (amax < 0.0f)
++                ok = EvaluateFsr4(InCommandList, InParameters, paramColor, useDepth ? paramDepth : nullptr,
++                                  paramVelocity, paramOutput, rwNow, rhNow);
++            }
++            else
+             {
+-                const float r = (float) TargetWidth() / (float) std::max(1u, RenderWidth());
+-                amax = std::clamp(std::min(AMAX_C, AMAX_K * std::pow(2.0f / std::max(r, 1.0f), AMAX_P)), 0.05f, 1.0f);
+-                if (amax != _amaxLogged)
++                SGSR3StudentVk::Params sp {};
++                sp.renderSize[0] = (int32_t) RenderWidth();
++                sp.renderSize[1] = (int32_t) RenderHeight();
++                sp.displaySize[0] = (int32_t) TargetWidth();
++                sp.displaySize[1] = (int32_t) TargetHeight();
++                sp.jitter[0] = _constants.jitter[0];
++                sp.jitter[1] = _constants.jitter[1];
++                sp.mvToUv[0] = _constants.mvToUv[0];
++                sp.mvToUv[1] = _constants.mvToUv[1];
++                sp.renderRcp[0] = _constants.renderSizeRcp[0];
++                sp.renderRcp[1] = _constants.renderSizeRcp[1];
++                sp.displayRcp[0] = _constants.displaySizeRcp[0];
++                sp.displayRcp[1] = _constants.displaySizeRcp[1];
++                sp.preExposure = _constants.preExposure;
++                sp.invScale = (float) (1.0 / ((double) TargetWidth() / (double) RenderWidth()));
++                // OPTI_SGSR3_ALPHAK=<k>: the nearest current sample damped by k (game profile; Control 0.75)
++                static const float alphaK = []
+                 {
+-                    LOG_INFO("SGSR3 student: amax {0} for x{1}", amax, r);
+-                    _amaxLogged = amax;
++                    const char* e = std::getenv("OPTI_SGSR3_ALPHAK");
++                    const float k = e != nullptr ? std::clamp((float) atof(e), 0.25f, 1.0f) : 1.0f;
++                    if (e != nullptr)
++                        LOG_INFO("SGSR3 student: alphaK {0}", k);
++                    return k;
++                }();
++                sp.alphaK = VelaLive::Cur().alphaK > 0.0f ? VelaLive::Cur().alphaK : alphaK;
++                // OPTI_SGSR3_MK=<m>: the accumulation cap's motion term (game profile; Manor Lords, DRG 4), else the recipe's
++                // (the recipe's: the one Init picked, INT8 or fp16)
++                static const float mkEnv = []
++                {
++                    const char* e = std::getenv("OPTI_SGSR3_MK");
++                    const float m = e != nullptr ? std::clamp((float) atof(e), 1.0f, 64.0f) : -1.0f;
++                    if (e != nullptr)
++                        LOG_INFO("SGSR3 student: mk {0} (OPTI_SGSR3_MK)", m);
++                    return m;
++                }();
++                const float mk = VelaLive::Cur().mk > 0.0f ? VelaLive::Cur().mk
++                               : mkEnv > 0.0f              ? mkEnv
++                               : _student.Ready()          ? _student.DefaultMk()
++                                                           : 1.0f;
++                sp.mk = mk;
++                static const float amaxEnv = []
++                {
++                    const char* e = std::getenv("OPTI_SGSR3_AMAX");
++                    const float a = e == nullptr ? -1.0f : (float) atof(e) <= 0.0f ? 0.0f : std::clamp((float) atof(e), 0.05f, 1.0f);
++                    if (e != nullptr)
++                        LOG_INFO("SGSR3 student: amax {0} (OPTI_SGSR3_AMAX)", a);
++                    return a;
++                }();
++                float amax = VelaLive::Cur().amax >= 0.0f ? VelaLive::Cur().amax : amaxEnv;
++                if (amax < 0.0f && !AMAX_BY_RATIO)
++                    amax = AMAX_FIXED;
++                if (amax < 0.0f)
++                {
++                    const float r = (float) TargetWidth() / (float) std::max(1u, RenderWidth());
++                    amax = std::clamp(std::min(AMAX_C, AMAX_K * std::pow(2.0f / std::max(r, 1.0f), AMAX_P)), 0.05f, 1.0f);
++                    if (amax != _amaxLogged)
++                    {
++                        LOG_INFO("SGSR3 student: amax {0} for x{1}", amax, r);
++                        _amaxLogged = amax;
++                    }
+                 }
++                sp.amax = amax;
++                sp.flags = (useDepth ? 1u : 0u) | (DepthInverted() ? 2u : 0u) | (LowResMV() ? 4u : 0u) |
++                           (paramReactive != nullptr && (_constants.flags & SGSR3Flags::HasReactive) ? 16u : 0u) |
++                           (paramTc != nullptr && (_constants.flags & SGSR3Flags::HasTc) ? 32u : 0u);
++                ok = _student.Evaluate(
++                    InCommandList, { paramColor, SRV }, { useDepth ? paramDepth : nullptr, SRV }, { paramVelocity, SRV },
++                    { paramReactive, SRV }, { paramTc, SRV }, { paramOutput, UAV }, sp, stReset,
++                    _dumper.Active() && !_dumper.InputsOnly() && _frameMode == Mode::Student);
+             }
+-            sp.amax = amax;
+-            sp.flags = (useDepth ? 1u : 0u) | (DepthInverted() ? 2u : 0u) | (LowResMV() ? 4u : 0u) |
+-                       (paramReactive != nullptr && (_constants.flags & SGSR3Flags::HasReactive) ? 16u : 0u) |
+-                       (paramTc != nullptr && (_constants.flags & SGSR3Flags::HasTc) ? 32u : 0u);
+-            const bool stReset = _constants.reset != 0.0f || _frameMode != _lastVkMode;
+-            _lastVkMode = _frameMode;
+-            if (_timingEnabled)
+-                InCommandList->EndQuery(_timestampHeap, D3D12_QUERY_TYPE_TIMESTAMP,
+-                                        _ringIndex * TimestampsPerFrame + 2);
+-            const bool ok = _anf.Ready() && _anf.SizesMatch(rwNow, rhNow, dwNow, dhNow)
+-                ? EvaluateAnf(InCommandList, InParameters, paramColor, useDepth ? paramDepth : nullptr, paramVelocity, paramOutput)
+-                : _fsr4.Ready() && _fsr4.SizesMatch(rwNow, rhNow, dwNow, dhNow)
+-                ? EvaluateFsr4(InCommandList, InParameters, paramColor, useDepth ? paramDepth : nullptr, paramVelocity,
+-                               paramOutput)
+-                : _student.Evaluate(
+-                InCommandList, { paramColor, SRV }, { useDepth ? paramDepth : nullptr, SRV }, { paramVelocity, SRV },
+-                { paramReactive, SRV }, { paramTc, SRV }, { paramOutput, UAV }, sp, stReset,
+-                _dumper.Active() && !_dumper.InputsOnly() && _frameMode == Mode::Student);
+             if (_timingEnabled)
+                 InCommandList->EndQuery(_timestampHeap, D3D12_QUERY_TYPE_TIMESTAMP,
+                                         _ringIndex * TimestampsPerFrame + 3);
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.h b/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.h
+index f5373d5..888ecae 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.h
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Feature_Dx12.h
+@@ -82,9 +82,10 @@ class SGSR3FeatureDx12 : public SGSR3Feature, public IFeature_Dx12
+     Fsr4VkBridge _fsr4;
+     AnfVkBridge _anf;  // anf1
+     bool EvaluateAnf(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Parameter* p, ID3D12Resource* color, ID3D12Resource* depth,
+-                     ID3D12Resource* mv, ID3D12Resource* output);
++                     ID3D12Resource* mv, ID3D12Resource* output, bool emitFgMeta = true);
+     bool EvaluateFsr4(ID3D12GraphicsCommandList* cl, NVSDK_NGX_Parameter* p, ID3D12Resource* color,
+-                      ID3D12Resource* depth, ID3D12Resource* mv, ID3D12Resource* output);
++                      ID3D12Resource* depth, ID3D12Resource* mv, ID3D12Resource* output, uint32_t activeRw,
++                      uint32_t activeRh);
+     Mode _lastVkMode = Mode::V1Cs;
+     bool _loggedVkFail = false;
+     // 0039 (VELA_NODEPTH_FLAT=1, test only): a context without depth runs FSR 4 on a flat far-plane depth (render size,
+@@ -167,6 +168,10 @@ class SGSR3FeatureDx12 : public SGSR3Feature, public IFeature_Dx12
+ 
+     bool InitInternal(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters) override;
+     bool EvaluateInternal(ID3D12GraphicsCommandList* InCommandList, NVSDK_NGX_Parameter* InParameters) override;
++    bool SupportsDynamicSubrect(uint32_t rw, uint32_t rh) const override
++    {
++        return _fsr4.Ready() && !_fsr4.IsLite() && _fsr4.FitsDynamicRender(rw, rh, _targetWidth, _targetHeight);
++    }
+ 
+     feature_version Version() override { return SGSR3Feature::Version(); }
+     Upscaler GetUpscalerType() const final { return Upscaler::SGSR3; }
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.cpp b/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.cpp
+index a08a2b5..1b99969 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.cpp
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.cpp
+@@ -1,5 +1,6 @@
+ #include "pch.h"
+ #include "SGSR3Student_Vk.h"
++#include "Dx12Unwrap.h"
+ 
+ #include <Util.h>
+ #include "VelaLive.h"
+@@ -390,7 +391,11 @@ bool SGSR3StudentVk::MakePass(Pass& p, const uint32_t* spv, size_t bytes, uint32
+ 
+ bool SGSR3StudentVk::Init(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh, bool blitOnly)
+ {
+-    _device = device;
++    VelaDx12::UnwrappedDx12<ID3D12Device> realDev(device);
++    ID3D12Device* dev = realDev.get();
++    if (!dev)
++        return false;
++    _device = dev;
+     _rw = rw;
+     _rh = rh;
+     _dw = dw;
+@@ -404,7 +409,7 @@ bool SGSR3StudentVk::Init(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32
+     _L3[0] = wp / 8;
+     _L3[1] = hp / 8;
+ 
+-    if (FAILED(device->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), (void**) &_interop)) || _interop == nullptr)
++    if (FAILED(dev->QueryInterface(__uuidof(ID3D12DXVKInteropDevice1), (void**) &_interop)) || _interop == nullptr)
+     {
+         LOG_ERROR("SGSR3 student: no ID3D12DXVKInteropDevice1 (not vkd3d-proton, or too old)");
+         return false;
+@@ -498,11 +503,25 @@ bool SGSR3StudentVk::Init(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32
+         _queries = VK_NULL_HANDLE;
+ 
+     // UBO ring in an upload heap; its VkBuffer and offset from the interop
+-    _ubo = CreateBuf(device, 256 * Ring, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+-    _flush[0] = CreateBuf(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+-    _flush[1] = CreateBuf(device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
++    _ubo = CreateBuf(dev, 256 * Ring, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
++    _flush[0] = CreateBuf(dev, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    _flush[1] = CreateBuf(dev, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+     if (_ubo == nullptr || _flush[0] == nullptr || _flush[1] == nullptr)
+         return false;
++    {
++        const D3D12_DESCRIPTOR_HEAP_TYPE types[2] = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++                                                      D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER };
++        for (int i = 0; i < 2; i++)
++        {
++            D3D12_DESCRIPTOR_HEAP_DESC hd {};
++            hd.Type = types[i];
++            hd.NumDescriptors = 1;
++            hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
++            if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&_dummyHeap[i]))))
++                _dummyHeap[i] = nullptr;
++        }
++        _dummyRs = VelaDx12::CreateDummyRootSignature(dev);
++    }
+     D3D12_RANGE noRead { 0, 0 };
+     if (FAILED(_ubo->Map(0, &noRead, (void**) &_uboMapped)))
+         return false;
+@@ -1026,12 +1045,16 @@ bool SGSR3StudentVk::Evaluate(ID3D12GraphicsCommandList* cl, const Input& color,
+     }
+     vkUpdateDescriptorSets(_vk, (uint32_t) wr.size(), wr.data(), 0, nullptr);
+ 
++    VelaDx12::UnwrappedDx12<ID3D12GraphicsCommandList> realCl(cl);
++    if (!realCl)
++        return false;
++
+     // vkd3d-proton batches D3D12 barriers until the next command; a 4-byte copy makes it emit the transitions the
+     // feature just recorded before the Vulkan commands below
+-    cl->CopyBufferRegion(_flush[1], 0, _flush[0], 0, 4);
++    realCl->CopyBufferRegion(_flush[1], 0, _flush[0], 0, 4);
+ 
+     VkCommandBuffer cb = VK_NULL_HANDLE;
+-    if (FAILED(_interop->BeginVkCommandBufferInterop(cl, &cb)) || cb == VK_NULL_HANDLE)
++    if (FAILED(_interop->BeginVkCommandBufferInterop(realCl.get(), &cb)) || cb == VK_NULL_HANDLE)
+     {
+         LOG_ERROR("SGSR3 student: BeginVkCommandBufferInterop failed");
+         return false;
+@@ -1236,13 +1259,30 @@ bool SGSR3StudentVk::Evaluate(ID3D12GraphicsCommandList* cl, const Input& color,
+         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+                              nullptr, 0, nullptr);
+     }
+-    _interop->EndVkCommandBufferInterop(cl);
++    _interop->EndVkCommandBufferInterop(realCl.get());
++    HandHeapsBack(cl);
+ 
+     _parity ^= 1;
+     _frame++;
+     return true;
+ }
+ 
++void SGSR3StudentVk::HandHeapsBack(ID3D12GraphicsCommandList* cl)
++{
++    if (cl == nullptr)
++        return;
++    if (_dummyHeap[0] != nullptr && _dummyHeap[1] != nullptr)
++    {
++        ID3D12DescriptorHeap* h[2] = { _dummyHeap[0], _dummyHeap[1] };
++        cl->SetDescriptorHeaps(2, h);
++    }
++    if (_dummyRs != nullptr)
++    {
++        cl->SetComputeRootSignature(_dummyRs);
++        cl->SetGraphicsRootSignature(_dummyRs);
++    }
++}
++
+ bool SGSR3StudentVk::LastTiming(double out[4])
+ {
+     if (_queries == VK_NULL_HANDLE || _frame < Ring)
+@@ -1303,6 +1343,17 @@ void SGSR3StudentVk::Release()
+             f->Release();
+             f = nullptr;
+         }
++    for (auto*& h : _dummyHeap)
++        if (h)
++        {
++            h->Release();
++            h = nullptr;
++        }
++    if (_dummyRs)
++    {
++        _dummyRs->Release();
++        _dummyRs = nullptr;
++    }
+     if (_interop)
+         _interop->Release();
+     _ubo = nullptr;
+diff --git a/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.h b/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.h
+index 7fb4f1a..19eae01 100644
+--- a/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.h
++++ b/OptiScaler/upscalers/sgsr3/SGSR3Student_Vk.h
+@@ -211,6 +211,9 @@ class SGSR3StudentVk
+     VkBuffer _uboBuffer = VK_NULL_HANDLE;
+     uint64_t _uboOffset = 0;
+     ID3D12Resource* _flush[2] = {};  // two tiny buffers: a copy between them flushes vkd3d-proton's barrier batch
++    ID3D12DescriptorHeap* _dummyHeap[2] = {};
++    ID3D12RootSignature* _dummyRs = nullptr;
++    void HandHeapsBack(ID3D12GraphicsCommandList* cl);
+ 
+     VkSampler _point = VK_NULL_HANDLE, _linear = VK_NULL_HANDLE;
+     VkDescriptorPool _pool = VK_NULL_HANDLE;
+diff --git a/OptiScaler/upscalers/sgsr3/VelaLive.h b/OptiScaler/upscalers/sgsr3/VelaLive.h
+index 5c0bda2..8c63821 100644
+--- a/OptiScaler/upscalers/sgsr3/VelaLive.h
++++ b/OptiScaler/upscalers/sgsr3/VelaLive.h
+@@ -26,13 +26,17 @@
+ // Included after pch.h (Config, State, LOG_*).
+ #include <Config.h>
+ 
++#include <algorithm>
++#include <atomic>
+ #include <cmath>
+ #include <cstdio>
+-#include <algorithm>
+ #include <cstdlib>
++#include <mutex>
+ #include <optional>
+ #include <string>
+ 
++#include <ankerl/unordered_dense.h>
++
+ namespace VelaLive
+ {
+ enum class Model
+@@ -63,12 +67,51 @@ struct Values
+     int npu = 0;    // FSR 4.1 Lite network on the NPU: 0 off, 1 exact, 2 async
+ };
+ 
+-// Vela 0.8.13: FSR 4 / FSR 4 Lite cannot run in this game (provider refused, a frame failed): the handles go to
+-// SGSR 2 until the panel picks another model (inputs/NVNGX_DLSS_Dx12.cpp)
+-inline bool& Fsr4Failed()
++// Vela 0.8.13 / v0.21.0: per-handle FSR 4 / ANF failure tracking so one failing context (e.g. a secondary
++// or unsupported input handle) never poisons other working handles in the same process.
++inline std::mutex& Fsr4FailedMutex()
++{
++    static std::mutex m;
++    return m;
++}
++inline std::atomic<uint32_t>& Fsr4FailedCount()
+ {
+-    static bool failed = false;
+-    return failed;
++    static std::atomic<uint32_t> c { 0 };
++    return c;
++}
++inline ankerl::unordered_dense::set<uint32_t>& Fsr4FailedHandles()
++{
++    static ankerl::unordered_dense::set<uint32_t> s;
++    return s;
++}
++inline void MarkFsr4Failed(uint32_t handleId)
++{
++    std::lock_guard<std::mutex> g(Fsr4FailedMutex());
++    if (Fsr4FailedHandles().insert(handleId).second)
++        Fsr4FailedCount().store(static_cast<uint32_t>(Fsr4FailedHandles().size()), std::memory_order_release);
++}
++inline bool IsFsr4Failed(uint32_t handleId)
++{
++    if (Fsr4FailedCount().load(std::memory_order_acquire) == 0)
++        return false;
++    std::lock_guard<std::mutex> g(Fsr4FailedMutex());
++    return Fsr4FailedHandles().contains(handleId);
++}
++inline void ClearFsr4Failed(uint32_t handleId)
++{
++    if (Fsr4FailedCount().load(std::memory_order_acquire) == 0)
++        return;
++    std::lock_guard<std::mutex> g(Fsr4FailedMutex());
++    if (Fsr4FailedHandles().erase(handleId) > 0)
++        Fsr4FailedCount().store(static_cast<uint32_t>(Fsr4FailedHandles().size()), std::memory_order_release);
++}
++inline void ClearAllFsr4Failed()
++{
++    if (Fsr4FailedCount().load(std::memory_order_acquire) == 0)
++        return;
++    std::lock_guard<std::mutex> g(Fsr4FailedMutex());
++    Fsr4FailedHandles().clear();
++    Fsr4FailedCount().store(0, std::memory_order_release);
+ }
+ 
+ // Vela 0.8.16: fsr4fast runs wherever fsr4 runs (the SGSR 3 feature's FSR 4 VK bridge, SGSR 2 when it cannot)
+@@ -80,7 +123,7 @@ inline const char* ModelName(Model m)
+     return m == Model::Ai ? "ai" : m == Model::P2b ? "p2b" : m == Model::Sr ? "sr" : m == Model::Sgsr2 ? "sgsr2" : m == Model::Fsr4 ? "fsr4" : m == Model::Fsr4Lite ? "fsr4lite" : m == Model::Anf ? "anf" : m == Model::Fsr3 ? "fsr3" : m == Model::Fsr4Fast ? "fsr4fast" : m == Model::DittoSR ? "dittosr" : "-";
+ }
+ 
+-inline std::string Path()
++inline const std::string& Path()
+ {
+     static const std::string path = []
+     {
+@@ -155,7 +198,7 @@ struct Store
+     std::string text;
+     FILETIME time {};
+     DWORD size = 0xffffffffu;
+-    uint32_t calls = 0;
++    ULONGLONG lastPollMs = 0;
+     bool read = false;
+     std::optional<bool> ratioOn;  // the ini's override, restored when the panel's ratio goes away
+     std::optional<float> ratioValue;
+@@ -192,13 +235,17 @@ inline void ApplyRatio(const Values& v)
+     }
+ }
+ 
+-// Reads the file when it changed (at most every 15 calls, or now with force); returns the current values.
++// Reads the file when it changed (at most every 250 ms via GetTickCount64, or now with force); returns the current values.
+ inline const Values& Poll(bool force = false)
+ {
+     auto& s = St();
+     const std::string& p = Path();
+-    if (p.empty() || (s.read && !force && (s.calls++ % 15) != 0))
++    if (p.empty())
++        return s.cur;
++    const ULONGLONG now = GetTickCount64();
++    if (s.read && !force && (now - s.lastPollMs) < 250)
+         return s.cur;
++    s.lastPollMs = now;
+     s.read = true;
+     std::string text;
+     WIN32_FILE_ATTRIBUTE_DATA fa {};

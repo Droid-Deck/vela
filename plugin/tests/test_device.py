@@ -179,10 +179,11 @@ assert all(ok for m, ok in P._models("fsr4", s3) if m != "anf")
 P.dev, P.chip = du, pu  # unknown chip
 assert dict(P._models("fsr4", s3)) == {"fsr4": False, "fsr4fast": False, "anf": False, "fsr3": True, "dittosr": True, "sgsr2": True}  # no FSR 4
 
-# G3 Gen 3 / QCS8650 / SM8650P compat strings and soc_id 657/658 -> SM8650
+# G3 Gen 3 / QCS8650 / SM8650P / SM8650-Q compat strings and soc_id 657/658 -> SM8650
 for tag, compat, sid in (
     ("g3g3_qcs", ["vendor,board", "qcom,qcs8650"], None),
     ("g3g3_p", ["vendor,board", "qcom,sm8650p"], None),
+    ("g3g3_q", ["vendor,board", "qcom,sm8650-q"], None),
     ("g3g3_657", ["vendor,board"], 657),
     ("g3g3_658", ["vendor,board"], 658),
 ):

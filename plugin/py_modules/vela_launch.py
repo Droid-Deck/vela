@@ -219,17 +219,32 @@ def split_options(options):
 
 
 def merge_env(env, ours):
-    """The environment for the game: the player's own value of a variable wins, WINEDLLOVERRIDES gets Vela's entries
-    after his (joined with ';')."""
+    """The environment for the game: the player's own value of a variable wins, WINEDLLOVERRIDES / VKD3D_CONFIG get Vela's
+    entries after his (joined with ';' / ','), without duplicating tokens."""
     out = dict(env)
     for name, value in ours.items():
         sep = APPEND.get(name)
         have = out.get(name)
         if sep and have:
-            if value not in have.split(sep):
-                out[name] = have + sep + value
+            existing = [t.strip() for t in have.split(sep) if t.strip()]
+            add = [t.strip() for t in str(value).split(sep) if t.strip() and t.strip() not in existing]
+            if add:
+                out[name] = have + sep + sep.join(add)
         elif not have:
             out[name] = value
+    return out
+
+
+def inject_no_descriptor_heap(env):
+    """Forward-compat shield for VKD3D-Proton 3.2+ on Mesa Turnip 26.3+/27.x: keep VK_EXT_descriptor_buffer active
+    when Vela DX12 Vulkan interop (OptiScaler / FSR 4 / SGSR 3 / ANF) is enabled, unless the player explicitly opted
+    into descriptor_heap."""
+    out = dict(env)
+    raw = out.get("VKD3D_CONFIG") or ""
+    tokens = [t.strip() for t in raw.split(",") if t.strip()]
+    if "descriptor_heap" in tokens or "no_descriptor_heap" in tokens:
+        return out
+    out["VKD3D_CONFIG"] = ",".join(tokens + ["no_descriptor_heap"])
     return out
 
 
@@ -340,6 +355,7 @@ def plan(args, env, kits=None, run=subprocess.run):
     if not ok:
         raise RuntimeError(f"overlay probe failed: {why}")
     out = merge_env(env, ours)
+    out = inject_no_descriptor_heap(out)
     out[DONE] = "1"
     # Never append -dx12/-d3d12 from launch.json if the player's command already passes an API flag (-dx11/-vulkan/...),
     # otherwise Unreal exits fatally with "-d3d12, -d3d11, -vulkan, and -opengl are mutually exclusive" (VELA-TMB6RE).
@@ -625,8 +641,12 @@ def main(argv=None):
         except (OSError, ValueError) as e:
             log(f"overlay launch failed: {e}", app_id(os.environ))
     extra = inject_npufg_standby(dict(os.environ), args=args, kits=KITS)
+    if not is_anticheat(args, extra) and (
+        extra.get("VELA_NPU") == "1" or any(k.startswith("OPTI_SGSR3_") for k in extra)
+    ):
+        extra = inject_no_descriptor_heap(extra)
     for k, v in extra.items():
-        if k not in os.environ:
+        if k == "VKD3D_CONFIG" or k not in os.environ:
             os.environ[k] = v
     os.execvp(args[0], args)
 

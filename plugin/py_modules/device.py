@@ -31,7 +31,7 @@ SOC_IDS = {
     660: SM8850, 661: SM8850,
 }  # SM8550/P/QCS8550 (519/536/603); SM8650/P/G3 Gen 3 (557/577/657/658); SM8750/P (618/639/706); SM8850/P CANOEP (660/661)
 COMPATIBLE = {"qcom,sm8550": SM8550, "qcom,qcs8550": SM8550, "qcom,sm8650": SM8650, "qcom,qcs8650": SM8650,
-              "qcom,sm8650p": SM8650, "qcom,sm8750": SM8750,
+              "qcom,sm8650p": SM8650, "qcom,sm8650q": SM8650, "qcom,sm8650-q": SM8650, "qcom,sm8750": SM8750,
               "qcom,kaanapali": SM8850, "qcom,sm8850": SM8850, "qcom,canoe": SM8850, "qcom,canoep": SM8850}
 GPUS = {"43050a01": "Adreno 740", "43051401": "Adreno 750", "44050000": "Adreno 830", "44050001": "Adreno 830",
         "44050a01": "Adreno 840", "650.2": "Adreno 650"}  # SM8250 (sm8250.dtsi "qcom,adreno-650.2"), SM8850 (kaanapali.dtsi "qcom,adreno-44050a01")

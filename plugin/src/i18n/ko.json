@@ -355,5 +355,19 @@
   "npu_upd.uninstallConfirm": "제거 확인",
   "npu_upd.uninstalled": "NPU 패키지가 제거되었습니다",
   "npu_upd.canMigrate": "현재 OS는 비밀번호 없는 사용자 NPU 설치를 지원합니다.",
-  "up.managedByStore": "Armada Store에서 관리됨"
+  "up.managedByStore": "Armada Store에서 관리됨",
+  "npu_extra.fg.multAuto": "자동 2×/3×",
+  "npu_extra.fg.multAutoNote": "FPS에 맞춰 전환",
+  "npu_extra.fg.ultra": "울트라",
+  "npu_extra.fg.ultraNote": "RIFE 320×192 · 최고 선명도",
+  "adv.npu_try_fg_fast": "NPU 사용량 높음 · FrameGen을 빠름으로 바꾸면 프레임 간격이 더 부드러워집니다.",
+  "adv.npu_try_fsr4fast": "NPU 사용량 높음 · FSR 4 Fast로 NPU 부하를 줄여 보세요.",
+  "adv.npu_try_cunny": "NPU 사용량 높음 · Upscale을 CuNNy로 바꾸면 프레임 간격이 더 부드러워집니다.",
+  "adv.gpu_try_fsr4fast": "GPU 한계 · FSR 4 Fast를 시도하거나 게임 그래픽 옵션을 낮춰 보세요.",
+  "adv.gpu_try_648p": "GPU 한계 · FSR 4 Fast 648p를 시도하거나 게임 그래픽 옵션을 낮춰 보세요.",
+  "adv.gpu_generic": "GPU 한계 · FPS를 높이려면 게임 그래픽이나 렌더 스케일을 낮춰 보세요.",
+  "adv.cpu_try_fg": "CPU 한계 · 그래픽을 낮춰도 기본 FPS가 크게 오르지 않습니다. FrameGen을 사용해 보세요.",
+  "adv.cpu_fg_on": "CPU 한계 · 그래픽을 낮춰도 기본 FPS가 크게 오르지 않습니다. 군중 밀도나 그림자 옵션을 낮춰 보세요.",
+  "warn.vkd3d_fl12_2_a740": "시작 옵션의 VKD3D_FEATURE_LEVEL=12_2 때문에 Adreno 740에서 DirectX 12 게임이 실행되지 않을 수 있습니다.",
+  "warn.manual_latency_1": "시작 옵션의 프레임 지연 제한 = 1 설정은 CPU와 GPU의 병렬 처리를 막아 FPS를 떨어뜨릴 수 있습니다."
 }

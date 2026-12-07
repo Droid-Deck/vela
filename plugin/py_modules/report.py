@@ -590,7 +590,7 @@ class Reporter:
     def __init__(self, settings_dir, home, plugin_dir, s3=None, npu=None, live=None, log=print, runner=subprocess.run,
                  now=time.time, urlopen=urllib.request.urlopen, plugin_log_dir=None, anon=None, live_tmp="/tmp/vela-live",
                  os_release_path="/etc/os-release", proc_osrelease="/proc/sys/kernel/osrelease", proc="/proc",
-                 proc_meminfo="/proc/meminfo", sleep=time.sleep):
+                 proc_meminfo="/proc/meminfo", sleep=time.sleep, advisor=None):
         self.dir = os.path.join(settings_dir, "reports")
         self.proc_osrelease = proc_osrelease
         self.proc_meminfo = proc_meminfo
@@ -599,6 +599,7 @@ class Reporter:
         self.home = home
         self.plugin_dir = plugin_dir
         self.s3, self.npu, self.live = s3, npu, live
+        self.advisor = advisor
         self.log = log
         self._run = runner
         self.now = now
@@ -1194,7 +1195,15 @@ class Reporter:
         if npu_parts:
             files["npu_layer.log"] = "\n\n".join(npu_parts).rstrip("\n") + "\n"
         if game_state is not None:
-            files["game_state.json"] = json.dumps(A.obj(game_state), ensure_ascii=False, indent=1)
+            gs_out = game_state
+            if isinstance(game_state, dict) and "advisor_metrics" not in game_state and self.advisor is not None:
+                try:
+                    snap = self.advisor.last_metrics(appid)
+                    if snap:
+                        gs_out = {**game_state, "advisor_metrics": snap}
+                except Exception:
+                    pass
+            files["game_state.json"] = json.dumps(A.obj(gs_out), ensure_ascii=False, indent=1)
         files["live.json"] = json.dumps(A.obj(self.live_values(appid)), ensure_ascii=False, indent=1)
         lo = []
         if rec is not None:

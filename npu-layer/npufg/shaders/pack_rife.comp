@@ -1,23 +1,24 @@
 #version 450
 // Packs histImg[prev] + histImg[cur] into inW x inH x 7 NHWC UFIXED_POINT_8 DMA-buf
-// for MIT Practical-RIFE v4.25-lite (rife425_lite_*_pyr_gs16):
-//   - 5-tap quincunx downsample + 2x2 max-gradient thin-feature preservation (keeps 1px crosshairs/reticles sharp!)
-//   - 4 horizontal pixels = 28 bytes = 7 coalesced uint writes per thread via packUnorm4x8
-//   - Simultaneously accumulates 4-metric adaptive scene-cut stats (sumDy, sumWeber, sumLuma, highDiffCnt)
-//     working reliably across bright SDR, dark scenes, scRGB FP16, and HDR10 PQ (ST.2084)!
+// for MIT Practical-RIFE v4.25-lite / v4.15-lite:
+//   - FrameGen 2.3 Round 3 ir3: 16x8 WG (single THREAD128 wave), pure FP16 streaming (2 live colors vs 8!),
+//     zero barrier() when gl_NumSubgroups == 1, rsqrt scRGB HDR (-50% SFU), and SPEC_HDR_MODE folding.
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
-layout(local_size_x = 16, local_size_y = 16) in;
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(constant_id = 0) const uint SPEC_HDR_MODE = 3u; // 0: SDR, 1: scRGB, 2: PQ, 3: dynamic pc.isHdrFloat
 
-layout(set = 0, binding = 0) uniform sampler2D uImg0;
-layout(set = 0, binding = 1) uniform sampler2D uImg1;
+layout(set = 0, binding = 0) uniform mediump sampler2D uImg0;
+layout(set = 0, binding = 1) uniform mediump sampler2D uImg1;
 layout(set = 0, binding = 2, std430) writeonly buffer RifeInBuf {
     uint data[];
 } uOut;
 layout(set = 0, binding = 3, std430) buffer CutBuf {
     uint sumDy;       // word 0: sum(dyEff * 255)
-    uint sumWeber;    // word 1: sum(weber * 255) — dark-scene adaptive contrast
-    uint sumLuma;     // word 2: sum(max(y0, y1) * 255) — scene brightness for adaptive threshold
+    uint sumWeber;    // word 1: sum(weber * 255) -- dark-scene adaptive contrast
+    uint sumLuma;     // word 2: sum(max(y0, y1) * 255) -- scene brightness for adaptive threshold
     uint highDiffCnt; // word 3: count of strongly changed cells
 } uCut;
 
@@ -30,114 +31,143 @@ layout(push_constant) uniform PC {
 
 shared uint sWgSum[4];
 
-vec3 mapPerceptual(vec3 c) {
-    if (pc.isHdrFloat == 1) {
-        vec3 p = max(c, vec3(0.0));
-        return sqrt(p / (vec3(1.0) + p));
-    }
-    return clamp(c, 0.0, 1.0);
+float16_t smoothsteph(float16_t e0, float16_t e1, float16_t x) {
+    float16_t u = clamp((x - e0) / (e1 - e0), float16_t(0.0), float16_t(1.0));
+    return u * u * (float16_t(3.0) - float16_t(2.0) * u);
 }
 
-vec3 samplePreserveThin(sampler2D tex, vec2 uv, vec2 q, vec3 lw) {
-    vec3 c00 = mapPerceptual(texture(tex, uv + vec2(-q.x, -q.y)).rgb);
-    vec3 c10 = mapPerceptual(texture(tex, uv + vec2( q.x, -q.y)).rgb);
-    vec3 c01 = mapPerceptual(texture(tex, uv + vec2(-q.x,  q.y)).rgb);
-    vec3 c11 = mapPerceptual(texture(tex, uv + vec2( q.x,  q.y)).rgb);
-    vec3 cC  = mapPerceptual(texture(tex, uv).rgb);
-    vec3 avg = (c00 + c10 + c01 + c11 + cC) * 0.20;
+f16vec3 mapPerceptual(f16vec3 c, int hdrMode) {
+    if (hdrMode == 1) {
+        vec3 pf = clamp(vec3(c), vec3(0.0), vec3(32768.0));
+        return f16vec3(pf * inversesqrt(max(pf * (vec3(1.0) + pf), vec3(1e-12))));
+    }
+    return clamp(c, f16vec3(0.0), f16vec3(1.0));
+}
 
-    // 2x2 max gradient across taps preserves thin 1px crosshairs, reticles & high-contrast edges
-    float y00 = dot(c00, lw), y10 = dot(c10, lw), y01 = dot(c01, lw), y11 = dot(c11, lw), yC = dot(cC, lw);
-    float yAvg = dot(avg, lw);
-    float gMax = max(max(abs(y00 - y11), abs(y10 - y01)),
-                     max(max(abs(y00 - y10), abs(y01 - y11)), max(abs(y00 - y01), abs(y10 - y11))));
+f16vec3 samplePreserveThin(mediump sampler2D tex, vec2 uv, vec2 invDims, f16vec3 lw, int hdrMode) {
+    vec2 q = 0.25 * invDims;
+    // Issue all 5 texture fetches back-to-back before hdrMode branch (eliminates 5x serialized SY stalls!)
+    f16vec3 c00 = f16vec3(texture(tex, uv + vec2(-q.x, -q.y)).rgb);
+    f16vec3 c10 = f16vec3(texture(tex, uv + vec2( q.x, -q.y)).rgb);
+    f16vec3 c01 = f16vec3(texture(tex, uv + vec2(-q.x,  q.y)).rgb);
+    f16vec3 c11 = f16vec3(texture(tex, uv + vec2( q.x,  q.y)).rgb);
+    f16vec3 cC  = f16vec3(texture(tex, uv).rgb);
+    if (hdrMode == 1) {
+        c00 = mapPerceptual(c00, 1);
+        c10 = mapPerceptual(c10, 1);
+        c01 = mapPerceptual(c01, 1);
+        c11 = mapPerceptual(c11, 1);
+        cC  = mapPerceptual(cC,  1);
+    } else {
+        c00 = clamp(c00, f16vec3(0.0), f16vec3(1.0));
+        c10 = clamp(c10, f16vec3(0.0), f16vec3(1.0));
+        c01 = clamp(c01, f16vec3(0.0), f16vec3(1.0));
+        c11 = clamp(c11, f16vec3(0.0), f16vec3(1.0));
+        cC  = clamp(cC,  f16vec3(0.0), f16vec3(1.0));
+    }
+    f16vec3 avg = (c00 + c10 + c01 + c11 + cC) * float16_t(0.20);
 
-    // Pick the highest-deviation tap only when strong thin-feature gradient is present
-    vec3 peak = cC;
-    float dPeak = abs(yC - yAvg);
-    float d00 = abs(y00 - yAvg); if (d00 > dPeak) { dPeak = d00; peak = c00; }
-    float d10 = abs(y10 - yAvg); if (d10 > dPeak) { dPeak = d10; peak = c10; }
-    float d01 = abs(y01 - yAvg); if (d01 > dPeak) { dPeak = d01; peak = c01; }
-    float d11 = abs(y11 - yAvg); if (d11 > dPeak) { dPeak = d11; peak = c11; }
+    float16_t y00 = dot(c00, lw), y10 = dot(c10, lw), y01 = dot(c01, lw), y11 = dot(c11, lw), yC = dot(cC, lw);
+    float16_t yAvg = dot(avg, lw);
+    float16_t gMax = max(max(y00, y10), max(y01, y11)) - min(min(y00, y10), min(y01, y11));
 
-    float preserve = smoothstep(0.18, 0.45, max(gMax, dPeak * 1.5)) * 0.42;
+    f16vec3 peak = cC;
+    float16_t dPeak = abs(yC - yAvg);
+    float16_t d00 = abs(y00 - yAvg); if (d00 > dPeak) { dPeak = d00; peak = c00; }
+    float16_t d10 = abs(y10 - yAvg); if (d10 > dPeak) { dPeak = d10; peak = c10; }
+    float16_t d01 = abs(y01 - yAvg); if (d01 > dPeak) { dPeak = d01; peak = c01; }
+    float16_t d11 = abs(y11 - yAvg); if (d11 > dPeak) { dPeak = d11; peak = c11; }
+
+    float16_t preserve = smoothsteph(float16_t(0.18), float16_t(0.45), max(gMax, dPeak * float16_t(1.5))) * float16_t(0.42);
     return mix(avg, peak, preserve);
 }
 
-uvec4 accumCut(vec3 c0, vec3 c1, vec3 lw, float pqGain) {
-    float y0 = dot(c0, lw);
-    float y1 = dot(c1, lw);
-    vec3 cd = abs(c0 - c1);
-    float chMax = max(cd.r, max(cd.g, cd.b));
-    float dy = min(max(abs(y0 - y1), 0.5 * chMax) * pqGain, 1.0);
-    float ymax = max(y0, y1);
-    float weber = min(dy / (ymax + 0.045), 1.0);
-    uint hi = (dy > 0.14 || (weber > 0.55 && dy > 0.035)) ? 1u : 0u;
-    return uvec4(
-        uint(dy * 255.0 + 0.5),
-        uint(weber * 255.0 + 0.5),
-        uint(min(ymax, 1.0) * 255.0 + 0.5),
-        hi
-    );
+uvec2 accumCutPacked(f16vec3 c0, f16vec3 c1, f16vec3 lw, float16_t pqGain) {
+    float16_t y0 = dot(c0, lw);
+    float16_t y1 = dot(c1, lw);
+    f16vec3 cd = abs(c0 - c1);
+    float16_t chMax = max(cd.r, max(cd.g, cd.b));
+    float16_t dy = min(max(abs(y0 - y1), float16_t(0.5) * chMax) * pqGain, float16_t(1.0));
+    float16_t ymax = max(y0, y1);
+    float16_t weber = min(dy / (ymax + float16_t(0.045)), float16_t(1.0));
+    uint hi = (dy > float16_t(0.14) || (weber > float16_t(0.55) && dy > float16_t(0.035))) ? 1u : 0u;
+    uint dyU = uint(float(dy) * 255.0 + 0.5);
+    uint wbU = uint(float(weber) * 255.0 + 0.5);
+    uint ymU = uint(min(float(ymax), 1.0) * 255.0 + 0.5);
+    return uvec2(dyU | (wbU << 16u), ymU | (hi << 16u));
 }
 
 void main() {
-    if (gl_LocalInvocationIndex < 4u) sWgSum[gl_LocalInvocationIndex] = 0u;
-    barrier();
-
+    int hdrMode = (SPEC_HDR_MODE < 3u) ? int(SPEC_HDR_MODE) : pc.isHdrFloat;
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     int quadW = pc.inW >> 2;
-    uvec4 localStats = uvec4(0u);
+    uvec2 packedStats = uvec2(0u);
 
     if (gid.x < quadW && gid.y < pc.inH) {
-        vec2 dims = vec2(float(pc.inW), float(pc.inH));
-        vec2 q = 0.25 / dims;
+        vec2 invDims = vec2(1.0 / float(pc.inW), 1.0 / float(pc.inH));
         float tNorm = clamp(pc.t, 0.0, 1.0);
-        vec3 lw = (pc.isHdrFloat == 2) ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.299, 0.587, 0.114);
-        float pqGain = (pc.isHdrFloat == 2) ? 1.45 : 1.0;
-
-        int x0 = gid.x * 4;
-        vec2 uv0 = (vec2(float(x0 + 0), float(gid.y)) + 0.5) / dims;
-        vec2 uv1 = (vec2(float(x0 + 1), float(gid.y)) + 0.5) / dims;
-        vec2 uv2 = (vec2(float(x0 + 2), float(gid.y)) + 0.5) / dims;
-        vec2 uv3 = (vec2(float(x0 + 3), float(gid.y)) + 0.5) / dims;
-
-        vec3 c0a = samplePreserveThin(uImg0, uv0, q, lw);
-        vec3 c1a = samplePreserveThin(uImg1, uv0, q, lw);
-        vec3 c0b = samplePreserveThin(uImg0, uv1, q, lw);
-        vec3 c1b = samplePreserveThin(uImg1, uv1, q, lw);
-        vec3 c0c = samplePreserveThin(uImg0, uv2, q, lw);
-        vec3 c1c = samplePreserveThin(uImg1, uv2, q, lw);
-        vec3 c0d = samplePreserveThin(uImg0, uv3, q, lw);
-        vec3 c1d = samplePreserveThin(uImg1, uv3, q, lw);
+        f16vec3 lw = (hdrMode == 2) ? f16vec3(float16_t(0.2627), float16_t(0.6780), float16_t(0.0593))
+                                    : f16vec3(float16_t(0.299),  float16_t(0.587),  float16_t(0.114));
+        float16_t pqGain = (hdrMode == 2) ? float16_t(1.45) : float16_t(1.0);
 
         uint base = (uint(gid.y) * uint(quadW) + uint(gid.x)) * 7u;
-        uOut.data[base + 0u] = packUnorm4x8(vec4(c0a.r, c0a.g, c0a.b, c1a.r));
-        uOut.data[base + 1u] = packUnorm4x8(vec4(c1a.g, c1a.b, tNorm, c0b.r));
-        uOut.data[base + 2u] = packUnorm4x8(vec4(c0b.g, c0b.b, c1b.r, c1b.g));
-        uOut.data[base + 3u] = packUnorm4x8(vec4(c1b.b, tNorm, c0c.r, c0c.g));
-        uOut.data[base + 4u] = packUnorm4x8(vec4(c0c.b, c1c.r, c1c.g, c1c.b));
-        uOut.data[base + 5u] = packUnorm4x8(vec4(tNorm, c0d.r, c0d.g, c0d.b));
-        uOut.data[base + 6u] = packUnorm4x8(vec4(c1d.r, c1d.g, c1d.b, tNorm));
+        vec2 uv = vec2((float(gid.x * 4) + 0.5) * invDims.x, (float(gid.y) + 0.5) * invDims.y);
 
-        localStats = accumCut(c0a, c1a, lw, pqGain)
-                   + accumCut(c0b, c1b, lw, pqGain)
-                   + accumCut(c0c, c1c, lw, pqGain)
-                   + accumCut(c0d, c1d, lw, pqGain);
+        // Stream 1 pixel pair at a time -> minimal live registers (<=12r = 8 waves/SP on Adreno 740 THREAD128!)
+        f16vec3 c0 = samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
+        f16vec3 c1 = samplePreserveThin(uImg1, uv, invDims, lw, hdrMode);
+        uOut.data[base + 0u] = packUnorm4x8(vec4(float(c0.r), float(c0.g), float(c0.b), float(c1.r)));
+        f16vec2 carryA = c1.gb;
+        packedStats += accumCutPacked(c0, c1, lw, pqGain);
+
+        uv.x += invDims.x;
+        c0 = samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
+        c1 = samplePreserveThin(uImg1, uv, invDims, lw, hdrMode);
+        uOut.data[base + 1u] = packUnorm4x8(vec4(float(carryA.x), float(carryA.y), tNorm, float(c0.r)));
+        uOut.data[base + 2u] = packUnorm4x8(vec4(float(c0.g), float(c0.b), float(c1.r), float(c1.g)));
+        float16_t carryB = c1.b;
+        packedStats += accumCutPacked(c0, c1, lw, pqGain);
+
+        uv.x += invDims.x;
+        c0 = samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
+        c1 = samplePreserveThin(uImg1, uv, invDims, lw, hdrMode);
+        uOut.data[base + 3u] = packUnorm4x8(vec4(float(carryB), tNorm, float(c0.r), float(c0.g)));
+        uOut.data[base + 4u] = packUnorm4x8(vec4(float(c0.b), float(c1.r), float(c1.g), float(c1.b)));
+        packedStats += accumCutPacked(c0, c1, lw, pqGain);
+
+        uv.x += invDims.x;
+        c0 = samplePreserveThin(uImg0, uv, invDims, lw, hdrMode);
+        c1 = samplePreserveThin(uImg1, uv, invDims, lw, hdrMode);
+        uOut.data[base + 5u] = packUnorm4x8(vec4(tNorm, float(c0.r), float(c0.g), float(c0.b)));
+        uOut.data[base + 6u] = packUnorm4x8(vec4(float(c1.r), float(c1.g), float(c1.b), tNorm));
+        packedStats += accumCutPacked(c0, c1, lw, pqGain);
     }
 
+    uvec4 localStats = uvec4(packedStats.x & 0xFFFFu, packedStats.x >> 16u,
+                             packedStats.y & 0xFFFFu, packedStats.y >> 16u);
     uvec4 sgSum = subgroupAdd(localStats);
-    if (subgroupElect()) {
-        if (sgSum.x != 0u) atomicAdd(sWgSum[0], sgSum.x);
-        if (sgSum.y != 0u) atomicAdd(sWgSum[1], sgSum.y);
-        if (sgSum.z != 0u) atomicAdd(sWgSum[2], sgSum.z);
-        if (sgSum.w != 0u) atomicAdd(sWgSum[3], sgSum.w);
-    }
-    barrier();
-    if (gl_LocalInvocationIndex == 0u) {
-        if (sWgSum[0] != 0u) atomicAdd(uCut.sumDy, sWgSum[0]);
-        if (sWgSum[1] != 0u) atomicAdd(uCut.sumWeber, sWgSum[1]);
-        if (sWgSum[2] != 0u) atomicAdd(uCut.sumLuma, sWgSum[2]);
-        if (sWgSum[3] != 0u) atomicAdd(uCut.highDiffCnt, sWgSum[3]);
+    if (gl_NumSubgroups == 1u) {
+        if (subgroupElect()) {
+            if (sgSum.x != 0u) atomicAdd(uCut.sumDy, sgSum.x);
+            if (sgSum.y != 0u) atomicAdd(uCut.sumWeber, sgSum.y);
+            if (sgSum.z != 0u) atomicAdd(uCut.sumLuma, sgSum.z);
+            if (sgSum.w != 0u) atomicAdd(uCut.highDiffCnt, sgSum.w);
+        }
+    } else {
+        if (gl_LocalInvocationIndex < 4u) sWgSum[gl_LocalInvocationIndex] = 0u;
+        barrier();
+        if (subgroupElect()) {
+            if (sgSum.x != 0u) atomicAdd(sWgSum[0], sgSum.x);
+            if (sgSum.y != 0u) atomicAdd(sWgSum[1], sgSum.y);
+            if (sgSum.z != 0u) atomicAdd(sWgSum[2], sgSum.z);
+            if (sgSum.w != 0u) atomicAdd(sWgSum[3], sgSum.w);
+        }
+        barrier();
+        if (gl_LocalInvocationIndex == 0u) {
+            if (sWgSum[0] != 0u) atomicAdd(uCut.sumDy, sWgSum[0]);
+            if (sWgSum[1] != 0u) atomicAdd(uCut.sumWeber, sWgSum[1]);
+            if (sWgSum[2] != 0u) atomicAdd(uCut.sumLuma, sWgSum[2]);
+            if (sWgSum[3] != 0u) atomicAdd(uCut.highDiffCnt, sWgSum[3]);
+        }
     }
 }

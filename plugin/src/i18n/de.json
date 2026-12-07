@@ -355,5 +355,19 @@
   "npu_upd.uninstallConfirm": "Deinstallation bestätigen",
   "npu_upd.uninstalled": "NPU-Paket entfernt",
   "npu_upd.canMigrate": "Dein System unterstützt jetzt passwortfreie Benutzer-NPU-Installationen.",
-  "up.managedByStore": "Verwaltet vom Armada Store"
+  "up.managedByStore": "Verwaltet vom Armada Store",
+  "npu_extra.fg.multAuto": "Auto 2×/3×",
+  "npu_extra.fg.multAutoNote": "Passt sich den FPS an",
+  "npu_extra.fg.ultra": "Ultra",
+  "npu_extra.fg.ultraNote": "RIFE 320×192 · Am schärfsten",
+  "adv.npu_try_fg_fast": "NPU ausgelastet · FrameGen auf Schnell stellen für ruhigeres Bildpacing.",
+  "adv.npu_try_fsr4fast": "NPU ausgelastet · FSR 4 Fast testen, um die NPU zu entlasten.",
+  "adv.npu_try_cunny": "NPU ausgelastet · Upscale auf CuNNy stellen für ruhigeres Bildpacing.",
+  "adv.gpu_try_fsr4fast": "GPU begrenzt · FSR 4 Fast testen oder Grafik im Spiel senken.",
+  "adv.gpu_try_648p": "GPU begrenzt · FSR 4 Fast 648p testen oder Grafik im Spiel senken.",
+  "adv.gpu_generic": "GPU begrenzt · Grafik oder Renderskalierung im Spiel senken für mehr FPS.",
+  "adv.cpu_try_fg": "CPU begrenzt · Niedrigere Grafik hebt Basis-FPS kaum. FrameGen testen.",
+  "adv.cpu_fg_on": "CPU begrenzt · Niedrigere Grafik hebt Basis-FPS kaum. Menschenmenge oder Schatten senken.",
+  "warn.vkd3d_fl12_2_a740": "VKD3D_FEATURE_LEVEL=12_2 in den Startoptionen kann den Start von DirectX-12-Spielen auf Adreno 740 verhindern.",
+  "warn.manual_latency_1": "Frame-Latenzlimit = 1 in den Startoptionen kann die FPS senken, weil CPU und GPU nicht überlappend arbeiten."
 }

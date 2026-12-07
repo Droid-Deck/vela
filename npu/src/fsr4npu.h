@@ -39,12 +39,15 @@ int  fsr4npu_setup_flags(fsr4npu* h, uint32_t nt, const fsr4npu_tensor* t, int u
 int  fsr4npu_alloc(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT]);
 /* ALLOC with a 2nd input slot (ping-pong); *in1 = its byte offset in the same buffer, 0 = daemon without ping-pong. */
 int  fsr4npu_alloc_pp(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT], uint64_t* in1);
-/* eventfd kick that runs the graph on input slot 0 or 1 (slot 1 needs alloc_pp with *in1 != 0). */
+/* eventfd kick that runs the graph on input slot 0, 1 or 2 (slot 1 needs alloc_pp, slot 2 needs alloc_pp3). */
 int  fsr4npu_kick_slot(fsr4npu* h, int slot);
 /* ALLOC with input slot 1 and output slot 1; *out1 = byte offset of output slot 1 (0 = daemon without it). */
 int  fsr4npu_alloc_pp2(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT], uint64_t* in1, uint64_t* out1);
-/* eventfd kick on input slot in_slot and output slot out_slot (0/1 each). */
+/* ALLOC with 3 input slots (in0/in1/in2) and 2 output slots (out0/out1); *in2 = byte offset of input slot 2 (0 = old daemon without F_PINGPONG3). */
+int  fsr4npu_alloc_pp3(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT], uint64_t* in1, uint64_t* in2, uint64_t* out1);
+/* eventfd kick on input slot in_slot (0/1/2) and output slot out_slot (0/1), optionally with kick_flags (e.g. FSR4NPU_KICK_NOCIVAC). */
 int  fsr4npu_kick_slots(fsr4npu* h, int in_slot, int out_slot);
+int  fsr4npu_kick_slots_ex(fsr4npu* h, int in_slot, int out_slot, uint64_t kick_flags);
 int  fsr4npu_kick_phase(fsr4npu* h, int in_slot, int out_slot, int phase);
 /* One frame, blocking. sync_fd >= 0: a sync_file the daemon waits on before executing (not closed here). */
 int  fsr4npu_run(fsr4npu* h, int sync_fd, int timeout_ms, fsr4npu_stats* st);

@@ -355,5 +355,19 @@
   "npu_upd.uninstallConfirm": "确认卸载",
   "npu_upd.uninstalled": "已移除 NPU 组件包",
   "npu_upd.canMigrate": "当前系统已支持免密码用户态 NPU 安装。",
-  "up.managedByStore": "由 Armada Store 管理"
+  "up.managedByStore": "由 Armada Store 管理",
+  "npu_extra.fg.multAuto": "自动 2×/3×",
+  "npu_extra.fg.multAutoNote": "按帧率自动切换",
+  "npu_extra.fg.ultra": "极致",
+  "npu_extra.fg.ultraNote": "RIFE 320×192 · 最清晰",
+  "adv.npu_try_fg_fast": "NPU 负载较高 · 将帧生成切换为快速模式可让帧节奏更稳。",
+  "adv.npu_try_fsr4fast": "NPU 负载较高 · 尝试 FSR 4 Fast 以降低 NPU 压力。",
+  "adv.npu_try_cunny": "NPU 负载较高 · 将超分切换为 CuNNy 可让帧节奏更稳。",
+  "adv.gpu_try_fsr4fast": "GPU 受限 · 尝试 FSR 4 Fast 或适当降低游戏画质。",
+  "adv.gpu_try_648p": "GPU 受限 · 尝试 FSR 4 Fast 648p 或适当降低游戏画质。",
+  "adv.gpu_generic": "GPU 受限 · 降低游戏画质或渲染比例可提升帧率。",
+  "adv.cpu_try_fg": "CPU 受限 · 降低画质对基础帧率提升有限，建议开启帧生成。",
+  "adv.cpu_fg_on": "CPU 受限 · 降低画质对基础帧率提升有限，可尝试调低人群密度或阴影。",
+  "warn.vkd3d_fl12_2_a740": "启动项中的 VKD3D_FEATURE_LEVEL=12_2 可能导致 DirectX 12 游戏在 Adreno 740 上无法启动。",
+  "warn.manual_latency_1": "启动项中的帧延迟限制 = 1 会阻碍 CPU 与 GPU 并行工作，从而降低帧率。"
 }

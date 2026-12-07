@@ -7,6 +7,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
 layout(local_size_x = 16, local_size_y = 16) in;
+layout(constant_id = 0) const uint SPEC_FUSE_SPLAT1 = 0u;
 
 layout(set = 0, binding = 0, std430) readonly buffer S1OutBuf {
     uvec2 data[];
@@ -15,6 +16,12 @@ layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D uFlowTex;
 layout(set = 0, binding = 2) uniform mediump sampler2D uImg0;
 layout(set = 0, binding = 3) uniform mediump sampler2D uImg1;
 layout(set = 0, binding = 4) uniform sampler2D uPrevFlowTex;
+layout(set = 0, binding = 5, std430) buffer SplatWorkBuf {
+    uvec4 s0[32400];
+    uvec4 s1[32400];
+    uvec4 st[32400];
+    uint  meta[32400];
+} uWork;
 
 layout(push_constant) uniform PC {
     int outW;
@@ -30,7 +37,9 @@ layout(push_constant) uniform PC {
 // sRaw[20][20] (3,200 B) is dead after Step 2 barrier() and reused as sOut[16][16] in Step 3!
 shared uvec2 sRaw[20][20];
 // Median-filtered coarse tile: up to 13x13 active + 2-cell halo = 18x18 (2,592 B)
+// Reused after Step 3 for fused splat_flow Mode 1 2x2 box average (zero extra LM -> 5,796 B total -> 5 WGs/SP!)
 shared uvec2 sMed[18][18];
+shared f16vec2 sBgVel;
 
 uvec2 packV4h(f16vec4 v) {
     return uvec2(pack32(float16BitsToUint16(v.xy)), pack32(float16BitsToUint16(v.zw)));
@@ -41,14 +50,122 @@ f16vec4 unpackV4h(uvec2 p) {
 }
 
 float16_t med5h(float16_t a, float16_t b, float16_t c, float16_t d, float16_t e) {
-    float16_t mn, mx;
-    // Fast 5-element sorting network to find median (7 compare-swaps, dual-issue FP16)
-    mn = min(a, b); mx = max(a, b); a = mn; b = mx;
-    mn = min(c, d); mx = max(c, d); c = mn; d = mx;
-    if (a > c) { float16_t t = a; a = c; c = t; t = b; b = d; d = t; }
-    mn = min(b, e); mx = max(b, e); b = mn; e = mx;
-    if (b > c) { float16_t t = b; b = c; c = t; t = e; e = d; d = t; }
-    return min(c, e);
+    float16_t t;
+    t = min(a, b); b = max(a, b); a = t;
+    t = min(c, d); d = max(c, d); c = t;
+    float16_t lo = max(a, c);
+    float16_t hi = min(b, d);
+    return max(min(lo, hi), min(max(lo, hi), e));
+}
+
+f16vec2 sampleCoarseVel240(vec2 p, int s1W, int s1H, vec2 sc240) {
+    int cx = clamp(int(p.x * float(s1W)), 0, s1W - 1);
+    int cy = clamp(int(p.y * float(s1H)), 0, s1H - 1);
+    uvec2 raw = uIn.data[cy * s1W + cx];
+    vec2 f0 = unpackHalf2x16(raw.x);
+    vec2 f1 = unpackHalf2x16(raw.y);
+    if (any(isnan(f0)) || any(isinf(f0))) f0 = vec2(0.0);
+    if (any(isnan(f1)) || any(isinf(f1))) f1 = vec2(0.0);
+    return f16vec2(clamp((f1 - f0) * sc240, vec2(-80.0), vec2(80.0)));
+}
+
+f16vec2 estimateBgVelFromIn(int s1W, int s1H) {
+    vec2 sc240 = vec2(240.0 / float(s1W), 135.0 / float(s1H));
+    f16vec2 v0 = sampleCoarseVel240(vec2(0.12, 0.18), s1W, s1H, sc240);
+    f16vec2 v1 = sampleCoarseVel240(vec2(0.88, 0.18), s1W, s1H, sc240);
+    f16vec2 v2 = sampleCoarseVel240(vec2(0.12, 0.82), s1W, s1H, sc240);
+    f16vec2 v3 = sampleCoarseVel240(vec2(0.88, 0.82), s1W, s1H, sc240);
+    f16vec2 v4 = sampleCoarseVel240(vec2(0.50, 0.12), s1W, s1H, sc240);
+    return f16vec2(med5h(v0.x, v1.x, v2.x, v3.x, v4.x),
+                   med5h(v0.y, v1.y, v2.y, v3.y, v4.y));
+}
+
+void splatStep1S0(ivec2 gid2, vec2 vel, vec2 dst, float ew, uint zU) {
+    const int W2 = 240;
+    const int H2 = 135;
+    const float S_W = 4096.0;
+    const float S_V = 256.0;
+    if (abs(dst.x - float(gid2.x)) < 0.02 && abs(dst.y - float(gid2.y)) < 0.02) {
+        uint dIdx = uint(gid2.y * W2 + gid2.x);
+        uint wU = uint(clamp(ew * S_W + 0.5, 0.0, 4194304.0));
+        if (wU > 0u) atomicAdd(uWork.s0[dIdx].x, wU);
+        int vxI = int(clamp(round(vel.x * ew * S_V), -16777216.0, 16777216.0));
+        int vyI = int(clamp(round(vel.y * ew * S_V), -16777216.0, 16777216.0));
+        if (vxI != 0) atomicAdd(uWork.s0[dIdx].y, uint(vxI));
+        if (vyI != 0) atomicAdd(uWork.s0[dIdx].z, uint(vyI));
+        atomicMax(uWork.s0[dIdx].w, zU);
+        return;
+    }
+    int x0 = int(floor(dst.x));
+    int y0 = int(floor(dst.y));
+    float16_t fx = float16_t(dst.x - float(x0));
+    float16_t fy = float16_t(dst.y - float(y0));
+    f16vec2 wx = f16vec2(float16_t(1.0) - fx, fx);
+    f16vec2 wy = f16vec2(float16_t(1.0) - fy, fy);
+    for (int oy = 0; oy < 2; oy++) {
+        int iy = y0 + oy;
+        if (iy < 0 || iy >= H2) continue;
+        float16_t wyi = (oy == 0) ? wy.x : wy.y;
+        for (int ox = 0; ox < 2; ox++) {
+            int ix = x0 + ox;
+            if (ix < 0 || ix >= W2) continue;
+            float wBil = float(((ox == 0) ? wx.x : wx.y) * wyi);
+            if (wBil < 1e-4) continue;
+            uint dIdx = uint(iy * W2 + ix);
+            float wTot = wBil * ew;
+            uint wU = uint(clamp(wTot * S_W + 0.5, 0.0, 4194304.0));
+            if (wU > 0u) atomicAdd(uWork.s0[dIdx].x, wU);
+            int vxI = int(clamp(round(vel.x * wTot * S_V), -16777216.0, 16777216.0));
+            int vyI = int(clamp(round(vel.y * wTot * S_V), -16777216.0, 16777216.0));
+            if (vxI != 0) atomicAdd(uWork.s0[dIdx].y, uint(vxI));
+            if (vyI != 0) atomicAdd(uWork.s0[dIdx].z, uint(vyI));
+            if (wBil > 0.15) atomicMax(uWork.s0[dIdx].w, zU);
+        }
+    }
+}
+
+void splatStep1S1(ivec2 gid2, vec2 vel, vec2 dst, float ew, uint zU) {
+    const int W2 = 240;
+    const int H2 = 135;
+    const float S_W = 4096.0;
+    const float S_V = 256.0;
+    if (abs(dst.x - float(gid2.x)) < 0.02 && abs(dst.y - float(gid2.y)) < 0.02) {
+        uint dIdx = uint(gid2.y * W2 + gid2.x);
+        uint wU = uint(clamp(ew * S_W + 0.5, 0.0, 4194304.0));
+        if (wU > 0u) atomicAdd(uWork.s1[dIdx].x, wU);
+        int vxI = int(clamp(round(vel.x * ew * S_V), -16777216.0, 16777216.0));
+        int vyI = int(clamp(round(vel.y * ew * S_V), -16777216.0, 16777216.0));
+        if (vxI != 0) atomicAdd(uWork.s1[dIdx].y, uint(vxI));
+        if (vyI != 0) atomicAdd(uWork.s1[dIdx].z, uint(vyI));
+        atomicMax(uWork.s1[dIdx].w, zU);
+        return;
+    }
+    int x0 = int(floor(dst.x));
+    int y0 = int(floor(dst.y));
+    float16_t fx = float16_t(dst.x - float(x0));
+    float16_t fy = float16_t(dst.y - float(y0));
+    f16vec2 wx = f16vec2(float16_t(1.0) - fx, fx);
+    f16vec2 wy = f16vec2(float16_t(1.0) - fy, fy);
+    for (int oy = 0; oy < 2; oy++) {
+        int iy = y0 + oy;
+        if (iy < 0 || iy >= H2) continue;
+        float16_t wyi = (oy == 0) ? wy.x : wy.y;
+        for (int ox = 0; ox < 2; ox++) {
+            int ix = x0 + ox;
+            if (ix < 0 || ix >= W2) continue;
+            float wBil = float(((ox == 0) ? wx.x : wx.y) * wyi);
+            if (wBil < 1e-4) continue;
+            uint dIdx = uint(iy * W2 + ix);
+            float wTot = wBil * ew;
+            uint wU = uint(clamp(wTot * S_W + 0.5, 0.0, 4194304.0));
+            if (wU > 0u) atomicAdd(uWork.s1[dIdx].x, wU);
+            int vxI = int(clamp(round(vel.x * wTot * S_V), -16777216.0, 16777216.0));
+            int vyI = int(clamp(round(vel.y * wTot * S_V), -16777216.0, 16777216.0));
+            if (vxI != 0) atomicAdd(uWork.s1[dIdx].y, uint(vxI));
+            if (vyI != 0) atomicAdd(uWork.s1[dIdx].z, uint(vyI));
+            if (wBil > 0.15) atomicMax(uWork.s1[dIdx].w, zU);
+        }
+    }
 }
 
 f16vec4 med5vh(f16vec4 v0, f16vec4 v1, f16vec4 v2, f16vec4 v3, f16vec4 v4) {
@@ -99,9 +216,10 @@ void main() {
     int baseCx = baseOrig.x - 3;
     int baseCy = baseOrig.y - 3;
     vec2 inv = vec2(1.0 / float(s1W), 1.0 / float(s1H));
-    for (int idx = lid; idx < 400; idx += 256) {
-        int ty = idx / 20;
-        int tx = idx - ty * 20;
+    uint ulid = gl_LocalInvocationIndex;
+    for (uint idx = ulid; idx < 400u; idx += 256u) {
+        int ty = int(idx / 20u);
+        int tx = int(idx) - ty * 20;
         int cx = clamp(baseCx + tx, 0, s1W - 1);
         int cy = clamp(baseCy + ty, 0, s1H - 1);
         uvec2 raw = uIn.data[cy * s1W + cx];
@@ -114,9 +232,9 @@ void main() {
     barrier();
 
     // 2) Cooperative 5-tap cross median on coarse s1W x s1H -> kills W8A8 quantization speckle
-    for (int idx = lid; idx < 324; idx += 256) {
-        int ty = idx / 18;
-        int tx = idx - ty * 18;
+    for (uint idx = ulid; idx < 324u; idx += 256u) {
+        int ty = int(idx / 18u);
+        int tx = int(idx) - ty * 18;
         int ry = ty + 1;
         int rx = tx + 1;
         sMed[ty][tx] = packV4h(med5vh(
@@ -189,12 +307,13 @@ void main() {
     }
 
     bool isActive = (mvPx2 > 3.24 || spread > 1.8);
+    float16_t bestE = float16_t(1.0);
 
     // Early-out on static/near-static flat blocks (zero texture bandwidth!)
     if (inBounds && (isActive || hasPrevCand)) {
         // 1-texel cross on 480x270 L2-resident R8 luma pyramid (aspect-ratio-invariant across 16:9 / 16:10 / 21:9)
         vec2 tapStep = vec2(1.0 / 480.0, 1.0 / 270.0);
-        float16_t bestE = patchSad5(uv, bestFl, tapStep);
+        bestE = patchSad5(uv, bestFl, tapStep);
 
         if (isActive) {
             // A) Collinear / symmetrized midpoint candidate (fixes W8A8 asymmetry between fl0 and fl1)
@@ -279,9 +398,12 @@ void main() {
     }
 
     // 3) Final tile-local 5-tap cross median at 480x270 aliased into dead sRaw (zero extra LM!)
+    //    + Track 1 P5 photometric-gated thin-edge preservation
+    //    + Track 6 P0 fused splat_flow Mode 1 via dead sMed (0 extra LM, compacted into Wave 0!)
     sRaw[lid2.y][lid2.x] = packV4h(bestFl);
     barrier();
 
+    f16vec4 finalFl = f16vec4(0.0);
     if (inBounds) {
         int lx0 = max(lid2.x - 1, 0);
         int lx1 = min(lid2.x + 1, 15);
@@ -289,13 +411,61 @@ void main() {
         int ly1 = min(lid2.y + 1, 15);
         if (gid.x + 1 >= 480) lx1 = lid2.x;
         if (gid.y + 1 >= 270) ly1 = lid2.y;
-        f16vec4 finalFl = med5vh(
+        finalFl = med5vh(
             unpackV4h(sRaw[lid2.y][lid2.x]),
             unpackV4h(sRaw[lid2.y][lx0]),
             unpackV4h(sRaw[lid2.y][lx1]),
             unpackV4h(sRaw[ly0][lid2.x]),
             unpackV4h(sRaw[ly1][lid2.x])
         );
+        vec2 dvMed = vec2((finalFl.zw - finalFl.xy) - (bestFl.zw - bestFl.xy)) * outSz;
+        if (bestE < float16_t(0.028) && dot(dvMed, dvMed) > 6.25) {
+            float16_t eMed = patchSad5(uv, finalFl, vec2(1.0 / 480.0, 1.0 / 270.0));
+            if (bestE < eMed * float16_t(0.75) && (eMed - bestE) > float16_t(0.008)) {
+                finalFl = bestFl;
+            }
+        }
         imageStore(uFlowTex, gid, vec4(finalFl));
+    }
+
+    if (SPEC_FUSE_SPLAT1 != 0u) {
+        sMed[lid2.y][lid2.x] = packV4h(finalFl);
+        if (ulid == 0u) sBgVel = estimateBgVelFromIn(s1W, s1H);
+        barrier();
+
+        if (ulid < 64u) {
+            int ox2 = int(ulid & 7u);
+            int oy2 = int(ulid >> 3u);
+            ivec2 gid2 = wg * 8 + ivec2(ox2, oy2);
+            if (gid2.x < 240 && gid2.y < 135) {
+                int lx2 = ox2 * 2;
+                int ly2 = oy2 * 2;
+                f16vec4 flH = (unpackV4h(sMed[ly2][lx2]) + unpackV4h(sMed[ly2][lx2 + 1])
+                             + unpackV4h(sMed[ly2 + 1][lx2]) + unpackV4h(sMed[ly2 + 1][lx2 + 1])) * float16_t(0.25);
+                vec4 fl = vec4(flH);
+                const vec2 inv240 = vec2(1.0 / 240.0, 1.0 / 135.0);
+                vec2 uv2 = (vec2(gid2) + 0.5) * inv240;
+                vec2 u0 = clamp(uv2 + fl.xy, vec2(0.0), vec2(1.0));
+                vec2 u1 = clamp(uv2 + fl.zw, vec2(0.0), vec2(1.0));
+                float16_t w0 = float16_t(textureLod(uImg0, u0, 0.0).r);
+                float16_t w1 = float16_t(textureLod(uImg1, u1, 0.0).r);
+                float16_t photoErr = abs(w0 - w1);
+
+                vec2 f0p = fl.xy * vec2(240.0, 135.0);
+                vec2 f1p = fl.zw * vec2(240.0, 135.0);
+                vec2 vp = clamp(f1p - f0p, vec2(-80.0), vec2(80.0));
+                f16vec2 relV = f16vec2(vp) - sBgVel;
+                float relMag = sqrt(dot(vec2(relV), vec2(relV)) + 1e-8);
+                float16_t zPrio = float16_t(0.70 * relMag) - float16_t(12.0) * photoErr;
+
+                uint idx2 = uint(gid2.y * 240 + gid2.x);
+                uWork.meta[idx2] = pack32(float16BitsToUint16(f16vec2(zPrio, photoErr)));
+                float ew = exp(clamp(float(zPrio), -6.0, 6.0));
+                uint zU = uint(clamp((float(zPrio) + 16.0) * 1024.0, 1.0, 65535.0));
+
+                splatStep1S0(gid2,  vp, vec2(gid2) + f0p, ew, zU);
+                splatStep1S1(gid2, -vp, vec2(gid2) + f1p, ew, zU);
+            }
+        }
     }
 }

@@ -355,5 +355,19 @@
   "npu_upd.uninstallConfirm": "Confirmar desinstalación",
   "npu_upd.uninstalled": "Paquete NPU eliminado",
   "npu_upd.canMigrate": "Tu sistema ya admite instalaciones NPU de usuario sin contraseña.",
-  "up.managedByStore": "Gestionado por Armada Store"
+  "up.managedByStore": "Gestionado por Armada Store",
+  "npu_extra.fg.multAuto": "Auto 2×/3×",
+  "npu_extra.fg.multAutoNote": "Se adapta a los FPS",
+  "npu_extra.fg.ultra": "Ultra",
+  "npu_extra.fg.ultraNote": "RIFE 320×192 · Máxima nitidez",
+  "adv.npu_try_fg_fast": "NPU ocupada · Cambia FrameGen a Rápido para un ritmo más fluido.",
+  "adv.npu_try_fsr4fast": "NPU ocupada · Prueba FSR 4 Fast para bajar la carga de la NPU.",
+  "adv.npu_try_cunny": "NPU ocupada · Cambia Upscale a CuNNy para un ritmo más fluido.",
+  "adv.gpu_try_fsr4fast": "Limitado por GPU · Prueba FSR 4 Fast o baja los gráficos del juego.",
+  "adv.gpu_try_648p": "Limitado por GPU · Prueba FSR 4 Fast 648p o baja los gráficos del juego.",
+  "adv.gpu_generic": "Limitado por GPU · Baja los gráficos o la escala de render para ganar FPS.",
+  "adv.cpu_try_fg": "Limitado por CPU · Bajar gráficos apenas sube los FPS base. Prueba FrameGen.",
+  "adv.cpu_fg_on": "Limitado por CPU · Bajar gráficos apenas sube los FPS base. Prueba bajar densidad o sombras.",
+  "warn.vkd3d_fl12_2_a740": "VKD3D_FEATURE_LEVEL=12_2 en las opciones de lanzamiento puede impedir que arranquen juegos DirectX 12 en Adreno 740.",
+  "warn.manual_latency_1": "El límite de latencia de fotogramas = 1 en las opciones de lanzamiento puede reducir los FPS al impedir que CPU y GPU trabajen en paralelo."
 }

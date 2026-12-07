@@ -65,6 +65,16 @@ uint keyBits(float dep) {
     return max(0x7F800000u - min(bits, 0x7F7FFFFFu), 1u);
 }
 
+float rawToInvZ(float d) {
+    d = (isnan(d) || isinf(d)) ? 0.0 : clamp(d, 0.0, 1.0);
+    return (pc.rev != 0) ? d : max(1.0 - d, 0.0);
+}
+
+float keyToInvZ(uint k) {
+    float d = (pc.rev != 0) ? uintBitsToFloat(k) : uintBitsToFloat(0x7F800000u - k);
+    return rawToInvZ(d);
+}
+
 vec2 sanitizeMv(vec2 v, out bool ok) {
     if (any(isnan(v)) || any(isinf(v)) || any(greaterThan(abs(v), vec2(2.0)))) {
         ok = false;
@@ -135,7 +145,7 @@ void dilate(int m, ivec2 q) {
     ddC[i] = best;
 }
 
-void splatTargets(ivec2 p, int field, int keysrc, float amount, out ivec2 t0, out ivec2 nxy, out uint k, out uint v) {
+void splatTargets(ivec2 p, int field, int keysrc, float amount, bool isMode3, out ivec2 t0, out ivec2 nxy, out uint k, out uint v) {
     int i = idx(p);
     bool useB = (field != 0 && (pc.which & 1) != 0);
     bool valid = (field == 0) ? true : ((useB ? vB[i] : vA[i]) != 0u);
@@ -150,14 +160,16 @@ void splatTargets(ivec2 p, int field, int keysrc, float amount, out ivec2 t0, ou
     vec2 dstPos = vec2(p) + mvd * vec2(pc.sz);
     t0 = ivec2(floor(dstPos));
     vec2 fr = dstPos - vec2(t0);
-    nxy = ivec2((fr.x > 0.12) ? 1 : 0, (fr.y > 0.12) ? 1 : 0);
-    if (fr.x > 0.88) { t0.x += 1; nxy.x = 0; }
-    if (fr.y > 0.88) { t0.y += 1; nxy.y = 0; }
+    float loThr = isMode3 ? 0.28 : 0.12;
+    float hiThr = isMode3 ? 0.72 : 0.88;
+    nxy = ivec2((fr.x > loThr) ? 1 : 0, (fr.y > loThr) ? 1 : 0);
+    if (fr.x > hiThr) { t0.x += 1; nxy.x = 0; }
+    if (fr.y > hiThr) { t0.y += 1; nxy.y = 0; }
 }
 
-void splatPass(ivec2 q, int field, int keysrc, float amount, bool second, bool keyPass) {
+void splatPass(ivec2 q, int field, int keysrc, float amount, bool second, bool keyPass, bool isMode3) {
     ivec2 t0, nxy; uint k, v;
-    splatTargets(q, field, keysrc, amount, t0, nxy, k, v);
+    splatTargets(q, field, keysrc, amount, isMode3, t0, nxy, k, v);
     if (v == NOMV) return;
     for (int oy = 0; oy <= nxy.y; oy++) {
         for (int ox = 0; ox <= nxy.x; ox++) {
@@ -181,12 +193,13 @@ void main() {
     int i = idx(q);
 
     if (pc.mode == 9) {
+        if (pc.which != 0) ddP[i] = ddC[i];
+        else dilate(1, q);
         dilate(0, q);
-        dilate(1, q);
         key[i] = 0u; mvb[i] = 0u;
         key2[i] = 0u; mvb2[i] = 0u;
     } else if (pc.mode == 3 || pc.mode == 4) {
-        splatPass(q, 0, 0, 1.0, false, pc.mode == 3);
+        splatPass(q, 0, 0, 1.0, false, pc.mode == 3, true);
     } else if (pc.mode == 10) {
         uint k = key[i], m = mvb[i];
         bool ok = (k >= 1u && m != NOMV);
@@ -200,7 +213,7 @@ void main() {
         vec2 fi = ab ? fA[i] : fB[i];
         vec2 of; uint ov;
         if (vi != 0u) {
-            of = fi; ov = 1u;
+            of = fi; ov = vi;
         } else {
             float far = (pc.rev != 0) ? -1e30 : 1e30;
             float bd = -far; vec2 bf = vec2(0.0); bool got = false;
@@ -218,15 +231,15 @@ void main() {
                 }
             }
             of = got ? bf : fi;
-            ov = got ? 1u : 0u;
+            ov = got ? 3u : 0u;
         }
         if (ab) { fB[i] = of; vB[i] = ov; }
         else    { fA[i] = of; vA[i] = ov; }
     } else if (pc.mode == 11 || pc.mode == 12) {
         uint tBits = uint(pc.pad) >> 16u;
         float tSplat = (tBits > 0u) ? clamp(float(tBits) * (1.0 / 65535.0), 0.01, 0.99) : 0.5;
-        splatPass(q, 1, 1, tSplat, false, pc.mode == 11);
-        splatPass(q, 0, 0, 1.0 - tSplat, true,  pc.mode == 11);
+        splatPass(q, 1, 1, tSplat, false, pc.mode == 11, false);
+        splatPass(q, 0, 0, 1.0 - tSplat, true,  pc.mode == 11, false);
     } else if (pc.mode == 13) {
         uint tBits = uint(pc.pad) >> 16u;
         float tSplat = (tBits > 0u) ? clamp(float(tBits) * (1.0 / 65535.0), 0.01, 0.99) : 0.5;
@@ -290,8 +303,46 @@ void main() {
 
         vec2 s0 = -(ok0 ? mv0 : fb0);
         vec2 s1 = -(ok1 ? mv1 : fb1);
+
+        float conf0 = ok0 ? 1.0 : 0.0;
+        float conf1 = ok1 ? 1.0 : 0.0;
+        if (ok0 && ok1 && pc.hasDepth != 0 && (dot(mv0, mv0) + dot(mv1, mv1) > 1e-7)) {
+            float z0 = keyToInvZ(k0);
+            float z1 = keyToInvZ(k1);
+            float depthDelta = abs(z0 - z1) / max(min(z0, z1), 1e-5);
+            vec2 v0Vel = mv0 / max(tSplat, 0.05);
+            vec2 v1Vel = -mv1 / max(1.0 - tSplat, 0.05);
+            float eFb = length((v0Vel - v1Vel) * vec2(pc.sz));
+
+            ivec2 p0 = clamp(ivec2(round(vec2(q) - mv0 * vec2(pc.sz))), ivec2(0), pc.sz - 1);
+            ivec2 p1 = clamp(ivec2(round(vec2(q) - mv1 * vec2(pc.sz))), ivec2(0), pc.sz - 1);
+            int ip0 = idx(p0), ip1 = idx(p1);
+            ivec2 p1In0 = clamp(ivec2(round(vec2(p1) + dmv[ip1] * vec2(pc.sz))), ivec2(0), pc.sz - 1);
+            ivec2 p0In1 = clamp(ivec2(round(vec2(p0) + (useB ? fB[ip0] : fA[ip0]) * vec2(pc.sz))), ivec2(0), pc.sz - 1);
+            float z0AtP1 = rawToInvZ(ddP[idx(p1In0)]);
+            float z1AtP0 = rawToInvZ(ddC[idx(p0In1)]);
+            float cueMix = smoothstep(0.25, 0.90, eFb + depthDelta);
+            float occ0Rep = smoothstep(1.18, 1.65, z0AtP1 / max(z1, 1e-5)) * cueMix;
+            float occ1Rep = smoothstep(1.18, 1.65, z1AtP0 / max(z0, 1e-5)) * cueMix;
+
+            if (occ0Rep > occ1Rep + 0.15) {
+                conf0 = min(conf0, 1.0 - 0.85 * occ0Rep);
+            } else if (occ1Rep > occ0Rep + 0.15) {
+                conf1 = min(conf1, 1.0 - 0.85 * occ1Rep);
+            } else if (depthDelta > 0.22 && eFb > 0.45) {
+                bool isJfa0 = ((useB ? vB[ip0] : vA[ip0]) >= 2u);
+                if (z1 > z0 * 1.22) {
+                    conf0 = min(conf0, 0.35);
+                } else if (z0 > z1 * 1.22 && isJfa0) {
+                    conf0 = min(conf0, 0.30);
+                } else if (z0 > z1 * 1.22) {
+                    conf1 = min(conf1, 0.60);
+                }
+            }
+        }
+
         imageStore(uGameMvTex,  q, vec4(s0, s1));
-        imageStore(uGameValTex, q, vec4(ok0 ? 1.0 : 0.0, ok1 ? 1.0 : 0.0, 0.0, 0.0));
+        imageStore(uGameValTex, q, vec4(conf0, conf1, 0.0, 0.0));
         if ((pc.pad & 1) != 0) {
             splCpu[i] = uvec4(
                 ok0 ? packHalf2x16(-mv0) : NOMV,

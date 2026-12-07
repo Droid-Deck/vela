@@ -20,7 +20,6 @@
 #include "flow_coarse_spv.h"
 #include "flow_cand_spv.h"
 #include "flow_lk_iter_spv.h"
-#include "flow_med_spv.h"
 #include "unpack_temporal_d2s2_spv.h"
 #include "unpack_temporal_d2s3_spv.h"
 #include "temporal_resolve_spv.h"
@@ -518,6 +517,14 @@ struct SwapState {
   VkDeviceMemory dummyLumaMem = VK_NULL_HANDLE;
   VkImageView dummyLumaView = VK_NULL_HANDLE;
   bool dummyLumaInited = false;
+  /* 512x2 1D HDR10 PQ LUT (R16_UNORM preferred / R16_SFLOAT fallback, 2 KB; 0 B on SDR!) */
+  VkImage pqLutImg = VK_NULL_HANDLE;
+  VkDeviceMemory pqLutMem = VK_NULL_HANDLE;
+  VkImageView pqLutView = VK_NULL_HANDLE;
+  VkBuffer pqLutStageBuf = VK_NULL_HANDLE;
+  VkDeviceMemory pqLutStageMem = VK_NULL_HANDLE;
+  bool pqLutUploaded = false;
+  int pqLutStageSlot = -1;
   VkSampler samp = VK_NULL_HANDLE;
 
   fsr4npu* npu = nullptr;
@@ -531,7 +538,7 @@ struct SwapState {
   VkDescriptorPool dpool = VK_NULL_HANDLE;
   VkDescriptorSetLayout dslPack = VK_NULL_HANDLE, dslPackFast = VK_NULL_HANDLE, dslUnpack = VK_NULL_HANDLE;
   VkPipelineLayout plPack = VK_NULL_HANDLE, plPackFast = VK_NULL_HANDLE, plUnpack = VK_NULL_HANDLE;
-  VkPipeline pPack = VK_NULL_HANDLE, pPackFast = VK_NULL_HANDLE, pUnpack[2] = {};
+  VkPipeline pPack = VK_NULL_HANDLE, pPackFast[4] = {}, pUnpack[2] = {};
   std::vector<VkDescriptorSet> dsPack[2];
   std::vector<VkDescriptorSet> dsPackFast[2];
   VkDescriptorSet dsUnpack[2][2] = {};
@@ -621,6 +628,8 @@ struct SwapState {
   VkDeviceMemory flowScrMem[2][5] = {};
   VkImageView flowScrView[2][5] = {};
   bool flowScrInited[2][5] = {};
+  int l4FlowParity = 0;
+  bool l4FlowValid = false;
 
   /* Double-buffered final RG16F flow fields: tier 0 = HQ (L0 <=480x300), tier 1 = Fast (L1 <=240x150) */
   VkImage flowOutImg[2][2] = {};
@@ -655,7 +664,6 @@ struct SwapState {
   VkPipeline pFlowCoarse = VK_NULL_HANDLE;
   VkPipeline pFlowCand = VK_NULL_HANDLE;
   VkPipeline pFlowLkIter = VK_NULL_HANDLE;
-  VkPipeline pFlowMed = VK_NULL_HANDLE;
   VkPipeline pUnpackTempD2s2[2] = {};
   VkPipeline pUnpackTempD2s3[2] = {};
 
@@ -663,10 +671,10 @@ struct SwapState {
   std::vector<VkDescriptorSet> dsPackFastLuma[2][2]; // [sl][sp][virtIdx]
   std::vector<VkDescriptorSet> dsPyrLuma0[2];        // [sp][virtIdx]
   VkDescriptorSet dsPyrSpd[2] = {};                  // [sp]: L0 -> L1..L4 single-pass SPD
-  VkDescriptorSet dsFlowCoarseL4[2] = {};            // [curSp]: L4 multi-iter+med -> A[4]
-  VkDescriptorSet dsFlowCoarseL3[2] = {};            // [curSp]: A[4] -> L3 multi-iter+med -> A[3]
+  VkDescriptorSet dsFlowCoarseL4[2][2] = {};         // [curSp][curL4]: prevL4 -> curL4 (with temporal prior!)
+  VkDescriptorSet dsFlowCandL3[2][2] = {};           // [curSp][curL4]: curL4 -> A[3]
   VkDescriptorSet dsFlowCand[2][3] = {};             // [curSp][lvl 0..2]
-  VkDescriptorSet dsFlowLkPP[2][3][2] = {};          // [curSp][lvl 0..2][0: A->B, 1: B->A]
+  VkDescriptorSet dsFlowLkPP[2][4][2] = {};          // [curSp][lvl 0..3][0: A->B, 1: B->A]
   VkDescriptorSet dsFlowLkOut[2][2][2] = {};         // [curSp][tier 0=L0,1=L1][flowIdx]: B[tier] -> flowOut[tier][flowIdx] (with fused median5!)
 
   VkDescriptorSet dsUnpackTempTmp[2][2][2][2][2] = {};       // [sl][tier][flowIdx][hCur][p]
@@ -711,6 +719,8 @@ struct DevData {
   PFN_vkGetImageMemoryRequirements getImageMemReq;
   PFN_vkAllocateMemory allocMem;
   PFN_vkFreeMemory freeMem;
+  PFN_vkMapMemory mapMem;
+  PFN_vkUnmapMemory unmapMem;
   PFN_vkBindImageMemory bindImageMem;
   PFN_vkCreateImageView createImageView;
   PFN_vkDestroyImageView destroyImageView;
@@ -746,6 +756,7 @@ struct DevData {
   PFN_vkCmdDispatch cmdDispatch;
   PFN_vkCmdBlitImage cmdBlitImage;
   PFN_vkCmdCopyImage cmdCopyImage;
+  PFN_vkCmdCopyBufferToImage cmdCopyBufToImg;
   PFN_vkCmdClearColorImage cmdClearColorImage;
   PFN_vkQueueSubmit queueSubmit;
   PFN_vkGetDeviceQueue getDeviceQueue;
@@ -980,8 +991,133 @@ static void srWorkerLoop(DevData* d, SwapState* s) {
 static void resetTemporalHistory(SwapState* s) {
   s->histValid = false;
   s->lumaPyrValid = false;
+  s->l4FlowValid = false;
+  s->l4FlowParity = 0;
   s->packHadPrev[0] = s->packHadPrev[1] = false;
   s->flowSlotReady[0] = s->flowSlotReady[1] = false;
+}
+
+static double cpuPqToNpu(double pq) {
+  const double invM1 = 16384.0 / 2610.0;
+  const double invM2 = 32.0 / 2523.0;
+  const double c1 = 3424.0 / 4096.0;
+  const double c2 = 2413.0 / 128.0;
+  const double c3 = 2392.0 / 128.0;
+  double x = pq < 0.0 ? 0.0 : (pq > 1.0 ? 1.0 : pq);
+  double p = std::pow(x, invM2);
+  double num = p > c1 ? (p - c1) : 0.0;
+  double den = c2 - c3 * p;
+  if (den < 1e-5) den = 1e-5;
+  double lin = std::pow(num / den, invM1);
+  double tm = (1.025 * lin) / (lin + 0.025);
+  if (tm < 0.0) tm = 0.0; else if (tm > 1.0) tm = 1.0;
+  return std::pow(tm, 1.0 / 2.2);
+}
+
+static double cpuNpuToPq(double enc) {
+  const double m1 = 2610.0 / 16384.0;
+  const double m2 = 2523.0 / 32.0;
+  const double c1 = 3424.0 / 4096.0;
+  const double c2 = 2413.0 / 128.0;
+  const double c3 = 2392.0 / 128.0;
+  double x = enc < 0.0 ? 0.0 : (enc > 1.0 ? 1.0 : enc);
+  double tm = std::pow(x, 2.2);
+  double den = 1.025 - tm;
+  if (den < 1e-5) den = 1e-5;
+  double lin = (0.025 * tm) / den;
+  if (lin < 0.0) lin = 0.0; else if (lin > 1.0) lin = 1.0;
+  double ym = std::pow(lin, m1);
+  double pq = std::pow((c1 + c2 * ym) / (1.0 + c3 * ym), m2);
+  return pq < 0.0 ? 0.0 : (pq > 1.0 ? 1.0 : pq);
+}
+
+static uint16_t floatToHalf(float f) {
+  uint32_t x = 0;
+  memcpy(&x, &f, sizeof(x));
+  uint32_t sign = (x >> 16) & 0x8000u;
+  int32_t exp = (int32_t)((x >> 23) & 0xFFu) - 127;
+  uint32_t mant = x & 0x7FFFFFu;
+  if (exp == 128) return (uint16_t)(sign | 0x7C00u | (mant ? 1u : 0u));
+  if (exp > 15) return (uint16_t)(sign | 0x7BFFu);
+  if (exp < -14) {
+    if (exp < -24) return (uint16_t)sign;
+    uint32_t full = mant | 0x800000u;
+    int shift = -14 - exp + 13;
+    uint32_t halfM = (full + (1u << (shift - 1))) >> shift;
+    return (uint16_t)(sign | halfM);
+  }
+  uint32_t hExp = (uint32_t)(exp + 15) << 10;
+  uint32_t hMant = (mant + 0x1000u) >> 13;
+  if (hMant == 0x400u) { hExp += 0x400u; hMant = 0; }
+  return (uint16_t)(sign | hExp | hMant);
+}
+
+static bool createPqLutResources(DevData* d, SwapState* s) {
+  if (!s->isHdr10Pq) return true;
+  if (!d->mapMem || !d->unmapMem || !d->cmdCopyBufToImg) {
+    LOGF("HDR10 PQ LUT: missing mapMem/cmdCopyBufToImg proc");
+    return false;
+  }
+  bool useUnorm = hasFormatFeature(d, VK_FORMAT_R16_UNORM,
+                                   VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
+  VkFormat lutFmt = useUnorm ? VK_FORMAT_R16_UNORM : VK_FORMAT_R16_SFLOAT;
+
+  VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, lutFmt,
+                        {512, 2, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                        VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_IMAGE_LAYOUT_UNDEFINED};
+  if (d->createImage(d->dev, &ici, nullptr, &s->pqLutImg) != VK_SUCCESS) return false;
+  VkMemoryRequirements imr{}; d->getImageMemReq(d->dev, s->pqLutImg, &imr);
+  VkMemoryAllocateInfo imai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, imr.size,
+                            findMem(d->mp, imr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+  if (d->allocMem(d->dev, &imai, nullptr, &s->pqLutMem) != VK_SUCCESS) return false;
+  d->bindImageMem(d->dev, s->pqLutImg, s->pqLutMem, 0);
+  VkImageViewCreateInfo iv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, s->pqLutImg, VK_IMAGE_VIEW_TYPE_2D, lutFmt,
+                           {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                            VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
+                           {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+  if (d->createImageView(d->dev, &iv, nullptr, &s->pqLutView) != VK_SUCCESS) return false;
+
+  const VkDeviceSize lutBytes = 512u * 2u * sizeof(uint16_t);
+  VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, lutBytes,
+                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr};
+  if (d->createBuffer(d->dev, &bci, nullptr, &s->pqLutStageBuf) != VK_SUCCESS) return false;
+  VkMemoryRequirements bmr{}; d->getBufMemReq(d->dev, s->pqLutStageBuf, &bmr);
+  VkMemoryAllocateInfo bmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, bmr.size,
+                            findMem(d->mp, bmr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+  if (d->allocMem(d->dev, &bmai, nullptr, &s->pqLutStageMem) != VK_SUCCESS) return false;
+  d->bindBufMem(d->dev, s->pqLutStageBuf, s->pqLutStageMem, 0);
+
+  void* ptr = nullptr;
+  if (d->mapMem(d->dev, s->pqLutStageMem, 0, lutBytes, 0, &ptr) != VK_SUCCESS || !ptr) return false;
+  uint16_t* dst = (uint16_t*)ptr;
+  for (int k = 0; k < 512; k++) {
+    double x = (double)k / 511.0;
+    double v0 = cpuPqToNpu(x);
+    double v1 = cpuNpuToPq(x);
+    if (useUnorm) {
+      long u0 = std::lround(v0 * 65535.0);
+      long u1 = std::lround(v1 * 65535.0);
+      dst[k]       = (uint16_t)(u0 < 0 ? 0 : (u0 > 65535 ? 65535 : u0));
+      dst[512 + k] = (uint16_t)(u1 < 0 ? 0 : (u1 > 65535 ? 65535 : u1));
+    } else {
+      dst[k]       = floatToHalf((float)v0);
+      dst[512 + k] = floatToHalf((float)v1);
+    }
+  }
+  d->unmapMem(d->dev, s->pqLutStageMem);
+  s->pqLutUploaded = false;
+  s->pqLutStageSlot = -1;
+  LOGF("HDR10 PQ LUT: prepared 512x2 %s (2 KB, row0=pqToNpu, row1=npuToPq)",
+       useUnorm ? "R16_UNORM" : "R16_SFLOAT");
+  return true;
+}
+
+static VkDescriptorImageInfo makePqLutDescInfo(const SwapState* s) {
+  if (s->pqLutView != VK_NULL_HANDLE) {
+    return {s->samp, s->pqLutView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  }
+  return {s->samp, s->dummyLumaView, VK_IMAGE_LAYOUT_GENERAL};
 }
 
 static void destroyTemporalResources(DevData* d, SwapState* s) {
@@ -996,7 +1132,6 @@ static void destroyTemporalResources(DevData* d, SwapState* s) {
   if (s->pFlowCoarse)     { d->destroyPipe(d->dev, s->pFlowCoarse, nullptr);     s->pFlowCoarse = VK_NULL_HANDLE; }
   if (s->pFlowCand)       { d->destroyPipe(d->dev, s->pFlowCand, nullptr);       s->pFlowCand = VK_NULL_HANDLE; }
   if (s->pFlowLkIter)     { d->destroyPipe(d->dev, s->pFlowLkIter, nullptr);     s->pFlowLkIter = VK_NULL_HANDLE; }
-  if (s->pFlowMed)        { d->destroyPipe(d->dev, s->pFlowMed, nullptr);        s->pFlowMed = VK_NULL_HANDLE; }
   for (int r = 0; r < 2; r++) {
     if (s->pUnpackTempD2s2[r]) { d->destroyPipe(d->dev, s->pUnpackTempD2s2[r], nullptr); s->pUnpackTempD2s2[r] = VK_NULL_HANDLE; }
     if (s->pUnpackTempD2s3[r]) { d->destroyPipe(d->dev, s->pUnpackTempD2s3[r], nullptr); s->pUnpackTempD2s3[r] = VK_NULL_HANDLE; }
@@ -1027,11 +1162,13 @@ static void destroyTemporalResources(DevData* d, SwapState* s) {
     s->dsPackFastLuma[1][i].clear();
     s->dsPyrLuma0[i].clear();
     s->dsPyrSpd[i] = VK_NULL_HANDLE;
-    s->dsFlowCoarseL4[i] = VK_NULL_HANDLE;
-    s->dsFlowCoarseL3[i] = VK_NULL_HANDLE;
+    s->dsFlowCoarseL4[i][0] = s->dsFlowCoarseL4[i][1] = VK_NULL_HANDLE;
+    s->dsFlowCandL3[i][0]   = s->dsFlowCandL3[i][1]   = VK_NULL_HANDLE;
     s->dsUnpackLegacy[i] = VK_NULL_HANDLE;
     for (int l = 0; l < 3; l++) {
       s->dsFlowCand[i][l] = VK_NULL_HANDLE;
+    }
+    for (int l = 0; l < 4; l++) {
       s->dsFlowLkPP[i][l][0] = s->dsFlowLkPP[i][l][1] = VK_NULL_HANDLE;
     }
     for (int l = 0; l < 5; l++) {
@@ -1102,7 +1239,7 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
 
   /* 5-level R16F luma pyramid (<= 480x300): when isS2d4, match pack_s2d4_fast fused L0 exact block/quadrant grid! */
   uint32_t w0 = 0, h0 = 0;
-  if (s->isS2d4 && s->pPackFast != VK_NULL_HANDLE && s->dslPackFast != VK_NULL_HANDLE) {
+  if (s->isS2d4 && s->pPackFast[0] != VK_NULL_HANDLE && s->dslPackFast != VK_NULL_HANDLE) {
     uint32_t bw = s->netInW / 4u;
     uint32_t bh = s->netInH / 4u;
     if (bw * 2u <= 480u && bh * 2u <= 300u && bw * 2u >= 32u && bh * 2u >= 18u) {
@@ -1203,11 +1340,11 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
   uint32_t nPackFused = (s->packLumaMode != 0) ? (4u * nImg) : 0u;
   uint32_t nUnpSets = (!s->canDirectUnpack ? 32u : 0u) + (s->canDirectUnpack ? (16u * nImg) : 0u);
   uint32_t nLegSets = needLegacy ? ((!s->canDirectUnpack ? 16u : 0u) + (s->canDirectUnpack ? (8u * nImg) : 0u)) : 0u;
-  uint32_t maxSets  = nPackFused + 2u * nImg + 40u + nUnpSets + (needLegacy ? (2u + nLegSets) : 0u) + 16u;
+  uint32_t maxSets  = nPackFused + 2u * nImg + 64u + nUnpSets + (needLegacy ? (2u + nLegSets) : 0u) + 16u;
   VkDescriptorPoolSize dps[] = {
-    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nPackFused + 2u * nImg + 120u + 2u * nUnpSets + 3u * nLegSets + 24u},
+    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u * nPackFused + 2u * nImg + 180u + 3u * nUnpSets + 3u * nLegSets + 32u},
     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         nPackFused + nUnpSets + (needLegacy ? 2u : 0u) + 16u},
-    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          nPackFused + 2u * nImg + 48u + 2u * nUnpSets + (needLegacy ? (2u + 2u * nLegSets) : 0u) + 24u},
+    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          nPackFused + 2u * nImg + 64u + 2u * nUnpSets + (needLegacy ? (2u + 2u * nLegSets) : 0u) + 24u},
   };
   VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, maxSets, 3, dps};
   if (d->createDescPool(d->dev, &dpci, nullptr, &s->tDpool) != VK_SUCCESS) {
@@ -1254,8 +1391,7 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
   d->createPl(d->dev, &plSpdCI, nullptr, &s->plPyrSpd);
 
   if (!mkCompPipe(kPyrLuma0Spv, sizeof(kPyrLuma0Spv), s->plPyr,    &s->pPyrLuma0) ||
-      !mkCompPipe(kPyrDownSpv,  sizeof(kPyrDownSpv),  s->plPyrSpd, &s->pPyrDown)  ||
-      !mkCompPipe(kFlowMedSpv,  sizeof(kFlowMedSpv),  s->plPyr,    &s->pFlowMed)) {
+      !mkCompPipe(kPyrDownSpv,  sizeof(kPyrDownSpv),  s->plPyrSpd, &s->pPyrDown)) {
     destroyTemporalResources(d, s); return false;
   }
 
@@ -1280,15 +1416,16 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
     destroyTemporalResources(d, s); return false;
   }
 
-  /* 3) Fused unpack_temporal layout: [0]=SSBO, [1]=histPrev, [2]=flow, [3]=histCur(rgb10_a2), [4]=finalOut, PC=40B */
-  VkDescriptorSetLayoutBinding bUt[5] = {
+  /* 3) Fused unpack_temporal layout: [0]=SSBO, [1]=histPrev, [2]=flow, [3]=histCur(rgb10_a2), [4]=finalOut, [5]=pqLut, PC=40B */
+  VkDescriptorSetLayoutBinding bUt[6] = {
     {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
   };
-  VkDescriptorSetLayoutCreateInfo dUt{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 5, bUt};
+  VkDescriptorSetLayoutCreateInfo dUt{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 6, bUt};
   d->createDsl(d->dev, &dUt, nullptr, &s->dslUnpackTemp);
   VkPushConstantRange pcrUt{VK_SHADER_STAGE_COMPUTE_BIT, 0, 40};
   VkPipelineLayoutCreateInfo plUtCI{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &s->dslUnpackTemp, 1, &pcrUt};
@@ -1334,6 +1471,7 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
   };
 
   /* Bind fused pack_s2d4_fast+L0 descriptor sets (when packLumaMode != 0) */
+  VkDescriptorImageInfo diPqLut = makePqLutDescInfo(s);
   if (s->packLumaMode != 0) {
     for (int sl = 0; sl < 2; sl++) {
       VkDescriptorBufferInfo dbIn{s->npuBuf, s->inOff[sl], s->npuBytes[0]};
@@ -1344,12 +1482,13 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
           VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->tDpool, 1, &s->dslPackFast};
           d->allocDs(d->dev, &da, &s->dsPackFastLuma[sl][sp][i]);
           VkDescriptorImageInfo diSrc{s->samp, s->virtViews[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-          VkWriteDescriptorSet w[3] = {
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFastLuma[sl][sp][i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diSrc, nullptr, nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFastLuma[sl][sp][i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         nullptr, &dbIn,  nullptr},
-            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFastLuma[sl][sp][i], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &diL0,  nullptr, nullptr},
+          VkWriteDescriptorSet w[4] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFastLuma[sl][sp][i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diSrc,   nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFastLuma[sl][sp][i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         nullptr,  &dbIn,   nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFastLuma[sl][sp][i], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &diL0,    nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFastLuma[sl][sp][i], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diPqLut, nullptr, nullptr},
           };
-          d->updateDs(d->dev, 3, w, 0, nullptr);
+          d->updateDs(d->dev, 4, w, 0, nullptr);
         }
       }
     }
@@ -1380,15 +1519,19 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
       };
       d->updateDs(d->dev, 5, w, 0, nullptr);
     }
-    /* Coarse single-WG solvers: L4 (initZero -> A[4]) and L3 (A[4] -> A[3]) */
-    mkFlowDs(s->lumaPyrView[sp][4], s->lumaPyrView[prevSp][4], s->flowScrView[1][4], s->flowScrView[0][4], &s->dsFlowCoarseL4[sp]);
-    mkFlowDs(s->lumaPyrView[sp][3], s->lumaPyrView[prevSp][3], s->flowScrView[0][4], s->flowScrView[0][3], &s->dsFlowCoarseL3[sp]);
+    /* Coarse single-WG L4 solver (<=30x19, 7,800 B LM, ping-pong A[4]/B[4] for L4 temporal flow prior!)
+     * and multi-WG L3 cand (curL4 -> A[3]) + 2x LK (A[3]->B[3]->A[3]) across all SPs/CUs! */
+    for (int curL4 = 0; curL4 < 2; curL4++) {
+      int prevL4 = curL4 ^ 1;
+      mkFlowDs(s->lumaPyrView[sp][4], s->lumaPyrView[prevSp][4], s->flowScrView[prevL4][4], s->flowScrView[curL4][4], &s->dsFlowCoarseL4[sp][curL4]);
+      mkFlowDs(s->lumaPyrView[sp][3], s->lumaPyrView[prevSp][3], s->flowScrView[curL4][4],  s->flowScrView[0][3],     &s->dsFlowCandL3[sp][curL4]);
+    }
     /* Cand: L2 writes B[2] (1 LK+med -> A[2]); L1 writes A[1] (HQ: 1 LK+med -> B[1]; Fast: 2 LK -> flowOut); L0 reads B[1] -> A[0] (2 LK -> flowOut) */
     mkFlowDs(s->lumaPyrView[sp][2], s->lumaPyrView[prevSp][2], s->flowScrView[0][3], s->flowScrView[1][2], &s->dsFlowCand[sp][2]);
     mkFlowDs(s->lumaPyrView[sp][1], s->lumaPyrView[prevSp][1], s->flowScrView[0][2], s->flowScrView[0][1], &s->dsFlowCand[sp][1]);
     mkFlowDs(s->lumaPyrView[sp][0], s->lumaPyrView[prevSp][0], s->flowScrView[1][1], s->flowScrView[0][0], &s->dsFlowCand[sp][0]);
-    /* Ping-pong LK iters at L0..L2: dir 0 = A->B, dir 1 = B->A */
-    for (int l = 0; l < 3; l++) {
+    /* Ping-pong LK iters at L0..L3: dir 0 = A->B, dir 1 = B->A */
+    for (int l = 0; l < 4; l++) {
       mkFlowDs(s->lumaPyrView[sp][l], s->lumaPyrView[prevSp][l], s->flowScrView[0][l], s->flowScrView[1][l], &s->dsFlowLkPP[sp][l][0]);
       mkFlowDs(s->lumaPyrView[sp][l], s->lumaPyrView[prevSp][l], s->flowScrView[1][l], s->flowScrView[0][l], &s->dsFlowLkPP[sp][l][1]);
     }
@@ -1415,14 +1558,15 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
               VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->tDpool, 1, &s->dslUnpackTemp};
               d->allocDs(d->dev, &da, &s->dsUnpackTempTmp[sl][tier][f][hCur][p]);
               VkDescriptorImageInfo diOut{VK_NULL_HANDLE, s->outTmpView[p], VK_IMAGE_LAYOUT_GENERAL};
-              VkWriteDescriptorSet w[5] = {
+              VkWriteDescriptorSet w[6] = {
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackTempTmp[sl][tier][f][hCur][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         nullptr,  &dbOut,  nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackTempTmp[sl][tier][f][hCur][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diHPrev, nullptr, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackTempTmp[sl][tier][f][hCur][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diFl,    nullptr, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackTempTmp[sl][tier][f][hCur][p], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &diHCur,  nullptr, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackTempTmp[sl][tier][f][hCur][p], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &diOut,   nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackTempTmp[sl][tier][f][hCur][p], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diPqLut, nullptr, nullptr},
               };
-              d->updateDs(d->dev, 5, w, 0, nullptr);
+              d->updateDs(d->dev, 6, w, 0, nullptr);
             }
           } else {
             s->dsUnpackTempDir[sl][tier][f][hCur].resize(nImg);
@@ -1430,14 +1574,15 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
               VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->tDpool, 1, &s->dslUnpackTemp};
               d->allocDs(d->dev, &da, &s->dsUnpackTempDir[sl][tier][f][hCur][i]);
               VkDescriptorImageInfo diOut{VK_NULL_HANDLE, s->realViews[i], VK_IMAGE_LAYOUT_GENERAL};
-              VkWriteDescriptorSet w[5] = {
+              VkWriteDescriptorSet w[6] = {
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackTempDir[sl][tier][f][hCur][i], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         nullptr,  &dbOut,  nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackTempDir[sl][tier][f][hCur][i], 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diHPrev, nullptr, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackTempDir[sl][tier][f][hCur][i], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diFl,    nullptr, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackTempDir[sl][tier][f][hCur][i], 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &diHCur,  nullptr, nullptr},
                 {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackTempDir[sl][tier][f][hCur][i], 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &diOut,   nullptr, nullptr},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackTempDir[sl][tier][f][hCur][i], 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diPqLut, nullptr, nullptr},
               };
-              d->updateDs(d->dev, 5, w, 0, nullptr);
+              d->updateDs(d->dev, 6, w, 0, nullptr);
             }
           }
         }
@@ -1467,11 +1612,12 @@ static bool initTemporalResources(DevData* d, SwapState* s) {
       d->allocDs(d->dev, &da, &s->dsUnpackLegacy[sl]);
       VkDescriptorBufferInfo dbOut{s->npuBuf, s->outOff[sl], s->npuBytes[1]};
       VkDescriptorImageInfo diSr{VK_NULL_HANDLE, s->srCurView, VK_IMAGE_LAYOUT_GENERAL};
-      VkWriteDescriptorSet w[2] = {
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackLegacy[sl], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbOut, nullptr},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackLegacy[sl], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  &diSr,   nullptr, nullptr},
+      VkWriteDescriptorSet w[3] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackLegacy[sl], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         nullptr,  &dbOut,  nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackLegacy[sl], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &diSr,    nullptr, nullptr},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackLegacy[sl], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diPqLut, nullptr, nullptr},
       };
-      d->updateDs(d->dev, 2, w, 0, nullptr);
+      d->updateDs(d->dev, 3, w, 0, nullptr);
     }
     VkDescriptorImageInfo diSrRead{s->samp, s->srCurView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     for (int tier = 0; tier < 2; tier++) {
@@ -1553,10 +1699,17 @@ static void destroySwapState(DevData* d, SwapState* s) {
   if (s->dummyLumaView) d->destroyImageView(d->dev, s->dummyLumaView, nullptr);
   if (s->dummyLumaImg)  d->destroyImage(d->dev, s->dummyLumaImg, nullptr);
   if (s->dummyLumaMem)  d->freeMem(d->dev, s->dummyLumaMem, nullptr);
+  if (s->pqLutStageBuf) d->destroyBuffer(d->dev, s->pqLutStageBuf, nullptr);
+  if (s->pqLutStageMem) d->freeMem(d->dev, s->pqLutStageMem, nullptr);
+  if (s->pqLutView)     d->destroyImageView(d->dev, s->pqLutView, nullptr);
+  if (s->pqLutImg)      d->destroyImage(d->dev, s->pqLutImg, nullptr);
+  if (s->pqLutMem)      d->freeMem(d->dev, s->pqLutMem, nullptr);
   for (auto v : s->realViews) if (v) d->destroyImageView(d->dev, v, nullptr);
   if (s->cmdPool) d->destroyCmdPool(d->dev, s->cmdPool, nullptr);
   if (s->pPack) d->destroyPipe(d->dev, s->pPack, nullptr);
-  if (s->pPackFast) d->destroyPipe(d->dev, s->pPackFast, nullptr);
+  for (int m = 0; m < 4; m++) {
+    if (s->pPackFast[m]) d->destroyPipe(d->dev, s->pPackFast[m], nullptr);
+  }
   for (int r = 0; r < 2; r++) {
     if (s->pUnpack[r]) d->destroyPipe(d->dev, s->pUnpack[r], nullptr);
   }
@@ -1590,9 +1743,11 @@ static bool rebuildPackPipeline(DevData* d, SwapState* s) {
     d->destroyPipe(d->dev, s->pPack, nullptr);
     s->pPack = VK_NULL_HANDLE;
   }
-  if (s->pPackFast) {
-    d->destroyPipe(d->dev, s->pPackFast, nullptr);
-    s->pPackFast = VK_NULL_HANDLE;
+  for (int m = 0; m < 4; m++) {
+    if (s->pPackFast[m]) {
+      d->destroyPipe(d->dev, s->pPackFast[m], nullptr);
+      s->pPackFast[m] = VK_NULL_HANDLE;
+    }
   }
   VkShaderModule sm1 = VK_NULL_HANDLE;
   VkShaderModuleCreateInfo smci1{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
@@ -1609,10 +1764,18 @@ static bool rebuildPackPipeline(DevData* d, SwapState* s) {
     VkShaderModuleCreateInfo smciF{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0,
                                    sizeof(kPackS2d4FastSpv), kPackS2d4FastSpv};
     if (d->createShaderModule(d->dev, &smciF, nullptr, &smFast) == VK_SUCCESS) {
-      VkComputePipelineCreateInfo cpF{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
-                                      {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, smFast, "main", nullptr}, s->plPackFast, VK_NULL_HANDLE, -1};
-      if (d->createCompPipes(d->dev, VK_NULL_HANDLE, 1, &cpF, nullptr, &s->pPackFast) != VK_SUCCESS) {
-        s->pPackFast = VK_NULL_HANDLE;
+      VkSpecializationMapEntry maps[2] = {
+        {0, 0,           sizeof(int)},
+        {1, sizeof(int), sizeof(int)},
+      };
+      for (int m = 0; m < 4; m++) {
+        int vals[2] = {s->isHdr10Pq ? 1 : 0, m};
+        VkSpecializationInfo spec{2, maps, sizeof(vals), vals};
+        VkComputePipelineCreateInfo cpF{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+                                        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, smFast, "main", &spec}, s->plPackFast, VK_NULL_HANDLE, -1};
+        if (d->createCompPipes(d->dev, VK_NULL_HANDLE, 1, &cpF, nullptr, &s->pPackFast[m]) != VK_SUCCESS) {
+          s->pPackFast[m] = VK_NULL_HANDLE;
+        }
       }
       d->destroyShaderModule(d->dev, smFast, nullptr);
     }
@@ -2408,10 +2571,16 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
     }
   }
 
-  /* Tiny 1x1 dummy R16F image for pack_s2d4_fast binding 2 when temporal=0 (4 KB, 0 ns runtime cost) */
-  VkFormat dummyFmt = hasFormatFeature(d, VK_FORMAT_R16_SFLOAT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+  /* Tiny 1x1 dummy R16F image for pack_s2d4_fast binding 2 (and unused uPqLut binding on SDR; 0 B extra VRAM!) */
+  VkFormat dummyFmt = hasFormatFeature(d, VK_FORMAT_R16_SFLOAT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
       ? VK_FORMAT_R16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
-  createUbwcImg2D(d, 1, 1, dummyFmt, VK_IMAGE_USAGE_STORAGE_BIT, &s->dummyLumaImg, &s->dummyLumaMem, &s->dummyLumaView);
+  createUbwcImg2D(d, 1, 1, dummyFmt, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &s->dummyLumaImg, &s->dummyLumaMem, &s->dummyLumaView);
+
+  /* 512x2 1D HDR10 PQ LUT (2 KB, allocated ONLY when s->isHdr10Pq == true; 0 B on SDR!) */
+  if (s->isHdr10Pq && !createPqLutResources(d, s)) {
+    LOGF("HDR10 PQ LUT: failed to create 512x2 LUT");
+    return false;
+  }
 
   VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, nullptr, 0, VK_FILTER_LINEAR, VK_FILTER_LINEAR,
                           VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
@@ -2420,7 +2589,7 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
 
   /* Pipelines from embedded SPIR-V */
   VkDescriptorPoolSize dps[] = {
-    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nImg * 4 + 8},
+    {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nImg * 8 + 16},
     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         nImg * 6 + 16},
     {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          nImg * 4 + 12},
   };
@@ -2434,19 +2603,21 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
   VkDescriptorSetLayoutCreateInfo d1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, b1};
   d->createDsl(d->dev, &d1, nullptr, &s->dslPack);
 
-  VkDescriptorSetLayoutBinding b1f[3] = {
+  VkDescriptorSetLayoutBinding b1f[4] = {
     {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
   };
-  VkDescriptorSetLayoutCreateInfo d1f{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, b1f};
+  VkDescriptorSetLayoutCreateInfo d1f{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, b1f};
   d->createDsl(d->dev, &d1f, nullptr, &s->dslPackFast);
 
-  VkDescriptorSetLayoutBinding b2[2] = {
-    {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-    {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+  VkDescriptorSetLayoutBinding b2[3] = {
+    {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+    {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
   };
-  VkDescriptorSetLayoutCreateInfo d2{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, b2};
+  VkDescriptorSetLayoutCreateInfo d2{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, b2};
   d->createDsl(d->dev, &d2, nullptr, &s->dslUnpack);
 
   VkPushConstantRange pcrPack{VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
@@ -2461,6 +2632,7 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
   if (!rebuildPackPipeline(d, s)) return false;
   if (!rebuildUnpackPipeline(d, s)) return false;
 
+  VkDescriptorImageInfo diPqLut = makePqLutDescInfo(s);
   for (int sl = 0; sl < 2; sl++) {
     s->dsPack[sl].resize(nImg);
     s->dsPackFast[sl].resize(nImg, VK_NULL_HANDLE);
@@ -2479,12 +2651,13 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
       if (s->dummyLumaView != VK_NULL_HANDLE) {
         VkDescriptorSetAllocateInfo daf{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslPackFast};
         d->allocDs(d->dev, &daf, &s->dsPackFast[sl][i]);
-        VkWriteDescriptorSet wf[3] = {
+        VkWriteDescriptorSet wf[4] = {
           {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFast[sl][i], 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di,      nullptr, nullptr},
           {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFast[sl][i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         nullptr,  &dbIn,   nullptr},
           {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFast[sl][i], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &diDummy, nullptr, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsPackFast[sl][i], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diPqLut, nullptr, nullptr},
         };
-        d->updateDs(d->dev, 3, wf, 0, nullptr);
+        d->updateDs(d->dev, 4, wf, 0, nullptr);
       }
     }
     VkDescriptorBufferInfo dbOut{s->npuBuf, s->outOff[sl], s->npuBytes[1]};
@@ -2493,11 +2666,12 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
         VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslUnpack};
         d->allocDs(d->dev, &da, &s->dsUnpack[sl][p]);
         VkDescriptorImageInfo diOut{VK_NULL_HANDLE, s->outTmpView[p], VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet w[2] = {
-          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpack[sl][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbOut, nullptr},
-          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpack[sl][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diOut, nullptr, nullptr},
+        VkWriteDescriptorSet w[3] = {
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpack[sl][p], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         nullptr,  &dbOut,  nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpack[sl][p], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &diOut,   nullptr, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpack[sl][p], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diPqLut, nullptr, nullptr},
         };
-        d->updateDs(d->dev, 2, w, 0, nullptr);
+        d->updateDs(d->dev, 3, w, 0, nullptr);
       }
     } else {
       s->dsUnpackDir[sl].resize(nImg);
@@ -2505,11 +2679,12 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
         VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, s->dpool, 1, &s->dslUnpack};
         d->allocDs(d->dev, &da, &s->dsUnpackDir[sl][i]);
         VkDescriptorImageInfo diOut{VK_NULL_HANDLE, s->realViews[i], VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet w[2] = {
-          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackDir[sl][i], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &dbOut, nullptr},
-          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackDir[sl][i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &diOut, nullptr, nullptr},
+        VkWriteDescriptorSet w[3] = {
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackDir[sl][i], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         nullptr,  &dbOut,  nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackDir[sl][i], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          &diOut,   nullptr, nullptr},
+          {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s->dsUnpackDir[sl][i], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &diPqLut, nullptr, nullptr},
         };
-        d->updateDs(d->dev, 2, w, 0, nullptr);
+        d->updateDs(d->dev, 3, w, 0, nullptr);
       }
     }
   }
@@ -3518,16 +3693,33 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     if (s->packInFlight[sl]) {
       d->waitFences(d->dev, 1, &s->fencePack[sl], VK_TRUE, 1000000000ULL);
       s->packInFlight[sl] = false;
+      if (s->pqLutStageSlot == sl && s->pqLutStageBuf != VK_NULL_HANDLE) {
+        d->destroyBuffer(d->dev, s->pqLutStageBuf, nullptr); s->pqLutStageBuf = VK_NULL_HANDLE;
+        if (s->pqLutStageMem) { d->freeMem(d->dev, s->pqLutStageMem, nullptr); s->pqLutStageMem = VK_NULL_HANDLE; }
+        s->pqLutStageSlot = -1;
+      }
     }
     d->resetFences(d->dev, 1, &s->fencePack[sl]);
     d->resetCb(s->cbPack[sl], 0);
     d->beginCb(s->cbPack[sl], &bi);
+    if (s->isHdr10Pq && !s->pqLutUploaded && s->pqLutImg != VK_NULL_HANDLE && s->pqLutStageBuf != VK_NULL_HANDLE && d->cmdCopyBufToImg) {
+      imgBar(d, s->cbPack[sl], s->pqLutImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+             0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+      VkBufferImageCopy bic{};
+      bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+      bic.imageExtent = {512, 2, 1};
+      d->cmdCopyBufToImg(s->cbPack[sl], s->pqLutStageBuf, s->pqLutImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+      imgBar(d, s->cbPack[sl], s->pqLutImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+      s->pqLutUploaded = true;
+      s->pqLutStageSlot = sl;
+    }
     imgBar(d, s->cbPack[sl], vImg, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
     bool wantTempLuma = (s->temporalEnabled && s->temporalInited && s->flowMode != 3);
     int effPreAA = (s->temporalEnabled && s->temporalInited) ? 0 : s->preAA;
-    bool useFast = (s->isS2d4 && effPreAA == 0 && s->pPackFast != VK_NULL_HANDLE && idx < s->dsPackFast[sl].size());
+    bool useFast = (s->isS2d4 && effPreAA == 0 && s->pPackFast[0] != VK_NULL_HANDLE && idx < s->dsPackFast[sl].size());
     bool fusedLuma = (useFast && wantTempLuma && s->packLumaMode != 0 && idx < s->dsPackFastLuma[sl][0].size());
 
     s->packHadPrev[sl] = false;
@@ -3545,8 +3737,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       int packFlags = (effPreAA ? 1 : 0) | hdrPqPackBit | (fusedLuma ? (s->packLumaMode << 2) : 0);
       int pc1[3] = {(int)(s->netInW / 4), (int)(s->netInH / 4), packFlags};
       if (useFast) {
+        int resampleMode = 3;
+        if (s->inH == s->netInH && s->inW <= s->netInW && (s->netInW - s->inW) <= 8) {
+          resampleMode = 0;
+        } else if (s->inW * 2 == s->netInW * 3 && s->inH * 2 == s->netInH * 3) {
+          resampleMode = 1;
+        } else if (s->inW == s->netInW * 2 && s->inH == s->netInH * 2) {
+          resampleMode = 2;
+        }
+        VkPipeline packFastPipe = (s->pPackFast[resampleMode] != VK_NULL_HANDLE) ? s->pPackFast[resampleMode] : s->pPackFast[0];
         VkDescriptorSet pDs = fusedLuma ? s->dsPackFastLuma[sl][curSp][idx] : s->dsPackFast[sl][idx];
-        d->cmdBindPipe(s->cbPack[sl], VK_PIPELINE_BIND_POINT_COMPUTE, s->pPackFast);
+        d->cmdBindPipe(s->cbPack[sl], VK_PIPELINE_BIND_POINT_COMPUTE, packFastPipe);
         d->cmdBindDs(s->cbPack[sl], VK_PIPELINE_BIND_POINT_COMPUTE, s->plPackFast, 0, 1, &pDs, 0, nullptr);
         d->cmdPushConst(s->cbPack[sl], s->plPackFast, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc1);
         d->cmdDispatch(s->cbPack[sl], (s->netInW / 4 + 15) / 16, (s->netInH / 4 + 7) / 8, 1);
@@ -3674,18 +3875,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       for (int l = 0; l < 4; l++) postPyr[l] = makeReadBar(s->lumaPyrImg[curSp][l + 1]);
       d->cmdBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 4, postPyr);
     } else {
-      /* Batch transition: L1..L4 -> READ_ONLY, ensure B[4] readable (dummy binding), and A[4] -> GENERAL (1 barrier!) */
+      /* Batch transition: L1..L4 -> READ_ONLY, ensure prevL4 readable (prior/dummy), and curL4 -> GENERAL (1 barrier!) */
+      int curL4 = s->l4FlowValid ? (s->l4FlowParity ^ 1) : 0;
+      int prevL4 = curL4 ^ 1;
+      bool useL4Prior = s->l4FlowValid;
       VkImageMemoryBarrier bStart[6];
       uint32_t bCnt = 0;
       for (int l = 0; l < 4; l++) bStart[bCnt++] = makeReadBar(s->lumaPyrImg[curSp][l + 1]);
-      if (!s->flowScrInited[1][4]) {
+      if (!s->flowScrInited[prevL4][4]) {
         bStart[bCnt++] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0, VK_ACCESS_SHADER_READ_BIT,
                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                           VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                          s->flowScrImg[1][4], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        s->flowScrInited[1][4] = true;
+                          s->flowScrImg[prevL4][4], {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        s->flowScrInited[prevL4][4] = true;
       }
-      bStart[bCnt++] = makeWriteBar(s->flowScrImg[0][4], s->flowScrInited[0][4]);
+      bStart[bCnt++] = makeWriteBar(s->flowScrImg[curL4][4], s->flowScrInited[curL4][4]);
       d->cmdBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, bCnt, bStart);
 
       auto dispCoarse = [&](int lvl, VkDescriptorSet ds, int flags) {
@@ -3698,14 +3902,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         d->cmdPushConst(cb, s->plFlowLk, VK_SHADER_STAGE_COMPUTE_BIT, 0, 24, &pcC);
         d->cmdDispatch(cb, 1, 1, 1);
       };
-      auto dispCand = [&](int lvl) {
+      auto dispCandDs = [&](int lvl, VkDescriptorSet ds) {
         uint32_t wl = s->pyrW[lvl], hl = s->pyrH[lvl];
         d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pFlowCand);
-        d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plFlowLk, 0, 1, &s->dsFlowCand[curSp][lvl], 0, nullptr);
+        d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plFlowLk, 0, 1, &ds, 0, nullptr);
         struct { int w, h; float invW, invH; } pcC = { (int)wl, (int)hl, 1.0f / (float)wl, 1.0f / (float)hl };
         d->cmdPushConst(cb, s->plFlowLk, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pcC);
         d->cmdDispatch(cb, (wl + 15) / 16, (hl + 7) / 8, 1);
       };
+      auto dispCand = [&](int lvl) { dispCandDs(lvl, s->dsFlowCand[curSp][lvl]); };
       auto dispLk = [&](int lvl, VkDescriptorSet ds, int winRad, int flags) {
         uint32_t wl = s->pyrW[lvl], hl = s->pyrH[lvl];
         d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pFlowLkIter);
@@ -3717,12 +3922,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         d->cmdDispatch(cb, (wl + 15) / 16, (hl + 7) / 8, 1);
       };
 
-      /* 2) L4 (<=30x19): single-WG 4 iters + median -> A[4] */
-      dispCoarse(4, s->dsFlowCoarseL4[curSp], 1 | (4 << 4));
-      stepBar(s->flowScrImg[0][4], s->flowScrImg[0][3], s->flowScrInited[0][3]);
+      /* 2) L4 (<=30x19): single-WG 4 iters + median (7,800 B LM, THREAD128, temporal prior on frame>=2) -> curL4 */
+      dispCoarse(4, s->dsFlowCoarseL4[curSp][curL4], (useL4Prior ? 2 : 1) | (4 << 4));
+      s->l4FlowParity = curL4;
+      s->l4FlowValid = true;
+      stepBar(s->flowScrImg[curL4][4], s->flowScrImg[0][3], s->flowScrInited[0][3]);
 
-      /* 3) L3 (<=60x38): single-WG upsample A[4] + 3 iters + median -> A[3] */
-      dispCoarse(3, s->dsFlowCoarseL3[curSp], 0 | (3 << 4));
+      /* 3) L3 (<=60x38): multi-WG edge-aware cand (curL4 -> A[3]) + 2x Wave128 LK (A[3]->B[3]->A[3] w/ fused med) */
+      dispCandDs(3, s->dsFlowCandL3[curSp][curL4]);
+      stepBar(s->flowScrImg[0][3], s->flowScrImg[1][3], s->flowScrInited[1][3]);
+      dispLk(3, s->dsFlowLkPP[curSp][3][0], 2, 0);
+      stepBar(s->flowScrImg[1][3], s->flowScrImg[0][3], s->flowScrInited[0][3]);
+      dispLk(3, s->dsFlowLkPP[curSp][3][1], 2, 4);
       stepBar(s->flowScrImg[0][3], s->flowScrImg[1][2], s->flowScrInited[1][2]);
 
       /* 4-5) L2 (<=120x75): edge-aware cand (A[3]->B[2]) + Wave128 LK w/ fused median (B[2]->A[2]) */
@@ -3839,7 +4050,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
           float baseAlpha, flowScale;
         } pcUt = {
           (int)blkW, (int)blkH, (int)s->netOutW, (int)s->netOutH,
-          effSwapFlags, s->rcas, useFlow ? 1 : 0, s->histValid ? 1 : 0,
+          effSwapFlags, s->rcas, useFlow ? 1 : 0, (s->histValid ? 1 : 0) | ((int)(s->frames & 1u) << 1),
           s->temporalAlpha, s->temporalFlowScale
         };
         d->cmdPushConst(s->cbUnpack[p], s->plUnpackTemp, VK_SHADER_STAGE_COMPUTE_BIT, 0, 40, &pcUt);
@@ -4281,6 +4492,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateDevice(VkPhysicalDevice pdev, con
   LD(createImage, "vkCreateImage"); LD(destroyImage, "vkDestroyImage");
   LD(getImageMemReq, "vkGetImageMemoryRequirements");
   LD(allocMem, "vkAllocateMemory"); LD(freeMem, "vkFreeMemory");
+  LD(mapMem, "vkMapMemory"); LD(unmapMem, "vkUnmapMemory");
   LD(bindImageMem, "vkBindImageMemory");
   LD(createImageView, "vkCreateImageView"); LD(destroyImageView, "vkDestroyImageView");
   LD(createBuffer, "vkCreateBuffer"); LD(destroyBuffer, "vkDestroyBuffer");
@@ -4298,6 +4510,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateDevice(VkPhysicalDevice pdev, con
   LD(cmdBarrier, "vkCmdPipelineBarrier"); LD(cmdBindPipe, "vkCmdBindPipeline");
   LD(cmdBindDs, "vkCmdBindDescriptorSets"); LD(cmdPushConst, "vkCmdPushConstants");
   LD(cmdDispatch, "vkCmdDispatch"); LD(cmdBlitImage, "vkCmdBlitImage"); LD(cmdCopyImage, "vkCmdCopyImage");
+  LD(cmdCopyBufToImg, "vkCmdCopyBufferToImage");
   LD(cmdClearColorImage, "vkCmdClearColorImage");
   LD(queueSubmit, "vkQueueSubmit");
   LD(getDeviceQueue, "vkGetDeviceQueue");

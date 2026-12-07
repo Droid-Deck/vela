@@ -109,7 +109,8 @@ void main() {
             float16_t iyP = sWrp[ty + 1][tx] - sWrp[ty - 1][tx];
             sCur2[ty][tx] = float16_t(0.25) * (ixC + ixP);
             sWrp2[ty][tx] = float16_t(0.25) * (iyC + iyP);
-            sIt[ty - 2][tx - 2] = sCur[ty][tx] - sWrp[ty][tx];
+            float16_t rawIt = sCur[ty][tx] - sWrp[ty][tx];
+            sIt[ty - 2][tx - 2] = rawIt / (float16_t(1.0) + float16_t(4.0) * abs(rawIt));
         }
     }
     barrier();
@@ -166,21 +167,23 @@ void main() {
     float conf = smoothstep(4e-5, 4e-4, trace);
     f16vec2 mvNew = f16vec2(mvCenter + vec2(du * conf * pc.invW, dv * conf * pc.invH));
 
-    // 5) Cornerness-weighted 3x3 Horn-Schunck Jacobi smoothness in pure f16vec2 LM
+    // 5) Bilateral luma-edge-weighted 5-tap cross Horn-Schunck Jacobi smoothness in pure f16vec2 LM
     float corner = clamp((Sxx * Syy - Sxy * Sxy) / max(trace * trace, 1e-10), 0.0, 0.25) * 4.0;
     float16_t smoothW = float16_t((1.0 - 0.85 * corner * conf) * 0.45);
 
     sMv[ly + 1][lx + 1] = mvNew;
     barrier();
 
-    f16vec2 mvAvg = (
-        sMv[ly    ][lx    ] + sMv[ly    ][lx + 1] + sMv[ly    ][lx + 2] +
-        sMv[ly + 1][lx    ] + sMv[ly + 1][lx + 1] + sMv[ly + 1][lx + 2] +
-        sMv[ly + 2][lx    ] + sMv[ly + 2][lx + 1] + sMv[ly + 2][lx + 2]
-    ) * float16_t(1.0 / 9.0);
+    float16_t lC = sCur[ly + 4][lx + 4];
+    float16_t wL = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sCur[ly + 4][lx + 3]));
+    float16_t wR = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sCur[ly + 4][lx + 5]));
+    float16_t wU = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sCur[ly + 3][lx + 4]));
+    float16_t wD = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sCur[ly + 5][lx + 4]));
+    f16vec2 mvAvg = (sMv[ly + 1][lx] * wL + sMv[ly + 1][lx + 2] * wR + sMv[ly][lx + 1] * wU + sMv[ly + 2][lx + 1] * wD + mvNew)
+                  / (wL + wR + wU + wD + float16_t(1.0));
     f16vec2 mvOut = clamp(mix(mvNew, mvAvg, smoothW), f16vec2(-0.5), f16vec2(0.5));
 
-    // 6) Optional fused 5-tap cross median filter in pure f16vec2 LM
+    // 6) Optional fused 5-tap cross median filter + 0.06 px static flow deadzone in pure f16vec2 LM
     if (doMedian) {
         barrier();
         sMv[ly + 1][lx + 1] = mvOut;
@@ -192,6 +195,10 @@ void main() {
             sMv[ly    ][lx + 1],
             sMv[ly + 2][lx + 1]
         ), f16vec2(-0.5), f16vec2(0.5));
+        vec2 mvPx = vec2(mvOut) * vec2(float(pc.w), float(pc.h));
+        if (dot(mvPx, mvPx) < 0.0036) {
+            mvOut = f16vec2(0.0);
+        }
     }
 
     ivec2 gid = wgOrigin + ivec2(lx, ly);

@@ -46,13 +46,12 @@ float16_t smoothsteph(float16_t e0, float16_t e1, float16_t x) {
 }
 
 float16_t med5h(float16_t a, float16_t b, float16_t c, float16_t d, float16_t e) {
-    float16_t mn, mx, t;
-    mn = min(a, b); mx = max(a, b); a = mn; b = mx;
-    mn = min(c, d); mx = max(c, d); c = mn; d = mx;
-    if (a > c) { t = a; a = c; c = t; t = b; b = d; d = t; }
-    mn = min(b, e); mx = max(b, e); b = mn; e = mx;
-    if (b > c) { t = b; b = c; c = t; t = e; e = d; d = t; }
-    return min(c, e);
+    float16_t t;
+    t = min(a, b); b = max(a, b); a = t;
+    t = min(c, d); d = max(c, d); c = t;
+    float16_t lo = max(a, c);
+    float16_t hi = min(b, d);
+    return max(min(lo, hi), min(max(lo, hi), e));
 }
 
 f16vec2 estimateBgVel240() {
@@ -382,10 +381,10 @@ void main() {
         vec2 bgV = vec2(sBgVel);
         vec2 rel0 = f01 - bgV;
         vec2 rel1 = (-f10) - bgV;
-        float zSrc0 = (den0 > 1e-4) ? (0.70 * sqrt(dot(rel0, rel0) + 1e-8)) : -6.0;
-        float zSrc1 = (den1 > 1e-4) ? (0.70 * sqrt(dot(rel1, rel1) + 1e-8)) : -6.0;
-        float ew0 = exp(clamp(zSrc0, -6.0, 6.0));
-        float ew1 = exp(clamp(zSrc1, -6.0, 6.0));
+        float zSrc0 = (den0 > 1e-4) ? (0.70 * sqrt(dot(rel0, rel0) + 1e-8)) : -2.0;
+        float zSrc1 = (den1 > 1e-4) ? (0.70 * sqrt(dot(rel1, rel1) + 1e-8)) : -2.0;
+        float ew0 = exp(clamp(zSrc0, -2.0, 3.0));
+        float ew1 = exp(clamp(zSrc1, -2.0, 3.0));
 
         vec2 q0 = vec2(gid) + tFrac * f01;
         vec2 q1 = vec2(gid) + (1.0 - tFrac) * f10;
@@ -398,6 +397,7 @@ void main() {
     int baseX = int(gl_WorkGroupID.x) * 8 - 1;
     int baseY = int(gl_WorkGroupID.y) * 8 - 1;
     uint lid = gl_LocalInvocationIndex;
+    if (lid == 0u) sBgVel = estimateBgVel240();
     if (lid < 100u) {
         int ty = int(lid) / 10;
         int tx = int(lid) - ty * 10;
@@ -469,8 +469,13 @@ void main() {
     f16vec2 cov01 = uint16BitsToFloat16(unpack16(st01.x));
     f16vec2 cov11 = uint16BitsToFloat16(unpack16(st11.x));
     f16vec2 wCov = mix(mix(cov00, cov10, fx), mix(cov01, cov11, fx), fy);
-    float16_t hole0 = float16_t(1.0) - smoothsteph(float16_t(0.05), float16_t(0.35), wCov.x);
-    float16_t hole1 = float16_t(1.0) - smoothsteph(float16_t(0.05), float16_t(0.35), wCov.y);
+    f16vec2 h00 = f16vec2(1.0) - f16vec2(smoothsteph(float16_t(0.06), float16_t(0.40), cov00.x), smoothsteph(float16_t(0.06), float16_t(0.40), cov00.y));
+    f16vec2 h10 = f16vec2(1.0) - f16vec2(smoothsteph(float16_t(0.06), float16_t(0.40), cov10.x), smoothsteph(float16_t(0.06), float16_t(0.40), cov10.y));
+    f16vec2 h01 = f16vec2(1.0) - f16vec2(smoothsteph(float16_t(0.06), float16_t(0.40), cov01.x), smoothsteph(float16_t(0.06), float16_t(0.40), cov01.y));
+    f16vec2 h11 = f16vec2(1.0) - f16vec2(smoothsteph(float16_t(0.06), float16_t(0.40), cov11.x), smoothsteph(float16_t(0.06), float16_t(0.40), cov11.y));
+    f16vec2 hBil = mix(mix(h00, h10, fx), mix(h01, h11, fx), fy);
+    float16_t hole0 = hBil.x;
+    float16_t hole1 = hBil.y;
 
     float16_t occ0Tot = max(occ0Zb, hole0 * (float16_t(1.0) - hole1));
     float16_t occ1Tot = max(occ1Zb, hole1 * (float16_t(1.0) - hole0));
@@ -494,7 +499,12 @@ void main() {
             float16_t sw0 = float16_t(textureLod(uImg0, clamp(uv + splUv.xy, vec2(0.0), vec2(1.0)), 0.0).r);
             float16_t sw1 = float16_t(textureLod(uImg1, clamp(uv + splUv.zw, vec2(0.0), vec2(1.0)), 0.0).r);
             float16_t splErr = abs(sw0 - sw1);
-            if (splErr < photoErr * float16_t(0.80) && (photoErr - splErr) > float16_t(0.008)) {
+            bool oneSidedHole = (hole0 > float16_t(0.60) && wCov.y > float16_t(0.45)) ||
+                                (hole1 > float16_t(0.60) && wCov.x > float16_t(0.45));
+            vec2 dSplBg = vComb - vec2(sBgVel);
+            vec2 dRawBg = vec2(vp) - vec2(sBgVel);
+            bool restoresBg = oneSidedHole && (dot(dSplBg, dSplBg) < dot(dRawBg, dRawBg) * 0.49);
+            if (restoresBg || (splErr < photoErr * float16_t(0.80) && (photoErr - splErr) > float16_t(0.008))) {
                 flowOut = splUv;
             }
         }

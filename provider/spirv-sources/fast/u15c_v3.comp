@@ -74,13 +74,16 @@ void main()
 
     float histLoadScale = (cb7f.y > 0.0) ? cb7f.y : 1.0;
     float16_t rcasStr   = float16_t(cb7f.w);
-    float preExp        = (cb8f.x > 0.0) ? cb8f.x : 1.0;
+    float preExp        = (cb8f.x > 1e-8 && !isinf(cb8f.x)) ? cb8f.x : 1.0;
     int   expTx         = int(cb8u.y);
+    uint  colorSpace    = (cb8u.z >> 4u) & 3u;
 
     float expRaw = 0.0;
     if (subgroupElect()) expRaw = texelFetch(tex32[pc.expSrv], ivec2(expTx, 0), 0).x;
-    float expVal    = subgroupBroadcastFirst(expRaw) / preExp;
-    float invExpVal = subgroupBroadcastFirst((expVal > 1e-8) ? (1.0 / expVal) : 1.0);
+    expRaw = subgroupBroadcastFirst(expRaw);
+    float safeExp   = (expRaw > 1e-8 && !isinf(expRaw)) ? expRaw : 1.0;
+    float expVal    = subgroupBroadcastFirst(max(safeExp / preExp, 1e-8));
+    float invExpVal = subgroupBroadcastFirst(1.0 / expVal);
     vec2  invOut    = subgroupBroadcastFirst(vec2(1.0) / vec2(outSize));
     vec2  invIn     = subgroupBroadcastFirst(vec2(1.0) / vec2(inSize));
     vec2  scale     = vec2(inSize) * invOut;
@@ -146,7 +149,6 @@ void main()
         f16vec3 p20 = unpackLogH(sIn[ly0][lx2]);
         f16vec3 p30 = unpackLogH(sIn[ly0][lx3]);
         f16vec3 r0  = fma(p30, f16vec3(w3.x), fma(p20, f16vec3(w2.x), fma(p10, f16vec3(w1.x), p00 * w0.x)));
-        t0 = mix(p10, p20, fh.x);
 
         f16vec3 p01 = unpackLogH(sIn[ly1][lx0]);
         f16vec3 p11 = unpackLogH(sIn[ly1][lx1]);
@@ -159,8 +161,9 @@ void main()
         f16vec3 p22 = unpackLogH(sIn[ly2][lx2]);
         f16vec3 p32 = unpackLogH(sIn[ly2][lx3]);
         f16vec3 r2  = fma(p32, f16vec3(w3.x), fma(p22, f16vec3(w2.x), fma(p12, f16vec3(w1.x), p02 * w0.x)));
-        t1 = mix(p01, p02, fh.y);
-        t3 = mix(p31, p32, fh.y);
+
+        // Symmetric inner 2x2 neighborhood directly straddling output sample (eliminates 2-3 px wide halos & phase crawl)
+        t0 = p11; t1 = p21; t3 = p12; t4 = p22;
         f16vec3 minC = min(min(p11, p21), min(p12, p22));
         f16vec3 maxC = max(max(p11, p21), max(p12, p22));
 
@@ -169,11 +172,10 @@ void main()
         f16vec3 p23 = unpackLogH(sIn[ly3][lx2]);
         f16vec3 p33 = unpackLogH(sIn[ly3][lx3]);
         f16vec3 r3  = fma(p33, f16vec3(w3.x), fma(p23, f16vec3(w2.x), fma(p13, f16vec3(w1.x), p03 * w0.x)));
-        t4 = mix(p13, p23, fh.x);
 
         cr = fma(r3, f16vec3(w3.y), fma(r2, f16vec3(w2.y), fma(r1, f16vec3(w1.y), r0 * w0.y)));
-        min4 = min(min(t0, t1), min(t3, t4));
-        max4 = max(max(t0, t1), max(t3, t4));
+        min4 = minC;
+        max4 = maxC;
         cr = clamp(cr, minC, maxC);
     }
     else
@@ -214,23 +216,44 @@ void main()
         cr = clamp(cr, min(min4, t2), max(max4, t2));
     }
 
-    // Zero-fetch 5-tap Log-RCAS sharpening (reuses t0, t1, t3, t4 in perceptual log space!)
+    // Calibrated zero-fetch Log-RCAS sharpening: symmetric inner 2x2 taps, w >= -0.125, tight ceilV = mx (0% linear white overshoot)
     if (rcasStr > float16_t(0.0))
     {
         f16vec3 mn = min(min4, cr);
         f16vec3 mx = max(max4, cr);
-        float16_t ceilV = max(float16_t(1.0), max(mx.r, max(mx.g, mx.b)));
+        float16_t ceilSoft = max(max(mx.r, max(mx.g, mx.b)) + float16_t(0.04), float16_t(0.45));
         f16vec3 hitMin = -mn / max(float16_t(4.0) * mx, float16_t(1e-4));
-        f16vec3 hitMax = (mx - ceilV) / max(float16_t(4.0) * (ceilV - mn), float16_t(1e-4));
+        f16vec3 hitMax = (mx - ceilSoft) / max(float16_t(4.0) * (ceilSoft - mn), float16_t(1e-4));
         f16vec3 lobe = max(hitMin, hitMax);
-        float16_t w = clamp(max(lobe.r, max(lobe.g, lobe.b)), float16_t(-0.1875), float16_t(0.0)) * rcasStr;
-        cr = (w * (t0 + t1 + t3 + t4) + cr) / (float16_t(4.0) * w + float16_t(1.0));
+        float16_t w = clamp(max(lobe.r, max(lobe.g, lobe.b)), float16_t(-0.125), float16_t(0.0)) * rcasStr;
+        f16vec3 sharp = (w * (t0 + t1 + t3 + t4) + cr) / (float16_t(4.0) * w + float16_t(1.0));
+        cr = clamp(sharp, mn, mx);
     }
 
-    // Single exp2 + exposure invert at output (NaN/Inf-proof for UE5 R11G11B10_FLOAT bloom/auto-exposure)!
+    // Single exp2 + exposure invert / color-space OETF at output (NaN/Inf-proof for UE5 R11G11B10_FLOAT bloom/auto-exposure)!
     vec3 crF  = vec3(cr);
     vec3 logC = clamp(mix(crF * histLoadScale, vec3(0.0), isnan(crF)), vec3(0.0), vec3(2.0));
-    vec3 hdr  = max((exp2(logC * kExpScale) - 1.0) * kInv150, vec3(0.0)) * invExpVal;
+    vec3 hdr;
+    if (colorSpace == 0u)
+    {
+        hdr = max((exp2(logC * kExpScale) - 1.0) * kInv150, vec3(0.0)) * invExpVal;
+    }
+    else if (colorSpace == 1u)
+    {
+        hdr = logC;
+    }
+    else if (colorSpace == 2u)
+    {
+        vec3 lin = max((exp2(logC * kExpScale) - 1.0) * kInv150, vec3(0.0));
+        hdr = mix(exp2(log2(max(lin, vec3(1e-10))) * 0.4166666567325592041015625) * 1.05499994754791259765625 - 0.054999999701976776123046875,
+                  lin * 12.9200000762939453125, lessThan(lin, vec3(0.003130800090730190277099609375)));
+    }
+    else
+    {
+        vec3 lin = max((exp2(logC * kExpScale) - 1.0) * kInv150, vec3(0.0)) * 0.02999999932944774627685546875;
+        vec3 p = exp2(log2(max(lin, vec3(1e-10))) * 0.1593017578125);
+        hdr = max(exp2(log2((p * 18.8515625 + 0.8359375) / (p * 18.6875 + 1.0)) * 78.84375), vec3(0.0));
+    }
     hdr = clamp(mix(hdr, vec3(0.0), isnan(hdr)), vec3(0.0), vec3(64000.0));
     imageStore(img[pc.uav], ivec2(op), vec4(hdr, hdr.x));
 }

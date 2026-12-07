@@ -839,15 +839,34 @@ static ffxReturnCode_t dispatchImpl(
         (provider->flags & FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE)!=0,
         (d.flags & FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB)!=0,
         (d.flags & FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_PQ)!=0);
-    // FSR2/3-compatible hosts may supply a reactive/composition mask (including
-    // a converted DLSS bias mask). The current FSR4 model path has no external
-    // mask inputs. Accept their presence without reading, binding or changing
-    // the caller's resources; optional inputs must not prevent upscaling.
+    // Optional reactive mask hook (VELA_REACTIVE_STRENGTH, default 0.55; 0 disables) attenuates temporal blend in k2lu_v4
+    // to reduce ghosting on particles/water/glass without touching the neural network. Transparency mask remains unused.
+    fsr4core::Image reactive_img{};
+    if (d.reactive.resource && fv::reactive_strength_setting() > 0.0f &&
+        d.reactive.state == FFX_API_RESOURCE_STATE_COMPUTE_READ &&
+        d.reactive.description.width >= rw && d.reactive.description.height >= rh) {
+        VkFormat rvk = VK_FORMAT_UNDEFINED;
+        switch (d.reactive.description.format) {
+        case FFX_API_SURFACE_FORMAT_R8_UNORM: rvk = VK_FORMAT_R8_UNORM; break;
+        case FFX_API_SURFACE_FORMAT_R16_FLOAT: rvk = VK_FORMAT_R16_SFLOAT; break;
+        case FFX_API_SURFACE_FORMAT_R32_FLOAT: rvk = VK_FORMAT_R32_SFLOAT; break;
+        case FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM: rvk = VK_FORMAT_R8G8B8A8_UNORM; break;
+        case FFX_API_SURFACE_FORMAT_R16G16B16A16_FLOAT: rvk = VK_FORMAT_R16G16B16A16_SFLOAT; break;
+        case FFX_API_SURFACE_FORMAT_R11G11B10_FLOAT: rvk = VK_FORMAT_B10G11R11_UFLOAT_PACK32; break;
+        default: break;
+        }
+        if (rvk != VK_FORMAT_UNDEFINED) {
+            reactive_img = fsr4core::Image{reinterpret_cast<VkImage>(d.reactive.resource), VK_NULL_HANDLE,
+                                           VK_NULL_HANDLE, rvk, d.reactive.description.width, d.reactive.description.height};
+        }
+    }
     if ((d.reactive.resource || d.transparencyAndComposition.resource) &&
         !provider->optional_masks_ignored_logged) {
         provider_message(*provider, FFX_API_MESSAGE_TYPE_WARNING,
-                         "FSR4 Vulkan ignores optional reactive/transparency masks; "
-                         "the current model path does not consume them");
+                         reactive_img.image
+                             ? "FSR4 Vulkan: reactive mask blend attenuation active (transparency mask ignored)"
+                             : "FSR4 Vulkan ignores optional reactive/transparency masks; "
+                               "the current model path does not consume them");
         provider->optional_masks_ignored_logged = true;
     }
     std::string resource_errors;
@@ -1097,7 +1116,7 @@ static ffxReturnCode_t dispatchImpl(
         emitFgMotionMeta(*provider, static_cast<VkCommandBuffer>(d.commandList), motion, depth,
                          rw, rh, gow, goh, c.mv_scale[0], c.mv_scale[1], c.jitter[0], c.jitter[1],
                          c.reset != 0, exact_delayed, d.motionVectors.state, d.depth.state);
-        core->record(static_cast<VkCommandBuffer>(d.commandList),color,depth,motion,exposure,output,c);
+        core->record(static_cast<VkCommandBuffer>(d.commandList),color,depth,motion,exposure,output,c,reactive_img);
         for(const auto& line : fv::take_lines())   // "Vela NPU: ..." lines of the full network
             provider_message(*provider,FFX_API_MESSAGE_TYPE_WARNING,line);
         provider->pending_color_reset=false;

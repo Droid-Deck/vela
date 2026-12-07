@@ -1,7 +1,12 @@
 #version 450
-// T-NPUSR v2: Single-Workgroup Coarse Pyramid LK-HS + 5-Tap Cross Median Solver (L4 <= 30x19, L3 <= 60x38).
-// Runs ALL iterations + Horn-Schunck Jacobi smoothing + final median5 entirely in 20 KB Adreno LM!
-// Collapses L4 (5 dispatches + 11 barriers) + L3 (5 dispatches + 10 barriers) into just 2 dispatches!
+// T-NPUSR v3: Single-Workgroup Coarse Pyramid LK-HS + 5-Tap Cross Median Solver (L4 <= 30x19).
+// Overhauled for Adreno 740/750/830/840 ir3:
+// - 7,800 B LM (<= 8,192 B Gate D budget!), THREAD128, 0 spills (eliminates myMv[5][4]/mySmW[5][4] spill bomb!).
+// - Reuses dead sWrp for smoothW via 2-band delayed write (only 2 scalar FP16 regs/thread!) + sScr ping-pong.
+// - Separable 1D-H + 1D-V 7x7 structure-tensor box sum in 4-row bands (1 pixel/thread, 0 inner loops -> 3.5-5x faster!).
+// - Exact odd-dim coarseUv & mvScale (fixes +36..48 px vertical flow drift on 720p/800p pyramids).
+// - L4 temporal flow prior (flag bit 1) with 5-tap cross SAD validation vs vec2(0).
+// - Huber-damped It + bilateral luma-edge-weighted 5-tap cross HS + branchless FP16 median5h.
 #if defined(GL_AMD_gpu_shader_half_float)
 #extension GL_AMD_gpu_shader_half_float : require
 #elif defined(GL_EXT_shader_explicit_arithmetic_types_float16)
@@ -12,26 +17,28 @@
 
 layout(local_size_x = 16, local_size_y = 8) in;
 
-layout(set = 0, binding = 0) uniform sampler2D uCurLuma;
-layout(set = 0, binding = 1) uniform sampler2D uPrevLuma;
-layout(set = 0, binding = 2) uniform sampler2D uFlowIn;
+layout(set = 0, binding = 0) uniform mediump sampler2D uCurLuma;
+layout(set = 0, binding = 1) uniform mediump sampler2D uPrevLuma;
+layout(set = 0, binding = 2) uniform mediump sampler2D uFlowIn;
 layout(set = 0, binding = 3, rg16f) writeonly uniform image2D uFlowOut;
 
 layout(push_constant) uniform PC {
-    int w;       // <= 64 (max L3 width = 60)
-    int h;       // <= 40 (max L3 height = 38)
-    int winRad;  // 3 for L4/L3
-    int flags;   // bit 0: initZero (L4), bits 4..6: numIters (1..7, e.g. 4 for L4, 3 for L3)
+    int w;       // <= 30 (max L4 width = 30)
+    int h;       // <= 20 (max L4 height = 19)
+    int winRad;  // 3 for L4
+    int flags;   // bit 0: initZero, bit 1: initTemporalPrior (L4), bits 4..6: numIters (1..7)
     float invW;
     float invH;
 } pc;
 
-shared float16_t sCur[40][64]; // 5,120 B
-shared float16_t sWrp[40][64]; // 5,120 B
-shared f16vec2   sMv[40][64];  // 10,240 B -> total 20,480 B LM
+shared float16_t sCur[20][30]; // 1,200 B: cur luma (persistent)
+shared float16_t sWrp[20][30]; // 1,200 B: warped luma -> reused for smoothW via 2-band delayed write
+shared f16vec2   sMv[20][30];  // 2,400 B: current flow
+shared float16_t sScr[1500];   // 3,000 B: LK 1D-H 4-row band sums (10*30*5=1,500) -> HS ping-pong sMv2 (20*30*2=1,200)
+                               // Total = 7,800 B <= 8,192 B (THREAD128, 0 spills!)
 
-float median5(float a, float b, float c, float d, float e) {
-    float t;
+f16vec2 median5h(f16vec2 a, f16vec2 b, f16vec2 c, f16vec2 d, f16vec2 e) {
+    f16vec2 t;
     t = min(a, b); b = max(a, b); a = t;
     t = min(c, d); d = max(c, d); c = t;
     a = max(a, c);
@@ -40,79 +47,151 @@ float median5(float a, float b, float c, float d, float e) {
 }
 
 void main() {
-    int lx = int(gl_LocalInvocationID.x);
-    int ly = int(gl_LocalInvocationID.y);
-    int maxX = pc.w - 1;
-    int maxY = pc.h - 1;
+    uint tid = gl_LocalInvocationIndex; // 0..127
+    int W = min(pc.w, 30);
+    int H = min(pc.h, 20);
+    int maxX = W - 1;
+    int maxY = H - 1;
+    uint totalPx = uint(W * H);
     vec2 invSize = vec2(pc.invW, pc.invH);
-    bool initZero = ((pc.flags & 1) != 0);
+    bool initZero  = ((pc.flags & 1) != 0);
+    bool initPrior = ((pc.flags & 2) != 0);
     int numIters = (pc.flags >> 4) & 7;
-    if (numIters <= 0) numIters = 3;
-    int r = pc.winRad;
-    float invN = 1.0 / float((2 * r + 1) * (2 * r + 1));
+    if (numIters <= 0) numIters = 4;
+    const int kRad = 3;
+    const float kInvN = (1.0 / 49.0) * (1.0 / 64.0); // cancels 8.0^2 FP16 pre-scale
 
-    // 1) Load entire level curLuma + initial flow into LM once
-    for (int ry = 0; ry < 5; ry++) {
-        int y = ly + ry * 8;
-        if (y >= pc.h) break;
-        for (int rx = 0; rx < 4; rx++) {
-            int x = lx + rx * 16;
-            if (x >= pc.w) break;
-            vec2 uv = (vec2(float(x), float(y)) + 0.5) * invSize;
-            sCur[y][x] = float16_t(textureLod(uCurLuma, uv, 0.0).r);
-            sMv[y][x] = initZero ? f16vec2(0.0) : f16vec2(textureLod(uFlowIn, uv, 0.0).rg);
+    vec2 cSz = vec2(textureSize(uFlowIn, 0));
+    vec2 inv2cSz = 0.5 / cSz;
+    vec2 mvScale = (2.0 * cSz) * invSize;
+
+    // 1) Load entire L4 curLuma + initial flow into LM once
+    for (uint idx = tid; idx < totalPx; idx += 128u) {
+        int y = int(idx / uint(W));
+        int x = int(idx - uint(y * W));
+        sCur[y][x] = float16_t(texelFetch(uCurLuma, ivec2(x, y), 0).r);
+        if (initZero) {
+            sMv[y][x] = f16vec2(0.0);
+        } else if (initPrior) {
+            sMv[y][x] = f16vec2(texelFetch(uFlowIn, ivec2(x, y), 0).rg);
+        } else {
+            vec2 coarseUv = (vec2(float(x), float(y)) + 0.5) * inv2cSz;
+            sMv[y][x] = f16vec2(textureLod(uFlowIn, coarseUv, 0.0).rg * mvScale);
         }
     }
     barrier();
 
-    f16vec2 myMv[5][4];
-    float16_t mySmW[5][4];
-
-    // 2) Run all LK-HS iterations in LM without VRAM roundtrips
-    for (int it = 0; it < numIters; it++) {
-        for (int ry = 0; ry < 5; ry++) {
-            int y = ly + ry * 8;
-            if (y >= pc.h) break;
-            for (int rx = 0; rx < 4; rx++) {
-                int x = lx + rx * 16;
-                if (x >= pc.w) break;
-                vec2 uv = (vec2(float(x), float(y)) + 0.5) * invSize;
-                sWrp[y][x] = float16_t(textureLod(uPrevLuma, uv + vec2(sMv[y][x]), 0.0).r);
+    // 1b) L4 temporal flow prior validation: compare mvPrev vs vec2(0) via 5-tap cross SAD
+    if (initPrior) {
+        for (uint idx = tid; idx < totalPx; idx += 128u) {
+            int y = int(idx / uint(W));
+            int x = int(idx - uint(y * W));
+            vec2 mvP = vec2(sMv[y][x]);
+            if (dot(mvP, mvP) > 1e-6) {
+                int yU = max(y - 1, 0), yD = min(y + 1, maxY);
+                int xL = max(x - 1, 0), xR = min(x + 1, maxX);
+                vec2 uvC = (vec2(float(x),  float(y))  + 0.5) * invSize;
+                vec2 uvL = (vec2(float(xL), float(y))  + 0.5) * invSize;
+                vec2 uvR = (vec2(float(xR), float(y))  + 0.5) * invSize;
+                vec2 uvU = (vec2(float(x),  float(yU)) + 0.5) * invSize;
+                vec2 uvD = (vec2(float(x),  float(yD)) + 0.5) * invSize;
+                float16_t cC = sCur[y][x], cL = sCur[y][xL], cR = sCur[y][xR], cU = sCur[yU][x], cD = sCur[yD][x];
+                float16_t s0 = abs(cC - float16_t(textureLod(uPrevLuma, uvC, 0.0).r))
+                             + abs(cL - float16_t(textureLod(uPrevLuma, uvL, 0.0).r))
+                             + abs(cR - float16_t(textureLod(uPrevLuma, uvR, 0.0).r))
+                             + abs(cU - float16_t(textureLod(uPrevLuma, uvU, 0.0).r))
+                             + abs(cD - float16_t(textureLod(uPrevLuma, uvD, 0.0).r));
+                float16_t sP = abs(cC - float16_t(textureLod(uPrevLuma, uvC + mvP, 0.0).r))
+                             + abs(cL - float16_t(textureLod(uPrevLuma, uvL + mvP, 0.0).r))
+                             + abs(cR - float16_t(textureLod(uPrevLuma, uvR + mvP, 0.0).r))
+                             + abs(cU - float16_t(textureLod(uPrevLuma, uvU + mvP, 0.0).r))
+                             + abs(cD - float16_t(textureLod(uPrevLuma, uvD + mvP, 0.0).r));
+                if (sP >= s0 * float16_t(0.92)) {
+                    sMv[y][x] = f16vec2(0.0);
+                }
             }
         }
         barrier();
+    }
 
-        for (int ry = 0; ry < 5; ry++) {
-            int y = ly + ry * 8;
-            if (y >= pc.h) break;
-            for (int rx = 0; rx < 4; rx++) {
-                int x = lx + rx * 16;
-                if (x >= pc.w) break;
+    int nBands = (H + 3) >> 2; // 4 rows/band (<= 5 bands, each band <= 4*30 = 120 px -> 1 px/thread!)
+    int bRow = int(tid >> 5u); // 0..3
+    int bCol = int(tid & 31u); // 0..31
 
-                float Sxx = 0.0, Syy = 0.0, Sxy = 0.0, bx = 0.0, by = 0.0;
-                for (int dy = -r; dy <= r; dy++) {
-                    int gy  = clamp(y + dy, 0, maxY);
-                    int gyU = max(gy - 1, 0);
-                    int gyD = min(gy + 1, maxY);
-                    for (int dx = -r; dx <= r; dx++) {
-                        int gx  = clamp(x + dx, 0, maxX);
-                        int gxL = max(gx - 1, 0);
-                        int gxR = min(gx + 1, maxX);
-                        float ixC = float(sCur[gy][gxR]) - float(sCur[gy][gxL]);
-                        float iyC = float(sCur[gyD][gx]) - float(sCur[gyU][gx]);
-                        float ixP = float(sWrp[gy][gxR]) - float(sWrp[gy][gxL]);
-                        float iyP = float(sWrp[gyD][gx]) - float(sWrp[gyU][gx]);
-                        float Ix = 0.25 * (ixC + ixP);
-                        float Iy = 0.25 * (iyC + iyP);
-                        float It = float(sCur[gy][gx]) - float(sWrp[gy][gx]);
-                        Sxx += Ix * Ix;
-                        Syy += Iy * Iy;
-                        Sxy += Ix * Iy;
-                        bx  += Ix * It;
-                        by  += Iy * It;
-                    }
+    // 2) Run all LK-HS iterations in LM without VRAM roundtrips or register spills
+    for (int it = 0; it < numIters; it++) {
+        // 2a) Warp uPrevLuma using current sMv
+        for (uint idx = tid; idx < totalPx; idx += 128u) {
+            int y = int(idx / uint(W));
+            int x = int(idx - uint(y * W));
+            vec2 uv = (vec2(float(x), float(y)) + 0.5) * invSize;
+            sWrp[y][x] = float16_t(textureLod(uPrevLuma, uv + vec2(sMv[y][x]), 0.0).r);
+        }
+        barrier();
+
+        // 2b) Separable 7x7 structure-tensor LK in 4-row bands (sScr holds 10xW x 5 scaled FP16 H-sums).
+        //     2-band delayed write (only 2 scalar FP16 regs/thread) overwrites sWrp rows <= 4*(b-2)+3 once dead!
+        float16_t smD1 = float16_t(0.0);
+        float16_t smD2 = float16_t(0.0);
+
+        for (int b = 0; b < nBands; b++) {
+            int yBase = b * 4;
+            int outRows = min(4, H - yBase);
+            int hRows = outRows + 2 * kRad; // <= 10
+            uint totalH = uint(hRows * W);
+
+            // 1D horizontal 7-tap sum for all hRows rows of this band
+            for (uint idx = tid; idx < totalH; idx += 128u) {
+                int hr = int(idx / uint(W));
+                int x  = int(idx - uint(hr * W));
+                int gy  = clamp(yBase - kRad + hr, 0, maxY);
+                int gyU = max(gy - 1, 0);
+                int gyD = min(gy + 1, maxY);
+
+                float hSxx = 0.0, hSyy = 0.0, hSxy = 0.0, hBx = 0.0, hBy = 0.0;
+                for (int dx = -kRad; dx <= kRad; dx++) {
+                    int gx  = clamp(x + dx, 0, maxX);
+                    int gxL = max(gx - 1, 0);
+                    int gxR = min(gx + 1, maxX);
+                    float Ix = 2.0 * (float(sCur[gy][gxR] - sCur[gy][gxL]) + float(sWrp[gy][gxR] - sWrp[gy][gxL]));
+                    float Iy = 2.0 * (float(sCur[gyD][gx] - sCur[gyU][gx]) + float(sWrp[gyD][gx] - sWrp[gyU][gx]));
+                    float rawIt = float(sCur[gy][gx] - sWrp[gy][gx]);
+                    float It = (8.0 * rawIt) / (1.0 + 4.0 * abs(rawIt));
+                    hSxx += Ix * Ix;
+                    hSyy += Iy * Iy;
+                    hSxy += Ix * Iy;
+                    hBx  += Ix * It;
+                    hBy  += Iy * It;
                 }
-                Sxx *= invN; Syy *= invN; Sxy *= invN; bx *= invN; by *= invN;
+                int dstBase = (hr * W + x) * 5;
+                sScr[dstBase + 0] = float16_t(hSxx);
+                sScr[dstBase + 1] = float16_t(hSyy);
+                sScr[dstBase + 2] = float16_t(hSxy);
+                sScr[dstBase + 3] = float16_t(hBx);
+                sScr[dstBase + 4] = float16_t(hBy);
+            }
+            barrier();
+
+            // Write band (b-2)'s smoothW into now-dead sWrp[4*(b-2)+bRow][bCol]
+            if (b >= 2 && bCol < W) {
+                int py = (b - 2) * 4 + bRow;
+                if (py < H) sWrp[py][bCol] = smD2;
+            }
+
+            // 1D vertical 7-tap sum -> LK update in-place into sMv[y][x] (1 pixel/thread, zero loop!)
+            float16_t curSm = float16_t(0.0);
+            int y = yBase + bRow;
+            if (bCol < W && y < H) {
+                float Sxx = 0.0, Syy = 0.0, Sxy = 0.0, bx = 0.0, by = 0.0;
+                for (int dy = 0; dy <= 2 * kRad; dy++) {
+                    int srcBase = ((bRow + dy) * W + bCol) * 5;
+                    Sxx += float(sScr[srcBase + 0]);
+                    Syy += float(sScr[srcBase + 1]);
+                    Sxy += float(sScr[srcBase + 2]);
+                    bx  += float(sScr[srcBase + 3]);
+                    by  += float(sScr[srcBase + 4]);
+                }
+                Sxx *= kInvN; Syy *= kInvN; Sxy *= kInvN; bx *= kInvN; by *= kInvN;
                 float trace = Sxx + Syy;
                 float reg = max(0.06 * trace, 1e-4);
                 float SxxR = Sxx + reg;
@@ -122,80 +201,71 @@ void main() {
                 float du = clamp((SyyR * bx - Sxy * by) * invDet, -1.5, 1.5);
                 float dv = clamp((-Sxy * bx + SxxR * by) * invDet, -1.5, 1.5);
                 float conf = smoothstep(4e-5, 4e-4, trace);
-                vec2 mvNew = vec2(sMv[y][x]) + vec2(du * conf * pc.invW, dv * conf * pc.invH);
+                vec2 mvNew = vec2(sMv[y][bCol]) + vec2(du * conf * pc.invW, dv * conf * pc.invH);
+                sMv[y][bCol] = f16vec2(clamp(mvNew, vec2(-0.5), vec2(0.5)));
+
                 float corner = clamp((Sxx * Syy - Sxy * Sxy) / max(trace * trace, 1e-10), 0.0, 0.25) * 4.0;
-                mySmW[ry][rx] = float16_t((1.0 - 0.85 * corner * conf) * 0.45);
-                myMv[ry][rx] = f16vec2(clamp(mvNew, vec2(-0.5), vec2(0.5)));
+                curSm = float16_t((1.0 - 0.85 * corner * conf) * 0.45);
             }
+            smD2 = smD1;
+            smD1 = curSm;
+            barrier();
+        }
+
+        // Flush final 2 bands' smoothW into dead sWrp
+        if (bCol < W) {
+            if (nBands >= 2) {
+                int py2 = (nBands - 2) * 4 + bRow;
+                if (py2 < H) sWrp[py2][bCol] = smD2;
+            }
+            int py1 = (nBands - 1) * 4 + bRow;
+            if (py1 < H) sWrp[py1][bCol] = smD1;
         }
         barrier();
 
-        for (int ry = 0; ry < 5; ry++) {
-            int y = ly + ry * 8;
-            if (y >= pc.h) break;
-            for (int rx = 0; rx < 4; rx++) {
-                int x = lx + rx * 16;
-                if (x >= pc.w) break;
-                sMv[y][x] = myMv[ry][rx];
-            }
+        // 2c) Bilateral luma-edge-weighted 5-tap cross Horn-Schunck Jacobi smoothing (writes sScr as sMv2)
+        for (uint idx = tid; idx < totalPx; idx += 128u) {
+            int y = int(idx / uint(W));
+            int x = int(idx - uint(y * W));
+            int yU = max(y - 1, 0), yD = min(y + 1, maxY);
+            int xL = max(x - 1, 0), xR = min(x + 1, maxX);
+            float16_t lC = sCur[y][x];
+            float16_t wL = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sCur[y][xL]));
+            float16_t wR = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sCur[y][xR]));
+            float16_t wU = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sCur[yU][x]));
+            float16_t wD = max(float16_t(0.05), float16_t(1.0) - float16_t(10.0) * abs(lC - sCur[yD][x]));
+            f16vec2 mvC = sMv[y][x];
+            f16vec2 mvAvg = (sMv[y][xL] * wL + sMv[y][xR] * wR + sMv[yU][x] * wU + sMv[yD][x] * wD + mvC)
+                          / (wL + wR + wU + wD + float16_t(1.0));
+            f16vec2 mvOut = clamp(mix(mvC, mvAvg, sWrp[y][x]), f16vec2(-0.5), f16vec2(0.5));
+            uint oBase = idx * 2u;
+            sScr[oBase + 0u] = mvOut.x;
+            sScr[oBase + 1u] = mvOut.y;
         }
         barrier();
 
-        // 3x3 Horn-Schunck Jacobi smoothness in LM
-        for (int ry = 0; ry < 5; ry++) {
-            int y = ly + ry * 8;
-            if (y >= pc.h) break;
-            int yU = max(y - 1, 0);
-            int yD = min(y + 1, maxY);
-            for (int rx = 0; rx < 4; rx++) {
-                int x = lx + rx * 16;
-                if (x >= pc.w) break;
-                int xL = max(x - 1, 0);
-                int xR = min(x + 1, maxX);
-                vec2 mvAvg = (
-                    vec2(sMv[yU][xL]) + vec2(sMv[yU][x]) + vec2(sMv[yU][xR]) +
-                    vec2(sMv[y ][xL]) + vec2(sMv[y ][x]) + vec2(sMv[y ][xR]) +
-                    vec2(sMv[yD][xL]) + vec2(sMv[yD][x]) + vec2(sMv[yD][xR])
-                ) * (1.0 / 9.0);
-                vec2 mvOut = clamp(mix(vec2(myMv[ry][rx]), mvAvg, float(mySmW[ry][rx])), vec2(-0.5), vec2(0.5));
-                myMv[ry][rx] = f16vec2(mvOut);
-            }
-        }
-        barrier();
-
-        for (int ry = 0; ry < 5; ry++) {
-            int y = ly + ry * 8;
-            if (y >= pc.h) break;
-            for (int rx = 0; rx < 4; rx++) {
-                int x = lx + rx * 16;
-                if (x >= pc.w) break;
-                sMv[y][x] = myMv[ry][rx];
-            }
+        for (uint idx = tid; idx < totalPx; idx += 128u) {
+            int y = int(idx / uint(W));
+            int x = int(idx - uint(y * W));
+            uint oBase = idx * 2u;
+            sMv[y][x] = f16vec2(sScr[oBase + 0u], sScr[oBase + 1u]);
         }
         barrier();
     }
 
-    // 3) Fused 5-tap cross median filter in LM -> write final level flow
-    for (int ry = 0; ry < 5; ry++) {
-        int y = ly + ry * 8;
-        if (y >= pc.h) break;
-        int yU = max(y - 1, 0);
-        int yD = min(y + 1, maxY);
-        for (int rx = 0; rx < 4; rx++) {
-            int x = lx + rx * 16;
-            if (x >= pc.w) break;
-            int xL = max(x - 1, 0);
-            int xR = min(x + 1, maxX);
-            vec2 c = vec2(sMv[y ][x ]);
-            vec2 l = vec2(sMv[y ][xL]);
-            vec2 rg = vec2(sMv[y ][xR]);
-            vec2 u = vec2(sMv[yU][x ]);
-            vec2 d = vec2(sMv[yD][x ]);
-            vec2 med = vec2(
-                median5(c.x, l.x, rg.x, u.x, d.x),
-                median5(c.y, l.y, rg.y, u.y, d.y)
-            );
-            imageStore(uFlowOut, ivec2(x, y), vec4(clamp(med, vec2(-0.5), vec2(0.5)), 0.0, 0.0));
-        }
+    // 3) Fused branchless FP16 5-tap cross median filter in LM -> write final level flow
+    for (uint idx = tid; idx < totalPx; idx += 128u) {
+        int y = int(idx / uint(W));
+        int x = int(idx - uint(y * W));
+        int yU = max(y - 1, 0), yD = min(y + 1, maxY);
+        int xL = max(x - 1, 0), xR = min(x + 1, maxX);
+        f16vec2 med = clamp(median5h(
+            sMv[y ][x ],
+            sMv[y ][xL],
+            sMv[y ][xR],
+            sMv[yU][x ],
+            sMv[yD][x ]
+        ), f16vec2(-0.5), f16vec2(0.5));
+        imageStore(uFlowOut, ivec2(x, y), vec4(vec2(med), 0.0, 0.0));
     }
 }

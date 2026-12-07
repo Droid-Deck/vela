@@ -20,7 +20,6 @@
  * fsr4npu client library implementation (see fsr4npu.h, fsr4npu_proto.h). */
 #define _GNU_SOURCE
 #include "fsr4npu.h"
-static __thread uint64_t tl_out1;   /* v[5] of the last ALLOC on this thread */
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -151,14 +150,18 @@ int fsr4npu_setup_flags(fsr4npu* h, uint32_t nt, const fsr4npu_tensor* t, int us
     h->nt = 0; }
   return r;
 }
-static int alloc_impl(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT], uint32_t xf, uint64_t* in1) {
+static int alloc_impl(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT], uint32_t xf, uint64_t* in1, uint64_t* in2, uint64_t* out1) {
   struct fsr4npu_msg m; msg_init(&m, M_ALLOC); m.flags |= xf; int fds[2], nfd = 0; h->use_efd = use_efd; h->alloc_mode = 1;
   if (use_efd) { if (mk_efd(h)) return E_SYS; m.flags |= F_EFD; fds[0] = h->kick; fds[1] = h->done; nfd = 2; }
   int r = fsr4npu_raw_send(h, &m, fds, nfd); if (r) return r;
   int rf[FSR4NPU_MAXFD], rn = 0; r = fsr4npu_raw_recv(h, &m, rf, &rn, 5000); if (r) return r;
   if (m.type != M_SETUP_OK) { for (int i = 0; i < rn; i++) close(rf[i]); return m.status ? m.status : E_PROTO; }
   if (rn < 1) return E_PROTO; for (int i = 1; i < rn; i++) close(rf[i]);
-  *fd = rf[0]; if (total) *total = m.total; if (in1) *in1 = (xf & F_PINGPONG) ? m.v[4] : 0; tl_out1 = (xf & F_PINGPONG_OUT) ? m.v[5] : 0; h->nt = m.ntensors;
+  *fd = rf[0]; if (total) *total = m.total;
+  if (in1) *in1 = (xf & (F_PINGPONG | F_PINGPONG3)) ? m.v[4] : 0;
+  if (in2) *in2 = (xf & F_PINGPONG3) ? m.v[3] : 0;
+  if (out1) *out1 = (xf & F_PINGPONG_OUT) ? m.v[5] : 0;
+  h->nt = m.ntensors;
   for (uint32_t k = 0; k < FSR4NPU_MAXT; k++) if (off) off[k] = k < m.ntensors ? m.t[k].off : 0;
   return 0;
 }
@@ -175,15 +178,25 @@ int fsr4npu_run(fsr4npu* h, int sync_fd, int timeout_ms, fsr4npu_stats* st) {
   if (st) { st->exec_ns = m.v[0]; st->fence_ns = m.v[1]; st->fnv_in = m.v[2]; st->fnv_out = m.v[3]; st->rtt_ns = now_ns() - t0; }
   return m.type == M_ERROR ? (m.status ? m.status : E_PROTO) : m.status;
 }
-int fsr4npu_alloc(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT]) { return alloc_impl(h, use_efd, fd, total, off, 0, NULL); }
-int fsr4npu_alloc_pp(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT], uint64_t* in1) { return alloc_impl(h, use_efd, fd, total, off, F_PINGPONG, in1); }
-int fsr4npu_kick_slot(fsr4npu* h, int slot) { if (h->kick < 0) return E_STATE; uint64_t v = slot ? FSR4NPU_KICK_IN1 : 1; return efd_write(h->kick, v); }
+static uint64_t kick_bits(int in_slot, int out_slot, uint64_t extra) {
+  uint64_t v = 1ull | extra;
+  if (in_slot == 1) v |= (1ull << 32);
+  else if (in_slot == 2) v |= (1ull << 35);
+  if (out_slot) v |= (1ull << 33);
+  return v;
+}
+int fsr4npu_alloc(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT]) { return alloc_impl(h, use_efd, fd, total, off, 0, NULL, NULL, NULL); }
+int fsr4npu_alloc_pp(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT], uint64_t* in1) { return alloc_impl(h, use_efd, fd, total, off, F_PINGPONG, in1, NULL, NULL); }
+int fsr4npu_kick_slot(fsr4npu* h, int slot) { if (h->kick < 0) return E_STATE; return efd_write(h->kick, kick_bits(slot, 0, 0)); }
 int fsr4npu_alloc_pp2(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT], uint64_t* in1, uint64_t* out1) {
-  tl_out1 = 0; int r = alloc_impl(h, use_efd, fd, total, off, F_PINGPONG | F_PINGPONG_OUT, in1); if (out1) *out1 = r ? 0 : tl_out1; return r; }
-int fsr4npu_kick_slots(fsr4npu* h, int in_slot, int out_slot) { if (h->kick < 0) return E_STATE;
-  uint64_t v = 1ull | (in_slot ? (1ull << 32) : 0) | (out_slot ? (1ull << 33) : 0); return efd_write(h->kick, v); }
+  if (out1) *out1 = 0; return alloc_impl(h, use_efd, fd, total, off, F_PINGPONG | F_PINGPONG_OUT, in1, NULL, out1); }
+int fsr4npu_alloc_pp3(fsr4npu* h, int use_efd, int* fd, uint64_t* total, uint64_t off[FSR4NPU_MAXT], uint64_t* in1, uint64_t* in2, uint64_t* out1) {
+  if (in2) *in2 = 0; if (out1) *out1 = 0; return alloc_impl(h, use_efd, fd, total, off, F_PINGPONG | F_PINGPONG_OUT | F_PINGPONG3, in1, in2, out1); }
+int fsr4npu_kick_slots_ex(fsr4npu* h, int in_slot, int out_slot, uint64_t kick_flags) { if (h->kick < 0) return E_STATE;
+  return efd_write(h->kick, kick_bits(in_slot, out_slot, kick_flags & FSR4NPU_KICK_NOCIVAC)); }
+int fsr4npu_kick_slots(fsr4npu* h, int in_slot, int out_slot) { return fsr4npu_kick_slots_ex(h, in_slot, out_slot, 0); }
 int fsr4npu_kick_phase(fsr4npu* h, int in_slot, int out_slot, int phase) { if (h->kick < 0) return E_STATE;
-  uint64_t v = FSR4NPU_KICK_PHASE(phase) | (in_slot ? (1ull << 32) : 0) | (out_slot ? (1ull << 33) : 0); return efd_write(h->kick, v); }
+  return efd_write(h->kick, kick_bits(in_slot, out_slot, FSR4NPU_KICK_PHASE(phase))); }
 int fsr4npu_kick(fsr4npu* h) { if (h->kick < 0) return E_STATE; uint64_t one = 1; return efd_write(h->kick, one); }
 int fsr4npu_wait(fsr4npu* h, int timeout_ms) {
   if (h->done < 0) return E_STATE;

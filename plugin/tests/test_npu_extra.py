@@ -133,12 +133,35 @@ with tempfile.TemporaryDirectory() as tmp:
     assert "fg=1" in live_txt and "mult=2" in live_txt
 
     # Switch to 3x MFG + Base FPS Cap 40 live -> live file has mult=3 & cap=40
-    assert npu_extra.FG_MULTS == (2, 3, 4)
-    lo2_3x = nx.apply("12345", lo2, fg=True, fg_mult=3, fg_cap=40)
-    assert "VELA_NPUFG_MULT=3" in lo2_3x
+    assert npu_extra.FG_MULTS == ("auto", 2, 3, 4)
+    assert npu_extra.normalize_fg_mult("auto") == "auto" and npu_extra.normalize_fg_mult("AUTO") == "auto" and npu_extra.normalize_fg_mult(0) == "auto"
+    lo2_auto = nx.apply("12345", lo2, fg=True, fg_mult="auto", fg_cap=40)
+    assert "VELA_FG_MULT=auto" in lo2_auto and "VELA_NPUFG_MULT=" not in lo2_auto
+    live_txt_auto = open(nx.live_fg_path("12345")).read().strip()
+    assert "fg=1" in live_txt_auto and "mult=auto" in live_txt_auto and "cap=40" in live_txt_auto
+    assert nx.status("12345")["fg_mult"] == "auto" and nx.status("12345")["fg_cap"] == 40
+    lo2_3x = nx.apply("12345", lo2_auto, fg=True, fg_mult=3, fg_cap=40)
+    assert "VELA_NPUFG_MULT=3" in lo2_3x and "VELA_FG_MULT=auto" not in lo2_3x
     live_txt3 = open(nx.live_fg_path("12345")).read().strip()
     assert "fg=1" in live_txt3 and "mult=3" in live_txt3 and "cap=40" in live_txt3
     assert nx.status("12345")["fg_mult"] == 3 and nx.status("12345")["fg_cap"] == 40
+
+    # fg_quality=ultra: normalized & persisted cleanly; fg_ultra_ready only on v79/v81 with 320p RIFE graph
+    assert npu_extra.normalize_fg_quality("ultra") == "ultra"
+    assert nx.fg_ultra_ready() is False  # default chip=None -> uncluttered v73 default
+    nx_v73 = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None, proc_net_unix=os.path.join(tmp, "no_proc"), graph_dir=gdir, chip={"npu": True, "npu_graphs": "v73"})
+    assert nx_v73.fg_ultra_ready() is False
+    v79_graphs = os.path.join(tmp, "graphs_v79")
+    os.makedirs(v79_graphs, exist_ok=True)
+    nx_v79 = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None, proc_net_unix=os.path.join(tmp, "no_proc"), graph_dir=v79_graphs, chip={"npu": True, "npu_graphs": "v79", "graph_dir": v79_graphs})
+    assert nx_v79.fg_ultra_ready() is False
+    open(os.path.join(v79_graphs, "rife425_lite_320_pyr_gs16_b34.bin"), "wb").write(b"rife320")
+    assert nx_v79.fg_ultra_ready() is True
+    lo2_ultra = nx.apply("12345", lo2_3x, fg=True, fg_quality="ultra")
+    assert "VELA_FG_QUALITY=ultra" in lo2_ultra
+    assert "fg_quality=ultra" in open(nx.live_fg_path("12345")).read()
+    assert nx.status("12345")["fg_quality"] == "ultra"
+    lo2_3x = nx.apply("12345", lo2_ultra, fg=True, fg_quality="quality")
 
     # Switch to 4x MFG + Base FPS Cap 36 (36 -> 144 Hz) live -> live file has mult=4 & cap=36
     lo2_4x = nx.apply("12345", lo2_3x, fg=True, fg_mult=4, fg_cap=36)

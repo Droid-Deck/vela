@@ -85,17 +85,27 @@ def normalize_sr_in_res(val):
 
 
 def normalize_fg_quality(val):
-    """Normalize FrameGen quality mode ('quality'=RIFE 288x160 default, 'fast'=RIFE 256x160)."""
+    """Normalize FrameGen quality mode ('ultra'=320p RIFE on v79/v81, 'quality'=288p RIFE default, 'fast'=256p RIFE)."""
     raw = str(val or "").strip().lower()
-    return "fast" if raw == "fast" else FG_QUALITY_DEFAULT
+    if raw == "fast":
+        return "fast"
+    if raw == "ultra":
+        return "ultra"
+    return FG_QUALITY_DEFAULT
 
 
 def normalize_fg_mult(val):
-    """Normalize FrameGen multiplier (2, 3, or 4)."""
+    """Normalize FrameGen multiplier ('auto', 2, 3, or 4)."""
+    if isinstance(val, str) and val.strip().lower() == "auto":
+        return "auto"
+    if val == 0 and not isinstance(val, bool):
+        return "auto"
     try:
         n = int(val or 2)
     except (TypeError, ValueError):
         return 2
+    if n == 0:
+        return "auto"
     return 4 if n >= 4 else (3 if n >= 3 else 2)
 
 
@@ -167,9 +177,17 @@ FG_LIB = "libVkLayer_VELA_npufg.so"
 FG_MANIFEST = "VkLayer_VELA_npufg.json"
 FG_INSTALLED_MANIFEST = "VkLayer_VELA_npu_30_fg.json"
 FG_GRAPHS = ("mlfi_s1.bin", "mlfi_s3.bin")
-FG_RIFE_GRAPHS = (
+FG_ULTRA_GRAPHS = (
+    "rife425_lite_320_pyr_gs16_b34.bin",
     "rife425_lite_320_pyr_gs16.bin",
+)
+FG_RIFE_GRAPHS = (
+    "rife425_lite_320_pyr_gs16_b34.bin",
+    "rife425_lite_320_pyr_gs16.bin",
+    "rife425_lite_288x160_pyr_gs16_b34.bin",
     "rife425_lite_288x160_pyr_gs16.bin",
+    "rife415_lite_288x160_pyr_gs16.bin",
+    "rife425_lite_256x160_pyr_gs16_b34.bin",
     "rife425_lite_256x160_pyr_gs16.bin",
 )
 FG_FUSED_GRAPHS = FG_RIFE_GRAPHS + (
@@ -180,9 +198,17 @@ FG_FUSED_GRAPHS = FG_RIFE_GRAPHS + (
 )
 FG_FAST_GRAPHS = ("mlfi_fused.bin", "mlfi_s3_320.bin")
 FG_SOCKETS = ("fsr4npud_mlfi_s1", "fsr4npud_mlfi_s3")
-FG_RIFE_SOCKETS = (
+FG_ULTRA_SOCKETS = (
+    "fsr4npud_rife425_lite_320_pyr_gs16_b34",
     "fsr4npud_rife425_lite_320_pyr_gs16",
+)
+FG_RIFE_SOCKETS = (
+    "fsr4npud_rife425_lite_320_pyr_gs16_b34",
+    "fsr4npud_rife425_lite_320_pyr_gs16",
+    "fsr4npud_rife425_lite_288x160_pyr_gs16_b34",
     "fsr4npud_rife425_lite_288x160_pyr_gs16",
+    "fsr4npud_rife415_lite_288x160_pyr_gs16",
+    "fsr4npud_rife425_lite_256x160_pyr_gs16_b34",
     "fsr4npud_rife425_lite_256x160_pyr_gs16",
 )
 FG_FUSED_SOCKETS = FG_RIFE_SOCKETS + (
@@ -193,9 +219,9 @@ FG_FUSED_SOCKETS = FG_RIFE_SOCKETS + (
 )
 FG_FAST_SOCKETS = ("fsr4npud_mlfi_fused", "fsr4npud_mlfi_s3_320")
 FG_RIFE_SOCKET = "fsr4npud_rife425_lite_320_pyr_gs16"
-FG_QUALITIES = ("quality", "fast")
+FG_QUALITIES = ("ultra", "quality", "fast")
 FG_QUALITY_DEFAULT = "quality"
-FG_MULTS = (2, 3, 4)
+FG_MULTS = ("auto", 2, 3, 4)
 FG_CAPS = (0, 30, 36, 40, 45, 60)
 LEGACY_FG_LATENCY_TOKENS = (
     "VKD3D_SWAPCHAIN_LATENCY_FRAMES=1",
@@ -551,6 +577,18 @@ class NpuExtra:
             and any(s in socks for s in FG_RIFE_SOCKETS)
         )
 
+    def fg_ultra_ready(self):
+        """True on v79/v81 chips when the 320p RIFE graph/socket is available (keeps v73 UI uncluttered)."""
+        graphs = self.chip.get("npu_graphs") if isinstance(self.chip, dict) else None
+        if graphs not in ("v79", "v81"):
+            return False
+        if not (self._chip_ok() and self._svc_ok() and self.fg_layer_found()):
+            return False
+        socks = self._socks()
+        if any(s in socks for s in FG_ULTRA_SOCKETS):
+            return True
+        return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in FG_ULTRA_GRAPHS)
+
     # -- live ON/OFF control files & 1Hz telemetry (/tmp/vela-live/npufg-<appid>.ini, npusr-<appid>.ini)
 
     def live_fg_path(self, appid):
@@ -774,7 +812,9 @@ class NpuExtra:
                 f"VELA_FG_QUALITY={fq}",
             ])
             m = normalize_fg_mult(fg_mult)
-            if m >= 3:
+            if m == "auto":
+                out.append("VELA_FG_MULT=auto")
+            elif m >= 3:
                 out.append(f"VELA_NPUFG_MULT={m}")
             if appid is not None:
                 out.append(f"VELA_NPUFG_LIVE_FILE={self.live_fg_path(appid)}")
@@ -923,9 +963,10 @@ class NpuExtra:
         })
         self._write(appid, st)
         self.sync_manifests()
+        mult_lbl = f"{new_mult}x" if isinstance(new_mult, int) else str(new_mult)
         self.log(
             f"npu_extra: {appid} sr={new_sr} res={new_res} in_res={new_in_res} temporal={int(new_temporal)} sharp={new_sharp} "
-            f"fg={int(new_fg)} mult={new_mult}x cap={new_cap} fg_quality={new_fg_quality} lowfps_guard={int(new_lfg)}, launch: {new}"
+            f"fg={int(new_fg)} mult={mult_lbl} cap={new_cap} fg_quality={new_fg_quality} lowfps_guard={int(new_lfg)}, launch: {new}"
         )
         return new
 
@@ -1007,6 +1048,7 @@ class NpuExtra:
             "fg_quality_pinned": bool(st.get("fg_quality_pinned")),
             "fg_lowfps_guard": bool(st.get("fg_lowfps_guard", True)),
             "fg_rife_ready": self.fg_rife_ready(),
+            "fg_ultra_ready": self.fg_ultra_ready(),
             "gs_fps_limit": gs_fps,
             "gs_refresh": gs_refresh,
             "sr_layer": self.sr_layer_found(),

@@ -38,7 +38,7 @@ export type Check = { kind: string; reason: string | null; pending?: string | nu
 export type NpuExtraBrief = {
   sr: "off" | "cunny" | "cunny_hq" | "qsr" | "sesr" | "quality" | "ultra" | "performance";
   fg: boolean;
-  fg_mult?: number;
+  fg_mult?: number | "auto";
   sr_ready?: boolean;
   fg_ready?: boolean;
 };
@@ -73,7 +73,7 @@ export function statusOf(gs: StatusIn): Status {
     if (nx && !blocked) {
       const srOn = nx.sr !== "off";
       const fgOn = !!nx.fg;
-      const mult = (nx.fg_mult ?? 2) >= 4 ? "4×" : (nx.fg_mult ?? 2) >= 3 ? "3×" : "2×";
+      const mult = nx.fg_mult === "auto" ? t("pic.auto") : (nx.fg_mult ?? 2) >= 4 ? "4×" : (nx.fg_mult ?? 2) >= 3 ? "3×" : "2×";
       if (srOn || fgOn) {
         const parts: string[] = [];
         if (srOn) parts.push(t("npu_extra.st.sr"));

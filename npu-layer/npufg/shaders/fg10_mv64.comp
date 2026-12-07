@@ -19,6 +19,7 @@
 //   11 = fused 64-bit splat for both spl0 (0->0.5 -> kv1) & spl1 (1->0.5 -> kv2)
 //   13 = unpack kv1/kv2 -> uGameMvTex (RGBA16F), uGameValTex (RG8), [optional splCpu (pad&1) | fused S3 bridge (pad&2)]
 layout(local_size_x = 16, local_size_y = 16) in;
+layout(constant_id = 0) const uint SPEC_MODE = 0u;
 
 layout(std430, set = 0, binding = 0)  buffer Dmv    { vec2     dmv[];  };
 layout(std430, set = 0, binding = 1)  buffer DdC    { float    ddC[];  };
@@ -68,10 +69,10 @@ f16vec3 samplePerceptual(mediump sampler2D img, vec2 uv, vec2 halfTexel, bool is
     vec2 cUv = clamp(uv, halfTexel, vec2(1.0) - halfTexel);
     f16vec3 c = f16vec3(texture(img, cUv).rgb);
     if (isHdr) {
-        f16vec3 p = mix(f16vec3(0.0), min(c, f16vec3(32768.0)), greaterThan(c, f16vec3(0.0)));
-        c = sqrt(p / (f16vec3(1.0) + p));
+        vec3 pf = clamp(vec3(c), vec3(0.0), vec3(32768.0));
+        c = f16vec3(pf * inversesqrt(max(pf * (vec3(1.0) + pf), vec3(1e-12))));
     } else {
-        c = mix(f16vec3(0.0), min(c, f16vec3(1.0)), greaterThan(c, f16vec3(0.0)));
+        c = clamp(c, f16vec3(0.0), f16vec3(1.0));
     }
     return c;
 }
@@ -101,6 +102,16 @@ uint keyBits(float dep) {
     }
     // Standard-Z (near=0.0, far=1.0): lower depth = closer -> monotonic IEEE-754 bit reversal preserves precision near 0.0!
     return max(0x7F800000u - min(bits, 0x7F7FFFFFu), 1u);
+}
+
+float rawToInvZ(float d) {
+    d = (isnan(d) || isinf(d)) ? 0.0 : clamp(d, 0.0, 1.0);
+    return (pc.rev != 0) ? d : max(1.0 - d, 0.0);
+}
+
+float keyToInvZ(uint k) {
+    float d = (pc.rev != 0) ? uintBitsToFloat(k) : uintBitsToFloat(0x7F800000u - k);
+    return rawToInvZ(d);
 }
 
 vec2 sanitizeMv(vec2 v, out bool ok) {
@@ -182,7 +193,7 @@ void dilate(int m, ivec2 q) {
     ddC[i] = best;
 }
 
-void splat64(ivec2 q, int field, int keysrc, float amount, bool second) {
+void splat64(ivec2 q, int field, int keysrc, float amount, bool second, bool isMode3) {
     int i = idx(q);
     bool useB = (field != 0 && (pc.which & 1) != 0);
     bool valid = (field == 0) ? true : ((useB ? vB[i] : vA[i]) != 0u);
@@ -198,14 +209,16 @@ void splat64(ivec2 q, int field, int keysrc, float amount, bool second) {
     if (v == NOMV) return;
     uint64_t kv = (uint64_t(k) << 32) | uint64_t(v);
 
-    // B2 fix: eliminate +0.5 texel right/down shift + symmetric subpixel-gated splat footprint
+    // B2 + FrameGen 2.3: eliminate +0.5 texel shift; tighten Mode 3 thresholds (0.28, 0.72) since Mode 6 JFA fills cracks
     vec2 dstPos = vec2(q) + mvd * vec2(pc.sz);
     ivec2 t0 = ivec2(floor(dstPos));
     vec2 fr = dstPos - vec2(t0);
-    int nx = (fr.x > 0.12) ? 1 : 0;
-    int ny = (fr.y > 0.12) ? 1 : 0;
-    if (fr.x > 0.88) { t0.x += 1; nx = 0; }
-    if (fr.y > 0.88) { t0.y += 1; ny = 0; }
+    float loThr = isMode3 ? 0.28 : 0.12;
+    float hiThr = isMode3 ? 0.72 : 0.88;
+    int nx = (fr.x > loThr) ? 1 : 0;
+    int ny = (fr.y > loThr) ? 1 : 0;
+    if (fr.x > hiThr) { t0.x += 1; nx = 0; }
+    if (fr.y > hiThr) { t0.y += 1; ny = 0; }
 
     for (int oy = 0; oy <= ny; oy++) {
         for (int ox = 0; ox <= nx; ox++) {
@@ -224,8 +237,9 @@ void splat64(ivec2 q, int field, int keysrc, float amount, bool second) {
 void main() {
     ivec2 q = ivec2(gl_GlobalInvocationID.xy);
     bool inBounds = (q.x < pc.sz.x && q.y < pc.sz.y);
+    int activeMode = (SPEC_MODE != 0u) ? int(SPEC_MODE) : pc.mode;
 
-    if (pc.mode == 13) {
+    if (activeMode == 13) {
         bool fuseBridge = ((pc.pad & 2) != 0);
         uvec4 localStats = uvec4(0u);
         if (fuseBridge) {
@@ -305,11 +319,51 @@ void main() {
 
             vec2 s0 = -(ok0 ? mv0 : fb0);
             vec2 s1 = -(ok1 ? mv1 : fb1);
+
+            // FrameGen 2.3 Track 1 P1: 3-Cue Depth + Z-Reprojection + FB-MV Disocclusion Confidence (conf0, conf1) in [0,1]^2
+            float conf0 = ok0 ? 1.0 : 0.0;
+            float conf1 = ok1 ? 1.0 : 0.0;
+            if (ok0 && ok1 && pc.hasDepth != 0 && (dot(mv0, mv0) + dot(mv1, mv1) > 1e-7)) {
+                float z0 = keyToInvZ(k0);
+                float z1 = keyToInvZ(k1);
+                float depthDelta = abs(z0 - z1) / max(min(z0, z1), 1e-5);
+                vec2 v0Vel = mv0 / max(tSplat, 0.05);
+                vec2 v1Vel = -mv1 / max(1.0 - tSplat, 0.05);
+                float eFb = length((v0Vel - v1Vel) * vec2(pc.sz));
+
+                ivec2 p0 = clamp(ivec2(round(vec2(q) - mv0 * vec2(pc.sz))), ivec2(0), pc.sz - 1);
+                ivec2 p1 = clamp(ivec2(round(vec2(q) - mv1 * vec2(pc.sz))), ivec2(0), pc.sz - 1);
+                int ip0 = idx(p0), ip1 = idx(p1);
+                ivec2 p1In0 = clamp(ivec2(round(vec2(p1) + dmv[ip1] * vec2(pc.sz))), ivec2(0), pc.sz - 1);
+                ivec2 p0In1 = clamp(ivec2(round(vec2(p0) + (useB ? fB[ip0] : fA[ip0]) * vec2(pc.sz))), ivec2(0), pc.sz - 1);
+                float z0AtP1 = rawToInvZ(ddP[idx(p1In0)]);
+                float z1AtP0 = rawToInvZ(ddC[idx(p0In1)]);
+                float cueMix = smoothstep(0.25, 0.90, eFb + depthDelta);
+                float occ0Rep = smoothstep(1.18, 1.65, z0AtP1 / max(z1, 1e-5)) * cueMix;
+                float occ1Rep = smoothstep(1.18, 1.65, z1AtP0 / max(z0, 1e-5)) * cueMix;
+
+                if (occ0Rep > occ1Rep + 0.15) {
+                    conf0 = min(conf0, 1.0 - 0.85 * occ0Rep);
+                } else if (occ1Rep > occ0Rep + 0.15) {
+                    conf1 = min(conf1, 1.0 - 0.85 * occ1Rep);
+                } else if (depthDelta > 0.22 && eFb > 0.45) {
+                    bool isJfa0 = ((useB ? vB[ip0] : vA[ip0]) >= 2u);
+                    if (z1 > z0 * 1.22) {
+                        conf0 = min(conf0, 0.35);
+                    } else if (z0 > z1 * 1.22 && isJfa0) {
+                        conf0 = min(conf0, 0.30);
+                    } else if (z0 > z1 * 1.22) {
+                        conf1 = min(conf1, 0.60);
+                    }
+                }
+            }
+
             imageStore(uGameMvTex,  q, vec4(s0, s1));
-            imageStore(uGameValTex, q, vec4(ok0 ? 1.0 : 0.0, ok1 ? 1.0 : 0.0, 0.0, 0.0));
+            imageStore(uGameValTex, q, vec4(conf0, conf1, 0.0, 0.0));
 
             if (fuseBridge) {
                 bool isHdr = ((pc.pad & 4) != 0);
+                bool isPq  = ((pc.pad & 16) != 0);
                 vec2 invS3 = 1.0 / vec2(pc.sz);
                 vec2 halfTexel = 0.5 * invS3;
                 vec2 uv = (vec2(q) + 0.5) * invS3;
@@ -319,26 +373,32 @@ void main() {
                 f16vec3 ml0 = (dot(s0, s0) < 1e-10) ? c0 : samplePerceptual(uImg0, uv + s0, halfTexel, isHdr);
                 f16vec3 ml1 = (dot(s1, s1) < 1e-10) ? c1 : samplePerceptual(uImg1, uv + s1, halfTexel, isHdr);
 
-                f16vec3 gw0 = ok0 ? ml0 : c0;
-                f16vec3 gw1 = ok1 ? ml1 : c1;
-                float16_t v0 = ok0 ? float16_t(1.0) : float16_t(0.0);
-                float16_t v1 = ok1 ? float16_t(1.0) : float16_t(0.0);
+                bool ok0Eff = (conf0 > 0.5);
+                bool ok1Eff = (conf1 > 0.5);
+                f16vec3 gw0 = ok0Eff ? ml0 : c0;
+                f16vec3 gw1 = ok1Eff ? ml1 : c1;
+                float16_t v0 = ok0Eff ? float16_t(1.0) : float16_t(0.0);
+                float16_t v1 = ok1Eff ? float16_t(1.0) : float16_t(0.0);
 
-                const f16vec3 lw = f16vec3(float16_t(0.299), float16_t(0.587), float16_t(0.114));
+                f16vec3 lw = isPq ? f16vec3(float16_t(0.2627), float16_t(0.6780), float16_t(0.0593))
+                                  : f16vec3(float16_t(0.299),  float16_t(0.587),  float16_t(0.114));
+                float16_t pqGain = isPq ? float16_t(1.45) : float16_t(1.0);
                 float16_t y0   = dot(c0, lw);
                 float16_t y1   = dot(c1, lw);
                 float16_t yml0 = dot(ml0, lw);
                 float16_t yml1 = dot(ml1, lw);
-                float16_t ygw0 = ok0 ? yml0 : y0;
-                float16_t ygw1 = ok1 ? yml1 : y1;
+                float16_t ygw0 = ok0Eff ? yml0 : y0;
+                float16_t ygw1 = ok1Eff ? yml1 : y1;
                 float16_t dy01 = abs(y0 - y1);
                 float16_t warpErr = abs(yml0 - yml1);
-                float16_t weber = min(dy01 / (max(y0, y1) + float16_t(0.06)), float16_t(1.0));
-                bool isBroken = (!ok0 && !ok1) || (warpErr > float16_t(0.12) && dy01 > float16_t(0.06) && warpErr >= dy01 * float16_t(0.85));
+                float16_t dyCut = min(dy01 * pqGain, float16_t(1.0));
+                float16_t weCut = min(warpErr * pqGain, float16_t(1.0));
+                float16_t weber = min(dyCut / (max(y0, y1) + float16_t(0.06)), float16_t(1.0));
+                bool isBroken = (!ok0Eff && !ok1Eff) || (weCut > float16_t(0.12) && dyCut > float16_t(0.06) && weCut >= dyCut * float16_t(0.85));
 
                 localStats = uvec4(
-                    uint(float(dy01) * 255.0 + 0.5),
-                    uint(float(warpErr) * 255.0 + 0.5),
+                    uint(float(dyCut) * 255.0 + 0.5),
+                    uint(float(weCut) * 255.0 + 0.5),
                     uint(float(weber) * 255.0 + 0.5),
                     isBroken ? 1u : 0u
                 );
@@ -390,7 +450,7 @@ void main() {
     if (!inBounds) return;
     int i = idx(q);
 
-    if (pc.mode == 9) {
+    if (activeMode == 9) {
         if ((pc.pad & 2) != 0 && i == 0) {
             uCut.sumDy = 0u;
             uCut.sumWarpErr = 0u;
@@ -402,9 +462,9 @@ void main() {
         dilate(0, q);
         kv1[i] = uint64_t(0);
         kv2[i] = uint64_t(0);
-    } else if (pc.mode == 3) {
-        splat64(q, 0, 0, 1.0, false);
-    } else if (pc.mode == 10) {
+    } else if (activeMode == 3) {
+        splat64(q, 0, 0, 1.0, false, true);
+    } else if (activeMode == 10) {
         uint64_t pack = kv1[i];
         uint k = uint(pack >> 32);
         uint m = uint(pack & uint64_t(0xFFFFFFFFu));
@@ -412,14 +472,14 @@ void main() {
         fA[i] = ok ? -unpackHalf2x16(m) : vec2(0.0);
         vA[i] = ok ? 1u : 0u;
         kv1[i] = uint64_t(0);
-    } else if (pc.mode == 6) {
+    } else if (activeMode == 6) {
         bool ab = ((pc.which & 1) == 0);
         int step = max(pc.which >> 1, 1);
         uint vi = ab ? vA[i] : vB[i];
         vec2 fi = ab ? fA[i] : fB[i];
         vec2 of; uint ov;
         if (vi != 0u) {
-            of = fi; ov = 1u;
+            of = fi; ov = vi;
         } else {
             float far = (pc.rev != 0) ? -1e30 : 1e30;
             float bd = -far; vec2 bf = vec2(0.0); bool got = false;
@@ -437,14 +497,14 @@ void main() {
                 }
             }
             of = got ? bf : fi;
-            ov = got ? 1u : 0u;
+            ov = got ? 3u : 0u;
         }
         if (ab) { fB[i] = of; vB[i] = ov; }
         else    { fA[i] = of; vA[i] = ov; }
-    } else if (pc.mode == 11) {
+    } else if (activeMode == 11) {
         uint tBits = uint(pc.pad) >> 16u;
         float tSplat = (tBits > 0u) ? clamp(float(tBits) * (1.0 / 65535.0), 0.01, 0.99) : 0.5;
-        splat64(q, 1, 1, tSplat, false);
-        splat64(q, 0, 0, 1.0 - tSplat, true);
+        splat64(q, 1, 1, tSplat, false, false);
+        splat64(q, 0, 0, 1.0 - tSplat, true, false);
     }
 }

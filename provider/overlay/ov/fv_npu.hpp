@@ -145,6 +145,12 @@ inline float u15_rcas_setting() {
     float v = std::strtof(e, nullptr);
     return (v >= 0.0f && v <= 1.0f) ? v : 0.5f;
 }
+inline float reactive_strength_setting() {
+    const char* e = std::getenv("VELA_REACTIVE_STRENGTH");
+    if (!e || !*e) return 0.55f;
+    float v = std::strtof(e, nullptr);
+    return (v >= 0.0f && v <= 1.0f) ? v : 0.55f;
+}
 // Vela r5: g_fpx = the context's pass-01 is the exact X0-flag prepass (plx / plxw, vela-baked-pre.hpp): then slim (bit 1) is the default
 // of exact mode; VELA_FP set = that value as before (VELA_FP=0: no slim, and the context keeps pl without the flag)
 inline std::atomic<int> g_fpx{0};
@@ -211,6 +217,7 @@ struct Bridge {
         std::fprintf(stderr, "Vela NPU: slim frames %s (frame %llu, OK acks %llu, fallbacks %llu, %s)\n", on ? "on" : "off", (unsigned long long)frame,
                      (unsigned long long)ok, (unsigned long long)fb, g_fast.load() ? "Fast" : "exact"); }
     VkDeviceAddress k1_other() const { return zbase + VkDeviceAddress(tail_oslot ? qout : qout1) * 16; }   // k1 slot of N-2
+    VkDeviceAddress k1_other_slot(bool use_tail) const { const uint32_t s = use_tail ? tail_oslot : pend_oslot; return zbase + VkDeviceAddress(s ? qout : qout1) * 16; }
     std::vector<std::string> lines; std::string last_key;
 
     uint32_t mtype(uint32_t bits, VkMemoryPropertyFlags want) {
@@ -432,8 +439,7 @@ struct Bridge {
         vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &sp);
         vkCmdDispatch(cb, 1, 1, 1);
         bar(cb, CS, VK_ACCESS_SHADER_WRITE_BIT, CS | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, RW | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
-        if (!pf_used) { xfer(cb, sadr, zbase + VkDeviceAddress(qin) * 16, 0); ++packs; }   // Fused prepass already wrote in[pf_slot]                // pack X0(N) -> HTP input (HTP(N-1) is done: WAIT above)
-        bar(cb, CS, RW, CS, RW);
+        if (!pf_used) { xfer(cb, sadr, zbase + VkDeviceAddress(qin) * 16, 0); ++packs; bar(cb, CS, RW, CS, RW); }   // Fused prepass already wrote in[pf_slot]; L434 already synced when pf_used
         if (k1h) { k1h_frame = true; k1h_used = true; s720_used = s720; s900_used = s900; sup_used = sup; szi_used = szi; k1_addr = pend ? zbase + VkDeviceAddress(pend_oslot ? qout1 : qout) * 16 : 0; }   // K2a reads k1(N-1) there (only K2a)
         else { xfer(cb, sadr, zbase + VkDeviceAddress(qout) * 16, 1, true);         // unpack OUT(N-1) -> region 0 (0 groups on fallback)
         bar(cb, CS, RW, CS, RW); }
@@ -462,9 +468,9 @@ struct Bridge {
     void end_frame() { ++frame; begun = false; }
     // This frame's exact-mode case (after begin_frame). ok = the context can pipeline (NMS inputs, split post, no size change);
     // cc / dup = the colour copy / kept output match this frame's colour / output image.
-    int plan(uint32_t w, uint32_t h, uint32_t rw, uint32_t rh, bool ok, bool cc, bool dup) {
-        const bool pipe = ok && mode && exact_set && active && k1h && pp && pf && pre_fused;
-        const bool same = tail_w == w && tail_h == h && tail_rw == rw && tail_rh == rh;
+    int plan(uint32_t w, uint32_t h, uint32_t rw, uint32_t rh, bool ok, bool cc, bool dup, bool reset = false) {
+        const bool pipe = ok && !reset && mode && exact_set && active && k1h && pp && pf && pre_fused;
+        const bool same = tail_w == w && tail_h == h;
         if (tail_pend) pcase = pipe && same && cc ? 1 : 2;
         else if (dup_pend && pipe && same && dup) pcase = 3;
         else if (pipe) pcase = 4;

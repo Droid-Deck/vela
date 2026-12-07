@@ -282,9 +282,13 @@ class QualityContext {
     std::vector<uint8_t> weights;
     bool fsr411 = false;
     uint32_t model_capacity_width = 1920, model_capacity_height = 1080;
+    uint32_t max_in_width = 0, max_in_height = 0;
     bool initialized = false;
     uint32_t vela_fill_w = 0, vela_fill_h = 0;
     bool vela_always_fill = std::getenv("FSR4_VELA_FILL") != nullptr;
+    bool vela_dl_log_enabled = []{ const char* e = std::getenv("VELA_DL_LOG"); return !(e && e[0] == '0'); }();
+    bool vela_async_warp_enabled = []{ const char* e = std::getenv("VELA_ASYNC_WARP"); return !(e && e[0] == '0'); }();
+    bool vela_v14_cs_enabled = []{ const char* e = std::getenv("VELA_V14_CS"); return !(e && e[0] == '0'); }();
     // Vela 0.7.0: post split in K1 (pass-27) + K2 (pass-28) when the bundle carries pass-28.spv
     bool x_split = true;  // a bundle with pass-28.spv has K1 in pass-27: the split is not optional
     bool x_fk_k2=false;
@@ -302,8 +306,10 @@ class QualityContext {
     VkPipeline x_k1{}, x_k2{}, x_pre_fused{};   // x_pre_fused = pipelines[0] when it is the f1g pre
     VkPipeline x_pre_b1080{};   // pipelines[0] when it is the plain baked 1080-tier pre (0x067a3d15, ultraperf without a fused pre)
     Buffer x_inter{};
-    Image dl_mv{}; int fx_lat = 0;   // MV copy for the exact-mode TAIL; which of images[0]/[1] holds the latest history
-    Image dl_cc{}, dl_dup{}; bool dl_open = false;   // Colour copy (TAIL reads colour(N-1)), kept output of the exact-mode entry frame
+    Image dl_mv{}; VkImageLayout dl_mv_layout = VK_IMAGE_LAYOUT_UNDEFINED; int fx_lat = 0;   // MV copy for the exact-mode TAIL; which of images[0]/[1] holds the latest history
+    Image dl_cc{}, dl_dup{}; VkImageLayout dl_cc_layout = VK_IMAGE_LAYOUT_UNDEFINED; bool dl_open = false;   // Fallback colour copy, kept output of entry frame
+    Image dl_log{}; VkImageLayout dl_log_layout = VK_IMAGE_LAYOUT_UNDEFINED; bool dl_log_prev_written = false;   // Hybrid A zero-copy pre(N)-fused log-color buffer
+    Image dl_reactive{}; VkImageLayout dl_reactive_layout = VK_IMAGE_LAYOUT_UNDEFINED; bool dl_reactive_prev_written = false;   // Optional reactive mask copy for exact TAIL
     bool nms_inputs = false;
     bool external_exposure = false;
     bool native_mixed_dot = false;
@@ -513,7 +519,7 @@ class QualityContext {
         for (auto& i : images) destroy_image(device,i);
         for (auto& b : buffers) destroy_buffer(device,b);
         if(x_inter.buffer) destroy_buffer(device,x_inter);
-        if(dl_mv.image) destroy_image(device,dl_mv); if(dl_cc.image) destroy_image(device,dl_cc); if(dl_dup.image) destroy_image(device,dl_dup); if(u15_mid.image) destroy_image(device,u15_mid);
+        if(dl_mv.image) destroy_image(device,dl_mv); if(dl_cc.image) destroy_image(device,dl_cc); if(dl_dup.image) destroy_image(device,dl_dup); if(dl_log.image) destroy_image(device,dl_log); if(dl_reactive.image) destroy_image(device,dl_reactive); if(u15_mid.image) destroy_image(device,u15_mid);
     }
 public:
     // Only the pre/post shaders depend on color space. Keep old pipelines alive
@@ -522,6 +528,13 @@ public:
         const auto name=color_space_name(color); // Validate before indexing.
         if (color==active_color) return false;
         if (!nms_inputs) throw std::invalid_argument("color variants require general model layout");
+        // Keep v14 NPU fast path (pre_fused, k1h, k2lu_v4, u15c_v3, hdr_lift, w64) active across Linear/Nonlinear/sRGB/PQ via inline shader OETF/EOTF!
+        const bool v14_cs_inline = vela_v14_cs_enabled && fsr411 && x_pre_v14 && pipelines[0] == x_pre_v14 &&
+                                   x_k2_v14 && x_split && pipelines[26] == x_k1;
+        if (v14_cs_inline) {
+            active_color = color;
+            return true;
+        }
         auto& pair=color_pipelines[static_cast<unsigned>(color)];
         for (unsigned i=0;i<2;++i) {
             if(pair[i]) continue;
@@ -653,6 +666,8 @@ public:
           descriptor_dispatch(logical,get_device_proc_addr),build_message(std::move(progress)),nms_inputs(nms),
           external_exposure(external_exposure_input) {
         fsr411=use_fsr411;
+        max_in_width=max_input_width;
+        max_in_height=max_input_height;
         if(!fsr411) throw std::invalid_argument("FSR 4.0.2 is not in this build (Vela release provider): 4.1.1 only");
         if(fsr411 && !nms) throw std::invalid_argument("4.1.1 requires the general layout");
         if(max_output_width>1920 || max_output_height>1080) { model_capacity_width=3840;model_capacity_height=2160; }
@@ -1058,6 +1073,16 @@ public:
             add_image(create_image(physical_device,device,1,1,VK_FORMAT_R32_UINT,usage));
             add_image(create_image(physical_device,device,fsr4::divide_up(max_input_width,16),fsr4::divide_up(max_input_height,16),VK_FORMAT_R32_SFLOAT,usage));
         }
+        // Hybrid A zero-copy dl_log allocated ONCE at max_input_width x max_input_height (0 DRS vkDeviceWaitIdle!)
+        if (fsr411 && x_pre_v14 && x_k2_v14 && x_split && max_input_width > 0 && max_input_height > 0 && images.size() >= 2) {
+            const VkFormat dl_log_fmt = (images[0].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+                                         images[1].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+                                            ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                                            : VK_FORMAT_R16G16B16A16_SFLOAT;
+            dl_log = create_image(physical_device, device, max_input_width, max_input_height, dl_log_fmt,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+            dl_log_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        }
       } catch (...) { release(); throw; }
     }
     ~QualityContext() { release(); }
@@ -1071,7 +1096,7 @@ public:
     // output is GENERAL. Input dimensions are selected by each dispatch.
     void record(VkCommandBuffer command_buffer, Image color, Image depth,
                 Image motion, Image exposure_image, Image output,
-                OptimizedConstants main_constants) {
+                OptimizedConstants main_constants, Image reactive = {}) {
         auto& frame = frames[next_frame];
         Image u15_game{};   // Modes 3 / 4: the game's image; in v14 direct-log mode (use_direct_log), u15_mid is NOT allocated and K2 skips u2 write!
         const bool use_direct_log = (x_u15 >= 3 && x_u15_v3 && x_k2_v14 && x_split && pipelines[26] == x_k1);
@@ -1134,6 +1159,10 @@ public:
         } else if (u15_game.image && use_direct_log) {
             u15_game.view = output.view;
         }
+        if (reactive.image && !reactive.view) {
+            reactive.view = get_or_create_view(frame, reactive.image, reactive.format,
+                VK_IMAGE_ASPECT_COLOR_BIT, "reactive mask view");
+        }
         const bool fx=fsr411 && (vela_fx_bits()&1) && x_fk_k2 && x_pre_fx && pipelines[0]==x_pre_fx;   // K2 reprojects, history ping-pong
         { static int said=0; if(!said++) std::fprintf(stderr,"VELA_FX bits %d active %d (pre %d k2 %d)\n",vela_fx_bits(),int(fx),int(x_pre_fx && pipelines[0]==x_pre_fx),int(x_fk_k2)); }
         auto& history = images[fx ? fx_lat : 0];          // history L
@@ -1141,6 +1170,16 @@ public:
         auto& recurrent = images[2];
         auto& scratch = buffers[3];
         auto& initializer = buffers[4];
+        const bool v14_active = x_pre_v14 && pipelines[0] == x_pre_v14 && x_k2_v14 && x_split && pipelines[26] == x_k1;
+        const bool can_dl_log = vela_dl_log_enabled && dl_log.image && v14_active &&
+            main_constants.width_lr <= dl_log.width && main_constants.height_lr <= dl_log.height &&
+            (main_constants.width & 1u) == 0u && (main_constants.height & 1u) == 0u &&
+            main_constants.inv_scale[0] > 0.0f && main_constants.inv_scale[0] <= 0.84f &&
+            main_constants.inv_scale[1] > 0.0f && main_constants.inv_scale[1] <= 0.84f &&
+            std::fabs(main_constants.jitter[0]) <= 0.5f && std::fabs(main_constants.jitter[1]) <= 0.5f;
+        const float reactive_str = fv::reactive_strength_setting();
+        const bool use_reactive_this_frame = reactive.image != VK_NULL_HANDLE && reactive.view != VK_NULL_HANDLE &&
+            reactive_str > 0.0f && x_k2_v14 && x_split && pipelines[26] == x_k1;
         // Exact NPU mode case of this frame (fv_npu.hpp plan()) - per-context owned Bridge
         auto fv_bridge_ref = fsr411 ? fv::get_for(this, physical_device, device) : nullptr;
         fv::Bridge* const fv_bridge = fv_bridge_ref.get();
@@ -1149,19 +1188,37 @@ public:
         if(fv_bridge) fv_bridge->k1h_want=x_k1h_ok && x_split && x_k2 && pipelines[26]==x_k1;   // Colour variants / other presets: network graph
         int dl_case=0;
         const auto dl_match=[](const Image& a,const Image& b){ return a.image && a.format==b.format && a.width==b.width && a.height==b.height; };
+        const auto dl_fit=[](const Image& a,const Image& b){ return a.image && a.format==b.format && a.width>=b.width && a.height>=b.height; };
+        const bool prev_color_ok = dl_log_prev_written || (dl_cc.image && (can_dl_log || dl_fit(dl_cc, color)));
+        const bool prev_reactive_ok = !dl_reactive_prev_written || (dl_reactive.image && (!use_reactive_this_frame || dl_fit(dl_reactive, reactive)));
+        const bool is_reset_frame = main_constants.reset != 0 || !initialized;
         if(fv_bridge) {
             fv_bridge->k2g[0]=(x_u15==1 || x_u15==2) ? (main_constants.width/2+13)/14 : 0; fv_bridge->k2g[1]=(x_u15==1 || x_u15==2) ? (main_constants.height/2+13)/14 : 0;   // 1.5x mode
             fsr4::fv_prepare(fv_bridge,main_constants.width,main_constants.height,model_capacity_width,model_capacity_height);
             dl_case=fv_bridge->plan(main_constants.width,main_constants.height,main_constants.width_lr,main_constants.height_lr,
                 initialized && nms_inputs && x_split && x_k2 && pipelines[26]==x_k1 && !vela_always_fill && color.width && output.width &&
-                vela_fill_w==main_constants.width_lr && vela_fill_h==main_constants.height_lr, dl_match(dl_cc,color), use_direct_log ? true : dl_match(dl_dup,output));
+                vela_fill_w==main_constants.width && vela_fill_h==main_constants.height,
+                prev_color_ok && prev_reactive_ok, use_direct_log ? true : dl_match(dl_dup,output), is_reset_frame);
         }
         if(dl_open && dl_case!=1 && dl_case!=2) dl_case=-1;   // a HEAD is open but no TAIL follows (bridge gone): layout transitions only
-        const auto dl_make=[&](Image& im,const Image& like){ if(dl_match(im,like)) return; vkDeviceWaitIdle(device); if(im.image) destroy_image(device,im);
+        const bool use_dl_log_head = (dl_case == 1 || dl_case == 3) && can_dl_log;
+        const bool need_dl_cc_copy = (dl_case == 1 || dl_case == 3) && !use_dl_log_head;
+        const bool need_dl_reactive_copy = (dl_case == 1 || dl_case == 3) && use_reactive_this_frame;
+        const auto dl_make_exact=[&](Image& im,const Image& like){ if(dl_match(im,like)) return; vkDeviceWaitIdle(device); if(im.image) destroy_image(device,im);
             im=create_image(physical_device,device,like.width,like.height,like.format,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT); };
-        if(dl_case==3 || dl_case==1) dl_make(dl_cc,color);
-        if(fx && (dl_case==3 || dl_case==1)) dl_make(dl_mv,motion);   // MV copy for the exact-mode TAIL
-        if(dl_case==4 && !use_direct_log) dl_make(dl_dup,output);
+        const auto dl_make_max=[&](Image& im,const Image& like,VkImageLayout& layout){
+            if(dl_fit(im,like)) return;
+            vkDeviceWaitIdle(device);
+            if(im.image) destroy_image(device,im);
+            const uint32_t mw = std::max(max_in_width, like.width);
+            const uint32_t mh = std::max(max_in_height, like.height);
+            im=create_image(physical_device,device,mw,mh,like.format,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+            layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        };
+        if(need_dl_cc_copy) dl_make_max(dl_cc,color,dl_cc_layout);
+        if(fx && (dl_case==3 || dl_case==1)) dl_make_max(dl_mv,motion,dl_mv_layout);   // MV copy for legacy fx exact-mode TAIL
+        if(need_dl_reactive_copy) dl_make_max(dl_reactive,reactive,dl_reactive_layout);
+        if(dl_case==4 && !use_direct_log) dl_make_exact(dl_dup,output);
         const auto& descriptor_properties=descriptor_layout.properties;
         const auto get_descriptor=descriptor_dispatch.get_descriptor;
         const auto bind_descriptor_buffers=descriptor_dispatch.bind_descriptor_buffers;
@@ -1208,9 +1265,13 @@ public:
                                       exposure_image.view);  // t17
         write_image_descriptor_buffer(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                       reprojected.view);  // u3
+        if (use_dl_log_head && dl_log.view) {
+            write_image_descriptor_buffer(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                          dl_log.view);   // u4 (Hybrid A pre(N)-fused dl_log write)
+        }
         // Post-pass tables: UAV base 51 and SRV base 63.
         write_image_descriptor_buffer(66, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                                      dl_case==1 ? dl_cc.view : color.view);          // t3 (exact-mode TAIL: colour of N-1)
+                                      dl_case==1 ? (dl_log_prev_written ? dl_log.view : dl_cc.view) : color.view); // t3 (exact TAIL: dl_log or dl_cc of N-1)
         write_image_descriptor_buffer(72, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                                       reprojected.view);    // t9
         write_image_descriptor_buffer(80, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -1219,6 +1280,12 @@ public:
                                       fx ? reprojected.view : history.view);       // u1 (O)
         if(fx) { write_image_descriptor_buffer(63,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,history.view);   // post t0 = L
                  write_image_descriptor_buffer(64,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,dl_case==1 ? dl_mv.view : motion.view); }   // post t1 = MV (TAIL: of N-1)
+        else { write_image_descriptor_buffer(64,VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,motion.view); }    // post t1 = MV (Hybrid B npuexact=0 InterBuf warp)
+        if (dl_case == 1 && dl_reactive_prev_written && dl_reactive.view) {
+            write_image_descriptor_buffer(65, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, dl_reactive.view);  // post t2 = reactive(N-1)
+        } else if (dl_case != 1 && use_reactive_this_frame) {
+            write_image_descriptor_buffer(65, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, reactive.view);     // post t2 = reactive(N)
+        }
         write_image_descriptor_buffer(53, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                       output.view);        // u2
         write_image_descriptor_buffer(57, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
@@ -1271,14 +1338,22 @@ public:
                 float u15_rcas_strength;
                 float u15_pre_exposure;
                 uint32_t u15_exp_tx;
-                uint32_t pad0, pad1;
+                uint32_t vela_flags;
+                float reactive_strength;
             };
             static_assert(sizeof(VelaExtraConstants) == 32);
             const char* u15_rcas_env = std::getenv("VELA_U15_RCAS");
             const float u15_rcas = (u15_rcas_env && *u15_rcas_env)
                 ? fv::u15_rcas_setting()
                 : (main_constants.rcas_enabled ? std::clamp(main_constants.rcas_sharpness, 0.0f, 1.0f)
-                                               : fv::u15_rcas_setting());
+                                               : 0.0f);
+            const bool use_async_warp = (dl_case == 0) && vela_async_warp_enabled &&
+                fv_bridge && fv_bridge->active && fv_bridge->k1h && fv_bridge->pend &&
+                x_k2_v14 && x_split && pipelines[26] == x_k1;
+            uint32_t vela_flags = (static_cast<uint32_t>(active_color) & 3u) << 4u;
+            if (use_dl_log_head) vela_flags |= 3u;
+            if (use_async_warp) vela_flags |= 4u;
+            if (use_reactive_this_frame) vela_flags |= 8u;
             const VelaExtraConstants vx{
                 hdr_lift ? 0.75f : 1.0f,
                 hdr_lift ? (4.0f / 3.0f) : 1.0f,
@@ -1286,7 +1361,8 @@ public:
                 u15_rcas,
                 u15_pre_exp,
                 hist_prev ? 1u : 0u,
-                0u, 0u
+                vela_flags,
+                use_reactive_this_frame ? reactive_str : 0.0f
             };
             std::memcpy(static_cast<uint8_t*>(frame.constants.mapped) + 112, &vx, sizeof(vx));
         }
@@ -1325,6 +1401,13 @@ public:
         bool dl_reset=false;
         vp_ts(1);
         if(dl_case==1 || dl_case==2 || dl_case==-1) {   // TAIL of frame N-1 (constants slot N-1, post tables of this slot), or its transitions
+            if (dl_case == 1 && dl_log_prev_written && dl_log.image && dl_log_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                image_barrier(dispatch.cmd_pipeline_barrier2, command_buffer, dl_log.image,
+                    dl_log_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                dl_log_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            }
             if(profile_queries) { vkCmdResetQueryPool(command_buffer,profile_queries,profile_base,profile_query_count); dl_reset=true; }
             std::array<VkDeviceAddress,3> ad{}; for(size_t i=0;i<3;++i) ad[i]=buffer_address(frame.descriptors[i]);
             auto& prev=frames[(next_frame+frames.size()-1)%frames.size()];
@@ -1357,75 +1440,102 @@ public:
                 u15_game.image ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : out_stg,
                 u15_game.image ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : out_acc);
         }
-        if (vela_opt_barriers && (dl_case==1 || dl_case==3)) {
-            VkImageMemoryBarrier2 preB[4]{}; uint32_t pn = 0;
-            auto addIB = [&](VkImageMemoryBarrier2* arr, uint32_t& cnt, VkImage im, VkImageLayout ol, VkImageLayout nl,
-                             VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineStageFlags2 ds, VkAccessFlags2 da) {
-                auto& b = arr[cnt++]; b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                b.srcStageMask = ss; b.srcAccessMask = sa; b.dstStageMask = ds; b.dstAccessMask = da;
-                b.oldLayout = ol; b.newLayout = nl; b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                b.image = im; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            };
-            const VkPipelineStageFlags2 extStg = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-            addIB(preB, pn, color.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  extStg, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-            addIB(preB, pn, dl_cc.image, dl_case==3 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-            if (fx) {
-                addIB(preB, pn, motion.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                      extStg, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-                addIB(preB, pn, dl_mv.image, dl_case==3 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-            }
-            VkDependencyInfo dp{VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; dp.imageMemoryBarrierCount = pn; dp.pImageMemoryBarriers = preB;
-            dispatch.cmd_pipeline_barrier2(command_buffer, &dp);
-            VkImageCopy c{}; c.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; c.dstSubresource=c.srcSubresource; c.extent={color.width,color.height,1};
-            vkCmdCopyImage(command_buffer,color.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dl_cc.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&c);
-            if (fx) {
-                VkImageCopy cm{}; cm.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; cm.dstSubresource=cm.srcSubresource; cm.extent={motion.width,motion.height,1};
-                vkCmdCopyImage(command_buffer,motion.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dl_mv.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&cm);
-            }
-            VkImageMemoryBarrier2 postB[4]{}; uint32_t qn = 0;
-            addIB(postB, qn, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  VK_PIPELINE_STAGE_2_COPY_BIT, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            addIB(postB, qn, dl_cc.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                  VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            if (fx) {
-                addIB(postB, qn, motion.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                      VK_PIPELINE_STAGE_2_COPY_BIT, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-                addIB(postB, qn, dl_mv.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                      VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            }
-            dp.imageMemoryBarrierCount = qn; dp.pImageMemoryBarriers = postB;
-            dispatch.cmd_pipeline_barrier2(command_buffer, &dp);
-        } else {
-            if(dl_case==1 || dl_case==3) {   // colour(N) -> dl_cc for TAIL(N) in the next frame (same format and extent: bit-exact sampling)
-                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,color.image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_WRITE_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
-                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dl_cc.image,dl_case==3 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                VkImageCopy c{}; c.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; c.dstSubresource=c.srcSubresource; c.extent={color.width,color.height,1};
-                vkCmdCopyImage(command_buffer,color.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dl_cc.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&c);
-                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,color.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_COPY_BIT,0,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dl_cc.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            }
-            if(fx && (dl_case==1 || dl_case==3)) {   // MV(N) -> dl_mv (as colour -> dl_cc) for TAIL(N) in the next frame (same format and extent: bit-exact sampling)
-                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,motion.image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_WRITE_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
-                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dl_mv.image,dl_case==3 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                VkImageCopy c{}; c.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; c.dstSubresource=c.srcSubresource; c.extent={motion.width,motion.height,1};
-                vkCmdCopyImage(command_buffer,motion.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dl_mv.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&c);
-                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,motion.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_COPY_BIT,0,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-                image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dl_mv.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        const bool need_dl_mv_copy = fx && (dl_case == 1 || dl_case == 3);
+        if (need_dl_cc_copy || need_dl_mv_copy || need_dl_reactive_copy) {
+            if (vela_opt_barriers) {
+                VkImageMemoryBarrier2 preB[6]{}; uint32_t pn = 0;
+                auto addIB = [&](VkImageMemoryBarrier2* arr, uint32_t& cnt, VkImage im, VkImageLayout ol, VkImageLayout nl,
+                                 VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineStageFlags2 ds, VkAccessFlags2 da) {
+                    auto& b = arr[cnt++]; b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    b.srcStageMask = ss; b.srcAccessMask = sa; b.dstStageMask = ds; b.dstAccessMask = da;
+                    b.oldLayout = ol; b.newLayout = nl; b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    b.image = im; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                };
+                const VkPipelineStageFlags2 extStg = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                if (need_dl_cc_copy) {
+                    addIB(preB, pn, color.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          extStg, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                    addIB(preB, pn, dl_cc.image, dl_cc_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, dl_cc_layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                          VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                }
+                if (need_dl_mv_copy) {
+                    addIB(preB, pn, motion.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          extStg, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                    addIB(preB, pn, dl_mv.image, dl_mv_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, dl_mv_layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                          VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                }
+                if (need_dl_reactive_copy) {
+                    addIB(preB, pn, reactive.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          extStg, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                    addIB(preB, pn, dl_reactive.image, dl_reactive_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, dl_reactive_layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                          VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                }
+                VkDependencyInfo dp{VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; dp.imageMemoryBarrierCount = pn; dp.pImageMemoryBarriers = preB;
+                dispatch.cmd_pipeline_barrier2(command_buffer, &dp);
+                if (need_dl_cc_copy) {
+                    VkImageCopy c{}; c.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; c.dstSubresource=c.srcSubresource;
+                    c.extent={std::min(color.width, main_constants.width_lr), std::min(color.height, main_constants.height_lr), 1};
+                    vkCmdCopyImage(command_buffer,color.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dl_cc.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&c);
+                }
+                if (need_dl_mv_copy) {
+                    VkImageCopy cm{}; cm.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; cm.dstSubresource=cm.srcSubresource;
+                    cm.extent={std::min(motion.width, main_constants.width_lr), std::min(motion.height, main_constants.height_lr), 1};
+                    vkCmdCopyImage(command_buffer,motion.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dl_mv.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&cm);
+                }
+                if (need_dl_reactive_copy) {
+                    VkImageCopy cr{}; cr.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; cr.dstSubresource=cr.srcSubresource;
+                    cr.extent={std::min(reactive.width, main_constants.width_lr), std::min(reactive.height, main_constants.height_lr), 1};
+                    vkCmdCopyImage(command_buffer,reactive.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dl_reactive.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&cr);
+                }
+                VkImageMemoryBarrier2 postB[6]{}; uint32_t qn = 0;
+                if (need_dl_cc_copy) {
+                    addIB(postB, qn, color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COPY_BIT, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                    addIB(postB, qn, dl_cc.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                    dl_cc_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                }
+                if (need_dl_mv_copy) {
+                    addIB(postB, qn, motion.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COPY_BIT, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                    addIB(postB, qn, dl_mv.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                    dl_mv_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                }
+                if (need_dl_reactive_copy) {
+                    addIB(postB, qn, reactive.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COPY_BIT, 0, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                    addIB(postB, qn, dl_reactive.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                    dl_reactive_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                }
+                dp.imageMemoryBarrierCount = qn; dp.pImageMemoryBarriers = postB;
+                dispatch.cmd_pipeline_barrier2(command_buffer, &dp);
+            } else {
+                auto copy_one = [&](const Image& src, Image& dst, VkImageLayout& dst_layout) {
+                    image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,src.image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_WRITE_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
+                    image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dst.image,dst_layout,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                    VkImageCopy c{}; c.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1}; c.dstSubresource=c.srcSubresource;
+                    c.extent={std::min(src.width, main_constants.width_lr), std::min(src.height, main_constants.height_lr), 1};
+                    vkCmdCopyImage(command_buffer,src.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dst.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&c);
+                    image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,src.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COPY_BIT,0,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                    image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,dst.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                    dst_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                };
+                if (need_dl_cc_copy) copy_one(color, dl_cc, dl_cc_layout);
+                if (need_dl_mv_copy) copy_one(motion, dl_mv, dl_mv_layout);
+                if (need_dl_reactive_copy) copy_one(reactive, dl_reactive, dl_reactive_layout);
             }
         }
         vp_ts(5);
-        const bool need_full_fill = vela_always_fill || !initialized || vela_fill_w!=main_constants.width_lr || vela_fill_h!=main_constants.height_lr;
+        const bool need_full_fill = vela_always_fill || !initialized || vela_fill_w!=main_constants.width || vela_fill_h!=main_constants.height;
         const bool need_pad_fill = !need_full_fill && fsr411 && ((x_pre_fused && pipelines[0]==x_pre_fused) || (x_pre_b1080 && pipelines[0]==x_pre_b1080))
                 && (main_constants.width&~1u)==fsr4::round_up(main_constants.width,8)
                 && fsr4::round_up(main_constants.height,8)>(main_constants.height&~1u) && fsr4::round_up(main_constants.height,8)/2+2<=542u;
@@ -1474,13 +1584,13 @@ public:
             dispatch.cmd_pipeline_barrier2(command_buffer,&dep);
         }
         if (vela_opt_barriers && initialized) {
-            // Single batched barrier: history/recurrent/reprojected + exposure image + HOST->COMPUTE for constants/descriptors!
+            // Single batched barrier: history/recurrent/reprojected + exposure image + dl_log (when active) + HOST->COMPUTE!
             VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             mb.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
             mb.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
             mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
             mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
-            VkImageMemoryBarrier2 ib[4]{}; uint32_t ic = 0;
+            VkImageMemoryBarrier2 ib[5]{}; uint32_t ic = 0;
             auto addI = [&](VkImage im, VkImageLayout ol, VkImageLayout nl, VkAccessFlags2 sa, VkAccessFlags2 da) {
                 auto& b = ib[ic++]; b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
                 b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT; b.srcAccessMask = sa;
@@ -1494,12 +1604,26 @@ public:
             if (nms_inputs) {
                 addI(images[3].image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_2_SHADER_READ_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
             }
+            if (use_dl_log_head && dl_log.image) {
+                addI(dl_log.image, dl_log_layout, VK_IMAGE_LAYOUT_GENERAL,
+                     dl_log_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+                         : (dl_log_layout == VK_IMAGE_LAYOUT_GENERAL ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT : 0),
+                     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+                dl_log_layout = VK_IMAGE_LAYOUT_GENERAL;
+            }
             VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
             dep.memoryBarrierCount = need_any_fill ? 0u : 1u; dep.pMemoryBarriers = need_any_fill ? nullptr : &mb;
             dep.imageMemoryBarrierCount = ic; dep.pImageMemoryBarriers = ib;
             dispatch.cmd_pipeline_barrier2(command_buffer, &dep);
+        } else if (use_dl_log_head && dl_log.image) {
+            image_barrier(dispatch.cmd_pipeline_barrier2, command_buffer, dl_log.image, dl_log_layout, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                dl_log_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+                    : (dl_log_layout == VK_IMAGE_LAYOUT_GENERAL ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT : 0),
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            dl_log_layout = VK_IMAGE_LAYOUT_GENERAL;
         }
-        vela_fill_w=main_constants.width_lr; vela_fill_h=main_constants.height_lr;
+        vela_fill_w=main_constants.width; vela_fill_h=main_constants.height;
         vp_ts(6);
         std::array<VkDeviceAddress,3> addresses{};
 #if defined(FSR4_RESEARCH_CAPTURE)
@@ -1564,6 +1688,8 @@ public:
             main_constants.width,main_constants.height,dispatch.cmd_pipeline_barrier2,
             dispatch.cmd_write_timestamp2);
         if(dl_case==1 || dl_case==3) dl_open=true;
+        dl_log_prev_written = use_dl_log_head;
+        dl_reactive_prev_written = need_dl_reactive_copy;
         if(fx && dl_case!=1 && dl_case!=3) fx_lat^=1;   // This call's K2 (FULL frame) wrote O
         if(dl_case==4 && !use_direct_log) {   // Keep the entry frame's output (shown again by the first HEAD frame)
             image_barrier(dispatch.cmd_pipeline_barrier2,command_buffer,output.image,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,

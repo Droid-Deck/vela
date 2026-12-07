@@ -112,9 +112,11 @@ inline void record_fsr411_frame(
     set_descriptor_offsets(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,0,3,indices,offsets);
     bind_embedded_samplers(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline_layout,3);
     const uint32_t i0=part==2 ? 2u : 0u, i1=(part==1 || part==4) ? 2u : 27u;
-    // Slim HEAD (no X0, no border_0) / slim TAIL (no fallback block, K2b on the other k1 slot); see fv_npu.hpp fp_allow()
-    bool fp_hs=fvb && (part==1 || part==4) && fvb->fp_allow(); const bool fp_ts=fvb && part==2 && fvb->fp_prev_head;
-    if(fvb && part!=2) fvb->fp_prev_head=false;
+    // Slim HEAD (no X0, no border_0) / slim TAIL (no fallback block, K2b on the other k1 slot) for BOTH npuexact=1 (part 1/2/4) and npuexact=0 (part 0)
+    const bool slim_p0 = fvb && part == 0 && fvb->active && fvb->k1h && fvb->pp && fvb->pf && fvb->pre_fused && fvb->pend && fvb->fp_allow();
+    bool fp_hs = (fvb && (part == 1 || part == 4) && fvb->fp_allow()) || slim_p0;
+    bool fp_ts = (fvb && part == 2 && fvb->fp_prev_head) || slim_p0;
+    if (fvb && part != 2) fvb->fp_prev_head = false;
     for (uint32_t i=i0;i<i1;++i) {
         if (i==26) tail_layouts(!fx);
         if(fvb && i==2) fv_ind=part==2 ? fvb->tail_net(command_buffer) : fvb->before_net(command_buffer,fv_sadr);
@@ -150,7 +152,7 @@ inline void record_fsr411_frame(
             const bool fp_sk=fp_ts && fv_ind && fvb->k1h_frame;   // no K1 (no GPU network ran); K2b reads k1(N-2)
             if(fp_sk){} else if(!skip1){ if(fv_ind && fvb->k1h_frame) vkCmdDispatchIndirect(command_buffer,fvb->ab,fvb->arg_off(26)); else vkCmdDispatch(command_buffer,groups[0],groups[1],1); }   // 0 groups when HTP k1 is valid
             if(!fp_sk) compute_barrier(pipeline_barrier2,command_buffer);
-            if(fp_sk){ const VkDeviceAddress oa=fvb->k1_other(); p6[4]=uint32_t(oa); p6[5]=uint32_t(oa>>32); }
+            if(fp_sk){ const VkDeviceAddress oa=fvb->k1_other_slot(part==2); p6[4]=uint32_t(oa); p6[5]=uint32_t(oa>>32); }
             if(fvb && !(fv_ind && fvb->k1h_frame) && fvb->dump(command_buffer,2,ia,(width/2)*(height/2)))   // Debug dump: K1 (InterBuf)
                 vkCmdPushConstants(command_buffer,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,24,p6.data());
             vkCmdBindPipeline(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,post_k2);
@@ -168,8 +170,9 @@ inline void record_fsr411_frame(
             continue;
         }
         vkCmdBindPipeline(command_buffer,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[i]);
-        if(i==0){ const VkDeviceAddress pd0=fvb?fvb->pf_din():0; if(!pd0) fp_hs=false; const VkDeviceAddress pd=pd0 | (fp_hs ? 1u : 0u);   // Bit 0 = pre skips X0
-            if(fvb && (part==1 || part==4)) { fvb->fp_prev_head=fp_hs; if(fp_hs) ++fvb->fp_heads; fvb->fp_say(fp_hs); }   // pass-01 (fused) always gets 24 bytes; 0 = no HTP-input store
+        if(i==0){ const VkDeviceAddress pd0=fvb?fvb->pf_din():0; if(!pd0) { fp_hs=false; if(part==0) fp_ts=false; } const VkDeviceAddress pd=pd0 | (fp_hs ? 1u : 0u);   // Bit 0 = pre skips X0
+            if(fvb && (part==1 || part==4)) { fvb->fp_prev_head=fp_hs; if(fp_hs) ++fvb->fp_heads; fvb->fp_say(fp_hs); }
+            else if(fvb && part==0 && fvb->active && fvb->k1h) { if(fp_hs) ++fvb->fp_heads; fvb->fp_say(fp_hs); }
             std::array<uint32_t,6> q6{push[0],push[1],push[2],push[3],uint32_t(pd),uint32_t(pd>>32)};
             vkCmdPushConstants(command_buffer,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,24,q6.data()); }
         else vkCmdPushConstants(command_buffer,pipeline_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,count*4,push.data());
@@ -185,7 +188,7 @@ inline void record_fsr411_frame(
         if(timestamps)write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,timestamps,timestamp_base+i*2+1);
         if(timestamps && i==26) { write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,timestamps,timestamp_base+54);
             write_timestamp2(command_buffer,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,timestamps,timestamp_base+55); }
-        const bool skip_cb = opt_barriers && (part==1 || part==4) && ((i==0 && fp_hs) || i==1);
+        const bool skip_cb = opt_barriers && ((part==1 || part==4) ? ((i==0 && fp_hs) || i==1) : (part==0 && fp_hs && (i==0 || i==1)));
         if(i!=26 && !skip_cb)compute_barrier(pipeline_barrier2,command_buffer);
         if(fvb && (i==1 || i==24)) fvb->dump(command_buffer,i==1 ? 0 : 1,fv_sadr,fv::kRegionVec);   // Debug dump: X0 / OUT (region 0)
         if(fvb && i==24) fvb->after_net(command_buffer,fv_sadr);

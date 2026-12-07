@@ -3,64 +3,71 @@
 //   - FG2 U8 (isU8 != 0): UFIXED_POINT_8 [0,1]->[0,255] (2 pixels = 12 bytes = 3 uints via packUnorm4x8)
 //     Supports mlfi_fg2_192_s160_3lvl_u8 / mlfi_fg2_192_s128_3lvl_u8 (192x112) & 256x144.
 //   - Legacy FP16 (isU8 == 0): 1 pixel = 6 FP16 = 12 bytes = 3 uints via packHalf2x16
-//     Supports mlfi_fused_320_w8a8 (320x180) and legacy mlfi_fused (480x270).
-// Fast 2-tap diagonal hardware-bilinear downsample (covers 8-pixel footprint at 1080p,
-// cuts 1080p texture bandwidth in HALF with identical motion anti-aliasing).
-layout(local_size_x = 16, local_size_y = 16) in;
+// FrameGen 2.3 Round 3 ir3: fixes HDR10 PQ bug (isHdrFloat == 1), mediump/FP16 + rsqrt scRGB, 16x8 WG -> THREAD128!
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
-layout(set = 0, binding = 0) uniform sampler2D uImg0;
-layout(set = 0, binding = 1) uniform sampler2D uImg1;
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform mediump sampler2D uImg0;
+layout(set = 0, binding = 1) uniform mediump sampler2D uImg1;
 layout(set = 0, binding = 2, std430) writeonly buffer FusedInBuf {
     uint data[];
 } uOut;
 
 layout(push_constant) uniform PC {
-    int isHdrFloat;
+    int isHdrFloat; // 0: SDR, 1: linear scRGB FP16, 2: HDR10 PQ ST.2084
     int inW;
     int inH;
     int isU8;
 } pc;
 
-vec3 mapPerceptual(vec3 c) {
-    if (pc.isHdrFloat != 0) {
-        vec3 p = max(c, vec3(0.0));
-        return sqrt(p / (vec3(1.0) + p));
+f16vec3 mapPerceptual(f16vec3 c) {
+    if (pc.isHdrFloat == 1) {
+        vec3 pf = clamp(vec3(c), vec3(0.0), vec3(32768.0));
+        return f16vec3(pf * inversesqrt(max(pf * (vec3(1.0) + pf), vec3(1e-12))));
     }
-    return clamp(c, 0.0, 1.0);
+    return clamp(c, f16vec3(0.0), f16vec3(1.0));
 }
 
-vec3 sampleBox2(sampler2D tex, vec2 uv, vec2 q) {
-    vec3 s = mapPerceptual(texture(tex, uv + vec2(-q.x, -q.y)).rgb)
-           + mapPerceptual(texture(tex, uv + vec2( q.x,  q.y)).rgb);
-    return s * 0.5;
+f16vec3 sampleBox2(mediump sampler2D tex, vec2 uv, vec2 q) {
+    f16vec3 s0 = f16vec3(texture(tex, uv + vec2(-q.x, -q.y)).rgb);
+    f16vec3 s1 = f16vec3(texture(tex, uv + vec2( q.x,  q.y)).rgb);
+    if (pc.isHdrFloat == 1) {
+        s0 = mapPerceptual(s0);
+        s1 = mapPerceptual(s1);
+    } else {
+        s0 = clamp(s0, f16vec3(0.0), f16vec3(1.0));
+        s1 = clamp(s1, f16vec3(0.0), f16vec3(1.0));
+    }
+    return (s0 + s1) * float16_t(0.5);
 }
 
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
-    vec2 dims = vec2(float(pc.inW), float(pc.inH));
-    vec2 q = 0.22 / dims;
+    vec2 invDims = vec2(1.0 / float(pc.inW), 1.0 / float(pc.inH));
+    vec2 q = 0.22 * invDims;
 
     if (pc.isU8 != 0) {
         int halfW = pc.inW >> 1;
         if (gid.x >= halfW || gid.y >= pc.inH) return;
 
-        vec2 uv0 = (vec2(float(gid.x * 2),     float(gid.y)) + 0.5) / dims;
-        vec2 uv1 = (vec2(float(gid.x * 2 + 1), float(gid.y)) + 0.5) / dims;
-        vec3 c0a = sampleBox2(uImg0, uv0, q);
-        vec3 c1a = sampleBox2(uImg1, uv0, q);
-        vec3 c0b = sampleBox2(uImg0, uv1, q);
-        vec3 c1b = sampleBox2(uImg1, uv1, q);
+        vec2 uv0 = (vec2(float(gid.x * 2),     float(gid.y)) + 0.5) * invDims;
+        vec2 uv1 = (vec2(float(gid.x * 2 + 1), float(gid.y)) + 0.5) * invDims;
+        f16vec3 c0a = sampleBox2(uImg0, uv0, q);
+        f16vec3 c1a = sampleBox2(uImg1, uv0, q);
+        f16vec3 c0b = sampleBox2(uImg0, uv1, q);
+        f16vec3 c1b = sampleBox2(uImg1, uv1, q);
 
         uint base = (uint(gid.y) * uint(halfW) + uint(gid.x)) * 3u;
-        uOut.data[base + 0u] = packUnorm4x8(vec4(c0a.r, c0a.g, c0a.b, c1a.r));
-        uOut.data[base + 1u] = packUnorm4x8(vec4(c1a.g, c1a.b, c0b.r, c0b.g));
-        uOut.data[base + 2u] = packUnorm4x8(vec4(c0b.b, c1b.r, c1b.g, c1b.b));
+        uOut.data[base + 0u] = packUnorm4x8(vec4(float(c0a.r), float(c0a.g), float(c0a.b), float(c1a.r)));
+        uOut.data[base + 1u] = packUnorm4x8(vec4(float(c1a.g), float(c1a.b), float(c0b.r), float(c0b.g)));
+        uOut.data[base + 2u] = packUnorm4x8(vec4(float(c0b.b), float(c1b.r), float(c1b.g), float(c1b.b)));
     } else {
         if (gid.x >= pc.inW || gid.y >= pc.inH) return;
 
-        vec2 uv = (vec2(gid) + 0.5) / dims;
-        vec3 c0 = sampleBox2(uImg0, uv, q);
-        vec3 c1 = sampleBox2(uImg1, uv, q);
+        vec2 uv = (vec2(gid) + 0.5) * invDims;
+        f16vec3 c0 = sampleBox2(uImg0, uv, q);
+        f16vec3 c1 = sampleBox2(uImg1, uv, q);
 
         uint base = (uint(gid.y) * uint(pc.inW) + uint(gid.x)) * 3u;
         uOut.data[base + 0u] = packHalf2x16(vec2(c0.r, c0.g));

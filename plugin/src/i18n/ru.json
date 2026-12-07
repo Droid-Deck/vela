@@ -355,5 +355,19 @@
   "npu_upd.uninstallConfirm": "Подтвердить удаление",
   "npu_upd.uninstalled": "Пакет NPU удалён",
   "npu_upd.canMigrate": "Ваша ОС теперь поддерживает установку NPU в профиль пользователя без пароля.",
-  "up.managedByStore": "Управляется через Armada Store"
+  "up.managedByStore": "Управляется через Armada Store",
+  "npu_extra.fg.multAuto": "Авто 2×/3×",
+  "npu_extra.fg.multAutoNote": "Подстраивается под FPS",
+  "npu_extra.fg.ultra": "Ультра",
+  "npu_extra.fg.ultraNote": "RIFE 320×192 · Максимум чёткости",
+  "adv.npu_try_fg_fast": "NPU перегружен · Переключите FrameGen на Быстрый для более плавного хода кадров.",
+  "adv.npu_try_fsr4fast": "NPU перегружен · Попробуйте FSR 4 Fast, чтобы снизить нагрузку на NPU.",
+  "adv.npu_try_cunny": "NPU перегружен · Переключите апскейл на CuNNy для более плавного хода кадров.",
+  "adv.gpu_try_fsr4fast": "Упор в GPU · Попробуйте FSR 4 Fast или снизьте настройки графики в игре.",
+  "adv.gpu_try_648p": "Упор в GPU · Попробуйте FSR 4 Fast 648p или снизьте настройки графики в игре.",
+  "adv.gpu_generic": "Упор в GPU · Снизьте графику или масштаб рендера в игре ради большего FPS.",
+  "adv.cpu_try_fg": "Упор в CPU · Снижение графики почти не поднимет базовый FPS. Попробуйте FrameGen.",
+  "adv.cpu_fg_on": "Упор в CPU · Снижение графики почти не поднимет базовый FPS. Снизьте плотность толпы или тени.",
+  "warn.vkd3d_fl12_2_a740": "Параметр VKD3D_FEATURE_LEVEL=12_2 в параметрах запуска может мешать запуску игр DirectX 12 на Adreno 740.",
+  "warn.manual_latency_1": "Ограничение задержки кадров = 1 в параметрах запуска может снижать FPS, мешая CPU и GPU работать параллельно."
 }

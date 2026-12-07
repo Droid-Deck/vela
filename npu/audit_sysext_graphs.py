@@ -296,7 +296,7 @@ def main():
         print("\n=== Spotlight: Universal SR & MLFI Graphs Across All 4 SoCs ===")
         print(f"{'Graph':30s} {'Chip':5s} {'Arch':5s} {'SoC':5s} {'VTCM':5s} {'HVX':4s} {'Spill':10s} {'Size':10s} {'SDK'}")
         for name in sorted(by_name):
-            if any(name.startswith(p) for p in ("cunny_", "qsr_", "sesr_", "mlfi_")):
+            if any(name.startswith(p) for p in ("cunny_", "qsr_", "sesr_", "mlfi_", "rife")):
                 for chip in ("v73", "low4", "v79", "v81"):
                     r = by_name[name].get(chip)
                     if not r:
