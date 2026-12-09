@@ -292,12 +292,10 @@ void main() {
         vec2 pVel = vec2(prevFl.zw - prevFl.xy);
         vec2 uvAdv = clamp(uv - pVel, vec2(0.0), vec2(1.0));
         fPrevAdv = f16vec4(texture(uPrevFlowTex, uvAdv));
-        if (!isMid) {
-            f16vec2 vAdv = fPrevAdv.zw - fPrevAdv.xy;
-            f16vec2 pVelH = f16vec2(pVel);
-            fPrevAdv = f16vec4(-tFrac * vAdv, (float16_t(1.0) - tFrac) * vAdv);
-            prevFl   = f16vec4(-tFrac * pVelH, (float16_t(1.0) - tFrac) * pVelH);
-        }
+        f16vec2 vAdv = fPrevAdv.zw - fPrevAdv.xy;
+        f16vec2 pVelH = f16vec2(pVel);
+        fPrevAdv = f16vec4(-tFrac * vAdv, (float16_t(1.0) - tFrac) * vAdv);
+        prevFl   = f16vec4(-tFrac * pVelH, (float16_t(1.0) - tFrac) * pVelH);
         f16vec2 p0 = prevFl.xy * outSzH;
         f16vec2 p1 = prevFl.zw * outSzH;
         f16vec2 a0 = fPrevAdv.xy * outSzH;

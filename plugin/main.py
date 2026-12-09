@@ -103,6 +103,7 @@ class Plugin:
         # 0.8.0: the FSR 4 network on the NPU (our layer assets/npu + the system's fsr4npud, py_modules/npu.py)
         # 0.8.16: the chip (device-tree / socinfo) decides whether the NPU and FSR 4 Fast are offered at all
         self.dev = device.detect()
+        self.os_info = device.detect_os()
         self.v79_dirs = device.user_v79_dirs(home) + device.V79_DIRS + (os.path.join(ASSETS, "npu", "v79"),)
         self.v81_dirs = device.user_v81_dirs(home) + device.V81_DIRS + (os.path.join(ASSETS, "npu", "v81"),)
         self.chip = device.policy(self.dev, self.v79_dirs, self.v81_dirs)
@@ -518,7 +519,7 @@ class Plugin:
                 s3["game_cfg"] = self.cfg.status(appid)
         launch_warnings = sgsr3.detect_launch_warnings(
             launch_seen, dev=getattr(self, "dev", None), appid=appid,
-            home=getattr(self.s3, "home", None),
+            home=getattr(self.s3, "home", None), s3_status=s3,
         )
         out = {"appid": appid, "running": appid in running, "scan": scan, "sgsr3": s3, "anygame": ag,
                "latency": lat, "suggest": suggest(scan, s3, ag), "npu_extra": nx_st,
@@ -538,6 +539,9 @@ class Plugin:
         chip = getattr(self, "chip", None)
         if chip is not None:  # 0.8.16: device: {soc, gpu, npu_arch, ...}
             out["device"] = device.state(self.dev, chip)
+        os_warn = device.os_warning(getattr(self, "os_info", None))
+        if os_warn is not None:
+            out["os_warning"] = os_warn
         adv = getattr(self, "advisor", None)
         if adv is not None:
             if appid in running:
@@ -571,12 +575,16 @@ class Plugin:
 
     def _get_settings(self):
         us = getattr(self, "user_settings", None)
-        return us.get_all() if us is not None else {
+        out = us.get_all() if us is not None else {
             "lang": user_settings_mod.DEFAULT_LANG,
             "npu_power_mode": user_settings_mod.DEFAULT_NPU_POWER_MODE,
             "auto_eco_battery": True,
             "paused_all": False,
         }
+        os_warn = device.os_warning(getattr(self, "os_info", None))
+        if os_warn is not None:
+            out["os_warning"] = os_warn
+        return out
 
     def _set_lang(self, code):
         us = getattr(self, "user_settings", None)
@@ -850,7 +858,10 @@ class Plugin:
             out["window_fix"] = win is not None and win != presets.SCREEN
             st = {"running": gs["running"], "log": s3.get("log"), "npu": npu_st,
                   "window_restart": appid in self._win_restart,
-                  "dx12_choice": sgsr3.has_dx12_entry(self.s3.api_args(appid)), "dx11_only": bool(v.get("dx11_only"))}
+                  "dx12_choice": sgsr3.has_dx12_entry(self.s3.api_args(appid)), "dx11_only": bool(v.get("dx11_only")),
+                  "vulkan": bool(v.get("vulkan")),
+                  "has_dx12": "dx12" in (v.get("api") or ()),
+                  "has_dlss": "DLSS" in ((gs.get("scan") or {}).get("inputs") or ())}
             out["dx12_choice"] = st["dx12_choice"]
             out.update({"model": p["model"], "plan": p, "hint": presets.hint(p, st)})
             out["vk_dlss"] = bool(v.get("vulkan")) and p["model"] in presets.VK_DLSS_MODELS

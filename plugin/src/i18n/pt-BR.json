@@ -411,5 +411,16 @@
   "npu_upd.errService": "Não foi possível iniciar o serviço NPU.",
   "npu_upd.errCheck": "O novo pacote NPU não passou na verificação inicial.",
   "npu_upd.switchUser": "Mudar para NPU sem senha",
-  "warn.armada_game_tweaks": "Os ajustes de jogo do Armada substituem opções gráficas e podem conflitar com o Vela."
+  "warn.armada_game_tweaks": "Os ajustes de jogo do Armada substituem opções gráficas e podem conflitar com o Vela.",
+  "hint.npu_selfcheck_off": "A autoverificação da NPU falhou neste dispositivo — rodando na GPU.",
+  "hint.vulkan_try_dx12": "Rodando em Vulkan — mude para DirectX 12 nas configurações do jogo ou opções de inicialização para suporte completo ao FSR 4.",
+  "hint.vulkan_no_dlss_dx12": "Rodando em Vulkan sem DLSS — mude para DirectX 12 nas configurações do jogo para usar FSR 4.",
+  "npu_reason.selfcheck_failed": "autoverificação da NPU falhou neste dispositivo — rodando na GPU",
+  "sys.npuGpuFallback": "Reserva GPU",
+  "sys.npuSelfcheckNote": "A autoverificação da NPU falhou neste dispositivo. O Vela desativou a NPU automaticamente e usa a GPU.",
+  "sys.outdatedOs": "Sistema desatualizado ({os}, Mesa {mesa}) — atualize o ArmadaOS para melhor compatibilidade e suporte à NPU.",
+  "sys.outdatedOsNoMesa": "Sistema desatualizado ({os}) — atualize o ArmadaOS para melhor compatibilidade e suporte à NPU.",
+  "warn.llvmpipe_env": "Renderização por software (llvmpipe) forçada nas opções de inicialização — remova LIBGL_ALWAYS_SOFTWARE ou MESA_LOADER_DRIVER_OVERRIDE.",
+  "warn.llvmpipe_gpu": "O jogo caiu para renderização por software (llvmpipe) — verifique atualizações do sistema/Mesa.",
+  "warn.adapter_index": "A configuração gráfica aponta para um GPU adapterIndex não padrão — redefina para 0 se os gráficos voltarem ao padrão."
 }

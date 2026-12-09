@@ -46,7 +46,7 @@ v12 = gamecheck.verdict(base, {"dx12", "dx11"})
 assert v12["kind"] == "fsr4" and not v12["dx11_only"], v12
 assert not gamecheck.verdict(base, set())["dx11_only"], "nothing read: DX12 assumed"
 assert presets.models_for(v11["kind"]) == presets.models_for(v12["kind"]) == \
-    [("fsr4", True), ("fsr4fast", True), ("anf", False), ("fsr3", True), ("dittosr", True), ("sgsr2", True)]  # DITTO: + DittoSR; ANF: listed, not offered unless P._anf_offered
+    [("fsr4", True), ("fsr4fast", True), ("fsr3", True), ("sgsr2", True)]
 NPU_ON = {"layer_found": True, "service": {"installed": True}}
 assert presets.default_model(v11["kind"], True, NPU_ON) == "fsr4"
 assert presets.default_model(v11["kind"], True, None) == "fsr4fast"

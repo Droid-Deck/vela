@@ -600,7 +600,7 @@ class Advisor:
                 if model == "fsr4" and _model_offered(gs, "fsr4fast"):
                     cand_id = "gpu_try_fsr4fast"
                     action = {"type": "model", "value": "fsr4fast"}
-                elif model == "fsr4fast" and fastgrid in (0, 810) and out_h <= 1080 and not (0 < render_h <= 400):
+                elif model == "fsr4fast" and fastgrid in (0, 810) and out_h == 1080 and not (0 < render_h <= 400):
                     if is_elite:
                         cand_id = "gpu_try_720p"
                         action = {"type": "fastgrid", "value": 720}

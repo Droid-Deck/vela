@@ -1,13 +1,11 @@
 #!/bin/sh
-# Builds the Vela NPU system part, package 37: the systemd system extension vela-npu-sysext-37.raw (Vela v0.22.0).
-# Changes vs package 36:
-#   - Graphs: 0-spill 100% O=3 across v73/v79/v81; added RIFE v4.15-lite 288/256/224 b23, algebraic-split RIFE v4.25-lite b34,
-#     and 4+1 zero-spill 16:10/1440p CuNNy 4x32/8x32 graphs; deduplicated legacy RIFE bins via relative symlinks (symlinks.txt).
-#   - Daemon: RT scheduling (no sched_yield), cDSP SSR exit-75 recovery, rootless /run/vela-npu/diag ring, Auto/Eco/Perf power modes.
+# Builds the Vela NPU system part, package 38: the systemd system extension vela-npu-sysext-38.raw (Vela v0.24.0).
+# Changes vs package 37:
+#   - Daemon: adaptive 3-tier inter-frame HMX sleep (PR #16 clean-ABI/library surface + fast-exit hardening).
 # Reproducible: fixed SOURCE_DATE_EPOCH, all-root, no xattrs, 1 thread (two builds give the same sha256).
 set -e
 umask 022
-VER=37
+VER=38
 EPOCH=1761955200   # 2025-11-01 00:00 UTC
 SYSLIB=/usr/lib64/vela-npu
 dnf -y -q install squashfs-tools patchelf binutils >/dev/null 2>&1 || true

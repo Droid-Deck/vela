@@ -120,6 +120,8 @@ PROFILES = {
     "1448440": {"name": "Wo Long: Fallen Dynasty", "ini": {("Spoofing", "Dxgi"): "false"}},
     # Shadow of the Tomb Raider: avoid DXGI spoofing crash on Adreno 830 (VELA-HQUUFL).
     "750920": {"name": "Shadow of the Tomb Raider", "ini": {("Spoofing", "Dxgi"): "false"}},
+    # Red Dead Redemption 2: report 8 GB Vulkan VRAM so the Graphics menu does not block changes on handheld unified RAM.
+    "1174180": {"name": "Red Dead Redemption 2", "ini": {("Spoofing", "VulkanVRAM"): "8"}},
 }
 
 
@@ -140,6 +142,8 @@ EXES = {
     "caravansandwitch-wingdk-shipping.exe": "1582650",
     "wolong.exe": "1448440",
     "sottr.exe": "750920",
+    "rdr2.exe": "1174180",
+    "playrdr2.exe": "1174180",
 }
 _SHORTCUTS = {}  # shortcut appid -> the Steam appid whose profile it uses (set by every scan of the shortcut)
 

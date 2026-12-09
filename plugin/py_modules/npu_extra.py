@@ -880,6 +880,11 @@ class NpuExtra:
                 "VELA_NPUFG_ASYNC=1",
                 f"VELA_FG_QUALITY={fq}",
             ])
+            if isinstance(self.chip, dict) and (
+                self.chip.get("npu_graphs") in ("v79", "v81")
+                or str(self.chip.get("soc") or "").upper() in ("SM8750", "SM8850")
+            ):
+                out.append("VELA_FG_HIGH_HTP=1")
             m = normalize_fg_mult(fg_mult)
             if m == "auto":
                 out.append("VELA_FG_MULT=auto")

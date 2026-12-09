@@ -315,6 +315,22 @@ class Npu:
         self._svc = None
         self._svc_at = 0.0
         self._unit_err_logged = None
+        self._runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid() if hasattr(os, 'getuid') else 1000}"
+
+    def _selfcheck_disabled(self, install_mode):
+        """Return True when fsr4npud intentionally exited 4 after failing hardware accuracy self-check (e.g. QCS8550 HMX defect)."""
+        if install_mode == "user":
+            diag = os.path.join(self._runtime_dir, "vela-npu", "diag", "status.json")
+        else:
+            diag = "/run/vela-npu/diag/status.json"
+        try:
+            with open(diag, encoding="utf-8", errors="replace") as f:
+                data = json.load(f)
+            if "self-check exit 4" in str(data.get("last_error") or ""):
+                return True
+        except (OSError, ValueError, TypeError):
+            pass
+        return False
 
     # -- the service: installed / running, cached (the panel asks on every refresh)
 
@@ -339,7 +355,8 @@ class Npu:
             state = "active" if running else self._unit_state(pkg14, user=(install_mode == "user")) if installed else None
             chip_supported = self.chip is None or bool(self.chip.get("npu") or self.chip.get("fsr4"))
             cdsp_missing = (not running) and chip_supported and not cdsp_present(self._cdsp_nodes)
-            reason = "no_cdsp" if cdsp_missing else None
+            selfcheck_failed = (not running) and (not cdsp_missing) and (state == "failed") and self._selfcheck_disabled(install_mode)
+            reason = "no_cdsp" if cdsp_missing else ("selfcheck_failed" if selfcheck_failed else None)
             qnn_ok = (
                 running
                 or (install_mode == "user" and bool(self._user_lib_dir and os.path.isfile(os.path.join(self._user_lib_dir, QNN_LIB))))
@@ -347,7 +364,7 @@ class Npu:
             )
             self._svc = {"installed": installed, "running": running, "unit_state": state,
                          "install_mode": install_mode,
-                         "cdsp_missing": cdsp_missing, "reason": reason,
+                         "cdsp_missing": cdsp_missing, "selfcheck_failed": selfcheck_failed, "reason": reason,
                          "qnn": qnn_ok,
                          "full_running": (FULL_SOCKET in socks) or (K1H_SOCKET in socks),
                          "k1h_running": K1H_SOCKET in socks,

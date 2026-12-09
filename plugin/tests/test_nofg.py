@@ -1,5 +1,5 @@
 """NOFG (owner 2026-11-15: «Выпиливай генерацию кадров. Мы позиционируем себя только на замены апскейлеров в играх и что бы они
-работали в нпу»): the real backend (main.Plugin on the bench's fake console, bench/fake_console.py) after an update from an older Vela that
+работали в нпу»): the real backend (main.Plugin on a self-contained temp console) after an update from an older Vela that
 left frame generation (the lp0 layer) in games. The older builds' own modules write their states (tests/prev_build.py). One case per point:
   A  a game without an upscaler input with AMD frame generation alone, closed: the plugin start moves the layer manifest aside (not
      deleted) and gives the live file back; the panel's launch_fix gives Steam's options back byte for byte; the game ends fully Off
@@ -17,25 +17,134 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-sys.path.insert(0, os.path.join(ROOT, "bench"))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "py_modules"))
 sys.path.insert(0, HERE)
-import fake_console as fc  # noqa: E402
-
-main, profiles, presets = fc.load()
-import launchopts  # noqa: E402
-import nofg  # noqa: E402
-import sgsr3  # noqa: E402
-import prev_build  # noqa: E402
 
 ANY, ML = "9000009", "1363080"
 OWNER = "DXVK_CONFIG=dxgi.maxFrameRate=60 MANGOHUD=1 %command% -novid"
 FG_TOKEN = re.compile(r"^(LP0_|LP_|TUP_LOG|OPTI_SGSRFG|TU_AUTOTUNE)")
 fails, checks = [], 0
+
+tmp = tempfile.mkdtemp(prefix="nofg_")
+
+
+def _write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    mode = "wb" if isinstance(data, bytes) else "w"
+    kw = {} if isinstance(data, bytes) else {"encoding": "utf-8", "newline": ""}
+    with open(path, mode, **kw) as f:
+        f.write(data)
+
+
+def _setup_console_env(root_dir):
+    home = os.path.join(root_dir, "home")
+    settings = os.path.join(root_dir, "settings")
+    assets = os.path.join(root_dir, "assets")
+    live_dir = os.path.join(root_dir, "vela-live")
+    steam = os.path.join(home, ".local", "share", "Steam")
+    os.makedirs(settings, exist_ok=True)
+    os.makedirs(live_dir, exist_ok=True)
+    _write(os.path.join(steam, "steamapps", "libraryfolders.vdf"),
+           '"libraryfolders"\n{\n "0"\n {\n  "path" "%s"\n }\n}\n' % steam)
+    _write(os.path.join(steam, "steamapps", f"appmanifest_{ANY}.acf"),
+           f'"AppState"\n{{\n "appid" "{ANY}"\n "name" "AnyNoUp"\n "installdir" "AnyNoUp"\n}}\n')
+    _write(os.path.join(steam, "steamapps", f"appmanifest_{ML}.acf"),
+           f'"AppState"\n{{\n "appid" "{ML}"\n "name" "ManorLords"\n "installdir" "ManorLords"\n}}\n')
+    any_root = os.path.join(steam, "steamapps", "common", "AnyNoUp")
+    ml_root = os.path.join(steam, "steamapps", "common", "ManorLords")
+    _write(os.path.join(any_root, "Binaries", "Win64", "AnyNoUp-Win64-Shipping.exe"), b"x" * 200000 + b"d3d12.dll")
+    _write(os.path.join(ml_root, "ManorLords", "Binaries", "Win64", "ManorLords-Win64-Shipping.exe"), b"x" * 200000 + b"d3d12.dll")
+    _write(os.path.join(ml_root, "Engine", "Plugins", "Runtime", "Nvidia", "DLSS", "Binaries", "ThirdParty", "Win64", "nvngx_dlss.dll"), b"d")
+    if not os.path.isdir(assets):
+        shutil.copytree(os.path.join(ROOT, "assets"), assets)
+        for rel in ("OptiScaler.dll", "OptiPatcher.asi", "amd_fidelityfx_upscaler_vk.dll", "amd_fidelityfx_dx12.dll"):
+            p = os.path.join(assets, "sgsr3", rel)
+            if not os.path.isfile(p):
+                _write(p, b"fake " + rel.encode())
+        npu_so = os.path.join(assets, "npu", "libVkLayer_VELA_npu.so")
+        if not os.path.isfile(npu_so):
+            _write(npu_so, b"ELF")
+    return home, settings, assets, live_dir
+
+
+dk = types.ModuleType("decky")
+EXCEPTIONS = []
+dk.logger = types.SimpleNamespace(
+    info=lambda *a: None,
+    warning=lambda *a: None,
+    error=lambda *a: None,
+    exception=lambda *a: EXCEPTIONS.append(a),
+)
+home0, settings0, assets0, live0 = _setup_console_env(os.path.join(tmp, "init"))
+dk.DECKY_USER_HOME = home0
+dk.DECKY_PLUGIN_SETTINGS_DIR = settings0
+dk.DECKY_PLUGIN_LOG_DIR = os.path.join(tmp, "logs")
+sys.modules["decky"] = dk
+
+import device  # noqa: E402
+import gameutil  # noqa: E402
+import launchopts  # noqa: E402
+import live as live_mod  # noqa: E402
+import main  # noqa: E402
+import nofg  # noqa: E402
+import presets  # noqa: E402
+import sgsr3  # noqa: E402
+import prev_build  # noqa: E402
+
+
+class Harness:
+    def __init__(self, root_dir):
+        self.home, self.settings, self.assets, self.live_dir = _setup_console_env(root_dir)
+        self.running = set()
+        self.exceptions = EXCEPTIONS
+        self.plugin = None
+        self._orig_wrap = main.velakit.wrapper_supported
+
+    def set_running(self, appid, flag):
+        if flag:
+            self.running.add(str(appid))
+        else:
+            self.running.discard(str(appid))
+
+    async def start(self):
+        dk.DECKY_USER_HOME = self.home
+        dk.DECKY_PLUGIN_SETTINGS_DIR = self.settings
+        main.ASSETS = self.assets
+        live_mod.TMP_DIR = self.live_dir
+        nofg.LIVE_DIR = self.live_dir
+        gameutil.running_appids = lambda proc="/proc": set(self.running)
+        gameutil.is_running = lambda appid, proc="/proc": str(appid) in self.running
+        gameutil.proc_snapshot = lambda want_started=(), proc="/proc": (
+            set(self.running),
+            {str(a): 1000.0 for a in want_started if str(a) in self.running},
+        )
+        main.velakit.wrapper_supported = lambda *a, **k: False
+        main.velakit.install_launcher = lambda *a, **k: None
+        main.device.detect = lambda *a, **k: {"soc": "SM8550", "machine": "RP6"}
+        main.device.detect_os = lambda *a, **k: {
+            "is_armada": True, "os_name": "ArmadaOS", "build_date": 20261205,
+            "build_str": "20261205", "mesa": "26.3.1", "mesa_tuple": (26, 3, 1),
+        }
+        self.plugin = main.Plugin()
+        await self.plugin._main()
+        # Stub out real systemctl/proc scans from npu while keeping layer/service state predictable
+        self.plugin.npu.service = lambda fresh=False: {"installed": True, "running": True, "unit_state": "active", "anf_graphs": []}
+
+    def stop_loops(self):
+        if not self.plugin:
+            return
+        for attr in ("loop", "cpu_loop", "update_loop"):
+            t = getattr(self.plugin, attr, None)
+            if t is not None and not t.done():
+                t.cancel()
 
 
 def check(what, cond):
@@ -54,11 +163,6 @@ def fg_in(opts):
     return [t for t in W(opts) if FG_TOKEN.match(t)]
 
 
-tmp = tempfile.mkdtemp(prefix="nofg_")
-games = {a: g for a, g in fc.all_games(profiles.PROFILES).items() if a in (ANY, ML)}
-template = fc.build_template(os.path.join(tmp, "library"), games)
-
-
 def live(P, appid):
     try:
         with open(P.nofg.live_path(appid), encoding="utf-8", newline="") as f:
@@ -72,7 +176,6 @@ def manifest(P):
 
 
 async def restart(con):
-    """An update to this build: Decky starts the plugin again (its _main) on the same console."""
     con.stop_loops()
     await con.start()
     con.stop_loops()
@@ -80,7 +183,7 @@ async def restart(con):
 
 
 async def go():
-    con = fc.Console(os.path.join(tmp, "c1"), template, "v73", "pkg16", anypack=False)
+    con = Harness(os.path.join(tmp, "c1"))
     await con.start()
     con.stop_loops()
     P = con.plugin
@@ -157,9 +260,9 @@ async def go():
     os.makedirs(P.nofg.layer_dir, exist_ok=True)
     with open(manifest(P), "w", encoding="utf-8") as f:
         json.dump(other, f)
-    old = prev_build.of_plugin(P).fg_only(ANY, OWNER, "amd")["launch_options"]  # writes ours over it (an older build did that)
+    old = prev_build.of_plugin(P).fg_only(ANY, OWNER, "amd")["launch_options"]
     with open(manifest(P), "w", encoding="utf-8") as f:
-        json.dump(other, f)  # and the bench put its own back
+        json.dump(other, f)
     with open(P.nofg.live_path(ANY), "a", encoding="utf-8", newline="") as f:
         f.write("bench=1\n")
     P = await restart(con)

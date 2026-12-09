@@ -411,5 +411,16 @@
   "npu_upd.errService": "Could not start the NPU service.",
   "npu_upd.errCheck": "The new NPU package did not pass its startup check.",
   "npu_upd.switchUser": "Switch to Password-Free NPU",
-  "warn.armada_game_tweaks": "Armada game tweaks are overriding graphics launch settings for this game and may conflict with Vela."
+  "warn.armada_game_tweaks": "Armada game tweaks are overriding graphics launch settings for this game and may conflict with Vela.",
+  "hint.npu_selfcheck_off": "NPU self-check failed on this device — running on GPU instead.",
+  "hint.vulkan_try_dx12": "Running on Vulkan — switch to DirectX 12 in the game's settings or launch options for full FSR 4 support.",
+  "hint.vulkan_no_dlss_dx12": "Running on Vulkan without DLSS — switch to DirectX 12 in the game's settings for FSR 4.",
+  "npu_reason.selfcheck_failed": "NPU self-check failed on this device — running on GPU",
+  "sys.npuGpuFallback": "GPU fallback",
+  "sys.npuSelfcheckNote": "NPU self-check did not pass on this device. Vela automatically disabled the NPU and uses the GPU instead.",
+  "sys.outdatedOs": "Outdated system ({os}, Mesa {mesa}) — update ArmadaOS for best compatibility and NPU support.",
+  "sys.outdatedOsNoMesa": "Outdated system ({os}) — update ArmadaOS for best compatibility and NPU support.",
+  "warn.llvmpipe_env": "Software rendering (llvmpipe) is forced in launch options — remove LIBGL_ALWAYS_SOFTWARE or MESA_LOADER_DRIVER_OVERRIDE.",
+  "warn.llvmpipe_gpu": "Game fell back to software rendering (llvmpipe) — check your OS/Mesa driver update.",
+  "warn.adapter_index": "Game graphics config points to a non-default GPU adapterIndex — reset it to 0 if graphics settings reset."
 }

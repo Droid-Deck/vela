@@ -7,11 +7,11 @@
 # /vela_assets = vela_assets (only its fsr411/ is used), /prv = this folder.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive SOURCE_DATE_EPOCH=1793577600
-apt-get update -qq >/dev/null
+apt-get update -qq -o Acquire::ForceIPv4=true >/dev/null
 MV=13.2.0-6ubuntu1+26.1   # the mingw-w64 GCC 13 packages of Ubuntu 24.04 (noble)
-apt-get install -y -qq g++-mingw-w64-x86-64-posix=$MV gcc-mingw-w64-x86-64-posix=$MV gcc-mingw-w64-x86-64-posix-runtime=$MV \
+apt-get install -y -qq -o Acquire::ForceIPv4=true g++-mingw-w64-x86-64-posix=$MV gcc-mingw-w64-x86-64-posix=$MV gcc-mingw-w64-x86-64-posix-runtime=$MV \
   gcc-mingw-w64-base=$MV binutils-mingw-w64-x86-64=2.41.90.20240122-1ubuntu1+11.4 mingw-w64-x86-64-dev=11.0.1-3build1 \
-  mingw-w64-common=11.0.1-3build1 zstd=1.5.5+dfsg2-2build1.1 python3 libvulkan-dev git >/dev/null
+  mingw-w64-common=11.0.1-3build1 zstd python3 libvulkan-dev git >/dev/null
 update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix >/dev/null 2>&1 || true
 update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix >/dev/null 2>&1 || true
 x86_64-w64-mingw32-g++ --version | head -1; dpkg -l | grep -E "mingw-w64|zstd " | awk '{print $2, $3}'

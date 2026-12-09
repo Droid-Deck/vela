@@ -2278,7 +2278,7 @@ static void presenterLoop(FgSwapState* s) {
     int decH = usedFused ? (int)s->fusedWtH : (int)s->s3H;
     uint32_t hudW = (s->W + 1u) >> 1, hudH = (s->H + 1u) >> 1;
 
-    auto recordDecode = [&](int o, VkCommandBuffer cb, float tFrac, bool usePrevFl, bool transitionHud) {
+    auto recordDecode = [&](int o, VkCommandBuffer cb, float decT, float splatT, bool usePrevFl, bool transitionHud, bool isMultiT) {
       VkImage wtDst = (usedFused && s->weightsFusedImg[o]) ? s->weightsFusedImg[o] : s->weightsImg[o];
       bool doSplat = (!skipS1 && !isCut && usedFused && s->useSplatFlow && s->pSplatFlow != VK_NULL_HANDLE);
       bool skipCutSplat = (!skipS1 && isCut && usedFused && s->useSplatFlow);
@@ -2342,7 +2342,7 @@ static void presenterLoop(FgSwapState* s) {
         int decS1W = usedFused ? (int)s->fusedS1W : 240;
         int decS1H = usedFused ? (int)s->fusedS1H : 135;
         struct { int outW, outH, isHdrFloat, s1W, s1H, usePrevFlow; float t; } pcDec1{
-          (int)s->W, (int)s->H, s->isHdrFloat, decS1W, decS1H, (usePrevFl && !isCut) ? 1 : 0, tFrac
+          (int)s->W, (int)s->H, s->isHdrFloat, decS1W, decS1H, (usePrevFl && !isCut) ? 1 : 0, decT
         };
         d->cmdPushConst(cb, s->plDecS1, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcDec1), &pcDec1);
         d->cmdDispatch(cb, (480 + 15) / 16, (270 + 15) / 16, 1);
@@ -2351,7 +2351,8 @@ static void presenterLoop(FgSwapState* s) {
       if (isRife && s->pDecRife) {
         d->cmdBindPipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pDecRife);
         d->cmdBindDs(cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->plDecRife, 0, 1, &s->dsDecS3Fused[o], 0, nullptr);
-        struct { int s3W, s3H, isU8; float maskK; } pcDec{decW, decH, 1, s->fusedIsRife415 ? 1.733f : 1.0f};
+        float maskK = (s->fusedIsRife415 && !isMultiT) ? 1.733f : 1.0f;
+        struct { int s3W, s3H, isU8; float maskK; } pcDec{decW, decH, 1, maskK};
         d->cmdPushConst(cb, s->plDecRife, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcDec), &pcDec);
         d->cmdDispatch(cb, (((uint32_t)decW >> 2) + 15u) / 16u, ((uint32_t)decH + 7u) / 8u, 1);
       } else {
@@ -2366,8 +2367,8 @@ static void presenterLoop(FgSwapState* s) {
       }
 
       if (doSplat) {
-        /* FrameGen 2.4: Fused decode_mlfi_s1 + splat_flow Mode 1 + SplatAtT (tFrac) + RIFE OOB-only occ! */
-        struct { int mode, flags, outW, outH; float t; } pcSp{0, isRife ? 1 : 0, (int)s->W, (int)s->H, tFrac};
+        /* FrameGen 2.4: Fused decode_mlfi_s1 (t=0.5) + splat_flow Mode 1 + SplatAtT (splatT) + RIFE OOB-only occ! */
+        struct { int mode, flags, outW, outH; float t; } pcSp{0, isRife ? 1 : 0, (int)s->W, (int)s->H, splatT};
         VkMemoryBarrier spBar{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
         uint32_t spGx2 = (240u + 15u) / 16u, spGy2 = (135u + 15u) / 16u;
@@ -2500,7 +2501,7 @@ static void presenterLoop(FgSwapState* s) {
     };
 
     auto recordPresWarpTarget = [&](int o, VkCommandBuffer cb, uint32_t qb, bool doProfWarp,
-                                    uint32_t dstIdx, float tFrac, bool markProf, bool updHud, bool nativeT,
+                                    uint32_t dstIdx, float tFrac, bool markProf, bool updHud, bool flowNativeT, bool weightsNativeT,
                                     bool forceCutCopy = false, bool passResetHud = false, bool useGmSlot = false) {
       bool doDir = s->canDirectWarp && dstIdx < s->realViews.size();
       bool effCut = isCut || forceCutCopy;
@@ -2511,10 +2512,10 @@ static void presenterLoop(FgSwapState* s) {
         (int)s->W, (int)s->H, doDir ? s->swapRB : s->swapRBGen,
         (effCut ? 1 : 0) | (s->isHdrFloat ? 2 : 0) | (hasGm ? 4 : 0) | (s->hudGuardEnabled ? 8 : 0) |
         (updHud ? 16 : 0) | (passResetHud ? 32 : 0) | (isUnbiased ? 64 : 0) | (isRife ? 128 : 0) |
-        (nativeT ? 256 : 0) | (useSplatOcc ? 512 : 0) | ((s->isPq && !s->isHdrFloat) ? 1024 : 0),
+        (weightsNativeT ? 256 : 0) | (useSplatOcc ? 512 : 0) | ((s->isPq && !s->isHdrFloat) ? 1024 : 0),
         tFrac, effMvW, effMvH
       };
-      bool is3xSpec = (!nativeT) && (fabsf(tFrac - 0.5f) > 0.01f);
+      bool is3xSpec = (!flowNativeT) && (fabsf(tFrac - 0.5f) > 0.01f);
       VkPipeline warpPipe = getWarpPipeline(d, s, isRife, hasGm, isUnbiased, s->hudGuardEnabled, is3xSpec);
       if (doDir) {
         imgBar(d, cb, s->realImgs[dstIdx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
@@ -2569,6 +2570,7 @@ static void presenterLoop(FgSwapState* s) {
     int pidTargetK = (nGen >= 2 && s->baseFpsCap == 0) ? (nGen - 1) : 0;
     bool pidAttached = false;
     int effOutMult = fracActive ? std::clamp(job.fracK, 1, 4) : (nGen + 1);
+    int lastWarpO = o0;
     for (int k = 0; k < nGen && canWarp; k++) {
       int o = (k == 0) ? o0 : (doPingPong ? s->subOutParity : o0);
       double s3PassMs = (k == 0) ? s3Pass0Ms : 0.0;
@@ -2668,8 +2670,7 @@ static void presenterLoop(FgSwapState* s) {
         }
       }
       double acqMs = isInPlaceReal ? 0.0 : (now_ms() - a0);
-      /* B4 fg_2x fix: release pack slot AFTER k==0 genIdx acquire so app cannot steal the free swapchain image before presThread! */
-      if (k == 0 && !doRifeMultiPass) releasePackSlot();
+      /* Wait until all sub-frames finish referencing histImg/lumaPyrImg before releasing pack slot (prevents 3x/4x hist clobber race). */
       if (!isInPlaceReal) {
         if ((ar == VK_ERROR_OUT_OF_DATE_KHR && !isHarmlessUpscaledOod(d, s, ar)) ||
             ar == VK_ERROR_SURFACE_LOST_KHR || ar == VK_ERROR_DEVICE_LOST) {
@@ -2695,10 +2696,11 @@ static void presenterLoop(FgSwapState* s) {
         d->cmdResetQueryPool(cb, s->qpool, qb, 4);
         d->cmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->qpool, qb + 0);
       }
+      bool isMultiT = (nGen > 1 || fabsf(tTab[0] - 0.5f) > 0.01f);
       if (doDecode) {
-        // SplatAtT passes target tTab[k] into splat_flow Mode 2+3 while decode_mlfi_s1 decodes raw t=0.5 RIFE flow!
-        float decT = (isRife && (doRifeMultiPass || doSplatFrame)) ? tTab[k] : 0.5f;
-        recordDecode(o, cb, decT, (k == 0) ? s->flowValid : false, (k == 0));
+        float decT = (isRife && doRifeMultiPass) ? tTab[k] : 0.5f;
+        float splatT = (isRife && (doRifeMultiPass || doSplatFrame)) ? tTab[k] : 0.5f;
+        recordDecode(o, cb, decT, splatT, (k == 0) ? s->flowValid : false, (k == 0), isMultiT);
       } else if (doSplatNextT) {
         recordSplatAtT(o, cb, tTab[k]);
       } else if (k == 1 && doGmPingPong) {
@@ -2787,9 +2789,10 @@ static void presenterLoop(FgSwapState* s) {
         d->cmdBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                       0, 0, nullptr, 0, nullptr, 2, gmSlPost);
       }
-      bool passNativeT = (isRife && ((nGen == 1 && fabsf(tTab[k] - 0.5f) <= 0.01f) || doRifeMultiPass || doSplatFrame)) || doGmSub;
+      bool flowNativeT = (isRife && ((nGen == 1 && fabsf(tTab[k] - 0.5f) <= 0.01f) || doRifeMultiPass || doSplatFrame)) || doGmSub;
+      bool weightsNativeT = (isRife && ((nGen == 1 && fabsf(tTab[k] - 0.5f) <= 0.01f) || doRifeMultiPass));
       bool passResetHud = (k == 0) ? doResetHud : false;
-      recordPresWarpTarget(o, cb, qb, doProfWarp, dstImgIdx, tTab[k], (k == 0), (k == 0) ? doUpdHud : false, passNativeT, false, passResetHud, useGmSlot);
+      recordPresWarpTarget(o, cb, qb, doProfWarp, dstImgIdx, tTab[k], (k == 0), (k == 0) ? doUpdHud : false, flowNativeT, weightsNativeT, false, passResetHud, useGmSlot);
       if (doPingPong && k == 1 && d->cmdCopyImage && s->hudGuardEnabled) {
         /* 3x & 4x MFG HUD parity sync: copy fresh k=0 hudMaskImg[o^1] -> hudMaskImg[o] (~15us) so both
          * 4x k=2 (o=o0) and Frame N+1 k=0 always read Frame N's fresh HUD mask! */
@@ -2889,7 +2892,11 @@ static void presenterLoop(FgSwapState* s) {
         }
       }
       s->outCv.notify_all();
+      lastWarpO = o;
       genSent++;
+    }
+    if (genSent > 0 && s->useDedicatedWarpQ && d->warpQ != VK_NULL_HANDLE && d->warpQ != q) {
+      d->waitFences(d->dev, 1, &s->fenceWarp[lastWarpO], VK_TRUE, 200000000ULL);
     }
     releasePackSlot();
 
@@ -2952,6 +2959,55 @@ static inline bool isPresentTimingVrr(uint64_t refreshDuration, uint64_t refresh
   return (refreshDuration > 0ULL && refreshInterval < refreshDuration);
 }
 
+static void probePresentTimingDomains(DevData* d, FgSwapState* s) {
+  if (!d || !s || !s->useHwPresentTime || !d->getSwapchainTimeDomainPropertiesEXT || s->sc == VK_NULL_HANDLE) return;
+  VelaSwapchainTimeDomainPropsEXT tdProps{kStSwapchainTimeDomainPropsExt, nullptr, 0, nullptr, nullptr};
+  uint64_t tdCtr = 0;
+  if (d->getSwapchainTimeDomainPropertiesEXT(d->dev, s->sc, &tdProps, &tdCtr) != VK_SUCCESS || tdProps.timeDomainCount == 0) return;
+  uint32_t cnt = std::min<uint32_t>(tdProps.timeDomainCount, 16u);
+  uint32_t doms[16]{};
+  uint64_t domIds[16]{};
+  tdProps.timeDomainCount = cnt;
+  tdProps.pTimeDomains = doms;
+  tdProps.pTimeDomainIds = domIds;
+  if (d->getSwapchainTimeDomainPropertiesEXT(d->dev, s->sc, &tdProps, &tdCtr) != VK_SUCCESS) return;
+  bool foundMono = false, foundLocal = false;
+  for (uint32_t ti = 0; ti < tdProps.timeDomainCount; ti++) {
+    if (doms[ti] == kVelaTimeDomainClockMonotonicKhr) {
+      s->ptTimeDomainId = domIds[ti];
+      s->ptDomainIsMonotonic = true;
+      foundMono = true;
+      break;
+    }
+    if (!foundLocal && (doms[ti] == kVelaTimeDomainPresentStageLocalExt || doms[ti] == kVelaTimeDomainSwapchainLocalExt)) {
+      s->ptTimeDomainId = domIds[ti];
+      foundLocal = true;
+    }
+  }
+  if (!foundMono && !foundLocal && tdProps.timeDomainCount > 0) {
+    s->ptTimeDomainId = domIds[0];
+  }
+}
+
+static bool isSrStackedActive() {
+  if (getenv("VELA_FG_HIGH_HTP") && atoi(getenv("VELA_FG_HIGH_HTP")) != 0) return false;
+  if (getenv("VELA_FSR4_ENABLE") && atoi(getenv("VELA_FSR4_ENABLE")) != 0) return true;
+  const char* lf = getenv("VELA_NPUSR_LIVE_FILE");
+  if (!lf || !lf[0]) return false;
+  FILE* f = fopen(lf, "r");
+  if (!f) return true;
+  char buf[256];
+  bool active = true;
+  while (fgets(buf, sizeof(buf), f)) {
+    if (!strncmp(buf, "sr=", 3)) {
+      active = (strncmp(buf + 3, "off", 3) != 0);
+      break;
+    }
+  }
+  fclose(f);
+  return active;
+}
+
 static void outPresenterLoop(FgSwapState* s) {
   pinWorkerOffPrime();
   prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0);
@@ -2983,6 +3039,9 @@ static void outPresenterLoop(FgSwapState* s) {
           if (d->getSwapchainTimingPropertiesEXT(d->dev, s->sc, &tp, &tpCtr) == VK_SUCCESS &&
               tp.refreshDuration >= 2000000ULL && tp.refreshDuration <= 50000000ULL) {
             s->presentTimingActive = true;
+            if (!s->ptDomainIsMonotonic && s->useHwPresentTime && d->getSwapchainTimeDomainPropertiesEXT) {
+              probePresentTimingDomains(d, s);
+            }
             if (tp.refreshDuration != s->refreshDurationNs) {
               s->refreshDurationNs = tp.refreshDuration;
               s->obsRefreshNs = 0;
@@ -3039,11 +3098,12 @@ static void outPresenterLoop(FgSwapState* s) {
               for (int j = 0; j < 5; j++) tmp[j] = s->obsWin[j];
               std::sort(tmp, tmp + 5);
               uint64_t med = tmp[2];
+              uint64_t p20 = tmp[1];
               if (s->obsRefreshNs == 0) {
                 s->obsRefreshNs = med;
                 s->obsHigherCnt = 0;
-              } else if (med + 1500000ULL < s->obsRefreshNs) {
-                s->obsRefreshNs = (s->obsRefreshNs * 3ULL + med) / 4ULL;
+              } else if (p20 + 1500000ULL < s->obsRefreshNs) {
+                s->obsRefreshNs = (s->obsRefreshNs * 3ULL + p20) / 4ULL;
                 s->obsHigherCnt = 0;
               } else if (med <= s->obsRefreshNs + 1500000ULL) {
                 s->obsRefreshNs = (s->obsRefreshNs * 7ULL + med) / 8ULL;
@@ -3058,15 +3118,17 @@ static void outPresenterLoop(FgSwapState* s) {
             }
           }
           /* VRR detection fallback (when refreshInterval == 0 and not confirmed fixed-refresh): off-grid inter-present deltas > 0.6ms */
-          if (s->vrrEnvOverride < 0 && !s->vrrNativeRefreshInterval && !s->fixedRefreshConfirmed && delta >= 4000000ULL && delta <= 50000000ULL) {
+          if (s->vrrEnvOverride < 0 && !s->vrrNativeRefreshInterval && !s->fixedRefreshConfirmed &&
+              s->obsWinCnt >= 5 && delta >= 4000000ULL && delta <= 50000000ULL) {
             uint64_t gridR = (s->refreshDurationNs >= 2000000ULL && s->refreshDurationNs <= 50000000ULL)
                              ? s->refreshDurationNs : 8333333ULL;
             if (s->obsRefreshNs >= 5000000ULL && (double)s->obsRefreshNs < (double)gridR * 0.80) {
               gridR = s->obsRefreshNs;
             }
+            bool isHalfHarmonic = (gridR >= 10000000ULL && llabs((long long)delta - (long long)(gridR / 2ULL)) <= 600000LL);
             uint64_t remGrid = delta % gridR;
             uint64_t offGrid = std::min(remGrid, gridR - remGrid);
-            if (offGrid > 600000ULL) {
+            if (offGrid > 600000ULL && !isHalfHarmonic) {
               s->vrrDevCnt++;
               s->vrrGridCnt = 0;
               if (s->vrrDevCnt >= 6 && !s->vrrDetected) {
@@ -3478,8 +3540,11 @@ static double waitPresSlotFree(FgSwapState* s, int slot) {
   std::unique_lock<std::mutex> lk(s->presMu);
   int maxQueuedReal = std::clamp((int)s->realImgs.size() - 4, 1, s->packRingDepth);
   int cap = std::clamp(maxQueuedReal, 1, FgSwapState::kPresQCap);
-  if (!s->presSlotBusy[slot] && s->presCnt < cap) return 0.0;
-  s->presCv.wait(lk, [&] { return s->presStop || (!s->presSlotBusy[slot] && s->presCnt < cap); });
+  auto slotAndHistFree = [&]() {
+    return !s->presSlotBusy[slot] && s->presCnt < cap && (s->presCnt + (s->presBusy ? 1 : 0) < 3);
+  };
+  if (slotAndHistFree()) return 0.0;
+  s->presCv.wait(lk, [&] { return s->presStop || slotAndHistFree(); });
   return now_ms() - t0;
 }
 
@@ -4779,7 +4844,7 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
                  (getenv("STEAM_GAMESCOPE_VRR") && atoi(getenv("STEAM_GAMESCOPE_VRR")) != 0) ||
                  (getenv("ENABLE_GAMESCOPE_VRR") && atoi(getenv("ENABLE_GAMESCOPE_VRR")) != 0);
     s->vrrDetected = gsVrr;
-    s->vrrEnvForced = gsVrr;
+    s->vrrEnvForced = false;
   }
   s->vrrDevCnt = 0;
   s->vrrGridCnt = 0;
@@ -4819,12 +4884,12 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
     }
     if (cp >= 0) s->baseFpsCap = cp;
   }
+  if (s->targetFps > 0 && s->baseFpsCap > 0) s->baseFpsCap = 0;
   s->appliedLive1FrameOpt = s->live1FrameOpt;
 
   if (s->liveFgQuality >= 0 && s->liveFgQuality <= 3) wantQualityTier = s->liveFgQuality;
-  /* Auto-select Ultra-Fast 224x128 b23 (~2.15 ms) when stacked with FSR 4 NPU + 3x/4x or Target FPS >= 90! */
-  bool srStacked = (getenv("VELA_FSR4_ENABLE") && atoi(getenv("VELA_FSR4_ENABLE")) != 0) ||
-                   (getenv("VELA_NPUSR_LIVE_FILE") && getenv("VELA_NPUSR_LIVE_FILE")[0] != '\0');
+  /* Auto-select Ultra-Fast 224x128 b23 (~2.15 ms) on slower chips when stacked with FSR 4 / NPU SR + 3x/4x or Target FPS >= 90! */
+  bool srStacked = isSrStackedActive();
   bool autoStacked224 = (wantQualityTier == 3) ||
                         (srStacked && wantQualityTier == 1 && (s->fgMult >= 3 || s->autoMult || s->targetFps >= 90));
   if (autoStacked224) wantQualityTier = 3;
@@ -5127,7 +5192,7 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
   uint32_t hudW = (s->W + 1u) >> 1, hudH = (s->H + 1u) >> 1;
   /* FrameGen 2.2: disable splat_flow in Fast quality mode (-0.45..-0.75 ms GPU), keep in Quality mode (env overrides!) */
   const char* splatEnv = getenv("VELA_NPUFG_SPLAT_FLOW");
-  bool wantSplatFlow = splatEnv ? (atoi(splatEnv) != 0) : (!wantFusedFast);
+  bool wantSplatFlow = splatEnv ? (atoi(splatEnv) != 0) : (!wantFusedFast || s->fgMult >= 3 || s->autoMult || s->targetFps > 0);
   s->useSplatFlow = s->hasFusedNpu && (s->fusedIsRife || s->fusedIsU8) && wantSplatFlow;
   if (s->useSplatFlow) {
     if (!createImg2D(d, 480, 270, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
@@ -5731,36 +5796,7 @@ static bool initFgNpu(DevData* d, FgSwapState* s, bool allowShortWait = true) {
           s->vrrDetected = false;
         }
       }
-      if (s->useHwPresentTime && d->getSwapchainTimeDomainPropertiesEXT) {
-        VelaSwapchainTimeDomainPropsEXT tdProps{kStSwapchainTimeDomainPropsExt, nullptr, 0, nullptr, nullptr};
-        uint64_t tdCtr = 0;
-        if (d->getSwapchainTimeDomainPropertiesEXT(d->dev, s->sc, &tdProps, &tdCtr) == VK_SUCCESS && tdProps.timeDomainCount > 0) {
-          uint32_t cnt = std::min<uint32_t>(tdProps.timeDomainCount, 16u);
-          uint32_t doms[16]{};
-          uint64_t domIds[16]{};
-          tdProps.timeDomainCount = cnt;
-          tdProps.pTimeDomains = doms;
-          tdProps.pTimeDomainIds = domIds;
-          if (d->getSwapchainTimeDomainPropertiesEXT(d->dev, s->sc, &tdProps, &tdCtr) == VK_SUCCESS) {
-            bool foundMono = false, foundLocal = false;
-            for (uint32_t ti = 0; ti < tdProps.timeDomainCount; ti++) {
-              if (doms[ti] == kVelaTimeDomainClockMonotonicKhr) {
-                s->ptTimeDomainId = domIds[ti];
-                s->ptDomainIsMonotonic = true;
-                foundMono = true;
-                break;
-              }
-              if (!foundLocal && (doms[ti] == kVelaTimeDomainPresentStageLocalExt || doms[ti] == kVelaTimeDomainSwapchainLocalExt)) {
-                s->ptTimeDomainId = domIds[ti];
-                foundLocal = true;
-              }
-            }
-            if (!foundMono && !foundLocal && tdProps.timeDomainCount > 0) {
-              s->ptTimeDomainId = domIds[0];
-            }
-          }
-        }
-      }
+      probePresentTimingDomains(d, s);
     }
   }
   if (d->hasDisplayTiming && d->getRefreshCycleDuration && d->getPastPresentationTiming && s->sc != VK_NULL_HANDLE) {
@@ -6844,8 +6880,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       static const bool kForceRifeMultiPassLive = (getenv("VELA_NPUFG_RIFE_MULTIPASS") && atoi(getenv("VELA_NPUFG_RIFE_MULTIPASS")) != 0);
       bool need4xGraphSwap = kForceRifeMultiPassLive && s->hasFusedNpu && s->fusedIsRife && !(fusedEnvLive && fusedEnvLive[0]) &&
                              (s->liveFgQuality != 0) && ((s->fgMult >= 4) != s->activeFused4x);
-      bool srStackedLive = (getenv("VELA_FSR4_ENABLE") && atoi(getenv("VELA_FSR4_ENABLE")) != 0) ||
-                           (getenv("VELA_NPUSR_LIVE_FILE") && getenv("VELA_NPUSR_LIVE_FILE")[0] != '\0');
+      bool srStackedLive = isSrStackedActive();
       bool wantStacked224Live = (s->liveFgQuality == 3) ||
                                 (srStackedLive && (s->liveFgQuality < 0 || s->liveFgQuality == 1) &&
                                  (s->fgMult >= 3 || s->autoMult || s->targetFps >= 90));
@@ -7357,6 +7392,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     copyOrBlit(d, s, cbP, realImg, s->histImg[cur], s->canCopy);
     s->histInit[cur] = true;
     s->histSmallValid[cur] = false;
+    bool hoistedCutFill = false;
+    if (doFused && s->fusedIsRife) {
+      if (d->cmdFillBuffer) {
+        d->cmdFillBuffer(cbP, s->cutBuf, cutOff, 16, 0);
+        hoistedCutFill = true;
+      } else if (s->cutPtr) {
+        volatile uint32_t* cp = s->cutPtr + inSlot * 64;
+        for (int k = 0; k < 4; k++) cp[k] = 0;
+      }
+    }
     {
       VkImageMemoryBarrier cpPost[2] = {
         {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
@@ -7588,6 +7633,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       }
     }
 
+    bool markHistSmallRead = false;
     if (doGpuBridgeGm && !fuseGmBridge) {
       VkBufferMemoryBarrier cutPre{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
                                    VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
@@ -7602,8 +7648,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       d->cmdDispatch(cbP, (s->s3W + 15u) / 16u, (s->s3HPad + 7u) / 8u, 1);
     } else if (doFused) {
       if (s->fusedIsRife) {
-        if (d->cmdFillBuffer) d->cmdFillBuffer(cbP, s->cutBuf, cutOff, 16, 0);
-        else if (s->cutPtr) { volatile uint32_t* cp = s->cutPtr + inSlot * 64; for (int k = 0; k < 4; k++) cp[k] = 0; }
+        if (!hoistedCutFill && !d->cmdFillBuffer && s->cutPtr) {
+          volatile uint32_t* cp = s->cutPtr + inSlot * 64;
+          for (int k = 0; k < 4; k++) cp[k] = 0;
+        }
         VkBufferMemoryBarrier cutPre{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
                                      VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT,
                                      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
@@ -7626,10 +7674,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         d->cmdPushConst(cbP, s->plPackRife, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcPr), &pcPr);
         d->cmdDispatch(cbP, ((s->fusedInW >> 2) + 15u) / 16u, (s->fusedInH + 7u) / 8u, 1);
         if (writeSmall) {
-          imgBar(d, cbP, s->histSmallImg[cur], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                 VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
           s->histSmallValid[cur] = true;
+          markHistSmallRead = true;
         }
       } else {
         d->cmdBindPipe(cbP, VK_PIPELINE_BIND_POINT_COMPUTE, s->pPackFused);
@@ -7680,16 +7726,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       bbs[bbCnt++] = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
                       VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->s1.buf, s->s1.inOff[inSlot], s->s1.bytes[0]};
     }
-    if (bbCnt > 0) {
-      d->cmdBarrier(cbP, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, bbCnt, bbs, 0, nullptr);
+    if (bbCnt > 0 || markHistSmallRead) {
+      VkImageMemoryBarrier smPost{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr,
+                                  VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                  VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                  VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, s->histSmallImg[cur],
+                                  {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+      VkPipelineStageFlags dsFinal = (bbCnt > 0 ? VK_PIPELINE_STAGE_HOST_BIT : 0u) |
+                                     (markHistSmallRead ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u);
+      d->cmdBarrier(cbP, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dsFinal, 0, 0, nullptr,
+                    bbCnt, bbCnt > 0 ? bbs : nullptr,
+                    markHistSmallRead ? 1u : 0u, markHistSmallRead ? &smPost : nullptr);
     }
     d->endCb(cbP);
 
-    std::vector<VkSemaphore> wSemsA(pPI->pWaitSemaphores, pPI->pWaitSemaphores + pPI->waitSemaphoreCount);
-    std::vector<VkPipelineStageFlags> wStgA(pPI->waitSemaphoreCount, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    VkPipelineStageFlags wStgBuf[8];
+    std::vector<VkPipelineStageFlags> wStgHeap;
+    const VkPipelineStageFlags* wStgPtr = nullptr;
+    if (pPI->waitSemaphoreCount > 0) {
+      if (pPI->waitSemaphoreCount <= 8) {
+        for (uint32_t wi = 0; wi < pPI->waitSemaphoreCount; wi++)
+          wStgBuf[wi] = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        wStgPtr = wStgBuf;
+      } else {
+        wStgHeap.assign(pPI->waitSemaphoreCount, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        wStgPtr = wStgHeap.data();
+      }
+    }
     VkSemaphore sigA = s->semReal[p];
-    VkSubmitInfo siA{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, (uint32_t)wSemsA.size(), wSemsA.empty() ? nullptr : wSemsA.data(),
-                     wStgA.empty() ? nullptr : wStgA.data(), 1, &cbP, kickNext ? 0u : 1u, kickNext ? nullptr : &sigA};
+    VkSubmitInfo siA{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, pPI->waitSemaphoreCount, pPI->pWaitSemaphores,
+                     wStgPtr, 1, &cbP, kickNext ? 0u : 1u, kickNext ? nullptr : &sigA};
     {
       std::lock_guard<std::mutex> qlk(d->queueMutexFor(q));
       d->queueSubmit(q, 1, &siA, s->fencePack[p]);
@@ -8521,11 +8587,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
   }
   d->endCb(cbP2);
 
-  std::vector<VkSemaphore> wSemsA(pPI->pWaitSemaphores, pPI->pWaitSemaphores + pPI->waitSemaphoreCount);
-  std::vector<VkPipelineStageFlags> wStgA(pPI->waitSemaphoreCount, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+  VkPipelineStageFlags wStgBuf[8];
+  std::vector<VkPipelineStageFlags> wStgHeap;
+  const VkPipelineStageFlags* wStgPtr = nullptr;
+  if (pPI->waitSemaphoreCount > 0) {
+    if (pPI->waitSemaphoreCount <= 8) {
+      for (uint32_t wi = 0; wi < pPI->waitSemaphoreCount; wi++)
+        wStgBuf[wi] = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      wStgPtr = wStgBuf;
+    } else {
+      wStgHeap.assign(pPI->waitSemaphoreCount, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+      wStgPtr = wStgHeap.data();
+    }
+  }
   VkSemaphore sigA = haveReadyFlow ? s->semPackDone[p] : s->semReal[p];
-  VkSubmitInfo siA{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, (uint32_t)wSemsA.size(), wSemsA.empty() ? nullptr : wSemsA.data(),
-                   wStgA.empty() ? nullptr : wStgA.data(), 1, &cbP2, 1, &sigA};
+  VkSubmitInfo siA{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, pPI->waitSemaphoreCount, pPI->pWaitSemaphores,
+                   wStgPtr, 1, &cbP2, 1, &sigA};
   if (d->useQueueMu.load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> qlk(d->queueMutexFor(q));
     d->queueSubmit(q, 1, &siA, s->fencePack[inSlot]);
@@ -8614,10 +8691,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     bool doDirect = s->canDirectWarp && genIdx < s->realViews.size();
     if (do3x) {
       recordWarpTarget(genIdx, 1.0f / 3.0f, true, doUpdHud, doResetHud);
-      if (!doDirect) {
-        imgBar(d, s->cbWarp[p], s->genImg[p], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-               VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-      }
       recordWarpTarget(genIdx2, 2.0f / 3.0f, false, false, false);
     } else {
       recordWarpTarget(genIdx, 0.5f, true, doUpdHud, doResetHud);
@@ -8647,7 +8720,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     VkPipelineStageFlags dstStg = doDirect ? (VkPipelineStageFlags)VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
                                            : (VkPipelineStageFlags)VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSemaphore wSemsB[3] = { s->semPackDone[p], s->semAcq[p], s->semAcq2[p] };
-    VkPipelineStageFlags wStgB[3] = { VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, dstStg, dstStg };
+    VkPipelineStageFlags wStgB[3] = { VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dstStg, dstStg };
     uint32_t wCntB = do3x ? 3u : 2u;
     VkSemaphore sigB[3]{};
     uint32_t sigBCnt = 0;

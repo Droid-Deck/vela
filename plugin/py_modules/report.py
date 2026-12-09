@@ -20,6 +20,7 @@ import socket
 import ssl
 import subprocess
 import time
+from datetime import datetime
 import urllib.error
 import urllib.request
 import uuid
@@ -943,9 +944,23 @@ class Reporter:
             dm = self._cmd(["dmesg", "-T"], timeout=5)
             if dm and dm.strip():
                 self.kernel_source = "dmesg"
-                self.kernel_empty = False
-                self.kernel_total = len([x for x in dm.splitlines() if x.strip()])
-                return [line for line in dm.splitlines() if GPU_RX.search(line)][-KERNEL_LINES:]
+                kept = []
+                in_win = False
+                for line in dm.splitlines():
+                    if not line.strip():
+                        continue
+                    m = re.match(r"^\[([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\]\s*", line)
+                    if m:
+                        try:
+                            ts = datetime.strptime(" ".join(m.group(1).split()), "%a %b %d %H:%M:%S %Y").timestamp()
+                            in_win = (start - 2) <= ts <= (end + 2)
+                        except ValueError:
+                            in_win = False
+                    if in_win:
+                        kept.append(line)
+                self.kernel_empty = not kept
+                self.kernel_total = len(kept)
+                return [line for line in kept if GPU_RX.search(line)][-KERNEL_LINES:]
         self.kernel_empty = not out.strip()
         self.kernel_total = len([x for x in out.splitlines() if x.strip()])  # RPT6: how many kernel lines the window had at all
         return [line for line in out.splitlines() if GPU_RX.search(line)][-KERNEL_LINES:]

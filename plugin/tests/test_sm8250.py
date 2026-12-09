@@ -62,9 +62,7 @@ s3 = {"fsr4_available": True, "fsr3_available": True, "dittosr_available": True}
 P = main.Plugin()
 P.dev, P.chip = d5, device.policy(d5, ())
 for kind in ("fsr4", "static"):
-    # DITTO: DittoSR on any chip, not in a static (RE4 interceptor) game
-    assert dict(P._models(kind, s3)) == {"fsr4": False, "fsr4fast": False, "anf": False, "fsr3": True, "sgsr2": True,
-                                         **({} if kind == "static" else {"dittosr": True})}, kind
+    assert dict(P._models(kind, s3)) == {"fsr4": False, "fsr4fast": False, "fsr3": True, "sgsr2": True}, kind
     for nst in (None, {"ready": False}, {"ready": True, "layer_found": True, "service": {"installed": True}}):
         assert P._default_model(kind, s3, nst) == "fsr3", (kind, nst)
     assert P._default_model(kind, {"fsr4_available": True, "fsr3_available": False}, None) == "sgsr2"

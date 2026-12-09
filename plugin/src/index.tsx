@@ -68,11 +68,13 @@ type AdvisorHint = {
   metrics?: AdvisorMetrics;
 };
 type NpuPowerMode = "auto" | "eco" | "perf";
+type OsWarning = { id: string; os: string; mesa: string };
 type UserSettings = {
   lang: LangPref;
   npu_power_mode?: NpuPowerMode;
   auto_eco_battery?: boolean;
   paused_all?: boolean;
+  os_warning?: OsWarning | null;
 };
 type NpuConflict = {
   id: string;
@@ -149,6 +151,7 @@ type GameState = {
   auto_eco_battery?: boolean;
   paused_all?: boolean;
   npu_has_update?: boolean;
+  os_warning?: OsWarning | null;
 };
 type Pending = { key: string; appid: string; why: string[] };
 type ReportPanel = { configured: boolean; rate_left: number; auto_prompt: boolean; pending: Pending | null };
@@ -1027,6 +1030,8 @@ function Content() {
   const [resetConfirm, setResetConfirm] = useState(false);
   const [resetDone, setResetDone] = useState(false);
   const [dismissedAdv, setDismissedAdv] = useState<string | null>(null);
+  const [osWarn, setOsWarn] = useState<OsWarning | null>(null);
+  const [dismissedOsWarn, setDismissedOsWarn] = useState<boolean>(false);
   const pollGenRef = useRef(0);
   const lastGsJsonRef = useRef("");
 
@@ -1041,6 +1046,7 @@ function Content() {
       if (s?.npu_power_mode) setNpuPower(s.npu_power_mode);
       if (typeof s?.auto_eco_battery === "boolean") setAutoEco(s.auto_eco_battery);
       if (typeof s?.paused_all === "boolean") setPausedAll(s.paused_all);
+      if ("os_warning" in (s ?? {})) setOsWarn(s.os_warning ?? null);
     }).catch(() => undefined);
   }, [visible]);
 
@@ -1053,6 +1059,7 @@ function Content() {
     if (gs.npu_power_mode && gs.npu_power_mode !== npuPower) setNpuPower(gs.npu_power_mode);
     if (typeof gs.auto_eco_battery === "boolean" && gs.auto_eco_battery !== autoEco) setAutoEco(gs.auto_eco_battery);
     if (typeof gs.paused_all === "boolean" && gs.paused_all !== pausedAll) setPausedAll(gs.paused_all);
+    if ("os_warning" in gs) setOsWarn(gs.os_warning ?? null);
   }, [gs]);
 
   const pickLang = (next: LangPref) => {
@@ -1490,7 +1497,8 @@ function Content() {
   } = derived;
   const sysBadge = !!(up.st?.available && !up.st?.managed_by_store)
     || !!(ready && gs?.report?.pending)
-    || !!(ready && gs?.npu_has_update);
+    || !!(ready && gs?.npu_has_update)
+    || !!osWarn;
 
   const advisorActionLabel = (act: AdvisorAction): string => {
     if (act.type === "fg_quality" && act.value === "fast") return t("adv.act.fg_fast");
@@ -2264,10 +2272,14 @@ function Content() {
   // ---- Tab 3: System ----
   const renderSystemTab = (): ReactNode => {
     const svc = s3?.npu?.service;
+    const npuSelfcheck = !!(svc?.selfcheck_failed || svc?.reason === "selfcheck_failed");
     let npuLabel = `● ${t("sys.npuReady")}`;
     let npuColor = DOT_GREEN;
     if (cdspMissing) {
       npuLabel = `● ${t("sys.npuNoCdsp")}`;
+      npuColor = DOT_AMBER;
+    } else if (npuSelfcheck) {
+      npuLabel = `● ${t("sys.npuGpuFallback")}`;
       npuColor = DOT_AMBER;
     } else if (svc?.unit_state === "failed" && !svc.running) {
       npuLabel = `● ${t("sys.npuFailed")}`;
@@ -2296,6 +2308,16 @@ function Content() {
           {cdspMissing && (
             <div style={{ ...AMBER_PILL, fontSize: 11, marginTop: 2 }}>
               {t("sys.npuNoCdspNote")}
+            </div>
+          )}
+          {!cdspMissing && npuSelfcheck && (
+            <div style={{ ...AMBER_PILL, fontSize: 11, marginTop: 2 }}>
+              {t("sys.npuSelfcheckNote")}
+            </div>
+          )}
+          {osWarn && (
+            <div style={{ ...AMBER_PILL, fontSize: 11, marginTop: 2 }}>
+              {osWarn.mesa ? t("sys.outdatedOs", { os: osWarn.os, mesa: osWarn.mesa }) : t("sys.outdatedOsNoMesa", { os: osWarn.os })}
             </div>
           )}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -2473,6 +2495,32 @@ function Content() {
             })}
           </Focusable>
         </PanelSectionRow>
+
+        {/* Outdated OS / Mesa Banner (dismissible on Upscale/FG tabs) */}
+        {!dismissedOsWarn && osWarn && tab !== "system" && (
+          <PanelSectionRow>
+            <div style={{
+              borderRadius: 8,
+              padding: "6px 9px",
+              marginBottom: 7,
+              background: "rgba(245,158,11,0.14)",
+              border: "1px solid rgba(245,158,11,0.32)",
+            }}>
+              <div style={{ fontSize: 11, fontWeight: 500, lineHeight: 1.32, color: "#fcd34d", wordBreak: "break-word" }}>
+                {osWarn.mesa ? t("sys.outdatedOs", { os: osWarn.os, mesa: osWarn.mesa }) : t("sys.outdatedOsNoMesa", { os: osWarn.os })}
+              </div>
+              <Focusable style={{ display: "flex", gap: 6, marginTop: 5 }} flow-children="row">
+                <VelaBtn
+                  preferredFocus={false}
+                  onClick={() => setDismissedOsWarn(true)}
+                  style={{ width: "auto", flexShrink: 0, padding: "5px 8px", fontSize: 11 }}
+                >
+                  {t("ui.report.dismiss")}
+                </VelaBtn>
+              </Focusable>
+            </div>
+          </PanelSectionRow>
+        )}
 
         {/* Actionable Live Advisor v2 Strip (placed below 3-Tab Bar so focus order stays clean) */}
         {activeAdvisor && (

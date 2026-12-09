@@ -1,0 +1,562 @@
+From f3da3f55f7fae543a64c3d2a7e45d4fa96885729 Mon Sep 17 00:00:00 2001
+From: zrprod9-cmyk <zrprod9-cmyk@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 09:33:31 +0100
+Subject: [PATCH 73/73] v0.24: Streamline DLSS-G guard, TU100 NoFG, DXGI spoof
+ retry, DD2/Pragmata/VK spoof
+
+---
+ OptiScaler/hooks/Streamline_Hooks.cpp      |  66 +++++++---
+ OptiScaler/hooks/VelaUnityVk.cpp           |   5 +-
+ OptiScaler/inputs/FSR2_Dx11.cpp            |  22 +++-
+ OptiScaler/inputs/NVNGX_DLSS_Vk.cpp        |  10 +-
+ OptiScaler/misc/GameConfigs.cpp            |  10 +-
+ OptiScaler/nvapi/fakenvapi/nvapi_calls.cpp |  23 +++-
+ OptiScaler/spoofing/Dxgi_Spoofing.cpp      | 144 ++++++++++++---------
+ 7 files changed, 191 insertions(+), 89 deletions(-)
+
+diff --git a/OptiScaler/hooks/Streamline_Hooks.cpp b/OptiScaler/hooks/Streamline_Hooks.cpp
+index 5e9b7e94..0ccda1d7 100644
+--- a/OptiScaler/hooks/Streamline_Hooks.cpp
++++ b/OptiScaler/hooks/Streamline_Hooks.cpp
+@@ -155,11 +155,32 @@ char* StreamlineHooks::trimStreamlineLog(const char* msg)
+     return result;
+ }
+ 
++static bool ShouldDisableStreamlineDlssg()
++{
++    const auto& state = State::Instance();
++    return state.isRunningOnLinux && state.activeFgInput == FGInput::NoFG && state.activeFgOutput == FGOutput::NoFG &&
++           !Config::Instance()->IsFGEnabled() && IdentifyGpu::getPrimaryGpu().vendorId != VendorId::Nvidia;
++}
++
+ void StreamlineHooks::streamlineLogCallback(sl::LogType type, const char* msg)
+ {
+     if (msg == nullptr)
+         return;
+ 
++    static std::atomic<uint32_t> ctxMissingCount { 0 };
++    if (std::strstr(msg, "context is missing") != nullptr)
++    {
++        const uint32_t n = ctxMissingCount.fetch_add(1, std::memory_order_relaxed);
++        if (n >= 3)
++        {
++            if (n == 3)
++                LOG_WARN("Suppressing repeated Streamline 'context is missing' log messages");
++            if (o_logCallback != nullptr)
++                o_logCallback(type, msg);
++            return;
++        }
++    }
++
+     char* trimmed_msg = trimStreamlineLog(msg);
+     if (trimmed_msg != nullptr)
+     {
+@@ -194,7 +215,8 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
+ 
+     if (localPref.logMessageCallback != &streamlineLogCallback)
+         o_logCallback = localPref.logMessageCallback;
+-    localPref.logLevel = sl::LogLevel::eCount;
++    if (Config::Instance()->LogLevel.value_or_default() <= 1)
++        localPref.logLevel = sl::LogLevel::eCount;
+     localPref.logMessageCallback = &streamlineLogCallback;
+ 
+     // renderAPI is optional so need to be careful, should only matter for Vulkan
+@@ -329,16 +351,21 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
+         localPref.flags &= ~sl::PreferenceFlags::eLoadDownloadedPlugins;
+     }
+ 
+-    if (State::Instance().activeFgInput == FGInput::DLSSG || State::Instance().activeFgOutput == FGOutput::DLSSG)
++    if (State::Instance().activeFgInput == FGInput::DLSSG || State::Instance().activeFgOutput == FGOutput::DLSSG ||
++        ShouldDisableStreamlineDlssg())
+     {
+-        std::vector<sl::Feature> localFeaturesToLoad(pref.featuresToLoad, pref.featuresToLoad + pref.numFeaturesToLoad);
+-        std::erase(localFeaturesToLoad, sl::kFeatureDLSS_G);
++        if (pref.featuresToLoad != nullptr && pref.numFeaturesToLoad > 0)
++        {
++            std::vector<sl::Feature> localFeaturesToLoad(pref.featuresToLoad,
++                                                         pref.featuresToLoad + pref.numFeaturesToLoad);
++            std::erase(localFeaturesToLoad, sl::kFeatureDLSS_G);
+ 
+-        localPref.featuresToLoad = localFeaturesToLoad.data();
+-        localPref.numFeaturesToLoad = (uint32_t) localFeaturesToLoad.size();
++            localPref.featuresToLoad = localFeaturesToLoad.data();
++            localPref.numFeaturesToLoad = (uint32_t) localFeaturesToLoad.size();
+ 
+-        // return so that localFeaturesToLoad is valid
+-        return o_slInit(localPref, sdkVersion);
++            // return so that localFeaturesToLoad is valid
++            return o_slInit(localPref, sdkVersion);
++        }
+     }
+ 
+     return o_slInit(localPref, sdkVersion);
+@@ -347,7 +374,7 @@ sl::Result StreamlineHooks::hkslInit(const sl::Preferences& pref, uint64_t sdkVe
+ sl::Result StreamlineHooks::hkslIsFeatureSupported(sl::Feature feature, const sl::AdapterInfo& adapterInfo)
+ {
+     if (feature == sl::kFeatureDLSS_G)
+-        return sl::Result::eOk;
++        return ShouldDisableStreamlineDlssg() ? sl::Result::eErrorFeatureNotSupported : sl::Result::eOk;
+ 
+     return o_slIsFeatureSupported(feature, adapterInfo);
+ }
+@@ -356,7 +383,7 @@ sl::Result StreamlineHooks::hkslIsFeatureLoaded(sl::Feature feature, bool& loade
+ {
+     if (feature == sl::kFeatureDLSS_G)
+     {
+-        loaded = true;
++        loaded = !ShouldDisableStreamlineDlssg();
+         return sl::Result::eOk;
+     }
+ 
+@@ -366,7 +393,7 @@ sl::Result StreamlineHooks::hkslIsFeatureLoaded(sl::Feature feature, bool& loade
+ sl::Result StreamlineHooks::hkslGetFeatureRequirements(sl::Feature feature, sl::FeatureRequirements& requirements)
+ {
+     if (feature == sl::kFeatureDLSS_G)
+-        return sl::Result::eOk;
++        return ShouldDisableStreamlineDlssg() ? sl::Result::eErrorFeatureNotSupported : sl::Result::eOk;
+ 
+     return o_slGetFeatureRequirements(feature, requirements);
+ }
+@@ -375,6 +402,9 @@ sl::Result StreamlineHooks::hkslGetFeatureVersion(sl::Feature feature, sl::Featu
+ {
+     if (feature == sl::kFeatureDLSS_G)
+     {
++        if (ShouldDisableStreamlineDlssg())
++            return sl::Result::eErrorFeatureNotSupported;
++
+         version.versionSL = { State::Instance().streamlineVersion.major, State::Instance().streamlineVersion.minor,
+                               State::Instance().streamlineVersion.patch };
+         version.versionNGX = { 4, 2, 0 };
+@@ -470,6 +500,9 @@ sl::Result StreamlineHooks::hkslGetFeatureFunction(sl::Feature feature, const ch
+ {
+     if (feature == sl::kFeatureDLSS_G)
+     {
++        if (ShouldDisableStreamlineDlssg())
++            return sl::Result::eErrorFeatureNotSupported;
++
+         if (strcmp(functionName, "slDLSSGSetOptions") == 0)
+         {
+             function = (void*) &dummy_slDLSSGSetOptions;
+@@ -492,7 +525,7 @@ sl::Result StreamlineHooks::hkslSetFeatureLoaded(sl::Feature feature, bool loade
+ {
+     if (feature == sl::kFeatureDLSS_G)
+     {
+-        return sl::Result::eOk;
++        return ShouldDisableStreamlineDlssg() ? sl::Result::eErrorFeatureNotSupported : sl::Result::eOk;
+     }
+ 
+     return o_slSetFeatureLoaded(feature, loaded);
+@@ -707,7 +740,7 @@ sl::Result StreamlineHooks::hkslAllocateResources(sl::CommandBuffer* cmdBuffer,
+                                                   const sl::ViewportHandle& viewport)
+ {
+     if (feature == sl::kFeatureDLSS_G)
+-        return sl::Result::eOk;
++        return ShouldDisableStreamlineDlssg() ? sl::Result::eErrorFeatureNotSupported : sl::Result::eOk;
+ 
+     return o_slAllocateResources(cmdBuffer, feature, viewport);
+ }
+@@ -715,7 +748,7 @@ sl::Result StreamlineHooks::hkslAllocateResources(sl::CommandBuffer* cmdBuffer,
+ sl::Result StreamlineHooks::hkslFreeResources(sl::Feature feature, const sl::ViewportHandle& viewport)
+ {
+     if (feature == sl::kFeatureDLSS_G)
+-        return sl::Result::eOk;
++        return ShouldDisableStreamlineDlssg() ? sl::Result::eErrorFeatureNotSupported : sl::Result::eOk;
+ 
+     return o_slFreeResources(feature, viewport);
+ }
+@@ -1178,7 +1211,8 @@ bool StreamlineHooks::hkdlssg_slOnPluginLoad(sl::param::IParameters* params, con
+     }
+ 
+     // Kill the DLSSG streamline swapchain hooks
+-    if (State::Instance().activeFgInput == FGInput::DLSSG || State::Instance().activeFgOutput == FGOutput::DLSSG)
++    if (State::Instance().activeFgInput == FGInput::DLSSG || State::Instance().activeFgOutput == FGOutput::DLSSG ||
++        ShouldDisableStreamlineDlssg())
+     {
+         if (configJson.contains("/hooks"_json_pointer))
+             configJson["hooks"].clear();
+@@ -2305,7 +2339,7 @@ void StreamlineHooks::hookInterposer(HMODULE slInterposer)
+                         DetourAttach(&(PVOID&) o_slSetConstants, hkslSetConstants);
+                 }
+ 
+-                if (State::Instance().activeFgInput == FGInput::DLSSG)
++                if (State::Instance().activeFgInput == FGInput::DLSSG || ShouldDisableStreamlineDlssg())
+                 {
+                     if (o_slIsFeatureSupported != nullptr)
+                         DetourAttach(&(PVOID&) o_slIsFeatureSupported, hkslIsFeatureSupported);
+diff --git a/OptiScaler/hooks/VelaUnityVk.cpp b/OptiScaler/hooks/VelaUnityVk.cpp
+index 11e179da..657467b5 100644
+--- a/OptiScaler/hooks/VelaUnityVk.cpp
++++ b/OptiScaler/hooks/VelaUnityVk.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "VelaUnityVk.h"
+ #include "VelaUnityVkCore.h"
++#include <Config.h>
+ 
+ #include <atomic>
+ #include <cstdlib>
+@@ -355,7 +356,7 @@ HMODULE VelaUnityVk::AfterLoad(std::wstring_view name, HMODULE module, const cha
+     {
+         if (IsPluginName(name))
+             Handle(module, where, true);
+-        else if (IsPlayerName(name))
++        else if (IsPlayerName(name) && Config::Instance()->DxgiSpoofing.value_or_default())
+             PatchUnityPlayerNvidiaRt(module, where);
+     }
+     return module;
+@@ -367,7 +368,7 @@ void VelaUnityVk::CheckLoaded(const char* where)
+     if (module != nullptr)
+         Handle(module, where, false);
+     HMODULE player = GetModuleHandleW(L"UnityPlayer.dll");
+-    if (player != nullptr)
++    if (player != nullptr && Config::Instance()->DxgiSpoofing.value_or_default())
+         PatchUnityPlayerNvidiaRt(player, where);
+ }
+ 
+diff --git a/OptiScaler/inputs/FSR2_Dx11.cpp b/OptiScaler/inputs/FSR2_Dx11.cpp
+index 771b30ff..af69b0c1 100644
+--- a/OptiScaler/inputs/FSR2_Dx11.cpp
++++ b/OptiScaler/inputs/FSR2_Dx11.cpp
+@@ -248,7 +248,10 @@ static FfxErrorCode ffxFsr2ContextCreate_Dx11(FfxFsr2Context* context, FfxFsr2Co
+     ccd.displaySize = contextDescription->displaySize;
+     _initParams[context] = ccd;
+ 
+-    LOG_INFO("context created: {:X}", (size_t) context);
++    LOG_INFO("context created: {:X} render={}x{} display={}x{} flags=0x{:X}", (size_t) context,
++             contextDescription->maxRenderSize.width, contextDescription->maxRenderSize.height,
++             contextDescription->displaySize.width, contextDescription->displaySize.height,
++             contextDescription->flags);
+ 
+     return FFX_OK;
+ }
+@@ -278,12 +281,29 @@ static FfxErrorCode ffxFsr2ContextDispatch_Dx11(FfxFsr2Context* context,
+ static FfxErrorCode EvaluateAdopted(FfxFsr2Context* context, const FfxFsr2DispatchDescription* dispatchDescription)
+ {
+     if (dispatchDescription == nullptr || context == nullptr || dispatchDescription->commandList == nullptr)
++    {
++        static int warnCount = 0;
++        if (warnCount < 5)
++        {
++            ++warnCount;
++            LOG_WARN("EvaluateAdopted: invalid argument (context={:X}, desc={}, cmdList={})", (size_t) context,
++                     dispatchDescription != nullptr, dispatchDescription ? dispatchDescription->commandList != nullptr : false);
++        }
+         return FFX_ERROR_INVALID_ARGUMENT;
++    }
+ 
+     // If not in contexts list create and add context
+     if (!_contexts.contains(context) &&
+         (!_initParams.contains(context) || !CreateDLSSContext(context, dispatchDescription)))
++    {
++        static int failCount = 0;
++        if (failCount < 5)
++        {
++            ++failCount;
++            LOG_WARN("EvaluateAdopted: CreateDLSSContext failed for context {:X}", (size_t) context);
++        }
+         return FFX_ERROR_INVALID_ARGUMENT;
++    }
+ 
+     NVSDK_NGX_Parameter* params = _nvParams[context];
+     NVSDK_NGX_Handle* handle = _contexts[context];
+diff --git a/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp b/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
+index 78c77d4e..139f235c 100644
+--- a/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
++++ b/OptiScaler/inputs/NVNGX_DLSS_Vk.cpp
+@@ -410,6 +410,12 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetParameters(NVSDK_NGX_Paramete
+     return NVSDK_NGX_Result_Success;
+ }
+ 
++static bool IsVelaVkSpoofEnvEnabled()
++{
++    const char* v = std::getenv("VELA_VK_SPOOF_GPU");
++    return v != nullptr && std::strcmp(v, "nvidia") == 0;
++}
++
+ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements(
+     const NVSDK_NGX_FeatureDiscoveryInfo* FeatureDiscoveryInfo, uint32_t* OutExtensionCount,
+     VkExtensionProperties** OutExtensionProperties)
+@@ -464,7 +470,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequi
+                   VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_SPEC_VERSION },
+             };
+ 
+-            const bool spoof = Config::Instance()->VulkanExtensionSpoofing.value_or_default();
++            const bool spoof = Config::Instance()->VulkanExtensionSpoofing.value_or_default() || IsVelaVkSpoofEnvEnabled();
+             *OutExtensionCount = spoof ? static_cast<uint32_t>(std::size(extensions)) : 0;
+ 
+             if (OutExtensionProperties != nullptr)
+@@ -534,7 +540,7 @@ NVSDK_NGX_API NVSDK_NGX_Result NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequire
+                 { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_SPEC_VERSION },
+             };
+ 
+-            const bool spoof = Config::Instance()->VulkanExtensionSpoofing.value_or_default();
++            const bool spoof = Config::Instance()->VulkanExtensionSpoofing.value_or_default() || IsVelaVkSpoofEnvEnabled();
+             *OutExtensionCount = spoof ? static_cast<uint32_t>(std::size(extensions)) : 0;
+ 
+             if (OutExtensionProperties != nullptr)
+diff --git a/OptiScaler/misc/GameConfigs.cpp b/OptiScaler/misc/GameConfigs.cpp
+index 7c6618f0..a10ceef5 100644
+--- a/OptiScaler/misc/GameConfigs.cpp
++++ b/OptiScaler/misc/GameConfigs.cpp
+@@ -310,21 +310,23 @@ const std::vector<GameConfig> gameConfigs = {
+     // Dragon's Dogma 2
+     {
+         .exes = { "dd2.exe" },
+-        .defaults = { RestoreComputeSignature = true, DxgiSpoofing = false,
+-                      WithUpscalerFGInput(FGDisableHUDFix = true) },
++        .defaults = { RestoreComputeSignature = true, DxgiSpoofing = false, StreamlineSpoofing = false,
++                      DisableOTA = true, WithUpscalerFGInput(FGDisableHUDFix = true) },
+         .quirks = { PregmataFixDLSSModes },
+     },
+     // PRAGMATA Demo
+     {
+         .exes = { "pragmata_sketchbook.exe" },
+-        .defaults = { RestoreComputeSignature = true, DxgiSpoofing = false, FGAllowedFrameAhead = 2 },
++        .defaults = { RestoreComputeSignature = true, DxgiSpoofing = false, StreamlineSpoofing = false,
++                      DisableOTA = true, FGAllowedFrameAhead = 2 },
+         .quirks = { PregmataFixDLSSModes },
+     },
+     // PRAGMATA
+     // PT is locked behind DLSSD so allow regular upscalers
+     {
+         .exes = { "pragmata.exe" },
+-        .defaults = { RestoreComputeSignature = true, DxgiSpoofing = false, RRAllowRegularUpscalers = true },
++        .defaults = { RestoreComputeSignature = true, DxgiSpoofing = false, StreamlineSpoofing = false,
++                      DisableOTA = true, RRAllowRegularUpscalers = true },
+         .quirks = { PregmataFixDLSSModes },
+     },
+     // Hogwarts Legacy
+diff --git a/OptiScaler/nvapi/fakenvapi/nvapi_calls.cpp b/OptiScaler/nvapi/fakenvapi/nvapi_calls.cpp
+index da5b85e9..0b5549f2 100644
+--- a/OptiScaler/nvapi/fakenvapi/nvapi_calls.cpp
++++ b/OptiScaler/nvapi/fakenvapi/nvapi_calls.cpp
+@@ -1,6 +1,8 @@
+ #include "pch.h"
+ #include "nvapi_calls.h"
+ #include "proxies/Dxgi_Proxy.h"
++#include <Config.h>
++#include <State.h>
+ #include <misc/IdentifyGpu.h>
+ #include <NvApiDriverSettings.h>
+ 
+@@ -128,10 +130,23 @@ NvAPI_Status __cdecl NvAPI_GPU_GetConnectedDisplayIds(NvPhysicalGpuHandle handle
+ 
+ NvAPI_Status __cdecl NvAPI_GPU_GetArchInfo(NvPhysicalGpuHandle handle, NV_GPU_ARCH_INFO* archInfo)
+ {
+-    archInfo->architecture = NV_GPU_ARCHITECTURE_AD100;
+-    archInfo->architecture_id = NV_GPU_ARCHITECTURE_AD100;
+-    archInfo->implementation = NV_GPU_ARCH_IMPLEMENTATION_AD102;
+-    archInfo->implementation_id = NV_GPU_ARCH_IMPLEMENTATION_AD102;
++    const auto& state = State::Instance();
++    const bool hideAdaFg = state.isRunningOnLinux && state.activeFgInput == FGInput::NoFG &&
++                           state.activeFgOutput == FGOutput::NoFG && !Config::Instance()->IsFGEnabled();
++    if (hideAdaFg)
++    {
++        archInfo->architecture = NV_GPU_ARCHITECTURE_TU100;
++        archInfo->architecture_id = NV_GPU_ARCHITECTURE_TU100;
++        archInfo->implementation = NV_GPU_ARCH_IMPLEMENTATION_TU102;
++        archInfo->implementation_id = NV_GPU_ARCH_IMPLEMENTATION_TU102;
++    }
++    else
++    {
++        archInfo->architecture = NV_GPU_ARCHITECTURE_AD100;
++        archInfo->architecture_id = NV_GPU_ARCHITECTURE_AD100;
++        archInfo->implementation = NV_GPU_ARCH_IMPLEMENTATION_AD102;
++        archInfo->implementation_id = NV_GPU_ARCH_IMPLEMENTATION_AD102;
++    }
+     archInfo->revision = NV_GPU_CHIP_REV_UNKNOWN;
+     archInfo->revision_id = NV_GPU_CHIP_REV_UNKNOWN;
+ 
+diff --git a/OptiScaler/spoofing/Dxgi_Spoofing.cpp b/OptiScaler/spoofing/Dxgi_Spoofing.cpp
+index 920cc53f..4d3d6388 100644
+--- a/OptiScaler/spoofing/Dxgi_Spoofing.cpp
++++ b/OptiScaler/spoofing/Dxgi_Spoofing.cpp
+@@ -106,16 +106,16 @@ static bool ShouldSkipSpoofingForCaller(const std::string& caller)
+         return true;
+     }
+ 
+-    // Unity 6 / HDRP (e.g. Into the Dead): when native FSR 3.1 / FFX or XeSS is present, never spoof
++    // Unity 6 / HDRP (e.g. Into the Dead): when game-native FSR 3.1 / FFX upscaler or XeSS is present, never spoof
+     // NVIDIA to UnityPlayer.dll so Unity does not enable NVIDIA-specific D3D12 resource states on Adreno/Turnip.
++    // Ignore amd_fidelityfx_dx12.dll because Vela kits bundle it alongside OptiScaler for FSR 3 / DX11 fallback.
+     if (lower == "unityplayer.dll")
+     {
+         const bool hasNativeNonDlss = GetModuleHandleW(L"amd_fidelityfx_upscaler_dx12.dll") != nullptr ||
+-                                      GetModuleHandleW(L"amd_fidelityfx_dx12.dll") != nullptr ||
+                                       GetModuleHandleW(L"libxess.dll") != nullptr;
+         if (hasNativeNonDlss)
+         {
+-            LOG_TRACE("skipping DXGI spoofing for UnityPlayer.dll (native FFX/XeSS loaded)");
++            LOG_TRACE("skipping DXGI spoofing for UnityPlayer.dll (native FFX upscaler/XeSS loaded)");
+             return true;
+         }
+     }
+@@ -392,84 +392,108 @@ void DxgiSpoofing::AttachToAdapter(IUnknown* unkAdapter)
+     if (o_GetDesc != nullptr && o_GetDesc1 != nullptr && o_GetDesc2 != nullptr && o_GetDesc3 != nullptr)
+         return;
+ 
+-    // Adapters are hooked from any thread, concurrent Detours transactions fail
++    // Adapters can be hooked from worker threads; resolve each QI vtable outside Detours and commit individually
++    // with brief retry on ERROR_INVALID_OPERATION (0x10DD) if another hook transaction ran concurrently.
+     static std::mutex attachMutex;
+     std::scoped_lock lock(attachMutex);
+ 
+     if (o_GetDesc != nullptr && o_GetDesc1 != nullptr && o_GetDesc2 != nullptr && o_GetDesc3 != nullptr)
+         return;
+ 
+-    bool attached[4] = {};
+-    PVOID* pVTable = *(PVOID**) unkAdapter;
++    auto attachSlot = [](const char* name, PVOID* vtable, int slot, PVOID& origFn, PVOID hookFn) {
++        if (origFn != nullptr || vtable == nullptr || vtable[slot] == nullptr)
++            return;
+ 
+-    IDXGIAdapter* adapter = nullptr;
+-    bool adapterOk = unkAdapter->QueryInterface(__uuidof(IDXGIAdapter), (void**) &adapter) == S_OK;
+-
+-    DetourTransactionBegin();
+-    DetourUpdateThread(GetCurrentThread());
++        PVOID targetFn = vtable[slot];
++        for (int attempt = 0; attempt < 5; ++attempt)
++        {
++            const LONG beginRc = DetourTransactionBegin();
++            if (beginRc != NO_ERROR)
++            {
++                if (beginRc == ERROR_INVALID_OPERATION && attempt < 4)
++                {
++                    Sleep(1);
++                    continue;
++                }
++                LOG_WARN("AttachToAdapter {}: DetourTransactionBegin error: {:X}", name, beginRc);
++                return;
++            }
+ 
+-    if (o_GetDesc == nullptr && adapterOk)
+-    {
+-        LOG_DEBUG("Attach to GetDesc");
+-        o_GetDesc = (PFN_GetDesc) pVTable[8];
+-        DetourAttach(&(PVOID&) o_GetDesc, hkGetDesc);
+-        attached[0] = true;
+-    }
++            DetourUpdateThread(GetCurrentThread());
++            PVOID candidate = targetFn;
++            const LONG attachRc = DetourAttach(&candidate, hookFn);
++            if (attachRc != NO_ERROR)
++            {
++                DetourTransactionAbort();
++                LOG_WARN("AttachToAdapter {}: DetourAttach error: {:X}", name, attachRc);
++                return;
++            }
+ 
+-    if (adapter != nullptr)
+-        adapter->Release();
++            const LONG commitRc = DetourTransactionCommit();
++            if (commitRc == NO_ERROR)
++            {
++                origFn = candidate;
++                LOG_DEBUG("Attach to {}", name);
++                return;
++            }
++            if (commitRc == ERROR_INVALID_OPERATION && attempt < 4)
++            {
++                Sleep(1);
++                continue;
++            }
++            LOG_ERROR("AttachToAdapter {}: DetourTransactionCommit error: {:X}", name, commitRc);
++            return;
++        }
++    };
+ 
+-    IDXGIAdapter1* adapter1 = nullptr;
+-    if (o_GetDesc1 == nullptr && unkAdapter->QueryInterface(__uuidof(IDXGIAdapter1), (void**) &adapter1) == S_OK)
++    PVOID* vtbl0 = nullptr;
++    if (o_GetDesc == nullptr)
+     {
+-        LOG_DEBUG("Attach to GetDesc1");
+-        o_GetDesc1 = (PFN_GetDesc1) pVTable[10];
+-        DetourAttach(&(PVOID&) o_GetDesc1, hkGetDesc1);
+-        attached[1] = true;
++        IDXGIAdapter* adapter = nullptr;
++        if (unkAdapter->QueryInterface(__uuidof(IDXGIAdapter), (void**) &adapter) == S_OK && adapter != nullptr)
++        {
++            vtbl0 = *(PVOID**) adapter;
++            adapter->Release();
++        }
+     }
+ 
+-    if (adapter1 != nullptr)
+-        adapter1->Release();
+-
+-    IDXGIAdapter2* adapter2 = nullptr;
+-    if (o_GetDesc2 == nullptr && unkAdapter->QueryInterface(__uuidof(IDXGIAdapter2), (void**) &adapter2) == S_OK)
++    PVOID* vtbl1 = nullptr;
++    if (o_GetDesc1 == nullptr)
+     {
+-        LOG_DEBUG("Attach to GetDesc2");
+-        o_GetDesc2 = (PFN_GetDesc2) pVTable[11];
+-        DetourAttach(&(PVOID&) o_GetDesc2, hkGetDesc2);
+-        attached[2] = true;
++        IDXGIAdapter1* adapter1 = nullptr;
++        if (unkAdapter->QueryInterface(__uuidof(IDXGIAdapter1), (void**) &adapter1) == S_OK && adapter1 != nullptr)
++        {
++            vtbl1 = *(PVOID**) adapter1;
++            adapter1->Release();
++        }
+     }
+ 
+-    if (adapter2 != nullptr)
+-        adapter2->Release();
+-
+-    IDXGIAdapter4* adapter4 = nullptr;
+-    if (o_GetDesc3 == nullptr && unkAdapter->QueryInterface(__uuidof(IDXGIAdapter4), (void**) &adapter4) == S_OK)
++    PVOID* vtbl2 = nullptr;
++    if (o_GetDesc2 == nullptr)
+     {
+-        LOG_DEBUG("Attach to GetDesc3");
+-        o_GetDesc3 = (PFN_GetDesc3) pVTable[18];
+-        DetourAttach(&(PVOID&) o_GetDesc3, hkGetDesc3);
+-        attached[3] = true;
++        IDXGIAdapter2* adapter2 = nullptr;
++        if (unkAdapter->QueryInterface(__uuidof(IDXGIAdapter2), (void**) &adapter2) == S_OK && adapter2 != nullptr)
++        {
++            vtbl2 = *(PVOID**) adapter2;
++            adapter2->Release();
++        }
+     }
+ 
+-    if (adapter4 != nullptr)
+-        adapter4->Release();
+-
+-    auto detourResult = DetourTransactionCommit();
+-    if (detourResult != NO_ERROR)
++    PVOID* vtbl4 = nullptr;
++    if (o_GetDesc3 == nullptr)
+     {
+-        LOG_ERROR("DetourTransactionCommit error: {:X}", detourResult);
+-
+-        // Hooks from earlier transactions stay live
+-        if (attached[0])
+-            o_GetDesc = nullptr;
+-        if (attached[1])
+-            o_GetDesc1 = nullptr;
+-        if (attached[2])
+-            o_GetDesc2 = nullptr;
+-        if (attached[3])
+-            o_GetDesc3 = nullptr;
++        IDXGIAdapter4* adapter4 = nullptr;
++        if (unkAdapter->QueryInterface(__uuidof(IDXGIAdapter4), (void**) &adapter4) == S_OK && adapter4 != nullptr)
++        {
++            vtbl4 = *(PVOID**) adapter4;
++            adapter4->Release();
++        }
+     }
++
++    attachSlot("GetDesc", vtbl0, 8, (PVOID&) o_GetDesc, (PVOID) hkGetDesc);
++    attachSlot("GetDesc1", vtbl1, 10, (PVOID&) o_GetDesc1, (PVOID) hkGetDesc1);
++    attachSlot("GetDesc2", vtbl2, 11, (PVOID&) o_GetDesc2, (PVOID) hkGetDesc2);
++    attachSlot("GetDesc3", vtbl4, 18, (PVOID&) o_GetDesc3, (PVOID) hkGetDesc3);
+ }
+ 
+ #pragma endregion
+-- 
+2.54.0.windows.1
+

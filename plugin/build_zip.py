@@ -16,6 +16,8 @@ FILES = ["plugin.json", "package.json", "main.py", "LICENSE", "dist/index.js"]
 # (assets/sgsr3/VERSION.json says which); the licenses of all of them
 ASSETS = ["assets/sgsr3/OptiScaler.dll", "assets/sgsr3/OptiScaler.ini", "assets/sgsr3/OptiPatcher.asi",
           "assets/sgsr3/VERSION.json", "assets/sgsr3/amd_fidelityfx_dx12.dll",
+          # Static FSR 2 interceptor (profiles.py "static_fsr2", e.g. Resident Evil 4; built from interceptor/)
+          "assets/staticfsr/dxgi.dll",
           # 0.8.23: DittoSR 0.5.4 (live model dittosr), its settings and licence
           "assets/sgsr3/dittosr/amd_fidelityfx_upscaler_dx12.dll", "assets/sgsr3/dittosr/dittosr.ini",
           "assets/licenses/dittosr/DittoSR-MIT.txt", "assets/licenses/dittosr/THIRD-PARTY-NOTICES.md",

@@ -858,24 +858,43 @@ static bool hasFormatFeature(DevData* d, VkFormat fmt, VkFormatFeatureFlags feat
   return (fp.optimalTilingFeatures & feat) == feat;
 }
 
+static VkImageMemoryBarrier makeImgBar(VkImage img, VkImageLayout o, VkImageLayout n,
+                                       VkAccessFlags sa, VkAccessFlags da) {
+  return {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, sa, da, o, n,
+          VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+}
+
+static bool fillWriteBar(VkImage img, bool& inited, VkImageMemoryBarrier& out) {
+  if (inited) {
+    out = makeImgBar(img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                     VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+  } else {
+    out = makeImgBar(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                     0, VK_ACCESS_SHADER_WRITE_BIT);
+    inited = true;
+  }
+  return true;
+}
+
+static bool fillEnsureReadBar(VkImage img, bool& inited, VkImageMemoryBarrier& out) {
+  if (inited) return false;
+  out = makeImgBar(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                   0, VK_ACCESS_SHADER_READ_BIT);
+  inited = true;
+  return true;
+}
+
 static void imgBar(DevData* d, VkCommandBuffer cb, VkImage img, VkImageLayout o, VkImageLayout n,
                    VkAccessFlags sa, VkAccessFlags da, VkPipelineStageFlags ss, VkPipelineStageFlags ds) {
-  VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, sa, da, o, n,
-                         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+  VkImageMemoryBarrier b = makeImgBar(img, o, n, sa, da);
   d->cmdBarrier(cb, ss, ds, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
 static void barToWrite(DevData* d, VkCommandBuffer cb, VkImage img, bool& inited) {
-  if (inited) {
-    imgBar(d, cb, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
-           VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-  } else {
-    imgBar(d, cb, img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-           0, VK_ACCESS_SHADER_WRITE_BIT,
-           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    inited = true;
-  }
+  VkImageMemoryBarrier b{};
+  VkPipelineStageFlags ss = inited ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+  fillWriteBar(img, inited, b);
+  d->cmdBarrier(cb, ss, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
 static void barToRead(DevData* d, VkCommandBuffer cb, VkImage img) {
@@ -885,12 +904,9 @@ static void barToRead(DevData* d, VkCommandBuffer cb, VkImage img) {
 }
 
 static void barEnsureRead(DevData* d, VkCommandBuffer cb, VkImage img, bool& inited) {
-  if (!inited) {
-    imgBar(d, cb, img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-           0, VK_ACCESS_SHADER_READ_BIT,
-           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    inited = true;
-  }
+  VkImageMemoryBarrier b{};
+  if (fillEnsureReadBar(img, inited, b))
+    d->cmdBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
 static std::string statusPathFromLive(const std::string& lp) {
@@ -4003,10 +4019,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     d->resetFences(d->dev, 1, &s->fenceUnpack[pSlot]);
     d->resetCb(s->cbUnpack[pSlot], 0);
     d->beginCb(s->cbUnpack[pSlot], &bi);
-    imgBar(d, s->cbUnpack[pSlot], vImg, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-           VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    imgBar(d, s->cbUnpack[pSlot], rImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-           0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    {
+      VkImageMemoryBarrier pre[2] = {
+        makeImgBar(vImg, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                   VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT),
+        makeImgBar(rImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   0, VK_ACCESS_TRANSFER_WRITE_BIT),
+      };
+      d->cmdBarrier(s->cbUnpack[pSlot], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, pre);
+    }
     if (!s->dstRect.fullCover && d->cmdClearColorImage) {
       VkClearColorValue black = {{0.0f, 0.0f, 0.0f, 1.0f}};
       VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -4021,23 +4042,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     blit.dstOffsets[0] = {s->dstRect.x0, s->dstRect.y0, 0};
     blit.dstOffsets[1] = {s->dstRect.x1, s->dstRect.y1, 1};
     d->cmdBlitImage(s->cbUnpack[pSlot], vImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-    imgBar(d, s->cbUnpack[pSlot], vImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-           VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-    imgBar(d, s->cbUnpack[pSlot], rImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-           VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    {
+      VkImageMemoryBarrier post[2] = {
+        makeImgBar(vImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                   VK_ACCESS_TRANSFER_READ_BIT, 0),
+        makeImgBar(rImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                   VK_ACCESS_TRANSFER_WRITE_BIT, 0),
+      };
+      d->cmdBarrier(s->cbUnpack[pSlot], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 2, post);
+    }
     d->endCb(s->cbUnpack[pSlot]);
 
-    std::vector<VkPipelineStageFlags> wStages;
+    VkPipelineStageFlags wStagesBuf[8];
+    std::vector<VkPipelineStageFlags> wStagesHeap;
+    const VkPipelineStageFlags* wStagesPtr = nullptr;
     uint32_t wCnt = 0;
     const VkSemaphore* wSems = nullptr;
     if (waitAppSems && pPI->waitSemaphoreCount > 0) {
-      wStages.assign(pPI->waitSemaphoreCount, VK_PIPELINE_STAGE_TRANSFER_BIT);
       wCnt = pPI->waitSemaphoreCount;
       wSems = pPI->pWaitSemaphores;
+      if (wCnt <= 8) {
+        for (uint32_t wi = 0; wi < wCnt; wi++) wStagesBuf[wi] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        wStagesPtr = wStagesBuf;
+      } else {
+        wStagesHeap.assign(wCnt, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        wStagesPtr = wStagesHeap.data();
+      }
     }
     VkSemaphore sigSem = s->semDone[idx];
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, wCnt, wSems,
-                    wStages.empty() ? nullptr : wStages.data(), 1, &s->cbUnpack[pSlot], 1, &sigSem};
+                    wStagesPtr, 1, &s->cbUnpack[pSlot], 1, &sigSem};
     d->queueSubmit(q, 1, &si, s->fenceUnpack[pSlot]);
     s->unpackInFlight[pSlot] = true;
     if (idx < s->imgLastParity.size()) s->imgLastParity[idx] = pSlot;
@@ -4146,9 +4180,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       s->pqLutUploaded = true;
       s->pqLutStageSlot = sl;
     }
-    imgBar(d, s->cbPack[sl], vImg, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-           VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-
     bool wantTempLuma = (s->temporalEnabled && s->temporalInited && s->flowMode != 3);
     int effPreAA = (s->temporalEnabled && s->temporalInited) ? 0 : s->preAA;
     bool useFast = (s->isS2d4 && effPreAA == 0 && s->pPackFast[0] != VK_NULL_HANDLE && vIdx < s->dsPackFast[sl].size());
@@ -4157,12 +4188,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     s->packHadPrev[sl] = false;
     int curSp = 0;
     bool hadPrev = false;
-    if (fusedLuma) {
-      hadPrev = s->lumaPyrValid;
-      curSp = hadPrev ? (s->lumaPyrParity ^ 1) : 0;
-      barToWrite(d, s->cbPack[sl], s->lumaPyrImg[curSp][0], s->lumaPyrInited[curSp][0]);
-    } else if (useFast && !s->dummyLumaInited && s->dummyLumaImg != VK_NULL_HANDLE) {
-      barToWrite(d, s->cbPack[sl], s->dummyLumaImg, s->dummyLumaInited);
+    {
+      VkImageMemoryBarrier pre[2]{};
+      pre[0] = makeImgBar(vImg, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                          VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+      uint32_t pc = 1;
+      VkPipelineStageFlags ss = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+      if (fusedLuma) {
+        hadPrev = s->lumaPyrValid;
+        curSp = hadPrev ? (s->lumaPyrParity ^ 1) : 0;
+        if (s->lumaPyrInited[curSp][0]) ss |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        fillWriteBar(s->lumaPyrImg[curSp][0], s->lumaPyrInited[curSp][0], pre[pc++]);
+      } else if (useFast && !s->dummyLumaInited && s->dummyLumaImg != VK_NULL_HANDLE) {
+        fillWriteBar(s->dummyLumaImg, s->dummyLumaInited, pre[pc++]);
+      }
+      d->cmdBarrier(s->cbPack[sl], ss, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, pc, pre);
     }
 
     if (s->isS2d4) {
@@ -4201,8 +4241,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       d->cmdDispatch(s->cbPack[sl], (s->netInW / 4 + 7) / 8, (s->netInH + 7) / 8, 1);
     }
 
+    bool needPyrRead = false;
     if (fusedLuma) {
-      barToRead(d, s->cbPack[sl], s->lumaPyrImg[curSp][0]);
+      needPyrRead = true;
       s->packLumaSp[sl] = curSp;
       s->packHadPrev[sl] = hadPrev;
       s->lumaPyrValid = true;
@@ -4218,25 +4259,46 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       };
       d->cmdPushConst(s->cbPack[sl], s->plPyr, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pcL0);
       d->cmdDispatch(s->cbPack[sl], (s->pyrW[0] + 15) / 16, (s->pyrH[0] + 7) / 8, 1);
-      barToRead(d, s->cbPack[sl], s->lumaPyrImg[curSp][0]);
+      needPyrRead = true;
       s->packLumaSp[sl] = curSp;
       s->packHadPrev[sl] = hadPrev;
       s->lumaPyrValid = true;
       s->lumaPyrParity = curSp;
     }
 
-    VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
-                             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
-                             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-                             s->npuBuf, s->inOff[sl], s->npuBytes[0]};
-    d->cmdBarrier(s->cbPack[sl], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &bb, 0, nullptr);
-    imgBar(d, s->cbPack[sl], vImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-           VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    {
+      VkBufferMemoryBarrier bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+                               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT,
+                               VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+                               s->npuBuf, s->inOff[sl], s->npuBytes[0]};
+      VkImageMemoryBarrier postImgs[2]{};
+      uint32_t pic = 0;
+      postImgs[pic++] = makeImgBar(vImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                   VK_ACCESS_SHADER_READ_BIT, 0);
+      VkPipelineStageFlags ds = VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+      if (needPyrRead) {
+        postImgs[pic++] = makeImgBar(s->lumaPyrImg[curSp][0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        ds |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      }
+      d->cmdBarrier(s->cbPack[sl], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ds, 0, 0, nullptr, 1, &bb, pic, postImgs);
+    }
     d->endCb(s->cbPack[sl]);
 
-    std::vector<VkPipelineStageFlags> wStages(pPI->waitSemaphoreCount, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    VkPipelineStageFlags wStagesBuf[8];
+    std::vector<VkPipelineStageFlags> wStagesHeap;
+    const VkPipelineStageFlags* wStagesPtr = nullptr;
+    if (pPI->waitSemaphoreCount > 0) {
+      if (pPI->waitSemaphoreCount <= 8) {
+        for (uint32_t wi = 0; wi < pPI->waitSemaphoreCount; wi++) wStagesBuf[wi] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        wStagesPtr = wStagesBuf;
+      } else {
+        wStagesHeap.assign(pPI->waitSemaphoreCount, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        wStagesPtr = wStagesHeap.data();
+      }
+    }
     VkSubmitInfo si1{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, pPI->waitSemaphoreCount, pPI->pWaitSemaphores,
-                     wStages.empty() ? nullptr : wStages.data(), 1, &s->cbPack[sl],
+                     wStagesPtr, 1, &s->cbPack[sl],
                      (sigPackSem != VK_NULL_HANDLE) ? 1u : 0u,
                      (sigPackSem != VK_NULL_HANDLE) ? &sigPackSem : nullptr};
     d->queueSubmit(q, 1, &si1, s->fencePack[sl]);
@@ -4424,7 +4486,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
                                   VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                                   VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
                                   s->npuBuf, s->outOff[sl], s->npuBytes[1]};
-    d->cmdBarrier(s->cbUnpack[p], VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &bbInval, 0, nullptr);
 
     bool doDir = s->canDirectUnpack && idx < s->dsUnpackDir[sl].size();
     int effSwapFlags = (doDir ? s->swapRB : 0) | (s->isHdr10Pq ? 2 : 0);
@@ -4453,17 +4514,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       }
     };
 
+    int hCurPost = -1;
     if (!doTemporal) {
       bool doPostAA = (s->edgeAA >= 2 && s->postAaInited && s->pPostAa != VK_NULL_HANDLE &&
                        ((doDir && idx < s->dsPostAaDir[p].size()) || (!doDir && s->dsPostAaTmp[p] != VK_NULL_HANDLE)));
       if (doPostAA) {
-        imgBar(d, s->cbUnpack[p], s->postAaImg[p], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-               0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        VkImageMemoryBarrier paImg = makeImgBar(s->postAaImg[p], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                                                0, VK_ACCESS_SHADER_WRITE_BIT);
+        d->cmdBarrier(s->cbUnpack[p], VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &bbInval, 1, &paImg);
         dispatchSpatialUnpack(s->dsUnpackPostAa[sl][p], s->isHdr10Pq ? 2 : 0, s->rcas);
-        imgBar(d, s->cbUnpack[p], s->postAaImg[p], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-        imgBar(d, s->cbUnpack[p], dstImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-               0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        VkImageMemoryBarrier mid[2] = {
+          makeImgBar(s->postAaImg[p], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT),
+          makeImgBar(dstImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                     0, VK_ACCESS_SHADER_WRITE_BIT),
+        };
+        d->cmdBarrier(s->cbUnpack[p], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 2, mid);
         VkDescriptorSet paDs = doDir ? s->dsPostAaDir[p][idx] : s->dsPostAaTmp[p];
         int pcPa[4] = {(int)s->netOutW, (int)s->netOutH, doDir ? s->swapRB : 0, 0};
         d->cmdBindPipe(s->cbUnpack[p], VK_PIPELINE_BIND_POINT_COMPUTE, s->pPostAa);
@@ -4472,22 +4540,28 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         d->cmdDispatch(s->cbUnpack[p], (s->netOutW + 15) / 16, (s->netOutH + 7) / 8, 1);
       } else {
         VkDescriptorSet uDs = doDir ? s->dsUnpackDir[sl][idx] : s->dsUnpack[sl][p];
-        imgBar(d, s->cbUnpack[p], dstImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-               0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        VkImageMemoryBarrier dstPre = makeImgBar(dstImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                                                 0, VK_ACCESS_SHADER_WRITE_BIT);
+        d->cmdBarrier(s->cbUnpack[p], VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &bbInval, 1, &dstPre);
         dispatchSpatialUnpack(uDs, effSwapFlags, s->rcas);
       }
     } else {
       int fTier = s->slotFlowTier[sl];
       int fIdx  = s->slotFlowIdx[sl];
       bool useFlow = (s->flowMode != 3 && s->flowSlotReady[sl] && s->histValid);
-      barEnsureRead(d, s->cbUnpack[p], s->flowOutImg[fTier][fIdx], s->flowOutInited[fTier][fIdx]);
-
       int hCur = s->histParity;
       int hPrev = hCur ^ 1;
-      barEnsureRead(d, s->cbUnpack[p], s->histImg[hPrev], s->histImgInited[hPrev]);
-      barToWrite(d, s->cbUnpack[p], s->histImg[hCur], s->histImgInited[hCur]);
-      imgBar(d, s->cbUnpack[p], dstImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
-             0, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+      VkImageMemoryBarrier preImgs[4]{};
+      uint32_t pic = 0;
+      VkPipelineStageFlags ss = VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+      if (fillEnsureReadBar(s->flowOutImg[fTier][fIdx], s->flowOutInited[fTier][fIdx], preImgs[pic])) pic++;
+      if (fillEnsureReadBar(s->histImg[hPrev], s->histImgInited[hPrev], preImgs[pic])) pic++;
+      if (s->histImgInited[hCur]) ss |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+      fillWriteBar(s->histImg[hCur], s->histImgInited[hCur], preImgs[pic++]);
+      preImgs[pic++] = makeImgBar(dstImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                                  0, VK_ACCESS_SHADER_WRITE_BIT);
+      d->cmdBarrier(s->cbUnpack[p], ss, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &bbInval, pic, preImgs);
 
       if (useFusedTemp) {
         VkDescriptorSet tDs = (doDir && idx < s->dsUnpackTempDir[sl][fTier][fIdx][hCur].size())
@@ -4530,18 +4604,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
         d->cmdDispatch(s->cbUnpack[p], (s->netOutW + 15) / 16, (s->netOutH + 7) / 8, 1);
       }
 
-      barToRead(d, s->cbUnpack[p], s->histImg[hCur]);
+      hCurPost = hCur;
       s->histParity = hPrev;
       s->histValid = true;
     }
     if (doDir) {
-      imgBar(d, s->cbUnpack[p], rImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-             VK_ACCESS_SHADER_WRITE_BIT, 0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+      VkImageMemoryBarrier postDir[2]{};
+      uint32_t pdc = 0;
+      if (hCurPost >= 0) {
+        postDir[pdc++] = makeImgBar(s->histImg[hCurPost], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+      }
+      postDir[pdc++] = makeImgBar(rImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                  VK_ACCESS_SHADER_WRITE_BIT, 0);
+      d->cmdBarrier(s->cbUnpack[p], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    (hCurPost >= 0 ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0) | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                    0, 0, nullptr, 0, nullptr, pdc, postDir);
     } else {
-      imgBar(d, s->cbUnpack[p], s->outTmpImg[p], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-      imgBar(d, s->cbUnpack[p], rImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-             0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+      VkImageMemoryBarrier preCp[3]{};
+      uint32_t pcc = 0;
+      if (hCurPost >= 0) {
+        preCp[pcc++] = makeImgBar(s->histImg[hCurPost], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                  VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+      }
+      preCp[pcc++] = makeImgBar(s->outTmpImg[p], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+      preCp[pcc++] = makeImgBar(rImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                0, VK_ACCESS_TRANSFER_WRITE_BIT);
+      d->cmdBarrier(s->cbUnpack[p], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    (hCurPost >= 0 ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0) | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 0, nullptr, 0, nullptr, pcc, preCp);
       if (!s->dstRect.fullCover && d->cmdClearColorImage) {
         VkClearColorValue black = {{0.0f, 0.0f, 0.0f, 1.0f}};
         VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};

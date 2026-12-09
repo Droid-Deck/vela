@@ -1,0 +1,262 @@
+From ddfb6049e015e0f8ab63f375f0310f15c926fca4 Mon Sep 17 00:00:00 2001
+From: zrprod9-cmyk <zrprod9-cmyk@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 08:50:39 +0100
+Subject: [PATCH] D3D12: skip 12on7 shim and rehook unloaded d3d12 (RDR2)
+
+---
+ OptiScaler/dllmain.cpp                 | 19 +++++--
+ OptiScaler/hooks/D3D12_Hooks.cpp       | 17 ++++++
+ OptiScaler/hooks/LibraryLoad_Hooks.cpp |  2 +-
+ OptiScaler/misc/IdentifyGpu.cpp        |  8 ++-
+ OptiScaler/proxies/D3D12_Proxy.h       | 79 +++++++++++++++++++++++++-
+ 5 files changed, 116 insertions(+), 9 deletions(-)
+
+diff --git a/OptiScaler/dllmain.cpp b/OptiScaler/dllmain.cpp
+index 5dc94996..2ce399e7 100644
+--- a/OptiScaler/dllmain.cpp
++++ b/OptiScaler/dllmain.cpp
+@@ -213,6 +213,17 @@ static void RunAgilityUpgrade(HMODULE dx12Module)
+     }
+ }
+ 
++static HMODULE GetLiveD3d12Module()
++{
++    auto mod = GetDllNameWModule(&dx12NamesW);
++    if (mod != nullptr && D3d12Proxy::Is12on7Module(mod))
++    {
++        LOG_INFO("Skipping 12on7 d3d12 shim module {:X}", (size_t) mod);
++        return nullptr;
++    }
++    return mod;
++}
++
+ // Remembers the plugin for the menu
+ static void RegisterLoadedAsi(const std::filesystem::path& path)
+ {
+@@ -474,7 +485,7 @@ static void RunEntryLoads()
+     LoadInjectedDlls();
+ 
+     // Started here to not create a factory together with the one above
+-    CreateThread(nullptr, 0, getGpuInfo, GetDllNameWModule(&dx12NamesW), 0, nullptr);
++    CreateThread(nullptr, 0, getGpuInfo, GetLiveD3d12Module(), 0, nullptr);
+ }
+ 
+ static int WINAPI hkExeEntry(PVOID param)
+@@ -1059,7 +1070,7 @@ static void CheckWorkingMode()
+ 
+         LOG_DEBUG("Check for d3d12");
+         HMODULE d3d12Module = nullptr;
+-        d3d12Module = GetDllNameWModule(&dx12NamesW);
++        d3d12Module = GetLiveD3d12Module();
+         if (Config::Instance()->OverlayMenu.value_or_default() && d3d12Module != nullptr)
+         {
+             LOG_DEBUG("d3d12.dll already in memory");
+@@ -1352,7 +1363,7 @@ static void CheckWorkingMode()
+     // For Agility SDK Upgrade
+     if (Config::Instance()->FsrAgilitySDKUpgrade.value_or_default())
+     {
+-        RunAgilityUpgrade(GetDllNameWModule(&dx12NamesW));
++        RunAgilityUpgrade(GetLiveD3d12Module());
+     }
+ 
+     if ((ShouldLoadSpecialK() || ShouldLoadReShade()) && (!_staticLoad || !HookExeEntry()))
+@@ -2171,7 +2182,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
+             spdlog::info("Early GPU identification disabled by VELA_OPTI_GPUTHREAD=0");
+         else
+         if (o_ExeEntry == nullptr)
+-            CreateThread(nullptr, 0, getGpuInfo, GetDllNameWModule(&dx12NamesW), 0, nullptr);
++            CreateThread(nullptr, 0, getGpuInfo, GetLiveD3d12Module(), 0, nullptr);
+ 
+ #ifndef _DEBUG
+         if (Config::Instance()->LogLevel.value_or_default() == 0 && Config::Instance()->LogToFile.value_or_default())
+diff --git a/OptiScaler/hooks/D3D12_Hooks.cpp b/OptiScaler/hooks/D3D12_Hooks.cpp
+index b89721bd..c0b5eb92 100644
+--- a/OptiScaler/hooks/D3D12_Hooks.cpp
++++ b/OptiScaler/hooks/D3D12_Hooks.cpp
+@@ -2571,6 +2571,20 @@ void D3D12Hooks::Hook()
+ 
+     LOG_DEBUG("");
+ 
++    auto d3d12Mod = D3d12Proxy::Module();
++    if (d3d12Mod == nullptr || D3d12Proxy::Is12on7Module(d3d12Mod) || !D3d12Proxy::IsModuleLive(d3d12Mod))
++        return;
++
++    static HMODULE hookedD3d12Module = nullptr;
++    if (hookedD3d12Module != nullptr && hookedD3d12Module != d3d12Mod)
++    {
++        LOG_WARN("D3D12Hooks: d3d12 module changed {:X} -> {:X}, re-hooking", (size_t) hookedD3d12Module,
++                 (size_t) d3d12Mod);
++        o_D3D12CreateDevice = nullptr;
++        o_D3D12SerializeRootSignature = nullptr;
++        o_D3D12SerializeVersionedRootSignature = nullptr;
++    }
++
+     if (o_D3D12CreateDevice == nullptr)
+         o_D3D12CreateDevice = D3d12Proxy::Hook_D3D12CreateDevice(hkD3D12CreateDevice);
+ 
+@@ -2580,6 +2594,9 @@ void D3D12Hooks::Hook()
+     if (o_D3D12SerializeVersionedRootSignature == nullptr)
+         o_D3D12SerializeVersionedRootSignature =
+             D3d12Proxy::Hook_D3D12SerializeVersionedRootSignature(hkD3D12SerializeVersionedRootSignature);
++
++    if (o_D3D12CreateDevice != nullptr)
++        hookedD3d12Module = d3d12Mod;
+ }
+ 
+ void D3D12Hooks::HookAgility(HMODULE module)
+diff --git a/OptiScaler/hooks/LibraryLoad_Hooks.cpp b/OptiScaler/hooks/LibraryLoad_Hooks.cpp
+index 3d861959..929fa673 100644
+--- a/OptiScaler/hooks/LibraryLoad_Hooks.cpp
++++ b/OptiScaler/hooks/LibraryLoad_Hooks.cpp
+@@ -438,7 +438,7 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
+     {
+         auto module = NtdllProxy::LoadLibraryExW_Ldr(libName.c_str(), NULL, 0);
+ 
+-        if (module != nullptr)
++        if (module != nullptr && !D3d12Proxy::Is12on7Module(module))
+         {
+             D3d12Proxy::Init(module);
+             D3D12Hooks::Hook();
+diff --git a/OptiScaler/misc/IdentifyGpu.cpp b/OptiScaler/misc/IdentifyGpu.cpp
+index 0d0671a6..0a3c6679 100644
+--- a/OptiScaler/misc/IdentifyGpu.cpp
++++ b/OptiScaler/misc/IdentifyGpu.cpp
+@@ -435,10 +435,13 @@ void IdentifyGpu::updateD3d12Capabilities(D3d12Proxy::PFN_D3D12CreateDevice o_D3
+     getAllGpus();
+ 
+     auto d3d12Module = KernelBaseProxy::GetModuleHandleW_()(L"d3d12.dll");
+-    if (!d3d12Module)
++    if (!d3d12Module || D3d12Proxy::Is12on7Module(d3d12Module) || !D3d12Proxy::IsModuleLive(d3d12Module))
+         return;
+ 
+     D3d12Proxy::Init(d3d12Module);
++    if (o_D3D12CreateDevice == nullptr &&
++        (D3d12Proxy::D3D12CreateDevice_() == nullptr || !D3d12Proxy::IsModuleLive(D3d12Proxy::Module())))
++        return;
+ 
+     {
+         std::scoped_lock lock(mutex);
+@@ -484,6 +487,9 @@ void IdentifyGpu::updateD3d12Capabilities(D3d12Proxy::PFN_D3D12CreateDevice o_D3
+             else
+                 pD3D12CreateDevice = D3d12Proxy::D3D12CreateDevice_();
+ 
++            if (pD3D12CreateDevice == nullptr)
++                continue;
++
+             // D3D12 device is needed to be able to query amdxc and check for vkd3d-proton
+             ScopedCreatingD3DDevice scopedCreating {};
+             ScopedSkipVulkanHooks skipVulkanHooks {};
+diff --git a/OptiScaler/proxies/D3D12_Proxy.h b/OptiScaler/proxies/D3D12_Proxy.h
+index cc779cb8..152c0fc0 100644
+--- a/OptiScaler/proxies/D3D12_Proxy.h
++++ b/OptiScaler/proxies/D3D12_Proxy.h
+@@ -32,14 +32,82 @@ class D3d12Proxy
+     typedef decltype(&D3D12EnableExperimentalFeatures) PFN_D3D12EnableExperimentalFeatures;
+     typedef decltype(&D3D12GetInterface) PFN_D3D12GetInterface;
+ 
++    static bool Is12on7Module(HMODULE module)
++    {
++        if (module == nullptr)
++            return false;
++
++        wchar_t path[MAX_PATH] {};
++        const DWORD len = GetModuleFileNameW(module, path, MAX_PATH);
++        if (len == 0 || len >= MAX_PATH)
++            return false;
++
++        for (DWORD i = 0; i < len; ++i)
++        {
++            if (path[i] >= L'A' && path[i] <= L'Z')
++                path[i] = static_cast<wchar_t>(path[i] + (L'a' - L'A'));
++            else if (path[i] == L'/')
++                path[i] = L'\\';
++        }
++
++        return wcsstr(path, L"\\12on7\\") != nullptr;
++    }
++
++    static bool IsModuleLive(HMODULE module)
++    {
++        if (module == nullptr)
++            return false;
++
++        HMODULE check = nullptr;
++        return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++                                      GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                                  reinterpret_cast<LPCWSTR>(module), &check) &&
++               check == module;
++    }
++
++    static void Reset()
++    {
++        _dll = nullptr;
++        _D3D12CreateDevice = nullptr;
++        _D3D12SerializeRootSignature = nullptr;
++        _D3D12CreateRootSignatureDeserializer = nullptr;
++        _D3D12SerializeVersionedRootSignature = nullptr;
++        _D3D12CreateVersionedRootSignatureDeserializer = nullptr;
++        _D3D12GetDebugInterface = nullptr;
++        _D3D12EnableExperimentalFeatures = nullptr;
++        _D3D12GetInterface = nullptr;
++    }
++
+     static void Init(HMODULE module = nullptr)
+     {
+-        if (_dll != nullptr)
++        if (module != nullptr && Is12on7Module(module))
++        {
++            LOG_INFO("D3d12Proxy: skipping 12on7 shim module {:X}", (size_t) module);
+             return;
++        }
++
++        if (_dll != nullptr)
++        {
++            const bool alive = IsModuleLive(_dll);
++            const bool replaced = (module != nullptr && module != _dll);
++            if (alive && !replaced && !Is12on7Module(_dll))
++                return;
++
++            LOG_WARN("D3d12Proxy: cached d3d12 module {:X} is {} (new {:X}), resetting", (size_t) _dll,
++                     !alive ? "unloaded" : "replaced", (size_t) module);
++            Reset();
++        }
+ 
+         if (module == nullptr)
+         {
+-            _dll = KernelBaseProxy::GetModuleHandleW_()(L"d3d12.dll");
++            auto existing = KernelBaseProxy::GetModuleHandleW_()(L"d3d12.dll");
++            if (existing != nullptr && Is12on7Module(existing))
++            {
++                LOG_INFO("D3d12Proxy: skipping in-memory 12on7 shim module {:X}", (size_t) existing);
++                return;
++            }
++
++            _dll = existing;
+ 
+             // Doing this in games with Agility SDK before they are set up will crash
+             if (_dll == nullptr)
+@@ -50,8 +118,11 @@ class D3d12Proxy
+             _dll = module;
+         }
+ 
+-        if (_dll == nullptr)
++        if (_dll == nullptr || Is12on7Module(_dll) || !IsModuleLive(_dll))
++        {
++            _dll = nullptr;
+             return;
++        }
+ 
+         _D3D12CreateDevice = (PFN_D3D12CreateDevice) KernelBaseProxy::GetProcAddress_()(_dll, "D3D12CreateDevice");
+         _D3D12SerializeRootSignature =
+@@ -139,6 +210,8 @@ class D3d12Proxy
+     static PFN_D3D12CreateDevice Hook_D3D12CreateDevice(OPTI_FN_ARG method)
+     {
+         auto addr = D3D12CreateDevice_ForHook();
++        if (addr == nullptr)
++            return nullptr;
+ 
+         DetourTransactionBegin();
+         DetourUpdateThread(GetCurrentThread());
+-- 
+2.54.0.windows.1
+

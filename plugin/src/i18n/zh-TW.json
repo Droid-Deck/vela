@@ -411,5 +411,16 @@
   "npu_upd.errService": "無法啟動 NPU 服務。",
   "npu_upd.errCheck": "新版 NPU 套件未通過啟動檢查。",
   "npu_upd.switchUser": "切換至免密碼 NPU",
-  "warn.armada_game_tweaks": "Armada 遊戲調校正在覆蓋此遊戲的圖形啟動選項，可能與 Vela 衝突。"
+  "warn.armada_game_tweaks": "Armada 遊戲調校正在覆蓋此遊戲的圖形啟動選項，可能與 Vela 衝突。",
+  "hint.npu_selfcheck_off": "此裝置上的 NPU 自我檢測未通過 — 已改用 GPU 執行。",
+  "hint.vulkan_try_dx12": "目前以 Vulkan 執行 — 請在遊戲設定或啟動選項中切換為 DirectX 12 以獲得完整 FSR 4 支援。",
+  "hint.vulkan_no_dlss_dx12": "目前以無 DLSS 的 Vulkan 執行 — 請在遊戲設定中切換為 DirectX 12 以使用 FSR 4。",
+  "npu_reason.selfcheck_failed": "此裝置 NPU 自我檢測未通過 — 正在使用 GPU",
+  "sys.npuGpuFallback": "GPU 回退",
+  "sys.npuSelfcheckNote": "此裝置未通過 NPU 自我檢測。Vela 已自動停用 NPU 並改用 GPU。",
+  "sys.outdatedOs": "系統版本過舊 ({os}，Mesa {mesa}) — 請更新 ArmadaOS 以獲得最佳相容性與 NPU 支援。",
+  "sys.outdatedOsNoMesa": "系統版本過舊 ({os}) — 請更新 ArmadaOS 以獲得最佳相容性與 NPU 支援。",
+  "warn.llvmpipe_env": "啟動選項中強制啟用了軟體算繪 (llvmpipe) — 請移除 LIBGL_ALWAYS_SOFTWARE 或 MESA_LOADER_DRIVER_OVERRIDE。",
+  "warn.llvmpipe_gpu": "遊戲已回退至軟體算繪 (llvmpipe) — 請檢查系統或 Mesa 驅動程式更新。",
+  "warn.adapter_index": "遊戲圖形設定指向非預設 GPU adapterIndex — 若畫質設定遭重設請將其改回 0。"
 }

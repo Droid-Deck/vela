@@ -411,5 +411,16 @@
   "npu_upd.errService": "Не вдалося запустити службу NPU.",
   "npu_upd.errCheck": "Новий пакет NPU не пройшов перевірку під час запуску.",
   "npu_upd.switchUser": "Перейти на NPU без пароля",
-  "warn.armada_game_tweaks": "Ігрові твіки Armada перевизначають графічні параметри запуску та можуть конфліктувати з Vela."
+  "warn.armada_game_tweaks": "Ігрові твіки Armada перевизначають графічні параметри запуску та можуть конфліктувати з Vela.",
+  "hint.npu_selfcheck_off": "Самоперевірка NPU на цьому пристрої не пройдена — працює на GPU.",
+  "hint.vulkan_try_dx12": "Гра запущена на Vulkan — перемкніться на DirectX 12 у налаштуваннях гри або параметрах запуску для повної підтримки FSR 4.",
+  "hint.vulkan_no_dlss_dx12": "Гра запущена на Vulkan без DLSS — перемкніться на DirectX 12 у налаштуваннях гри для FSR 4.",
+  "npu_reason.selfcheck_failed": "самоперевірка NPU на цьому пристрої не пройдена — працює на GPU",
+  "sys.npuGpuFallback": "Резерв GPU",
+  "sys.npuSelfcheckNote": "Самоперевірка NPU на цьому пристрої не пройдена. Vela автоматично вимкнула NPU та використовує GPU.",
+  "sys.outdatedOs": "Застаріла система ({os}, Mesa {mesa}) — оновіть ArmadaOS для кращої сумісності та підтримки NPU.",
+  "sys.outdatedOsNoMesa": "Застаріла система ({os}) — оновіть ArmadaOS для кращої сумісності та підтримки NPU.",
+  "warn.llvmpipe_env": "У параметрах запуску примусово ввімкнено програмний рендер (llvmpipe) — видаліть LIBGL_ALWAYS_SOFTWARE або MESA_LOADER_DRIVER_OVERRIDE.",
+  "warn.llvmpipe_gpu": "Гра перейшла на програмний рендер (llvmpipe) — перевірте оновлення ОС і драйвера Mesa.",
+  "warn.adapter_index": "У конфігурації графіки гри вказано нестандартний adapterIndex GPU — скиньте його на 0, якщо налаштування графіки скидаються."
 }

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.24.0 (2026-12-09, with NPU Package 38)
+
+- **Cooler battery life and smoother Frame Generation:**
+  - Lowered idle and active power draw between frames when frame rates run high, keeping your handheld cooler and quieter without losing responsiveness.
+  - Fixed edge artifacts, ghosting, and frame-pacing hiccups in 3x and 4x Frame Generation on 120 Hz handheld screens, including high-resolution devices like the AYN Odin 3.
+  - Improved 900p upscaling sharpness and reduced per-frame overhead across FSR 4, Universal NPU Upscaling, and Frame Generation.
+- **Game fixes and broader compatibility:**
+  - Fixed the missing installer file for Resident Evil 4 so it installs cleanly out of the box.
+  - Fixed Red Dead Redemption 2 startup crashes and low video-memory warnings, with smarter default graphics-memory hints.
+  - Improved stability in Dragon's Dogma 2, Pragmata Sketchbook Demo, DirectX 11 games, and Unity Vulkan games.
+  - Added smart multi-API game hints and clearer in-panel warnings if your ArmadaOS build or graphics driver is out of date, or if NPU self-check falls back to GPU mode on devices like AYN Odin 2 Portal.
+- *Uses NPU Package 38 (available via the in-panel NPU updater or `install-vela-npu.sh`).*
+
 ## 0.23.1 (2026-12-07)
 
 - **Fixed Frame Generation locking games to 60 FPS (or 30/15 FPS base) on 120 Hz handheld screens:**

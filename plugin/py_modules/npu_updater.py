@@ -1168,12 +1168,20 @@ class NpuUpdater:
             if r_rel.returncode != 0:
                 raise RuntimeError(f"daemon_reload_failed:{(r_rel.stderr or '').strip()[:160]}")
             r_en = self._run_cmd(["systemctl", "--user", "enable", "--now", "vela-npu.service"], capture_output=True, text=True, timeout=45, env=env)
-            if r_en.returncode != 0:
-                raise RuntimeError(f"service_start_failed:{(r_en.stderr or '').strip()[:160]}")
-
             npu_off = False
+            if r_en.returncode != 0:
+                r_st = self._run_cmd(
+                    ["systemctl", "--user", "show", "-p", "ExecMainStatus", "--value", "vela-npu.service"],
+                    capture_output=True, text=True, timeout=10, env=env,
+                )
+                exec_st = (r_st.stdout or "").strip() if r_st.returncode == 0 else ""
+                if exec_st == "4":
+                    npu_off = True
+                else:
+                    raise RuntimeError(f"service_start_failed:{(r_en.stderr or '').strip()[:160]}")
+
             checker = os.path.join(self._user_dir, "bin", "fsr4npu-check")
-            if os.path.isfile(checker):
+            if not npu_off and os.path.isfile(checker):
                 _emit("== 6. checking user NPU graphs")
                 chk_env = {**env, "LD_LIBRARY_PATH": os.path.join(self._user_dir, "lib")}
                 r_chk = self._run_cmd(

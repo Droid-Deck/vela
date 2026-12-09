@@ -1229,6 +1229,7 @@ static VKAPI_ATTR void VKAPI_CALL vl_DestroyDevice(VkDevice dev, const VkAllocat
 // get the same values here (a Vulkan 1.2 app reads them there). Nothing else changes (deviceType, limits, features, extensions, UUIDs).
 static int g_spoof = -1;
 static bool spoof_on() { if (g_spoof < 0) { const char* v = getenv("VELA_VK_SPOOF_GPU"); g_spoof = !is_excluded_process() && v && !strcmp(v, "nvidia"); } return g_spoof; }
+static bool fsr4_on();
 static const char kSpoofName[] = "NVIDIA GeForce RTX 4090";
 static const uint32_t kSpoofVendor = 0x10DE, kSpoofDevice = 0x2684, kSpoofDriverVersion = VK_MAKE_API_VERSION(999, 99, 0, 0);
 // Build 17 handshake for the OptiScaler fork (native Vulkan FSR 4): a device made with the FSR 4 set (VELA_VK_FSR4=1) is marked in the
@@ -1240,9 +1241,24 @@ static void spoof_driver(VkDriverId* id, char* name, char* info, bool mark) {
   *id = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
   snprintf(name, VK_MAX_DRIVER_NAME_SIZE, "%s", "NVIDIA"); snprintf(info, VK_MAX_DRIVER_INFO_SIZE, "%s%s", "999.99", mark ? kFsr4Mark : "");
 }
+static void append_fsr4_mark(char* info) {
+  if (!info || strstr(info, kFsr4Mark)) return;
+  size_t len = strnlen(info, VK_MAX_DRIVER_INFO_SIZE);
+  if (len + sizeof(kFsr4Mark) <= VK_MAX_DRIVER_INFO_SIZE) memcpy(info + len, kFsr4Mark, sizeof(kFsr4Mark));
+}
 static void spoof_props(VkPhysicalDevice pd, VkPhysicalDeviceProperties* p, void* chain, const char* via) {
   const bool mark = fsr4_pd(pd);
+  const bool sp = spoof_on();
   if (mark) { static std::atomic<bool> once{false}; if (!once.exchange(true)) vlog("FSR 4 handshake served (first call %s): driverInfo gets '%s'", via, kFsr4Mark); }
+  if (!sp) {
+    if (mark) {
+      for (auto* n = (VkBaseOutStructure*)chain; n; n = n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) append_fsr4_mark(((VkPhysicalDeviceDriverProperties*)n)->driverInfo);
+        else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) append_fsr4_mark(((VkPhysicalDeviceVulkan12Properties*)n)->driverInfo);
+      }
+    }
+    return;
+  }
   static std::atomic<bool> once{false};
   if (!once.exchange(true))   // one line per process: the real identity and what every caller sees from now on
     vlog("GPU identity override (VELA_VK_SPOOF_GPU=nvidia, first call %s): vendor 0x%04x device 0x%04x '%s' driver 0x%08x -> "
@@ -1324,7 +1340,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateInstance(const VkInstanceCreateIn
   VkResult r = create(&ci2, a, out); if (r != VK_SUCCESS) return r;
   Inst* ni = new Inst{gipa, *out};
   { const char* fv = getenv("VELA_VK_FSR4"); if (fv && !strcmp(fv, "1")) { const uint32_t av = ci->pApplicationInfo ? ci->pApplicationInfo->apiVersion : 0; vline("instance %p: the app asks for Vulkan %u.%u.%u (engine '%s')", (void*)*out, VK_VERSION_MAJOR(av), VK_VERSION_MINOR(av), VK_VERSION_PATCH(av), ci->pApplicationInfo && ci->pApplicationInfo->pEngineName ? ci->pApplicationInfo->pEngineName : ""); } }  // build 18: log only
-  if (spoof_on()) {   // GPU identity override: the next layer's physical-device functions (off: nothing asked, as build 12)
+  if (spoof_on() || fsr4_on()) {   // GPU identity override and/or fsr4dev handshake in driverInfo
     ni->gpdp = (PFN_vkGetPhysicalDeviceProperties)gipa(*out, "vkGetPhysicalDeviceProperties");
     ni->gpdp2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(*out, "vkGetPhysicalDeviceProperties2");
     ni->gpdp2khr = (PFN_vkGetPhysicalDeviceProperties2KHR)gipa(*out, "vkGetPhysicalDeviceProperties2KHR");
@@ -1393,14 +1409,23 @@ static bool fsr4_build(Inst* in, VkPhysicalDevice pd, PFN_vkGetInstanceProcAddr 
     if (!ok) miss += std::string(miss.empty() ? "" : " ") + m;
   }
   if (!miss.empty()) { why = "driver lacks " + miss; return false; }
-  if (enabled_("VK_EXT_buffer_device_address")) { why = "the app enabled VK_EXT_buffer_device_address (invalid together with the KHR / core one)"; return false; }
+  std::vector<const char*> base = have;
+  if (enabled_("VK_EXT_buffer_device_address")) {
+    bool hasExtFeat = false;
+    for (auto* n = (const VkBaseInStructure*)ci->pNext; n; n = n->pNext) {
+      if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT) { hasExtFeat = true; break; }
+    }
+    if (hasExtFeat) { why = "the app enabled VK_EXT_buffer_device_address with EXT features (invalid together with KHR/core)"; return false; }
+    base.erase(std::remove_if(base.begin(), base.end(), [](const char* e) { return !strcmp(e, "VK_EXT_buffer_device_address"); }), base.end());
+    vline("fsr4_build: stripped spoofed VK_EXT_buffer_device_address (no EXT feature struct) so KHR BDA stays valid");
+  }
   const char* add[] = {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME, VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME, kKhrCsDerivName,
     VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME,
     VK_KHR_8BIT_STORAGE_EXTENSION_NAME, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
     VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME, VK_KHR_MAINTENANCE_3_EXTENSION_NAME, VK_KHR_STORAGE_BUFFER_STORAGE_CLASS_EXTENSION_NAME,
     VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME};
   const bool valveMut = enabled_("VK_VALVE_mutable_descriptor_type");
-  S.exts = have;
+  S.exts = std::move(base);
   for (const char* w : add) {
     if (valveMut && !strcmp(w, VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME)) continue;
     if (!listed(w) || enabled_(w)) continue;
@@ -1506,18 +1531,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateDevice(VkPhysicalDevice pd, const
   std::vector<const char*> exts(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
   int have = 0;
   if (spoof_on()) {  // build 15: the listed-only NVIDIA extensions never reach the driver (it has none of them)
-    size_t before = exts.size();
-    exts.erase(std::remove_if(exts.begin(), exts.end(), [](const char* e) { return is_nvx_fake(e); }), exts.end());
-    if (exts.size() != before) vline("GPU identity override: %u listed-only NVX extension(s) removed from vkCreateDevice", unsigned(before - exts.size()));
-    // Build 16: the device extensions OptiScaler's own vkCreateDevice hook adds for its upscalers (FT9/fx24/src/OptiScaler/
-    // spoofing/Vulkan_Spoofing.cpp hkvkCreateDevice: push_descriptor, get_memory_requirements2, external memory / semaphore,
-    // timeline semaphore, dedicated allocation, float16_int8, integer dot product, mutable descriptor type, synchronization2).
-    // A game whose Vulkan calls bypass OptiScaler's hooks (Unity x64 under FEX) never gets them, and SGSR 2 / FSR 3 / FSR 2
-    // then fail to create or draw nothing (Haste k2lsp4). Added here only when the driver has them and the game did not.
-    // Not added: OptiScaler's EXT_buffer_device_address (the game may use the core/KHR one; both together are invalid) and
-    // the Win32 / NV / AMD ones the host driver does not have.
     auto enumExt = (PFN_vkEnumerateDeviceExtensionProperties)gipa(in->inst, "vkEnumerateDeviceExtensionProperties");
     uint32_t ne = 0; enumExt(pd, nullptr, &ne, nullptr); std::vector<VkExtensionProperties> ep(ne); enumExt(pd, nullptr, &ne, ep.data()); ep.resize(ne);
+    auto drvHas = [&](const char* name) { for (auto& e : ep) if (!strcmp(e.extensionName, name)) return true; return false; };
+    size_t before = exts.size();
+    exts.erase(std::remove_if(exts.begin(), exts.end(), [&](const char* e) {
+      return is_nvx_fake(e) || (!strcmp(e, "VK_NV_low_latency") && !drvHas(e));
+    }), exts.end());
+    if (exts.size() != before) vline("GPU identity override: %u listed-only/unsupported NV extension(s) removed from vkCreateDevice", unsigned(before - exts.size()));
     const char* add[] = {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
       VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME, VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
       VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME,
@@ -1527,8 +1548,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateDevice(VkPhysicalDevice pd, const
     std::string added;
     for (const char* w : add) {
       if (valveMut && !strcmp(w, VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME)) continue;
-      bool sup = false, en = false;
-      for (auto& e : ep) sup |= !strcmp(e.extensionName, w);
+      bool sup = drvHas(w), en = false;
       for (auto* e : exts) en |= !strcmp(e, w);
       if (sup && !en) { exts.push_back(w); added += added.empty() ? "" : " "; added += w; }
     }
@@ -1769,7 +1789,7 @@ static PFN_vkVoidFunction gipa_impl(VkInstance inst, const char* name) {
   if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)vl_GetDeviceProcAddr;
   if (!inst) return nullptr;
   Inst* in; { std::lock_guard<std::mutex> l(g_mtx); auto it = g_inst.find(key_of(inst)); in = it == g_inst.end() ? nullptr : it->second; }
-  if (in && spoof_on()) {   // GPU identity override: only where the next layer has the function (else null, as it would answer)
+  if (in && (spoof_on() || fsr4_on())) {   // GPU identity override and/or fsr4dev handshake
     if (!strcmp(name, "vkGetPhysicalDeviceProperties")) return in->gpdp ? (PFN_vkVoidFunction)vl_GetPhysicalDeviceProperties : nullptr;
     if (!strcmp(name, "vkGetPhysicalDeviceProperties2")) return in->gpdp2 ? (PFN_vkVoidFunction)vl_GetPhysicalDeviceProperties2 : nullptr;
     if (!strcmp(name, "vkGetPhysicalDeviceProperties2KHR")) return in->gpdp2khr ? (PFN_vkVoidFunction)vl_GetPhysicalDeviceProperties2KHR : nullptr;

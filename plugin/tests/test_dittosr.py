@@ -44,17 +44,14 @@ def md5(path):
 tmp = tempfile.mkdtemp(prefix="vela-ditto-")
 
 # ---- 1. the model: live key, presets, panel order, DX11 upscaler
-ok("dittosr" in presets.MODELS and "dittosr" in live.MODELS, presets.MODELS)
-ok(presets.MODELS.index("dittosr") == presets.MODELS.index("fsr3") + 1, "DittoSR right after FSR 3")
-ok(live.clean({"model": "dittosr"}) == {"model": "dittosr"}, "live file takes model=dittosr")
-ok(live._tmp_line("model=dittosr") == "model=dittosr", "a /tmp line model=dittosr stays")
-ok(dict(presets.models_for("fsr4", True, True, True))["dittosr"] is True, "offered with FSR 3")
-ok(dict(presets.models_for("fsr4", True, False, True))["dittosr"] is False, "no FSR 3, no DittoSR (same FFX backend)")
-ok(dict(presets.models_for("fsr4", True, True, False))["dittosr"] is False, "not in the build: greyed")
+ok("dittosr" not in presets.MODELS and "dittosr" not in live.MODELS and presets.RETIRED_MODELS["dittosr"] == "fsr3", presets.MODELS)
+ok(live.clean({"model": "dittosr"}) == {"model": "fsr3"}, "legacy model=dittosr migrates to fsr3")
+ok(live._tmp_line("model=dittosr") == "model=fsr3", "a /tmp line model=dittosr migrates to fsr3")
+ok("dittosr" not in dict(presets.models_for("fsr4", True, True, True)), "retired from fsr4 panel roster")
 ok("dittosr" not in dict(presets.models_for("static", True, True, True)), "the RE4 interceptor has no DittoSR")
 ok(sgsr3.dx11_upscaler("dittosr") == "ffx_12", "DX11: the FFX backend over the bridge, as FSR 3")
 ok(sgsr3.ini_values({"live_model": "dittosr"})[("Upscalers", "Dx11Upscaler")] == "ffx_12", "DX11 ini")
-ok(presets.plan("fsr4", {"model": "dittosr"})["model"] == "dittosr", "a picked DittoSR stays")
+ok(presets.plan("fsr4", {"model": "dittosr"})["model"] == "fsr3", "a legacy DittoSR migrates to fsr3")
 ok(presets.default_model("fsr4", True, None) != "dittosr", "not the default model (no owner word on that)")
 
 # ---- 2. the kit: files when FSR 3 can be a model, launch.json, repair, Off

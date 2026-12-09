@@ -817,12 +817,15 @@ static ffxReturnCode_t dispatchImpl(
         ? (goh >= 720u && goh <= 900u && gow > fg_w && goh > fg_h)
         : (gow == 1920u && goh == 1080u);
     const bool u15_grid = fg_w != 0u && fg_out_ok && gow == provider->maxUpscaleSize.width && goh == provider->maxUpscaleSize.height && rw <= fg_w && rh <= fg_h;
-    const bool u15_up   = !u15_grid && provider->u15_mode > 0 && (gow % 3u == 0u) && (goh % 3u == 0u) &&
+    const bool u15_up900 = !u15_grid && provider->u15_mode > 0 && gow == 1600u && goh == 900u &&
+                           rw <= 960u && rh <= 540u && gow * 2u >= 5u * rw && goh * 2u >= 5u * rh &&
+                           gow == provider->maxUpscaleSize.width && goh == provider->maxUpscaleSize.height;
+    const bool u15_up   = !u15_grid && !u15_up900 && provider->u15_mode > 0 && (gow % 3u == 0u) && (goh % 3u == 0u) &&
                           gow * 2u >= 5u * rw && goh * 2u >= 5u * rh &&
                           gow == provider->maxUpscaleSize.width && goh == provider->maxUpscaleSize.height;
-    const bool u15 = u15_grid || u15_up;
-    const auto ow = u15_grid ? fg_w : (u15_up ? (gow / 3u) * 2u : gow);
-    const auto oh = u15_grid ? fg_h : (u15_up ? (goh / 3u) * 2u : goh);
+    const bool u15 = u15_grid || u15_up || u15_up900;
+    const auto ow = u15_grid ? fg_w : (u15_up900 ? 960u : (u15_up ? (gow / 3u) * 2u : gow));
+    const auto oh = u15_grid ? fg_h : (u15_up900 ? 540u : (u15_up ? (goh / 3u) * 2u : goh));
     const uint32_t capw = u15 ? ow : provider->maxUpscaleSize.width, caph = u15 ? oh : provider->maxUpscaleSize.height;
     const auto reject = [provider](const char* reason) {
         provider_message(*provider,FFX_API_MESSAGE_TYPE_ERROR,

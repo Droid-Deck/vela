@@ -195,6 +195,11 @@ def hint(p, st):
         return {"id": "dx12_choice"} if st.get("dx12_choice") else {"id": "dx11_run"}
     if p["kind"] != "static" and st.get("dx12_choice") and (not log.get("sgsr3") or dx11_run):
         return {"id": "dx12_choice"}
+    # Multi-API Vulkan/DX12 hints (capability-driven, generic across all dual-API games)
+    if p["kind"] != "static" and st.get("has_dx12") and (log.get("observed_api") == "vulkan" or log.get("api") == "vulkan") and not log.get("sgsr3"):
+        return {"id": "vulkan_try_dx12"}
+    if p["kind"] != "static" and st.get("vulkan") and st.get("has_dx12") and p["model"] in FSR4_MODELS and not st.get("has_dlss", True):
+        return {"id": "vulkan_no_dlss_dx12"}
     if p["model"] in FSR4_MODELS:
         npu = st.get("npu") or {}
         svc = npu.get("service") or {}
@@ -216,6 +221,8 @@ def hint(p, st):
             # daemons cannot start -> the installer again; a failed unit -> reboot, then reinstall; else not started yet
             if svc.get("qnn") is False:
                 return {"id": "npu_qnn"}
+            if svc.get("reason") == "selfcheck_failed" or svc.get("selfcheck_failed"):
+                return {"id": "npu_selfcheck_off"}
             if svc.get("unit_state") == "failed":
                 return {"id": "npu_failed"}
             if svc.get("unit_state") == "unknown":  # systemctl gave no answer: it may have failed, "not running" would be a guess

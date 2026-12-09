@@ -1037,12 +1037,12 @@ def pick_exe(exes, unity_dirs):
 # amd_fidelityfx_dx12.dll (the DX12 path's FFX backend), sgsr2_12 = SGSR 2. The fork also follows the live file at run time
 # (a model change re-creates the upscaler, as in DX12); the ini only decides the first one. No model known: sgsr3_12
 # DITTO: DittoSR is the FFX backend with DittoSR's DLL (ffx_12, as FSR 3)
-DX11_UPSCALER = {"fsr4": "sgsr3_12", "fsr4fast": "sgsr3_12", "anf": "sgsr3_12", "fsr3": "ffx_12", "dittosr": "ffx_12", "sgsr2": "sgsr2_12"}
+DX11_UPSCALER = {"fsr4": "sgsr3_12", "fsr4fast": "sgsr3_12", "fsr3": "ffx_12", "sgsr2": "sgsr2_12"}
 # VK1 (fork patch 0040): OptiScaler's VulkanUpscaler for the live model in a native Vulkan game. sgsr3 = FSR 4 VK
 # provider via SGSR 3 bridge; ffx = FSR 3.1 from amd_fidelityfx_vk.dll (FFXVK_DLL), DittoSR on the same backend
 # through its own module; sgsr2 = SGSR 2 (Vulkan). The fork follows the live file at run time; the ini decides the
 # first upscaler. No model known: sgsr2
-VULKAN_UPSCALER = {"fsr4": "sgsr3", "fsr4fast": "sgsr3", "anf": "sgsr2", "fsr3": "ffx", "dittosr": "ffx", "sgsr2": "sgsr2"}
+VULKAN_UPSCALER = {"fsr4": "sgsr3", "fsr4fast": "sgsr3", "fsr3": "ffx", "sgsr2": "sgsr2"}
 
 
 def dx11_upscaler(model):
@@ -1343,9 +1343,9 @@ def _tweaks_env_conflicts(data, appid):
     return sorted(found)
 
 
-def detect_launch_warnings(launch_options, dev=None, appid=None, home=None):
+def detect_launch_warnings(launch_options, dev=None, appid=None, home=None, s3_status=None):
     """Detect conflicting manual launch flags (e.g. VKD3D_FEATURE_LEVEL=12_2 on Adreno 740 / SM8550,
-    manual VKD3D_SWAPCHAIN_LATENCY_FRAMES=1 / DXVK_MAX_FRAME_LATENCY=1, or armada game-tweaks.json overrides).
+    manual VKD3D_SWAPCHAIN_LATENCY_FRAMES=1 / DXVK_MAX_FRAME_LATENCY=1, llvmpipe overrides, or armada game-tweaks.json).
     Never warns on tu_enable_ssbo_emulation."""
     warnings = []
     if isinstance(launch_options, str) and launch_options.strip():
@@ -1375,6 +1375,22 @@ def detect_launch_warnings(launch_options, dev=None, appid=None, home=None):
                         "tokens": bad,
                     })
 
+        lvp_toks = []
+        for tok in before:
+            name = launchopts.env_name(tok)
+            if name in ("VK_ICD_FILENAMES", "VK_DRIVER_FILES", "MESA_VK_DEVICE_SELECT"):
+                val = tok.split("=", 1)[1].lower()
+                if "lvp" in val or "llvmpipe" in val:
+                    lvp_toks.append(tok)
+        if lvp_toks:
+            warnings.append({
+                "id": "llvmpipe_env",
+                "scope": "both",
+                "title": "llvmpipe",
+                "detail": "Launch options select the llvmpipe software CPU renderer instead of the hardware GPU.",
+                "tokens": lvp_toks,
+            })
+
         lat_toks = []
         for tok in before:
             name = launchopts.env_name(tok)
@@ -1402,6 +1418,24 @@ def detect_launch_warnings(launch_options, dev=None, appid=None, home=None):
                 "detail": f"Armada Game Tweaks overrides {', '.join(ov)}, which can interfere with Vela.",
                 "tokens": [],
             })
+
+    s3_log = (s3_status or {}).get("log") or {}
+    if s3_log.get("llvmpipe"):
+        warnings.append({
+            "id": "llvmpipe_gpu",
+            "scope": "both",
+            "title": "llvmpipe",
+            "detail": "The game ran on the llvmpipe CPU renderer instead of the Adreno GPU. Set graphics adapter to 0 in the game settings.",
+            "tokens": [],
+        })
+    elif (s3_status or {}).get("adapter_index") not in (None, 0):
+        warnings.append({
+            "id": "adapter_index",
+            "scope": "both",
+            "title": "Adapter Index",
+            "detail": f"The game config selects adapterIndex={(s3_status or {}).get('adapter_index')}, which can route rendering to the llvmpipe CPU renderer instead of GPU 0.",
+            "tokens": [],
+        })
 
     return warnings
 
@@ -1476,6 +1510,52 @@ def run_api(text, created):
     if any(k in text for k in _DX12_SIGNS):
         return None
     return "dx11" if any(k in text for k in _DX11_SIGNS) else None
+
+
+_RX_LLVMPIPE_ADAPTER = re.compile(r"(?:Adapter Desc|Using adapter|Selected(?: GPU)?):[^\n]*llvmpipe", re.I)
+_RX_VK_LOG = re.compile(r"NVSDK_NGX_VULKAN_Init|hkvkCreateSwapchainKHR|Upscalers\.VulkanUpscaler|Creating Vulkan", re.I)
+_RX_DX12_LOG = re.compile(r"hkD3D12CreateDevice|creating Dx12 swapchain|NVSDK_NGX_D3D12_Init", re.I)
+_RX_DX11_LOG = re.compile(r"hkD3D11CreateDevice|creating Dx11 swapchain|NVSDK_NGX_D3D11_Init", re.I)
+_RX_RDR2_API = re.compile(r"<API>\s*kSettingAPI_(Vulkan|DX12)\s*</API>", re.I)
+_RX_RDR2_ADAPTER = re.compile(r'<adapterIndex\s+value="(\d+)"', re.I)
+
+
+def observed_api(text):
+    """Best-effort runtime API ('vulkan' | 'dx12' | 'dx11' | None) observed in OptiScaler.log."""
+    has_vk = bool(_RX_VK_LOG.search(text))
+    has_dx12 = bool(_RX_DX12_LOG.search(text))
+    has_dx11 = bool(_RX_DX11_LOG.search(text))
+    if has_dx12:
+        return "dx12"
+    if has_vk:
+        return "vulkan"
+    if has_dx11:
+        return "dx11"
+    return None
+
+
+def log_llvmpipe(text):
+    """True when the log indicates llvmpipe was chosen as the active GPU (not just enumerated next to Adreno)."""
+    if _RX_LLVMPIPE_ADAPTER.search(text):
+        return True
+    return "llvmpipe" in text.lower() and "adreno" not in text.lower()
+
+
+def rdr2_system_xml(prefix):
+    """Read (api, adapter_index) from Rockstar Games RDR2 Settings/system.xml inside a Wine prefix, if present."""
+    if not prefix:
+        return None, None
+    p = os.path.join(prefix, "drive_c", "users", "steamuser", "Documents", "Rockstar Games", "Red Dead Redemption 2", "Settings", "system.xml")
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            txt = f.read(32768)
+    except OSError:
+        return None, None
+    ma = _RX_RDR2_API.search(txt)
+    mi = _RX_RDR2_ADAPTER.search(txt)
+    api = ma.group(1).lower() if ma else None
+    idx = int(mi.group(1)) if mi else None
+    return api, idx
 
 
 def log_summary(path, since=0.0):
@@ -1595,6 +1675,8 @@ def log_summary(path, since=0.0):
         "npu": npu.parse_fork(seg),
         # 0.8.20: the run explains itself: DirectX 11 (Vela needs DX12), an output format FSR 4 cannot write
         "api": run_api(text, bool(inits) or ffx_ok),
+        "observed_api": observed_api(text),
+        "llvmpipe": log_llvmpipe(text),
         "out_format": bool(_RX_OUT_FORMAT.search(text)),
     }
 
@@ -2697,6 +2779,10 @@ class Sgsr3:
                                "stale": float(m.group(1) if m else 0) != float(want)}
             else:
                 out["log"] = self._log(path, max(st.get("installed_at", 0) or 0, run_since or 0))
+        cfg_api, cfg_adapter = rdr2_system_xml(sc.get("prefix")) if sc.get("appid") == "1174180" else (None, None)
+        out["api"] = (out.get("log") or {}).get("observed_api") or cfg_api
+        if cfg_adapter is not None:
+            out["adapter_index"] = cfg_adapter
         return out
 
     # -- enable / reconfigure

@@ -1,0 +1,9 @@
+{
+    global:
+        fsr4npud_run_main;
+        fsr4npud_request_stop;
+        fsr4npud_set_power_preset;
+        fsr4npud_is_listening;
+        fsr4npud_listening_sockets;
+    local: *;
+};

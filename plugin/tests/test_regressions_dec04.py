@@ -79,7 +79,7 @@ def test_npu_extra_requires_running_service():
         assert nx_down.sr_installed() and nx_down.sr_cunny_installed() and nx_down.fg_installed()
         assert not nx_down.sr_ready() and not nx_down.sr_cunny_ready() and not nx_down.fg_ready()
         models_down = {m["id"]: m["ready"] for m in nx_down.sr_models()}
-        assert models_down == {"cunny": False, "qsr": False}, models_down
+        assert models_down == {"cunny": False}, models_down
 
         # Service running -> ready=True
         nx_up = npu_extra.NpuExtra(assets, home, settings, log=lambda *_: None,

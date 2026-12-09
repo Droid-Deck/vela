@@ -14,8 +14,9 @@ complete source and build recipe (GPL-3.0-or-later, see [Licence](#licence)). No
 | `build.sh` | the build (cross-compile for aarch64) | same |
 | `Dockerfile` | the toolchain the shipped binaries were built with | same |
 
-All five source files are written for Vela; none contains third-party code. `fsr4npud.cpp` includes the Qualcomm
-AI Engine Direct (QNN) headers and the Vulkan header `vulkan/vulkan.h`; neither is copied here.
+The original Linux build uses the Qualcomm AI Engine Direct (QNN) headers and
+`vulkan/vulkan.h`. Neither set of headers is included. The optional
+`qnn_abi_minimal.h` describes the subset of the QAIRT ABI that the daemon uses.
 
 ## Build
 
@@ -46,19 +47,46 @@ you can run `CROSS= QNN_SDK_ROOT=<sdk> sh npu/src/build.sh` with its native g++ 
 `../mk_public_sysext.sh` takes `fsr4npud.stripped` and `fsr4npu-check` from there (its `NPUD_BIN` folder) and sets the
 library search path of `fsr4npud` with `patchelf --force-rpath --set-rpath /usr/lib64/vela-npu`.
 
+## Android (Bionic, arm64-v8a)
+
+Build with Android NDK (tested with NDK 30.0.16248370), CMake 3.22.1, and Ninja:
+
+```sh
+cmake -S npu/src -B build-android -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
+  -DFSR4NPUD_CLEAN_QNN_ABI=ON -DFSR4NPUD_AS_LIBRARY=ON -DBUILD_SHARED_LIBS=ON
+cmake --build build-android
+```
+
+Set `BUILD_SHARED_LIBS=OFF` for `libfsr4npud.a`, or `FSR4NPUD_AS_LIBRARY=OFF` for a standalone executable. CMake enables 16 KiB ELF `LOAD` alignment for all Android targets. Omit `-DFSR4NPUD_CLEAN_QNN_ABI=ON` to build against Qualcomm SDK headers in `QNN_SDK_ROOT/include/QNN`; the Linux `build.sh` flow is unchanged.
+
+- **`--alloc ahb`**: Allocates a linear `AHardwareBuffer` BLOB and exports its dma-buf FD via runtime-resolved `AHardwareBuffer_getNativeHandle`, releasing it when the client frees its setup or disconnects. On Android, `--alloc auto` falls back to `ahb` when `/dev/dma_heap/system` fails with `EACCES` or `ENOENT`. The wire protocol and tensor offsets are unchanged; logs go to `logcat` under the `fsr4npud` tag.
+- **Runtime dependencies**: The SDK-free build targets the QAIRT 2.48 C ABI (core provider 2.36, system provider 1.11) and still requires compatible Android QAIRT/FastRPC runtime libraries and `.bin` graphs at runtime. Nothing proprietary is included in this repository.
+- **Library lifecycle**: Include [`fsr4npud_lib.h`](fsr4npud_lib.h) and call `fsr4npud_run_main` on a dedicated thread inside a separate service process (such as Android `:npu`). `fsr4npud_request_stop` exits the loop cleanly without modifying host signal handlers; join the thread before unloading or restarting. FastRPC hard timeouts still exit the service process with status `75` so Android can restart `:npu`.
+
+Host checks (options/power parser and C header):
+
+```sh
+c++ -std=c++17 -DFSR4NPUD_CLEAN_QNN_ABI=1 npu/src/tests/options.cpp -o options-test && ./options-test && rm -f options-test
+cc -std=c11 -fsyntax-only npu/src/tests/lib-signatures.c
+```
+
+On Linux, `python3 npu/src/tests/library.py PATH_TO_LIB PATH_TO_CHECKER` exercises the C API and IPC under `--backend stub --alloc memfd`.
+
 ## How the shipped binaries relate to this source
 
-- Built from the sources of this folder with the `Dockerfile` toolchain, `fsr4npu-check` is byte-identical to the file in the
+- Built from the release revision with the `Dockerfile` toolchain, `fsr4npu-check` is byte-identical to the file in the
   image, and `fsr4npud.stripped` with the `patchelf` call above is byte-identical to `fsr4npud` in the image. Two builds give
   the same files.
 - Package 17 ships the same daemon as package 16: `fsr4npud` in the image has md5 `7d0c16d250d5a386dd6e30c8214421d0`, built from
-  `fsr4npud.cpp` with md5 `7dfde51fee9250bd1423530b5dedc1e6` (the file in this folder). Compared with package 15, this source adds the
+  `fsr4npud.cpp` with md5 `7dfde51fee9250bd1423530b5dedc1e6`. Compared with package 15, this source adds the
   power governor (on by default), the start self-check and the graph-set choice (`--graph-set auto|released|low`, see
   [`../graphs/pkg17/README.md`](../graphs/pkg17/README.md)).
 
 - Package 18 ships a daemon with the ANF graph families (several sockets, family loading, graph phases): `fsr4npud` in the image has md5
   `97a022306f16e5cf364c822e6afe82e6` (the stripped build `0b5975490b7d97b30f3498bedea95271` with the RPATH set by `patchelf`), built from
-  `fsr4npud.cpp` with md5 `d16de77c0fdb021a56013b18d5cf1964` and `fsr4npu_proto.h` (the file in this folder; it adds the phase flag `F_PHASE`
+  `fsr4npud.cpp` with md5 `d16de77c0fdb021a56013b18d5cf1964` and `fsr4npu_proto.h` (it adds the phase flag `F_PHASE`
   and the kick value `FSR4NPU_KICK_PHASE`). `fsr4npu-check` in the image is the one of package 17; its sources here are not changed and it was
   not rebuilt for package 18. The daemon was built once from these sources; a second build was not made.
 

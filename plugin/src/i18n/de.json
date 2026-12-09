@@ -411,5 +411,16 @@
   "npu_upd.errService": "Der NPU-Dienst konnte nicht gestartet werden.",
   "npu_upd.errCheck": "Das neue NPU-Paket hat den Starttest nicht bestanden.",
   "npu_upd.switchUser": "Auf passwortfreie NPU wechseln",
-  "warn.armada_game_tweaks": "Armada-Spiele-Tweaks überschreiben Grafik-Startoptionen und können mit Vela in Konflikt stehen."
+  "warn.armada_game_tweaks": "Armada-Spiele-Tweaks überschreiben Grafik-Startoptionen und können mit Vela in Konflikt stehen.",
+  "hint.npu_selfcheck_off": "NPU-Selbsttest auf diesem Gerät fehlgeschlagen — läuft stattdessen auf der GPU.",
+  "hint.vulkan_try_dx12": "Läuft unter Vulkan — wechsle in den Spieleinstellungen oder Startoptionen zu DirectX 12 für volle FSR-4-Unterstützung.",
+  "hint.vulkan_no_dlss_dx12": "Läuft unter Vulkan ohne DLSS — wechsle in den Spieleinstellungen zu DirectX 12 für FSR 4.",
+  "npu_reason.selfcheck_failed": "NPU-Selbsttest fehlgeschlagen — läuft auf der GPU",
+  "sys.npuGpuFallback": "GPU-Fallback",
+  "sys.npuSelfcheckNote": "Der NPU-Selbsttest ist auf diesem Gerät fehlgeschlagen. Vela hat die NPU automatisch deaktiviert und nutzt die GPU.",
+  "sys.outdatedOs": "Veraltetes System ({os}, Mesa {mesa}) — aktualisiere ArmadaOS für beste Kompatibilität und NPU-Unterstützung.",
+  "sys.outdatedOsNoMesa": "Veraltetes System ({os}) — aktualisiere ArmadaOS für beste Kompatibilität und NPU-Unterstützung.",
+  "warn.llvmpipe_env": "Software-Rendering (llvmpipe) ist in den Startoptionen erzwungen — entferne LIBGL_ALWAYS_SOFTWARE oder MESA_LOADER_DRIVER_OVERRIDE.",
+  "warn.llvmpipe_gpu": "Spiel ist auf Software-Rendering (llvmpipe) zurückgefallen — prüfe OS- und Mesa-Treiberupdates.",
+  "warn.adapter_index": "Die Grafikkonfiguration verweist auf einen nicht standardmäßigen GPU adapterIndex — setze ihn auf 0, falls Einstellungen zurückgesetzt werden."
 }

@@ -32,8 +32,8 @@ assert gamecheck.verdict(base, {"opengl"})["kind"] == "none"
 
 # ---- 3. the panel's models: everything but ANF offered (FSR 4 / FSR 4 Fast ride the game's DLSS path)
 m = dict(presets.models_for("fsr4", True, True, True, vulkan=True))
-assert m == {"fsr4": True, "fsr4fast": True, "anf": False, "fsr3": True, "dittosr": True, "sgsr2": True}, m  # ANF: never in a Vulkan game
-assert not dict(presets.models_for("fsr4", True, True, True, vulkan=True, anf=True))["anf"]
+assert m == {"fsr4": True, "fsr4fast": True, "fsr3": True, "sgsr2": True}, m  # ANF: never in a Vulkan game
+assert "anf" not in dict(presets.models_for("fsr4", True, True, True, vulkan=True, anf=True))
 assert [x for x, _ in presets.models_for("fsr4", vulkan=True)] == [x for x, _ in presets.models_for("fsr4")]
 assert dict(presets.models_for("fsr4"))["fsr4"], "D3D games keep FSR 4"
 src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
@@ -41,7 +41,7 @@ assert 'self._models(v["kind"], s3, bool(v.get("vulkan")), appid)' in src, "_mod
 
 # ---- 4. the ini: VulkanUpscaler follows the live model (fsr4 -> sgsr3); Vulkan spoofing stays "auto" unless explicitly asked
 VK = ("Upscalers", "VulkanUpscaler")
-for model, up in (("fsr3", "ffx"), ("dittosr", "ffx"), ("sgsr2", "sgsr2"), ("fsr4", "sgsr3"), ("fsr4fast", "sgsr3"), ("anf", "sgsr2"),
+for model, up in (("fsr3", "ffx"), ("dittosr", "ffx"), ("sgsr2", "sgsr2"), ("fsr4", "sgsr3"), ("fsr4fast", "sgsr3"), ("anf", "sgsr3"),
                   ("fsr4lite", "sgsr3"), (None, "sgsr2")):
     assert sgsr3.ini_values({"live_model": model})[VK] == up, (model, up)
 assert set(sgsr3.VULKAN_UPSCALER) == set(presets.MODELS), "every panel model has a Vulkan upscaler"

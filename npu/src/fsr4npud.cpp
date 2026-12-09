@@ -54,16 +54,24 @@
 #define _GNU_SOURCE 1
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#ifdef FSR4NPUD_CLEAN_QNN_ABI
+#include "qnn_abi_minimal.h"
+#else
 #include "QnnInterface.h"
 #include "System/QnnSystemInterface.h"
 #include "HTP/QnnHtpDevice.h"
 #include "HTP/QnnHtpContext.h"
 #include "HTP/QnnHtpPerfInfrastructure.h"
 #include "HTP/QnnHtpMem.h"
+#endif
+#ifdef FSR4NPUD_AS_LIBRARY
+#include "fsr4npud_lib.h"
+#endif
 extern "C" {
 #include "fsr4npu_proto.h"
 }
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -80,7 +88,13 @@ extern "C" {
 #include <string>
 #include <vector>
 #include <dlfcn.h>
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>
+#include <android/log.h>
+#include <linux/memfd.h>
+#elif !defined(FSR4NPUD_AS_LIBRARY)
 #include <execinfo.h>
+#endif
 #include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <linux/futex.h>
@@ -98,6 +112,7 @@ extern "C" {
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include "fsr4npud_options.h"
 using namespace std;
 
 static double now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
@@ -149,7 +164,11 @@ static void logf(const char* fmt, ...) {
   int n = snprintf(line, sizeof line, "[%9.3f] %s\n", (now_ms() - T0) / 1e3, msg);
   if (n < 0) return;
   size_t len = (size_t)min(n, (int)sizeof(line) - 1);
+#ifdef __ANDROID__
+  __android_log_write(ANDROID_LOG_INFO, "fsr4npud", line);
+#else
   fwrite(line, 1, len, stderr);
+#endif
   {
     std::lock_guard<std::mutex> l(gDiagMu);
     gDiagRing.emplace_back(line, len);
@@ -166,6 +185,10 @@ static void demoteToSchedOther() {
   (void)sched_setscheduler(0, SCHED_OTHER, &sp);
 }
 static uint64_t fnv64(const uint8_t* p, size_t n) { uint64_t h = 1469598103934665603ULL; for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; } return h; }
+#ifdef FSR4NPUD_AS_LIBRARY
+static void sdNotify(const char*) {}   // never notify the host process's supervisor
+static std::atomic<bool> gStop{false};
+#else
 static void sdNotify(const char* msg) {   // systemd Type=notify, no libsystemd dependency
   const char* e = getenv("NOTIFY_SOCKET"); if (!e || !*e || (e[0] != '/' && e[0] != '@')) return;
   int s = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0); if (s < 0) return;
@@ -174,7 +197,20 @@ static void sdNotify(const char* msg) {   // systemd Type=notify, no libsystemd 
   if (sendto(s, msg, strlen(msg), MSG_NOSIGNAL, (sockaddr*)&a, (socklen_t)(offsetof(sockaddr_un, sun_path) + n)) < 0) {}
   close(s); }
 static volatile sig_atomic_t gStop = 0;
-static void onSig(int) { gStop = 1; }
+#ifdef __ANDROID__
+static volatile sig_atomic_t gSignalWakeFd = -1;
+#endif
+static void onSig(int) {
+  gStop = 1;
+#ifdef __ANDROID__
+  const int saved = errno;
+  const int fd = gSignalWakeFd;
+  const uint64_t one = 1;
+  if (fd >= 0 && write(fd, &one, sizeof one) < 0) {}
+  errno = saved;
+#endif
+}
+#endif
 
 // ---------------- options
 static string optName = FSR4NPU_DEFAULT_NAME, optBackend = "stub", optCtx;
@@ -188,7 +224,11 @@ static string optGraphs, optGraphDir, optSocketPrefix = "fsr4npud_"; static int 
 // dma-buf (msm GEM), mapped into the DSP by QNN's SHARED_BUFFER registration: its lifetime no longer depends on fastrpc.
 // Default auto = rpcmem when /dev/dma_heap/system is openable (libcdsprpc then allocates from the kernel system dma-heap;
 // in testing: deterministic output, 0 of 119 reruns differed, no Oops in 10 teardowns), verified by the dma-buf exporter name; else vk.
-static string optAlloc = "auto"; static bool gAllocVk = false, gAllocReady = true, gMemfd = false; static string gAllocName = "?";
+static string optAlloc = "auto";
+#ifdef __ANDROID__
+static bool gAllocAhb = false;
+#endif
+static bool gAllocVk = false, gAllocReady = true, gMemfd = false; static string gAllocName = "?";
 // Hung-HTP watchdog. A QnnGraph_execute blocked in the fastrpc ioctl cannot be cancelled in-process (a graph can wedge the
 // DSP session), so on timeout the daemon tells the in-flight client (M_ERROR E_TIMEOUT / done eventfd 2+11), logs, and
 // _exits 75; process exit closes the fastrpc fd so the kernel tears the DSP session down, and systemd (Restart=on-failure)
@@ -216,39 +256,20 @@ static bool powerCornerParse(const string& n) {
   for (auto& t : T) if (n == t.n) { optPowerCorner = n; gCornerVal = t.v; gCornerDcvs = n == "dcvs"; return true; } return false; }
 
 // ---------------- NPUPWR: live power settings (main thread only: the control file is read, and the vote sent, between two executes)
-static const struct { const char* n; uint32_t v; } kCorner[] = {{"max", DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER},
-  {"turbo_l3", DCVS_VOLTAGE_VCORNER_TURBO_L3}, {"turbo_l2", DCVS_VOLTAGE_VCORNER_TURBO_L2}, {"turbo_plus", DCVS_VOLTAGE_VCORNER_TURBO_PLUS},
-  {"turbo", DCVS_VOLTAGE_VCORNER_TURBO}, {"nom_plus", DCVS_VOLTAGE_VCORNER_NOM_PLUS}, {"nom", DCVS_VOLTAGE_VCORNER_NOM}, {"svs_plus", DCVS_VOLTAGE_VCORNER_SVS_PLUS},
-  {"svs", DCVS_VOLTAGE_VCORNER_SVS}, {"svs2", DCVS_VOLTAGE_VCORNER_SVS2}, {"dcvs", DCVS_VOLTAGE_CORNER_DISABLE}};
-// HMX_V2 takes the "expanded" corners (QnnHtpPerfInfrastructure_ExpVoltageCorner_t). The --power-corner names map to them as HAP does
-// (svs2 = LOW_SVS, svs_plus = SVS_L1, nom_plus = NOM_L1, turbo_plus = TUR_L1); the expanded names themselves are accepted too.
-static const struct { const char* n; uint32_t v; } kExpCorner[] = {{"max", DCVS_EXP_VCORNER_MAX}, {"turbo_plus", DCVS_EXP_VCORNER_TUR_L1}, {"turbo", DCVS_EXP_VCORNER_TUR},
-  {"nom_plus", DCVS_EXP_VCORNER_NOM_L1}, {"nom", DCVS_EXP_VCORNER_NOM}, {"svs_plus", DCVS_EXP_VCORNER_SVS_L1}, {"svs", DCVS_EXP_VCORNER_SVS}, {"svs2", DCVS_EXP_VCORNER_LOW_SVS},
-  {"min", DCVS_EXP_VCORNER_MIN}, {"low_svs_d2", DCVS_EXP_VCORNER_LOW_SVS_D2}, {"low_svs_d1", DCVS_EXP_VCORNER_LOW_SVS_D1}, {"low_svs", DCVS_EXP_VCORNER_LOW_SVS},
-  {"low_svs_l0", DCVS_EXP_VCORNER_LOW_SVS_L0}, {"svs_l0", DCVS_EXP_VCORNER_SVS_L0}, {"svs_l1", DCVS_EXP_VCORNER_SVS_L1}, {"svs_l2", DCVS_EXP_VCORNER_SVS_L2},
-  {"nom_l1", DCVS_EXP_VCORNER_NOM_L1}, {"nom_l2", DCVS_EXP_VCORNER_NOM_L2}, {"tur", DCVS_EXP_VCORNER_TUR}, {"tur_l1", DCVS_EXP_VCORNER_TUR_L1},
-  {"tur_l2", DCVS_EXP_VCORNER_TUR_L2}, {"tur_l3", DCVS_EXP_VCORNER_TUR_L3}};
-static const struct { const char* n; uint32_t v; } kMode[] = {{"perf", QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE}, {"duty", QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_DUTY_CYCLE_MODE},
-  {"updown", QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN}, {"uponly", QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_ONLY_UP},
-  {"saver", QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE}, {"saver_aggr", QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_AGGRESSIVE_MODE}};
-enum { HMX_OFF = -1, HMX_DEFAULT = -2 };   // off: no HMX_V2 config at all (package 15); default: hmxPickDefault 1 (HMX scales with the DCVS corner)
-struct PowerSet { uint32_t core, bus, coreMin, busMin; int sleep; uint32_t sleepLat; int dcvs; uint32_t mode; int hmx; int hmxLow;
-  int gov; int govAuto; uint32_t govMin; int govDown, govUp, govQ, govRails, govFloor; };   // R4/auto governor: on, auto occupancy/boost mode, lowest corner, margins (us), gap percentile, 0 core / 1 core+bus, floor us (0 = auto)
 static PowerSet gPS, gPS0; static bool gPSFile = false;   // gPS0 = the start values; gPSFile: gPS came from the control file
 static unsigned gPSGen = 0; static unsigned long gPSRc = 0; static bool gPSRcKnown = false; static bool gHmxVoted = false;
 static string optPowerLive = ""; static int optPowerStatsJobs = -1;   // package 16: no control file by default; statistics: -1 = 600 with a control file, else off
-static const char* cName(uint32_t v) { for (auto& t : kCorner) if (t.v == v) return t.n; return "?"; }
 static const char* eName(int v) { if (v == HMX_OFF) return "off"; if (v == HMX_DEFAULT) return "default"; for (auto& t : kExpCorner) if ((int)t.v == v) return t.n; return "?"; }
 static const char* mName(uint32_t v) { for (auto& t : kMode) if (t.v == v) return t.n; return "?"; }
 // R4/v19 governor start values (env FSR4NPUD_POWER_GOV, _GOV_DOWN_US, _GOV_UP_US, _GOV_Q, _GOV_RAILS, _GOV_FLOOR_US, _GOV_MIN, _POWER_SLEEP, _POWER_SLEEPLAT)
 static int optGov = 1, optGovDownUs = 500, optGovUpUs = 150, optGovQ = 25, optGovRails = 1, optGovFloorUs = 0; static uint32_t optGovMin = DCVS_VOLTAGE_VCORNER_SVS;
-static int optPowerSleep = 1; static uint32_t optPowerSleepLat = 1000;
+static int optPowerSleep = 1; static uint32_t optPowerSleepLat = 1000; static int optHmxSleepUs = 0;
 static PowerSet powerDefaults() {   // package-19 defaults: --power-corner (turbo), DSP sleep allowed (1000 us), governor core+bus down to svs
   PowerSet s; s.core = s.bus = s.coreMin = s.busMin = gCornerVal; s.sleep = optPowerSleep; s.sleepLat = optPowerSleepLat; s.dcvs = gCornerDcvs ? 1 : 0;
-  s.mode = gCornerDcvs ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN : QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE; s.hmx = HMX_OFF; s.hmxLow = 0;
+  s.mode = gCornerDcvs ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN : QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE; s.modePinned = false; s.hmx = HMX_OFF; s.hmxLow = 0;
   s.gov = (optGov && !gCornerDcvs) ? 1 : 0; s.govAuto = 0; s.govMin = optGovMin; s.govDown = optGovDownUs; s.govUp = optGovUpUs; s.govQ = optGovQ; s.govRails = optGovRails; s.govFloor = optGovFloorUs; return s; }
 static bool psEq(const PowerSet& a, const PowerSet& b) { return a.core == b.core && a.bus == b.bus && a.coreMin == b.coreMin && a.busMin == b.busMin && a.sleep == b.sleep
-  && a.sleepLat == b.sleepLat && a.dcvs == b.dcvs && a.mode == b.mode && a.hmx == b.hmx && a.hmxLow == b.hmxLow
+  && a.sleepLat == b.sleepLat && a.dcvs == b.dcvs && a.mode == b.mode && a.modePinned == b.modePinned && a.hmx == b.hmx && a.hmxLow == b.hmxLow
   && a.gov == b.gov && (!a.gov || (a.govAuto == b.govAuto && a.govMin == b.govMin && a.govDown == b.govDown && a.govUp == b.govUp && a.govQ == b.govQ && a.govRails == b.govRails && a.govFloor == b.govFloor)); }
 static string psDesc(const PowerSet& s) {
   char b[480]; char cm[40] = "", bm[40] = "";
@@ -258,59 +279,6 @@ static string psDesc(const PowerSet& s) {
            mName(s.mode), eName(s.hmx), s.hmx >= 0 ? (s.hmxLow ? " hmxperf low" : " hmxperf high") : "");
   if (s.gov) { size_t L = strlen(b); snprintf(b + L, sizeof b - L, " gov 1 (%smin %s down %d up %d q %d rails %s floor %d)", s.govAuto ? "auto " : "", cName(s.govMin), s.govDown, s.govUp, s.govQ, s.govRails ? "both" : "core", s.govFloor); }
   return b; }
-// Parses the control file text into o (missing keys = start values). Returns "" when valid, else the reason.
-static string psParse(const string& txt, PowerSet& o) {
-  PowerSet s = gPS0; bool seen[18] = {}; static const char* K[] = {"core", "bus", "coremin", "busmin", "sleep", "sleeplat", "dcvs", "mode", "hmx", "hmxperf",
-    "gov", "govmin", "govdown", "govup", "govq", "govrails", "govfloor", "preset"};
-  size_t i = 0, n = txt.size();
-  while (i < n) {
-    if (txt[i] == '#') { while (i < n && txt[i] != '\n') i++; continue; }
-    if (isspace((unsigned char)txt[i])) { i++; continue; }
-    size_t j = i; while (j < n && !isspace((unsigned char)txt[j]) && txt[j] != '#') j++;
-    string tok = txt.substr(i, j - i); i = j; size_t eq = tok.find('=');
-    if (eq == string::npos || eq == 0) return "token '" + tok.substr(0, 40) + "' is not key=value";
-    string k = tok.substr(0, eq), v = tok.substr(eq + 1); int ki = -1; for (int q = 0; q < 18; q++) if (k == K[q]) ki = q;
-    if (ki < 0) return "unknown key '" + k.substr(0, 40) + "'";
-    if (seen[ki]) return "key '" + k + "' given twice"; seen[ki] = true;
-    if (ki == 17) {
-      if (v == "auto") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 1; s.sleepLat = 1000; s.dcvs = 0; s.gov = 1; s.govAuto = 1; s.govMin = DCVS_VOLTAGE_VCORNER_SVS; s.govRails = 1; }
-      else if (v == "eco") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_TURBO; s.sleep = 1; s.sleepLat = 1000; s.dcvs = 0; s.gov = 1; s.govAuto = 0; s.govMin = DCVS_VOLTAGE_VCORNER_SVS; s.govRails = 1; s.govDown = 300; }
-      else if (v == "perf") { s.core = s.coreMin = DCVS_VOLTAGE_VCORNER_TURBO; s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER; s.sleep = 0; s.dcvs = 0; s.gov = 0; s.govAuto = 0; }
-      else if (v == "max" || v == "burst") { s.core = s.coreMin = s.bus = s.busMin = DCVS_VOLTAGE_VCORNER_MAX_VOLTAGE_CORNER; s.sleep = 0; s.dcvs = 0; s.gov = 0; s.govAuto = 0; }
-      else return "preset=" + v.substr(0, 40) + ": must be auto, eco, perf or max";
-    }
-    else if (ki <= 3) { bool ok = false; uint32_t cv = 0; for (auto& t : kCorner) if (v == t.n) { ok = true; cv = t.v; } if (!ok) return k + "=" + v.substr(0, 40) + ": not a corner (max turbo_plus turbo nom_plus nom svs_plus svs svs2 dcvs)";
-      if (ki == 0) s.core = cv; else if (ki == 1) s.bus = cv; else if (ki == 2) s.coreMin = cv; else s.busMin = cv; }
-    else if (ki == 4 || ki == 6) { if (v != "0" && v != "1") return k + "=" + v.substr(0, 40) + ": must be 0 or 1"; (ki == 4 ? s.sleep : s.dcvs) = v[0] - '0'; }
-    else if (ki == 5) { if (v.empty() || v.size() > 5 || v.find_first_not_of("0123456789") != string::npos) return "sleeplat=" + v.substr(0, 40) + ": must be 1..65535 (us)";
-      unsigned long u = strtoul(v.c_str(), nullptr, 10); if (u < 1 || u > 65535) return "sleeplat=" + v + ": must be 1..65535 (us)"; s.sleepLat = (uint32_t)u; }
-    else if (ki == 7) { bool ok = false; for (auto& t : kMode) if (v == t.n) { ok = true; s.mode = t.v; } if (!ok) return "mode=" + v.substr(0, 40) + ": must be perf, duty, updown, uponly, saver or saver_aggr"; }
-    else if (ki == 8) { if (v == "off") s.hmx = HMX_OFF; else if (v == "default") s.hmx = HMX_DEFAULT;
-      else { bool ok = false; for (auto& t : kExpCorner) if (v == t.n) { ok = true; s.hmx = (int)t.v; } if (!ok) return "hmx=" + v.substr(0, 40) + ": not a corner name, default or off"; } }
-    else if (ki == 9) { if (v != "high" && v != "low") return "hmxperf=" + v.substr(0, 40) + ": must be high or low"; s.hmxLow = v == "low"; }
-    else if (ki == 10) { if (v != "0" && v != "1") return "gov=" + v.substr(0, 40) + ": must be 0 or 1"; s.gov = v[0] - '0'; }
-    else if (ki == 11) { bool ok = false; for (auto& t : kCorner) if (v == t.n && t.v >= DCVS_VOLTAGE_VCORNER_SVS && t.v != DCVS_VOLTAGE_CORNER_DISABLE) { ok = true; s.govMin = t.v; }
-      if (!ok) return "govmin=" + v.substr(0, 40) + ": must be svs, svs_plus, nom, nom_plus, turbo, turbo_plus or max (never below svs)"; }
-    else if (ki == 15) { if (v != "core" && v != "both") return "govrails=" + v.substr(0, 40) + ": must be core or both"; s.govRails = v == "both"; }
-    else { if (v.empty() || v.size() > 5 || v.find_first_not_of("0123456789") != string::npos) return k + "=" + v.substr(0, 40) + ": must be a number";
-      const int u = atoi(v.c_str()); if (ki == 14) { if (u < 1 || u > 50) return "govq=" + v + ": must be 1..50"; s.govQ = u; }
-      else if (u > 50000) return k + "=" + v + ": must be 0..50000 (us)"; else if (ki == 12) s.govDown = u; else if (ki == 13) s.govUp = u; else s.govFloor = u; }
-  }
-  // follow-ups of the given keys: a min not given = its target; DCVS on when a rail has no corner vote (dcvs), unless dcvs= says so
-  const uint32_t DIS = DCVS_VOLTAGE_CORNER_DISABLE;
-  if (!seen[2]) s.coreMin = s.core; if (!seen[3]) s.busMin = s.bus;
-  if ((s.core == DIS) != (s.coreMin == DIS)) return "core and coremin: dcvs (no corner vote) must be on both or neither";
-  if ((s.bus == DIS) != (s.busMin == DIS)) return "bus and busmin: dcvs (no corner vote) must be on both or neither";
-  if (s.core != DIS && s.coreMin > s.core) return string("coremin ") + cName(s.coreMin) + " is above core " + cName(s.core);
-  if (s.bus != DIS && s.busMin > s.bus) return string("busmin ") + cName(s.busMin) + " is above bus " + cName(s.bus);
-  const bool anyDis = s.core == DIS || s.bus == DIS;
-  if (!seen[6]) s.dcvs = (anyDis || gPS0.dcvs) ? 1 : 0; else if (anyDis && !s.dcvs) return "dcvs=0 with a rail at dcvs (no corner vote): nothing would set its clock";
-  if (!seen[7]) s.mode = s.dcvs ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_ADJUST_UP_DOWN : QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
-  if (seen[9] && s.hmx < 0) return "hmxperf needs hmx=<corner>";
-  if (!seen[17] && seen[0]) s.govAuto = 0;
-  if (s.gov && (s.core == DIS || s.dcvs)) { if (seen[10]) return "gov=1 needs a core corner and dcvs=0 (the governor pins the corner itself)"; s.gov = 0; }   // gov from the start values: off for such a file
-  if (!s.gov) s.govAuto = 0;
-  o = s; return ""; }
 // ---------------- R4 governor (AUDIT/REPORT3 A1, AUDIT/REPORT4 part 2): the core corner follows the slack. Main thread only.
 // On by default (package 16); off with env FSR4NPUD_POWER_GOV=0 or the control-file key gov=0.
 // Signal: the idle gap of each job, gap(N) = kick(N+1) read - done(N) written, both on this daemon's clock (onKick / onRun).
@@ -358,6 +326,8 @@ struct Gov {
   bool lowFpsCap = false; int workloadLo = 0;                                   // V36 cadence-cap state & per-workload floor
   int emFloor = 0; double emFloorUntil = 0;                                     // avoid re-entering a corner that triggered >14.5 ms spike
   bool thermProbe = false; int thermJobs = 0; double thermPreEx = 0.0, thermSumEx = 0.0, thermCapUntil = 0.0;  // thermal-cap guard (don't fight thermal governor at MAX)
+  int hmxSleepTier = 2, hmxMinTier = 0; double hmxMinTierUntil = 0.0, hmxTierHoldUntil = 0.0;                  // 3-tier cadence/multi-client inter-frame HMX sleep (0=500us, 1=4000us, 2=50000us)
+  bool hmxWakeProbe = false; int hmxProbeJobs = 0, hmxProbeK = -1; double hmxProbePreEx = 0.0, hmxProbeSumEx = 0.0; // closed-loop wake-penalty guard for tier 0
   unsigned nStep = 0, nWin = 0; };
 static Gov gGov;
 struct OccSample { double tDone; double exMs; };
@@ -368,11 +338,12 @@ static int gLastActiveClients = 0;
 static int gGovDeferCnt = 0;
 static int gGovLastSleep = -1;
 static uint32_t gGovLastBus = 0;
+static uint32_t gGovLastMode = UINT32_MAX;
 static bool gGovInSrJob = false;
 static double gGovSleepRetryAt = 0.0;
 static void govReset() {   // new settings, a new ON vote, a new client: top corner, nothing learned
   Gov n; n.nStep = gGov.nStep; n.nWin = gGov.nWin; gGov = n;
-  gOccWin.clear(); gOccSumMs = 0.0; gOccRecomputeCnt = 0; gLastActiveClients = 0; gGovDeferCnt = 0; gGovLastSleep = -1; gGovLastBus = 0; gGovInSrJob = false; gGovSleepRetryAt = 0.0;
+  gOccWin.clear(); gOccSumMs = 0.0; gOccRecomputeCnt = 0; gLastActiveClients = 0; gGovDeferCnt = 0; gGovLastSleep = -1; gGovLastBus = 0; gGovLastMode = UINT32_MAX; gGovInSrJob = false; gGovSleepRetryAt = 0.0;
   if (!gPS.gov || gPS.core == DCVS_VOLTAGE_CORNER_DISABLE) return;
   const uint32_t top = (gPS0.core != DCVS_VOLTAGE_CORNER_DISABLE && gPS0.core < gPS.core) ? gPS0.core : gPS.core;   // never above the start corner
   gGov.hi = govIdx(top); if (gGov.hi < 0) return;   // the top is below svs_plus: nothing to steer
@@ -410,11 +381,19 @@ static PowerSet psEff() {
   if (gGov.sleepForcedOff) {
     e.sleep = 0;
   }
+  // When in relaxed Tier 0 inter-frame sleep (single client, ample frame slack, sleep=1) and the user did not pin mode=,
+  // switch DCVS_V3 powerMode to POWER_SAVER_MODE so idle HTP/HMX rails gate aggressively between frames.
+  if (!e.modePinned && !e.dcvs) {
+    e.mode = (e.sleep && gGov.k <= gGov.hi && gGov.hmxSleepTier == 0)
+      ? QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_POWER_SAVER_MODE
+      : QNN_HTP_PERF_INFRASTRUCTURE_POWERMODE_PERFORMANCE_MODE;
+  }
   return e; }
 static void govLogCfg(const char* src);
 // stub backend only: the stub's execute delay scales with the effective core corner, so the governor can be tested off-device.
 // FSR4NPUD_STUB_CORNER_PCT="turbo=100,nom_plus=106,..." replaces entries of the table (percent of --stub-delay-us).
-static int gStubPct[GOV_NL + 1] = {160, 135, 112, 106, 100, 96, 92, 200};   // ladder order (svs..max), then svs2
+static constexpr std::array<int, GOV_NL + 1> kStubPct = {160, 135, 112, 106, 100, 96, 92, 200};
+static auto gStubPct = kStubPct;   // ladder order (svs..max), then svs2
 static int stubCornerPct() { const uint32_t c = psEff().core; const int i = govIdx(c); if (i >= 0) return gStubPct[i];
   return c == DCVS_VOLTAGE_VCORNER_SVS2 ? gStubPct[GOV_NL] : 100; }
 // ---------------- NPUPWR: per-window execute statistics with the settings they ran under
@@ -450,7 +429,13 @@ static void winAdd(double ex, double svc) {
 static std::atomic<double> gExecStart{0}; static std::atomic<int> gExecSock{-1}, gExecDone{-1}; static std::atomic<uint64_t> gExecSeq{0};
 static std::mutex gExecNotifyMu;
 static std::mutex gWdMu; static std::condition_variable gWdCv; static std::atomic<bool> gWdActive{false};
-static void wdWake(bool active) { gWdActive.store(active, std::memory_order_release); gWdCv.notify_one(); }
+static bool gWdQuit = false;   // guarded by gWdMu
+static void wdWake(bool active) {
+  if (gWdActive.exchange(active, std::memory_order_acq_rel) != active && active) {
+    std::lock_guard<std::mutex> lock(gWdMu);
+    gWdCv.notify_one();
+  }
+}
 
 // ---------------- graphs (both backends)
 struct Graph {
@@ -473,6 +458,12 @@ static QNN_INTERFACE_VER_TYPE Q{}; static QNN_SYSTEM_INTERFACE_VER_TYPE S{}; sta
 static std::mutex gQnnMu, gCtxLifeMu;
 typedef void (*RInit)(); typedef void (*RDeinit)(); typedef void* (*RAlloc)(int, uint32_t, int); typedef int (*RFd)(void*); typedef void (*RFree)(void*);
 typedef int (*RegDma)(int, uint32_t);
+#ifdef FSR4NPUD_AS_LIBRARY
+static void* gQnnSystemSo = nullptr;
+static void* gQnnHtpSo = nullptr;
+static void* gRpcSo = nullptr;
+static Qnn_LogHandle_t gQnnLog = nullptr;
+#endif
 static RAlloc rAlloc = nullptr; static RFd rToFd = nullptr; static RFree rFree = nullptr; static RDeinit rDeinit = nullptr; static RegDma rRegDma = nullptr;
 
 static int dtypeBytes(Qnn_DataType_t d) { unsigned x = (unsigned)d & 0xff; int bits = ((x >> 4) & 0xf) * 10 + (x & 0xf); return bits >= 8 ? bits / 8 : 1; }
@@ -548,13 +539,31 @@ static QnnHtpPerfInfrastructure_ExpVoltageCorner_t cornerToExp(uint32_t c) {
 static bool qnnOpen() {   // backend, device, power id, rpcmem: the fastrpc session of this process; no graph
   double t0 = now_ms();
   void* hs = dlopen("libQnnSystem.so", RTLD_NOW | RTLD_LOCAL); void* hb = dlopen("libQnnHtp.so", RTLD_NOW | RTLD_LOCAL); void* hr = dlopen("libcdsprpc.so", RTLD_NOW | RTLD_GLOBAL);
-  if (!hs || !hb || !hr) { logf("FAIL dlopen %s", dlerror()); return false; }
+#ifdef FSR4NPUD_AS_LIBRARY
+  gQnnSystemSo = hs; gQnnHtpSo = hb; gRpcSo = hr;
+#endif
+  if (!hs || !hb || !hr) { const char* err = dlerror(); logf("FAIL dlopen %s", err ? err : "QNN or FastRPC library unavailable"); return false; }
   typedef Qnn_ErrorHandle_t (*SysProv)(const QnnSystemInterface_t***, uint32_t*); typedef Qnn_ErrorHandle_t (*Prov)(const QnnInterface_t***, uint32_t*);
-  const QnnSystemInterface_t** sp; const QnnInterface_t** ip; uint32_t ns = 0, ni = 0;
-  QK(((SysProv)dlsym(hs, "QnnSystemInterface_getProviders"))(&sp, &ns)); QK(((Prov)dlsym(hb, "QnnInterface_getProviders"))(&ip, &ni));
+  const QnnSystemInterface_t** sp = nullptr; const QnnInterface_t** ip = nullptr; uint32_t ns = 0, ni = 0;
+  auto sysProviders = (SysProv)dlsym(hs, "QnnSystemInterface_getProviders");
+  auto providers = (Prov)dlsym(hb, "QnnInterface_getProviders");
+  if (!sysProviders || !providers) { logf("FAIL QNN provider symbols missing"); return false; }
+  QK(sysProviders(&sp, &ns)); QK(providers(&ip, &ni));
+  if (!ns || !ni || !sp || !ip || !sp[0] || !ip[0]) { logf("FAIL no QNN providers"); return false; }
+#ifdef FSR4NPUD_CLEAN_QNN_ABI
+  const auto& system = sp[0]->systemApiVersion;
+  const auto& core = ip[0]->apiVersion.coreApiVersion;
+  if (system.major != 1 || system.minor < 11 || core.major != 2 || core.minor < 36) {
+    logf("FAIL incompatible QNN providers: core %u.%u, system %u.%u", core.major, core.minor, system.major, system.minor);
+    return false;
+  }
+#endif
   S = sp[0]->QNN_SYSTEM_INTERFACE_VER_NAME; Q = ip[0]->QNN_INTERFACE_VER_NAME;
   Qnn_LogHandle_t lgh = nullptr;
   if (optQnnLog > 0) Q.logCreate([](const char* fmt, QnnLog_Level_t lv, uint64_t, va_list a) { fprintf(stderr, "QNNLOG%d ", (int)lv); vfprintf(stderr, fmt, a); size_t L = strlen(fmt); if (!L || fmt[L - 1] != '\n') fputc('\n', stderr); }, (QnnLog_Level_t)optQnnLog, &lgh);
+#ifdef FSR4NPUD_AS_LIBRARY
+  gQnnLog = lgh;
+#endif
   QK(Q.backendCreate(lgh, nullptr, &BE)); Q.deviceCreate(nullptr, nullptr, &DV);
   // Detect HTP arch from QNN platform info first, fallback to sysfs/device-tree
   gHtpArch = 0;
@@ -585,9 +594,14 @@ static bool qnnOpen() {   // backend, device, power id, rpcmem: the fastrpc sess
         logf("power: HTP v%d auto-HMX_V2 %s (floor >= NOM on v79+, batched after probe)", gHtpArch, gHmxV2Auto ? "armed" : "off");
       }
       logf("power: config id %u (HTP v%d), no vote until a client connects", gPcid, gHtpArch); } else logf("power: no HTP perf infrastructure, no votes"); }
-  ((RInit)dlsym(hr, "rpcmem_init"))(); rAlloc = (RAlloc)dlsym(hr, "rpcmem_alloc"); rToFd = (RFd)dlsym(hr, "rpcmem_to_fd"); rFree = (RFree)dlsym(hr, "rpcmem_free");
+  auto rpcInit = (RInit)dlsym(hr, "rpcmem_init");
+  if (rpcInit) rpcInit();
+  rAlloc = (RAlloc)dlsym(hr, "rpcmem_alloc"); rToFd = (RFd)dlsym(hr, "rpcmem_to_fd"); rFree = (RFree)dlsym(hr, "rpcmem_free");
   rDeinit = (RDeinit)dlsym(hr, "rpcmem_deinit"); rRegDma = (RegDma)dlsym(hr, "remote_register_dma_handle");
   logf("backend open %.1f ms; rpcmem alloc %p to_fd %p free %p remote_register_dma_handle %p", now_ms() - t0, (void*)rAlloc, (void*)rToFd, (void*)rFree, (void*)rRegDma);
+#ifdef __ANDROID__
+  if (optAlloc == "auto" || optAlloc == "ahb") return true;
+#endif
   return rAlloc && rToFd;
 }
 // What a graph file says, with no context and no DSP. sc stays alive with T[]: their dimensions point into it.
@@ -634,12 +648,19 @@ static bool parseGraph(const Graph* g, Parsed& o) {
 }
 static void parsedFree(Parsed& o) { if (o.sc) S.systemContextFree(o.sc); o.sc = nullptr; vector<uint8_t>().swap(o.bin); }
 
-// Cadence-aware HMX idle timeout: 8 ms at <=45 FPS / Eco (lets HMX sleep between frames -> -230..450 mW),
-// 50 ms at >45 FPS across all presets (even perf/max where sleep=0), and 1 ms on idle release.
+// Vela 3-tier cadence- & multi-client-aware HMX inter-frame sleep timeout:
+// - idle release: 1000 us
+// - Tier 0 (single client, relaxed inter-frame gap >= 5 ms, duty < 45%, sleep=1): 500 us
+//   (collapses HMX rail between every frame even at 60 FPS)
+// - Tier 1 (multi-client FSR4+FG or moderate load 45..58% / tighter gap): 4000 us
+//   (keeps HMX warm across back-to-back kicks inside one frame, sleeps between frames)
+// - Tier 2 (high FPS >95, duty > 58%, perf/max, boost, or sleepForcedOff): 50000 us
 static uint32_t wantHmxTimeoutUs(bool active, const PowerSet& E) {
   if (!active) return 1000u;
-  const bool isEco = E.gov && !E.govAuto && E.govDown <= 350;
-  if (isEco || (gGov.active && gGov.lowFpsCap)) return 8000u;
+  if (optHmxSleepUs > 0) return (uint32_t)optHmxSleepUs;
+  if (!E.gov || !E.sleep || gGov.sleepForcedOff || !gGov.active || gGov.k > gGov.hi) return 50000u;
+  if (gGov.hmxSleepTier <= 0) return 500u;
+  if (gGov.hmxSleepTier == 1) return 4000u;
   return 50000u;
 }
 // Optional low-latency FastRPC / HMX timeout power configs applied after DCVS_V3.
@@ -794,7 +815,7 @@ static Qnn_ErrorHandle_t powerSendOn(bool withHmx = true, bool* hmxSentOut = nul
     Qnn_ErrorHandle_t e = gPerf->setPowerConfig(gPcid, c2);
     if (e == QNN_SUCCESS) {
       gHmxVoted = !pickDef;
-      gGovLastSleep = E.sleep ? 1 : 0; gGovLastBus = E.bus;
+      gGovLastSleep = E.sleep ? 1 : 0; gGovLastBus = E.bus; gGovLastMode = E.mode;
       if (hmxSentOut) *hmxSentOut = true;
       if (hmxRcOut) *hmxRcOut = QNN_SUCCESS;
       if (hmxNameOut) *hmxNameOut = pickDef ? "default" : eName((int)ec);
@@ -807,7 +828,7 @@ static Qnn_ErrorHandle_t powerSendOn(bool withHmx = true, bool* hmxSentOut = nul
   const QnnHtpPerfInfrastructure_PowerConfig_t* c1[] = {&d, nullptr};
   Qnn_ErrorHandle_t e = gPerf->setPowerConfig(gPcid, c1);
   if (e == QNN_SUCCESS) {
-    gGovLastSleep = E.sleep ? 1 : 0; gGovLastBus = E.bus;
+    gGovLastSleep = E.sleep ? 1 : 0; gGovLastBus = E.bus; gGovLastMode = E.mode;
     powerSendExtras(true, E);
     if (wantHmx) {
       bool hs = false; string hn;
@@ -843,7 +864,7 @@ static void powerVote(bool on, const char* why) {
       Qnn_ErrorHandle_t e2 = gPerf->destroyPowerConfigId(gPcid); uint32_t np = 0; Qnn_ErrorHandle_t e3 = gPerf->createPowerConfigId(0, 0, &np);
       gPcidValid = (e3 == QNN_SUCCESS); if (gPcidValid) gPcid = np;
       logf("power_vote release rc 0x%lx -> destroyPowerConfigId rc 0x%lx, new id rc 0x%lx", (unsigned long)e, (unsigned long)e2, (unsigned long)e3); e = e2; gHmxVoted = false; gHmxV2ProbedOk = false; gLastRpcLat = gLastAdaptPoll = gLastHmxTmo = UINT32_MAX; } }
-  if (e == QNN_SUCCESS) { gVoted = on; if (on) gLastJobDoneMs = now_ms(); else { gGovLastSleep = -1; gGovLastBus = 0; gGovSleepRetryAt = 0.0; } }
+  if (e == QNN_SUCCESS) { gVoted = on; if (on) gLastJobDoneMs = now_ms(); else { gGovLastSleep = -1; gGovLastBus = 0; gGovLastMode = UINT32_MAX; gGovSleepRetryAt = 0.0; } }
   char hx[64] = ""; if (hs) snprintf(hx, sizeof hx, ", hmx %s rc 0x%lx", hmxNm.empty() ? (on ? eName(gPS.hmx) : "default") : hmxNm.c_str(), (unsigned long)eh);
   if (on && !gPSFile && psEq(gPS, gPS0)) {   // start values
     char onTxt[160], slTxt[48];
@@ -910,7 +931,7 @@ static void powerModeCheck(bool force) {
   txt = txt.substr(s0);
   if (txt.empty()) return;
   if (txt.find('=') == string::npos) txt = "preset=" + txt;
-  PowerSet n; string why = psParse(txt, n);
+  PowerSet n; string why = parsePower(txt, gPS0, n);
   if (!why.empty()) { logf("power_mode BAD %s: %s; ignored", optPowerModeFile.c_str(), why.c_str()); return; }
   gModeHad = true;
   if (!psEq(n, gPS)) powerLiveApply(n, true, "power_mode");
@@ -935,7 +956,7 @@ static void powerLiveCheck(bool force) {
     string txt;
     if (why.empty()) { int fd = open(optPowerLive.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW); if (fd < 0) why = string("open: ") + strerror(errno);
       else { char b[4097]; ssize_t r = read(fd, b, 4096); close(fd); if (r < 0) why = string("read: ") + strerror(errno); else txt.assign(b, (size_t)r); } }
-    PowerSet n; if (why.empty()) { why = psParse(txt, n); for (char& ch : why) if (ch == '\n' || ch == '\r') ch = ' '; }
+    PowerSet n; if (why.empty()) { why = parsePower(txt, gPS0, n); for (char& ch : why) if (ch == '\n' || ch == '\r') ch = ' '; }
     if (!why.empty()) { logf("power_live BAD %s: %s; ignored, settings kept: %s gen %u", optPowerLive.c_str(), why.c_str(), psDesc(gPS).c_str(), gPSGen); return; }
     gLiveHad = true;
     if (psEq(n, gPS) && gPSFile) { logf("power_live: %s re-read, same settings (gen %u)", optPowerLive.c_str(), gPSGen); return; }
@@ -947,8 +968,9 @@ static void powerLiveCheck(bool force) {
 }
 // ---------------- R4 governor: the rules (see the comment at struct Gov)
 static double govPct(vector<double> v, int q) { sort(v.begin(), v.end()); size_t i = v.size() * (size_t)q / 100; if (i >= v.size()) i = v.size() - 1; return v[i]; }
+static int gGovLoggedActive = -1;
 static void govLogCfg(const char* src) {
-  static int was = -1;
+  int& was = gGovLoggedActive;
   if (gPS.gov && !gGov.active) { logf("power_gov OFF (%s): gov=1 but the core corner %s has no corner vote or is below svs: nothing to steer", src, cName(gPS.core)); was = 0; return; }
   if (!gGov.active) { if (was == 1) logf("power_gov OFF (%s): core back to %s 0x%X", src, cName(gPS.core), gPS.core); was = 0; return; }
   char fl[64]; if (gPS.govFloor > 0) snprintf(fl, sizeof fl, "%d us (govfloor)", gPS.govFloor); else snprintf(fl, sizeof fl, "%d %% of the exec time at the top", optGovFloorPct);
@@ -977,7 +999,7 @@ static bool govApply(int nk, const char* why) {
   g.k = nk; char rc[96]; bool ok = true;
   if (isQnn && gPerf && gVoted) { double t0 = now_ms(); Qnn_ErrorHandle_t e; { std::lock_guard<std::mutex> ql(gQnnMu); e = powerSendOn(gHmxV2Auto && gPS.hmx == HMX_OFF); }
     gPSRc = (unsigned long)e; gPSRcKnown = true; ok = e == QNN_SUCCESS; snprintf(rc, sizeof rc, "rc 0x%lx, %.2f ms%s", (unsigned long)e, now_ms() - t0, ok ? "" : " REFUSED: corner kept, no down steps for 60 s"); }
-  else { const PowerSet E = psEff(); gGovLastSleep = E.sleep ? 1 : 0; gGovLastBus = E.bus; snprintf(rc, sizeof rc, "rc n/a: %s", !isQnn ? "stub backend, not sent" : !gPerf ? "no HTP perf infrastructure" : "not voted, sent with the next ON vote"); }
+  else { const PowerSet E = psEff(); gGovLastSleep = E.sleep ? 1 : 0; gGovLastBus = E.bus; gGovLastMode = E.mode; snprintf(rc, sizeof rc, "rc n/a: %s", !isQnn ? "stub backend, not sent" : !gPerf ? "no HTP perf infrastructure" : "not voted, sent with the next ON vote"); }
   logf("power_gov STEP %u %s core %s 0x%X -> %s 0x%X%s | %s | %s | wall %.3f", ++g.nStep, dir, cName(from), from, cName(to), to, gPS.govRails ? " (bus follows)" : "", why, rc, wall_s());
   if (!ok) { g.k = ok_; g.holdUntil = now_ms() + 60000; g.probe = 0; gGovSleepRetryAt = g.holdUntil; }
   else gGovSleepRetryAt = 0.0;
@@ -1032,7 +1054,7 @@ static void govWindow(double now) {
   else g.okWins = 0; }
 // A job that is not part of a frame chain (RUN message): the governor goes back to the top and forgets its window.
 static void govNotChain() {
-  Gov& g = gGov; if (!g.active) return; g.client = -1; govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0; g.workloadLo = 0; g.lowFpsCap = false;
+  Gov& g = gGov; if (!g.active) return; g.client = -1; govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0; g.workloadLo = 0; g.lowFpsCap = false; g.hmxSleepTier = 2; g.hmxWakeProbe = false;
   if (g.k != g.hi) govApply(g.hi, "a RUN message (not a frame chain): top corner"); }
 struct GovCtx {
   int clientId = 0, activeClients = 0;
@@ -1040,6 +1062,60 @@ struct GovCtx {
   bool anySrActive = false, anySrUncapped = false, allSrLowFpsCap = false;
   double tKick = 0, tDone = 0, exMs = 0, totalDuty = 0, critMs = 0, dtEma = 0;
 };
+// Vela 3-tier cadence- & multi-client-aware inter-frame HMX sleep + closed-loop wake-penalty guard.
+// Steps up (warmer) immediately with zero delay; steps down (deeper sleep) with 2 s hysteresis.
+static void govUpdateHmxSleep(const GovCtx& ctx) {
+  Gov& g = gGov;
+  if (g.hmxMinTier > 0 && ctx.tDone >= g.hmxMinTierUntil) g.hmxMinTier = 0;
+  if (g.hmxWakeProbe) {
+    if (g.hmxSleepTier != 0 || ctx.activeClients >= 2 || g.k != g.hmxProbeK) {
+      g.hmxWakeProbe = false;
+    } else {
+      g.hmxProbeSumEx += ctx.exMs;
+      if (++g.hmxProbeJobs >= 20) {
+        g.hmxWakeProbe = false;
+        const double meanEx = g.hmxProbeSumEx / 20.0;
+        if (g.hmxProbePreEx > 1.0 && meanEx > g.hmxProbePreEx + max(0.45, 0.12 * g.hmxProbePreEx)) {
+          g.hmxMinTier = 1;
+          g.hmxMinTierUntil = ctx.tDone + 120000.0;
+          g.hmxSleepTier = 1;
+          g.hmxTierHoldUntil = ctx.tDone + 2000.0;
+          logf("power_gov HMX wake-penalty guard: tier 0 exec %.2f -> %.2f ms at %s -> hold tier 1 (4000 us) for 120s",
+               g.hmxProbePreEx, meanEx, cName(kGovLadder[g.k]));
+        }
+      }
+    }
+  }
+  const bool isEco = gPS.gov && !gPS.govAuto && gPS.govDown <= 350;
+  const double idleGap = (ctx.dtEma > 1.0) ? (ctx.dtEma - ctx.exMs) : 0.0;
+  int wantTier = 1;
+  if (!gPS.sleep || g.sleepForcedOff || g.k > g.hi || ctx.totalDuty > 0.58 || (ctx.dtEma > 1.0 && ctx.dtEma < 10.5)) {
+    wantTier = 2;
+  } else if (ctx.activeClients >= 2) {
+    wantTier = 1;
+  } else if (isEco ? (ctx.totalDuty < 0.50 && (ctx.dtEma <= 1.0 || idleGap >= 3.5))
+                   : (ctx.totalDuty < 0.45 && idleGap >= 5.0)) {
+    wantTier = 0;
+  }
+  if (wantTier < g.hmxMinTier) wantTier = g.hmxMinTier;
+  if (wantTier > g.hmxSleepTier) {
+    g.hmxSleepTier = wantTier;
+    g.hmxWakeProbe = false;
+    g.hmxTierHoldUntil = ctx.tDone + 2000.0;
+    diagWriteStatus(true);
+  } else if (wantTier < g.hmxSleepTier && ctx.tDone >= g.hmxTierHoldUntil) {
+    if (wantTier == 0) {
+      g.hmxWakeProbe = true;
+      g.hmxProbeJobs = 0;
+      g.hmxProbeK = g.k;
+      g.hmxProbePreEx = (g.H[g.k] > 0.0) ? g.H[g.k] : ctx.exMs;
+      g.hmxProbeSumEx = 0.0;
+    }
+    g.hmxSleepTier = wantTier;
+    g.hmxTierHoldUntil = ctx.tDone + 2000.0;
+    diagWriteStatus(true);
+  }
+}
 // Called after every good execute: tKick = when the daemon read the kick/run, tDone = after done was signalled.
 static void govJob(const GovCtx& ctx) {
   Gov& g = gGov; if (!g.active) return;
@@ -1047,7 +1123,8 @@ static void govJob(const GovCtx& ctx) {
   const double tKick = ctx.tKick, tDone = ctx.tDone, exMs = ctx.exMs, totalDuty = ctx.totalDuty, critMs = ctx.critMs, dtEma = ctx.dtEma;
   gGovInSrJob = !ctx.isFg;
   g.lowFpsCap = (activeClients >= 2 && ctx.anySrActive) ? ctx.allSrLowFpsCap : ctx.isLowFpsCap;
-  // Sync cadence-aware HMX_TIMEOUT_INTERVAL_US (8 ms <=45 FPS vs 50 ms >45 FPS) without forcing a corner step.
+  govUpdateHmxSleep(ctx);
+  // Sync adaptive 3-tier HMX_TIMEOUT_INTERVAL_US (500 us / 4000 us / 50000 us) without forcing a corner step.
   if (isQnn && gPerf && gVoted && gOptHmxTmoOk) {
     const PowerSet E = psEff();
     const uint32_t wantTmo = wantHmxTimeoutUs(true, E);
@@ -1163,9 +1240,10 @@ static void govJob(const GovCtx& ctx) {
     { const PowerSet E = psEff(); const int wantSleep = E.sleep ? 1 : 0;
       const bool needSleep = gGovLastSleep >= 0 && wantSleep != gGovLastSleep;
       const bool needBus = gGovLastBus != 0 && E.bus != gGovLastBus;
-      if ((needSleep || needBus) && tDone >= gGovSleepRetryAt) {
-        char why[160]; snprintf(why, sizeof why, "multi-client policy sync sleep=%d bus=%s (%d clients, occ %.0f%%, crit %.2f ms)",
-                                wantSleep, cName(E.bus), activeClients, totalDuty * 100.0, critMs);
+      const bool needMode = gGovLastMode != UINT32_MAX && E.mode != gGovLastMode;
+      if ((needSleep || needBus || needMode) && tDone >= gGovSleepRetryAt) {
+        char why[160]; snprintf(why, sizeof why, "multi-client policy sync sleep=%d bus=%s mode=%s (%d clients, occ %.0f%%, crit %.2f ms)",
+                                wantSleep, cName(E.bus), mName(E.mode), activeClients, totalDuty * 100.0, critMs);
         govApply(g.k, why); return;
       } }
     if (g.k > g.hi && tDone >= g.holdUntil && totalDuty < 0.48) {
@@ -1199,12 +1277,12 @@ static void govJob(const GovCtx& ctx) {
   }
   // Check client switch BEFORE g.k > g.hi so a new client never inherits a killed client's MAX boost!
   if (clientId != g.client) {   // new single client: start at TURBO (g.hi), reset adaptive state
-    const bool had = g.client >= 0; g.client = clientId; g.lastKick = tKick; g.lastDone = tDone; govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0; g.workloadLo = 0; g.thermProbe = false;
+    const bool had = g.client >= 0; g.client = clientId; g.lastKick = tKick; g.lastDone = tDone; govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0; g.workloadLo = 0; g.thermProbe = false; g.hmxSleepTier = 2; g.hmxWakeProbe = false; g.hmxTierHoldUntil = tDone + 2000.0;
     for (int i = 0; i < GOV_NL; i++) { g.H[i] = 0; g.Ht[i] = 0; }
     g.scDownCnt = 0; g.scLastT = tDone; g.scHoldMs = 3000.0;
     if (g.k != g.hi) govApply(g.hi, had ? "another client: top corner" : "first client: top corner");
-    else if (gGovLastSleep >= 0 && ((psEff().sleep ? 1 : 0) != gGovLastSleep || (gGovLastBus != 0 && psEff().bus != gGovLastBus)) && tDone >= gGovSleepRetryAt)
-      govApply(g.k, "single active client: restore sleep/bus policy");
+    else if (gGovLastSleep >= 0 && ((psEff().sleep ? 1 : 0) != gGovLastSleep || (gGovLastBus != 0 && psEff().bus != gGovLastBus) || (gGovLastMode != UINT32_MAX && psEff().mode != gGovLastMode)) && tDone >= gGovSleepRetryAt)
+      govApply(g.k, "single active client: restore sleep/bus/mode policy");
     return; }
   // Single active client above g.hi (MAX / TURBO_PLUS boost): in --power-preset auto, smoothly relax once load drops; else restore g.hi immediately.
   if (g.k > g.hi) {
@@ -1223,9 +1301,10 @@ static void govJob(const GovCtx& ctx) {
   { const PowerSet E = psEff(); const int wantSleep = E.sleep ? 1 : 0;
     const bool needSleep = gGovLastSleep >= 0 && wantSleep != gGovLastSleep;
     const bool needBus = gGovLastBus != 0 && E.bus != gGovLastBus;
-    if ((needSleep || needBus) && tDone >= gGovSleepRetryAt) {
-      char why[160]; snprintf(why, sizeof why, "single-client policy sync sleep=%d bus=%s (occ %.0f%%, dt %.1f ms)",
-                              wantSleep, cName(E.bus), totalDuty * 100.0, dtEma);
+    const bool needMode = gGovLastMode != UINT32_MAX && E.mode != gGovLastMode;
+    if ((needSleep || needBus || needMode) && tDone >= gGovSleepRetryAt) {
+      char why[160]; snprintf(why, sizeof why, "single-client policy sync sleep=%d bus=%s mode=%s hmxTier=%d (occ %.0f%%, dt %.1f ms)",
+                              wantSleep, cName(E.bus), mName(E.mode), g.hmxSleepTier, totalDuty * 100.0, dtEma);
       govApply(g.k, why); } }
   const double P = tKick - g.lastKick, G = tKick - g.lastDone; g.lastKick = tKick; g.lastDone = tDone;
   if (P > 2000) { govClearWin(); g.probe = 0; g.lowN = g.lowI = 0; g.floorExT = -1e18; g.emFloor = 0; g.emFloorUntil = 0; g.workloadLo = 0; g.scDownCnt = 0; g.scLastT = tDone; if (g.k != g.hi) govApply(g.hi, "first job after a pause > 2 s: top corner"); return; }
@@ -1329,6 +1408,7 @@ static string govEnv() {
   if (!(r = num("FSR4NPUD_POWER_GOV_WIN_MS", 50, 10000, &optGovWinMs)).empty()) return r; if (!(r = num("FSR4NPUD_POWER_GOV_DOWN_WINS", 1, 100, &optGovDownWins)).empty()) return r;
   if (!(r = num("FSR4NPUD_POWER_SLEEP", 0, 1, &optPowerSleep)).empty()) return r;
   { int sl = (int)optPowerSleepLat; if (!(r = num("FSR4NPUD_POWER_SLEEPLAT", 1, 65535, &sl)).empty()) return r; optPowerSleepLat = (uint32_t)sl; }
+  if (!(r = num("FSR4NPUD_HMX_SLEEP_US", 0, 50000, &optHmxSleepUs)).empty()) return r;
   if (const char* v = getenv("FSR4NPUD_POWER_GOV_RAILS")) { if (!strcmp(v, "core")) optGovRails = 0; else if (!strcmp(v, "both")) optGovRails = 1; else return "FSR4NPUD_POWER_GOV_RAILS must be core or both"; }
   if (const char* v = getenv("FSR4NPUD_POWER_GOV_MIN")) { bool ok = false; for (auto& t : kCorner) if (!strcmp(v, t.n) && govIdx(t.v) >= 0) { ok = true; optGovMin = t.v; } if (!ok) return "FSR4NPUD_POWER_GOV_MIN must be svs, svs_plus, nom, nom_plus, turbo, turbo_plus or max"; }
   if (const char* v = getenv("FSR4NPUD_STUB_CORNER_PCT")) { string s = v; size_t a = 0; while (a < s.size()) { size_t b = s.find(',', a); if (b == string::npos) b = s.size(); string t = s.substr(a, b - a); a = b + 1; size_t q = t.find('=');
@@ -1342,13 +1422,24 @@ static string dmabufExporter(int fd) {   // /proc/self/fdinfo exp_name of a dma-
   fclose(f); return r; }
 
 // ---------------- stub-mode allocator: the daemon's own Turnip device, exportable dma-buf (no root)
-struct VkA { PFN_vkGetInstanceProcAddr gipa = nullptr; VkInstance inst = 0; VkPhysicalDevice pd = 0; VkDevice dev = 0; VkPhysicalDeviceMemoryProperties mp{};
+struct VkA { void* so = nullptr; PFN_vkGetInstanceProcAddr gipa = nullptr; VkInstance inst = 0; VkPhysicalDevice pd = 0; VkDevice dev = 0; VkPhysicalDeviceMemoryProperties mp{};
   PFN_vkCreateBuffer createBuffer; PFN_vkDestroyBuffer destroyBuffer; PFN_vkGetBufferMemoryRequirements req; PFN_vkAllocateMemory alloc; PFN_vkFreeMemory freeMem; PFN_vkGetMemoryFdKHR getFd; bool ok = false; };
 static VkA VA;
 static bool vkInit() {
   if (VA.ok) return true;
-  void* h = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL); if (!h) { logf("vk: dlopen libvulkan.so.1 failed"); return false; }
+#ifdef FSR4NPUD_AS_LIBRARY
+  if (VA.inst) return false;  // keep a failed partial initialization for shutdown
+#endif
+#ifdef __ANDROID__
+  const char* lib = "libvulkan.so";
+#else
+  const char* lib = "libvulkan.so.1";
+#endif
+  void* h = VA.so;
+  if (!h) VA.so = h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
+  if (!h) { logf("vk: dlopen %s failed", lib); return false; }
   VA.gipa = (PFN_vkGetInstanceProcAddr)dlsym(h, "vkGetInstanceProcAddr");
+  if (!VA.gipa) return false;
   auto createInst = (PFN_vkCreateInstance)VA.gipa(nullptr, "vkCreateInstance");
   VkApplicationInfo ai{VK_STRUCTURE_TYPE_APPLICATION_INFO}; ai.apiVersion = VK_API_VERSION_1_1; ai.pApplicationName = "fsr4npud";
   VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; ic.pApplicationInfo = &ai; if (createInst(&ic, nullptr, &VA.inst) != VK_SUCCESS) return false;
@@ -1423,14 +1514,91 @@ static bool cleanFd(int fd, uint64_t n) {   // zero the buffer, then clean+inval
   civac4x((uintptr_t)m, (uintptr_t)m + n);
   dsb_sy(); dma_buf_sync s1{DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW}; ioctl(fd, DMA_BUF_IOCTL_SYNC, &s1); munmap(m, n); return true; }
 // qnn: which allocator? rpcmem is decided at the start. The Vulkan path needs a context for its self-test: it is decided at the first load (allocVkTest), and ALLOC waits until then.
+static int createMemfd() {
+#ifdef __ANDROID__
+  // The libc wrapper is only public from API 30.
+  return (int)syscall(SYS_memfd_create, "fsr4npu", MFD_CLOEXEC);
+#else
+  return memfd_create("fsr4npu", MFD_CLOEXEC);
+#endif
+}
+#ifdef __ANDROID__
+// AOSP native_handle_t prefix followed by numFds file descriptors. The
+// accessor is not part of the API 26 NDK public surface.
+struct AhbNativeHandle { int version, numFds, numInts, firstFd; };
+using GetAhbHandle = const AhbNativeHandle* (*)(const AHardwareBuffer*);
+static GetAhbHandle ahbGetHandle() {
+  static const struct Accessor {
+    void* so = nullptr;
+    GetAhbHandle fn = nullptr;
+    Accessor() {
+      const char* name = "AHardwareBuffer_getNativeHandle";
+      fn = (GetAhbHandle)dlsym(RTLD_DEFAULT, name);
+      if (fn) return;
+      // libandroid.so's dependencies vary by Android release.
+      for (const char* lib : {"libnativewindow.so", "libandroid.so"}) {
+        so = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
+        if (!so) continue;
+        fn = (GetAhbHandle)dlsym(so, name);
+        if (fn) return;
+        dlclose(so);
+        so = nullptr;
+      }
+    }
+    ~Accessor() { if (so) dlclose(so); }
+  } get;
+  return get.fn;
+}
+
+static int ahbAllocFd(uint64_t size, AHardwareBuffer** out) {
+  const auto getHandle = ahbGetHandle();
+  if (!getHandle || size == 0 || size > UINT32_MAX) return -1;
+  AHardwareBuffer_Desc desc{};
+  desc.width = (uint32_t)size;
+  desc.height = desc.layers = 1;
+  desc.format = AHARDWAREBUFFER_FORMAT_BLOB;
+  desc.usage = AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN |
+               AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER;
+  AHardwareBuffer* ahb = nullptr;
+  const int rc = AHardwareBuffer_allocate(&desc, &ahb);
+  if (rc != 0) { logf("AHardwareBuffer_allocate: %d", rc); return -1; }
+  const auto* handle = getHandle(ahb);
+  // BLOB stores its linear data in the first FD. The handle retains its own FD.
+  int fd = handle && handle->numFds > 0 ? fcntl(handle->firstFd, F_DUPFD_CLOEXEC, 3) : -1;
+  if (fd < 0) AHardwareBuffer_release(ahb);
+  else *out = ahb;
+  return fd;
+}
+#endif
+
+static const char* stubAllocName() {
+#ifdef __ANDROID__
+  if (gAllocAhb) return "ahb";
+#endif
+  return gMemfd ? "memfd" : "vk";
+}
+
+static bool haveRpcmem() { return rAlloc && rToFd && rFree; }
 static void allocDecide() {
   gAllocVk = false; string mode = optAlloc;
   if (mode == "memfd") { gAllocName = "rpcmem/test"; logf("allocator: memfd test mode, no dma-buf check"); return; }
   if (mode == "auto") { int h = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
     if (h >= 0) { close(h); mode = "rpcmem"; logf("allocator auto: /dev/dma_heap/system is openable -> rpcmem"); }
-    else { logf("allocator auto: /dev/dma_heap/system not openable (%s) -> vk", strerror(errno)); mode = "vk"; } }
+    else {
+      const int e = errno;
+#ifdef __ANDROID__
+      mode = heapUnavailable(e) ? "ahb" : "vk";
+#else
+      mode = "vk";
+#endif
+      logf("allocator auto: /dev/dma_heap/system not openable (%s) -> %s", strerror(e), mode.c_str());
+    }
+  }
+#ifdef __ANDROID__
+  if (mode == "ahb") { gAllocAhb = true; gAllocName = "ahb"; logf("allocator: Android hardware buffer"); return; }
+#endif
   if (mode == "rpcmem") {   // without the heap libcdsprpc silently falls back to FASTRPC_IOCTL_ALLOC_DMA_BUFF (the teardown Oops described at optAlloc): check
-    void* b = rAlloc(25, 1, 65536); int fd = b ? rToFd(b) : -1; string ex = fd >= 0 ? dmabufExporter(fd) : string("alloc failed"); if (b) rFree(b);
+    void* b = haveRpcmem() ? rAlloc(25, 1, 65536) : nullptr; int fd = b ? rToFd(b) : -1; string ex = fd >= 0 ? dmabufExporter(fd) : string("alloc failed"); if (b) rFree(b);
     if (ex == "system") { gAllocName = "rpcmem/heap"; logf("allocator: rpcmem on the kernel system dma-heap (exporter %s)", ex.c_str()); return; }
     if (optAlloc == "rpcmem") { gAllocName = "rpcmem/fastrpc"; logf("allocator: rpcmem FORCED, exporter '%s' is NOT the system dma-heap (teardown can Oops on 7.2.6)", ex.c_str()); return; }
     logf("allocator auto: rpcmem exporter '%s' is not the system dma-heap -> vk", ex.c_str()); }
@@ -1462,6 +1630,9 @@ struct Client {
   bool alt2 = false; fsr4npu_tdesc tAlt2{}; Qnn_MemHandle_t mhAlt2 = nullptr; Qnn_Tensor_t qtAlt2{};   // 3-deep input slot 2 (F_PINGPONG3)
   bool altOut = false; uint64_t offOut1 = 0; Qnn_MemHandle_t mhOut1[FSR4NPU_MAXT]{}; Qnn_Tensor_t qtOut1[FSR4NPU_MAXT]{};   // output slot 1 (F_PINGPONG_OUT)
   void* rpcBase = nullptr; VkDeviceMemory vkMem = 0;
+#ifdef __ANDROID__
+  AHardwareBuffer* ahb = nullptr;
+#endif
   void* stMap = nullptr; uint64_t stLen = 0; vector<double> vInv; long stale = 0;   // cached read-only view of the buffer (input invalidation / diagnostics)
   long frames = 0, errors = 0; vector<double> vExec, vFence, vSvc; double tConn = 0; bool timedOut = false;
   double lastArrivalMs = 0, lastDoneMs = 0, dtEmaMs = 0, exEmaMs = 0; uint32_t activeStreak = 0;
@@ -1546,6 +1717,9 @@ static void unreg(Client* c) {
   if (c->stMap) { civacQuiesce(); munmap(c->stMap, c->stLen); c->stMap = nullptr; c->stLen = 0; }
   for (int i = 0; i < c->nfd; i++) { if (c->map[i]) munmap(c->map[i], c->fdSize[i]); c->map[i] = nullptr; if (c->fds[i] >= 0 && !(i == 0 && c->rpcBase)) close(c->fds[i]); c->fds[i] = -1; }
   c->nfd = 0;
+#ifdef __ANDROID__
+  if (c->ahb) { AHardwareBuffer_release(c->ahb); c->ahb = nullptr; }
+#endif
   if (c->rpcBase && rFree) { rFree(c->rpcBase); c->rpcBase = nullptr; }
   if (c->vkMem && VA.ok) { VA.freeMem(VA.dev, c->vkMem, nullptr); c->vkMem = 0; }
   if (c->kickInEp) { epDelFd(c->kick); c->kickInEp = false; }
@@ -1669,6 +1843,7 @@ static int adopt(Client* c, const fsr4npu_msg& m, int* fds, int nbuf, int kick, 
 }
 
 static int dtHash = -1, dtRerun = 0, dtSync = 0;
+static int gDelayUs = -1;
 static uint64_t xh(const void* p, size_t n) { const uint64_t* q = (const uint64_t*)p; uint64_t h = 0x9E3779B97F4A7C15ull; for (size_t i = 0; i < n / 8; i++) { h ^= q[i]; h *= 0x100000001B3ull; h ^= h >> 29; } return h; }
 static void dsync(int fd, uint64_t f) { dma_buf_sync s{f}; if (ioctl(fd, DMA_BUF_IOCTL_SYNC, &s) < 0) logf("dma-buf sync 0x%llx failed: %s", (unsigned long long)f, strerror(errno)); }
 static void dtHashOut(Client* c, uint64_t* h) { const uint8_t* b = (const uint8_t*)c->map[0]; int fd = c->fds[0]; dsync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
@@ -1711,6 +1886,14 @@ struct CivacPool {
     syscall(SYS_futex, reinterpret_cast<uint32_t*>(&word), FUTEX_WAKE_PRIVATE, count, nullptr, nullptr, 0);
   }
 
+  static void pinCurrentThread(const cpu_set_t& cpus) {
+#ifdef __ANDROID__
+    (void)sched_setaffinity(0, sizeof cpus, &cpus);
+#else
+    (void)pthread_setaffinity_np(pthread_self(), sizeof cpus, &cpus);
+#endif
+  }
+
   void start(int wantThreads) {
     if (started) return;
     started = true;
@@ -1736,13 +1919,13 @@ struct CivacPool {
     const int helperCpu = pick[1];
     {
       cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(mainCpu, &cs);
-      (void)pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+      pinCurrentThread(cs);
     }
     numHelpers = 1;
     helper = std::thread([this, helperCpu]() {
       {
         cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(helperCpu, &cs);
-        (void)pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+        pinCurrentThread(cs);
       }
       uint64_t lastEp = 0;
       for (;;) {
@@ -1789,13 +1972,19 @@ struct CivacPool {
     while ((gate.load(std::memory_order_acquire) & 0xFEull) != 0) sched_yield();
   }
 
-  ~CivacPool() {
-    if (!started || numHelpers == 0) return;
+  ~CivacPool() { stop(); }
+
+  void stop() {
+    started = false;
+    if (!helper.joinable()) return;
     quitFlag.store(true, std::memory_order_seq_cst);
     gate.fetch_and(~1ull, std::memory_order_seq_cst);
     wakeSeq.fetch_add(1u, std::memory_order_seq_cst);
     futexWake(wakeSeq, INT_MAX);
-    if (helper.joinable()) helper.join();
+    helper.join();
+    numHelpers = 0;
+    quitFlag.store(false, std::memory_order_relaxed);
+    gate.store(0, std::memory_order_relaxed);
   }
 
   void run(const uint8_t* p, uint64_t n, int wantThreads) {
@@ -1860,7 +2049,8 @@ static int execute(Client* c, double* exMs, int inSlot = 0, int outSlot = 0, int
   if (isQnn && dtHash && !c->map[0] && c->nfd == 1) { void* m = mmap(nullptr, c->fdSize[0], PROT_READ, MAP_SHARED, c->fds[0], 0); c->map[0] = m == MAP_FAILED ? nullptr : m; if (!c->map[0]) logf("mmap of the shared buffer failed: %s", strerror(errno)); }
   uint64_t hA[FSR4NPU_MAXT] = {}, hB[FSR4NPU_MAXT] = {}, hC[FSR4NPU_MAXT] = {}; bool dh = isQnn && dtHash && c->map[0];
   if (isQnn && (dtSync & 1)) for (int i = 0; i < c->nfd; i++) { dsync(c->fds[i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW); dsync(c->fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW); }
-  { static int dly = getenv("FSR4NPUD_DELAY_US") ? atoi(getenv("FSR4NPUD_DELAY_US")) : 0; if (isQnn && dly > 0) usleep(dly); }
+  if (gDelayUs < 0) { const char* value = getenv("FSR4NPUD_DELAY_US"); gDelayUs = value ? max(0, atoi(value)) : 0; }
+  if (isQnn && gDelayUs > 0) usleep(gDelayUs);
   if (dh) dtHashOut(c, hA);
   if (gStInv < 0) { gStInv = getenv("FSR4NPUD_INPUT_INVALIDATE") ? atoi(getenv("FSR4NPUD_INPUT_INVALIDATE")) : 1; gStDiag = getenv("FSR4NPUD_INPUT_DIAG") ? atoi(getenv("FSR4NPUD_INPUT_DIAG")) : 0; logf("input cache invalidation %d, diagnostics %d", gStInv, gStDiag); }
   const uint8_t* inP = (isQnn && c->stMap) ? (const uint8_t*)c->stMap + inOff : nullptr;
@@ -2087,23 +2277,42 @@ static void handleMsg(Client* c) {
     uint64_t offOut1 = 0; if (m.flags & F_PINGPONG_OUT) { offOut1 = tot; for (uint32_t k = 1; k < c->g->nt; k++) tot += (c->g->bytes[k] + 4095) & ~4095ull; }   // output slot 1 after input slot 1
     uint64_t offAlt2 = 0; if (m.flags & F_PINGPONG3) { offAlt2 = tot; tot += (c->g->bytes[0] + 4095) & ~4095ull; }   // input slot 2 after output slot 1 (F_PINGPONG3)
     int bfd = -1; void* base = nullptr; VkDeviceMemory vm = 0;
-    if (isQnn && !gAllocVk) { base = rAlloc(25, 1, (int)tot); bfd = base ? rToFd(base) : -1; if (base && bfd < 0) { rFree(base); base = nullptr; } }
-    else if (gMemfd) { bfd = memfd_create("fsr4npu", MFD_CLOEXEC); if (bfd >= 0 && ftruncate(bfd, (off_t)tot) != 0) { close(bfd); bfd = -1; } }
+#ifdef __ANDROID__
+    AHardwareBuffer* ahb = nullptr;
+    if (gAllocAhb) bfd = ahbAllocFd(tot, &ahb);
+    else
+#endif
+    if (isQnn && !gAllocVk) { base = haveRpcmem() ? rAlloc(25, 1, (int)tot) : nullptr; bfd = base ? rToFd(base) : -1; if (base && bfd < 0) { rFree(base); base = nullptr; } }
+    else if (gMemfd) { bfd = createMemfd(); if (bfd >= 0 && ftruncate(bfd, (off_t)tot) != 0) { close(bfd); bfd = -1; } }
     else bfd = vkAllocFd(tot, &vm);
     if (isQnn && bfd >= 0 && !(getenv("FSR4NPUD_NO_CLEAN") && atoi(getenv("FSR4NPUD_NO_CLEAN")))) { double c0 = now_ms(); cleanFd(bfd, tot); logf("client %d buffer zeroed + cleaned to PoC (%.2f ms)", c->id, now_ms() - c0); }
-    if (bfd < 0) { if (kick >= 0) { close(kick); close(done); } sendErr(c, E_ALLOC, 0, isQnn ? "rpcmem_alloc failed" : "vk export alloc failed"); break; }
+    if (bfd < 0) { if (kick >= 0) { close(kick); close(done); } const char* err = isQnn ? "rpcmem_alloc failed" : "vk export alloc failed";
+#ifdef __ANDROID__
+      if (gAllocAhb) err = "AHardwareBuffer export failed";
+#endif
+      sendErr(c, E_ALLOC, 0, err); break; }
     // qnn: register rpcmem's own fd (rpcmem_free closes it). stub: the exported fd is ours.
     int own = bfd;
     fsr4npu_msg am; msgInit(am, M_ALLOC); am.ntensors = c->g->nt; for (uint32_t k = 0; k < c->g->nt; k++) { am.t[k].fd_idx = 0; am.t[k].off = off[k]; am.t[k].bytes = c->g->bytes[k]; }
     int one[1] = {own};
     if (base) one[0] = fcntl(bfd, F_DUPFD_CLOEXEC, 3);   // adopt() closes on failure: hand it a dup to validate, swap in bfd after
-    if (adopt(c, am, one, 1, kick, done) != S_OK) { if (base) rFree(base); if (vm) VA.freeMem(VA.dev, vm, nullptr); break; }
+    if (adopt(c, am, one, 1, kick, done) != S_OK) {
+      if (base) rFree(base);
+      if (vm) VA.freeMem(VA.dev, vm, nullptr);
+#ifdef __ANDROID__
+      if (ahb) AHardwareBuffer_release(ahb);
+#endif
+      break;
+    }
+#ifdef __ANDROID__
+    c->ahb = ahb;
+#endif
     if (base) { close(c->fds[0]); c->fds[0] = bfd; }
     if (offAlt) { c->alt = true; c->tAlt.fd_idx = 0; c->tAlt.off = offAlt; c->tAlt.bytes = c->g->bytes[0]; }
     if (offAlt2) { c->alt2 = true; c->tAlt2.fd_idx = 0; c->tAlt2.off = offAlt2; c->tAlt2.bytes = c->g->bytes[0]; }
     if (offOut1) { c->altOut = true; c->offOut1 = offOut1; }
     c->rpcBase = base; c->vkMem = vm;
-    if (isQnn && !base && getenv("FSR4NPUD_REGISTER_ATTR")) { typedef int (*RegAttr)(int, uint32_t, uint32_t); static RegAttr ra = (RegAttr)dlsym(RTLD_DEFAULT, "remote_register_dma_handle_attr");
+    if (isQnn && !base && getenv("FSR4NPUD_REGISTER_ATTR")) { typedef int (*RegAttr)(int, uint32_t, uint32_t); RegAttr ra = (RegAttr)dlsym(RTLD_DEFAULT, "remote_register_dma_handle_attr");
       uint32_t at = (uint32_t)atoi(getenv("FSR4NPUD_REGISTER_ATTR")); int r = ra ? ra(c->fds[0], (uint32_t)tot, at) : -999; logf("remote_register_dma_handle_attr fd %d len %llu attr %u rc %d", c->fds[0], (unsigned long long)tot, at, r); }
     c->setupFlags = 0; const bool now = c->g->st == Graph::LOADED;   // not loaded yet: registered when the load ends; the client has its buffer now
     int st = now ? registerTensors(c, 0) : S_OK; if (st) { unreg(c); sendErr(c, st, 0, "register failed"); break; }
@@ -2116,7 +2325,7 @@ static void handleMsg(Client* c) {
     }
     c->ready = true; fsr4npu_msg r; msgInit(r, M_SETUP_OK); r.ntensors = c->nt; r.total = tot; for (uint32_t k = 0; k < c->nt; k++) r.t[k] = c->t[k]; r.v[3] = c->alt2 ? c->tAlt2.off : 0; r.v[4] = c->alt ? c->tAlt.off : 0; r.v[5] = c->altOut ? c->offOut1 : 0;
     int sfd[1] = {c->fds[0]}; sendMsg(c, r, sfd, 1);
-    logf("client %d ALLOC ok: %s buffer %llu bytes, %u tensors, pp=%s, eventfd %s%s", c->id, base ? "rpcmem" : gMemfd ? "memfd" : "vk", (unsigned long long)tot, c->nt, c->alt2 ? "3" : c->alt ? (c->altOut ? "2" : "1") : "0", kick >= 0 ? "yes" : "no", now ? "" : ", context still loading"); break; }
+    logf("client %d ALLOC ok: %s buffer %llu bytes, %u tensors, pp=%s, eventfd %s%s", c->id, base ? "rpcmem" : stubAllocName(), (unsigned long long)tot, c->nt, c->alt2 ? "3" : c->alt ? (c->altOut ? "2" : "1") : "0", kick >= 0 ? "yes" : "no", now ? "" : ", context still loading"); break; }
   case M_RUN: onRun(c, m, fds, nfd, tRecv); break;
   case M_BYE: for (int i = 0; i < nfd; i++) close(fds[i]); dropClient(c, "bye"); break;
   default: for (int i = 0; i < nfd; i++) close(fds[i]); sendErr(c, E_PROTO, m.seq, "unknown message type"); break;
@@ -2158,6 +2367,58 @@ struct Job { JobType type; Graph* g; };
 struct Result { Qnn_GraphHandle_t gp[64] = {}; JobType type = J_INFO; Graph* g = nullptr; bool ok = false, ctxFail = false; double ms = 0; Parsed p; Qnn_ContextHandle_t ctx = nullptr; Qnn_GraphHandle_t gh = nullptr; };
 static std::mutex gJobMu; static std::condition_variable gJobCv; static deque<Job> gJobs; static deque<Result*> gResults; static bool gJobQuit = false; static int gWakeFd = -1;
 static std::atomic<double> gLoadStart{0};
+#ifdef FSR4NPUD_AS_LIBRARY
+static std::mutex gControlMu;
+static bool gRunning = false;  // under gControlMu
+static std::atomic<int> gListeningSockets{0};
+static const char* gPendingPreset = nullptr;  // static string, under gControlMu
+
+static void wakeDaemon() {  // caller holds gControlMu
+  if (gWakeFd < 0) return;
+  uint64_t one = 1;
+  while (write(gWakeFd, &one, sizeof one) < 0 && errno == EINTR) {}
+}
+
+void fsr4npud_request_stop(void) {
+  std::lock_guard<std::mutex> lock(gControlMu);
+  if (!gRunning) return;
+  gStop.store(true);
+  gListeningSockets.store(0);
+  wakeDaemon();
+}
+
+int fsr4npud_set_power_preset(const char* preset) {
+  const char* value = nullptr;
+  if (preset) for (const char* candidate : {"auto", "eco", "perf"}) {
+    if (strcmp(preset, candidate) == 0) { value = candidate; break; }
+  }
+  if (!value) return -EINVAL;
+  std::lock_guard<std::mutex> lock(gControlMu);
+  if (!gRunning || gStop.load()) return -ESHUTDOWN;
+  gPendingPreset = value;
+  wakeDaemon();
+  return 0;
+}
+
+int fsr4npud_listening_sockets(void) { return gListeningSockets.load(); }
+int fsr4npud_is_listening(void) { return fsr4npud_listening_sockets() != 0; }
+
+static void applyLibraryPreset() {  // main thread, never run QNN work on the API caller
+  const char* preset;
+  {
+    std::lock_guard<std::mutex> lock(gControlMu);
+    if (gStop.load()) return;
+    preset = gPendingPreset;
+    gPendingPreset = nullptr;
+  }
+  if (!preset) return;
+  PowerSet ps;
+  // A library preset overrides a starting DCVS vote.
+  const string err = parsePower(string("preset=") + preset + " dcvs=0", gPS0, ps);
+  if (!err.empty()) { logf("library power preset %s: %s", preset, err.c_str()); return; }
+  if (!psEq(ps, gPS)) powerLiveApply(ps, false, "library preset");
+}
+#endif
 static void post(JobType t, Graph* g) { std::lock_guard<std::mutex> l(gJobMu); gJobs.push_back({t, g}); gJobCv.notify_one(); }
 static Qnn_ErrorHandle_t createCtxWithShareRes(const void* bin, size_t sz, Qnn_ContextHandle_t* outCtx, const char* tag) {
   if (gShareResSupport.load(std::memory_order_relaxed)) {
@@ -2260,19 +2521,23 @@ static void diagWriteStatus(bool force) {
     "  \"power_voted\": %s,\n"
     "  \"power_corner\": \"%s\",\n"
     "  \"power_bus\": \"%s\",\n"
+    "  \"power_qnn_mode\": \"%s\",\n"
+    "  \"hmx_sleep_tier\": %d,\n"
+    "  \"hmx_sleep_us\": %u,\n"
     "  \"uptime_s\": %.2f,\n"
     "  \"wall_s\": %.3f\n"
     "}\n",
     (int)getpid(), optBackend.c_str(), effectiveHtpArch(),
-    jsonEsc(isQnn ? gAllocName : string(gMemfd ? "memfd" : "vk")).c_str(),
+    jsonEsc(isQnn ? gAllocName : string(stubAllocName())).c_str(),
     jsonEsc(gSetTxt).c_str(), lg.c_str(), clients.size(),
     (unsigned long long)gTotalJobs, (unsigned long long)gTotalErrors, (unsigned long long)gSoftTotal,
     gConsecQnnErr.load(std::memory_order_relaxed), jsonEsc(lastErr).c_str(),
     jsonEsc(gPowerModeName).c_str(), gVoted ? "true" : "false",
-    cName(E.core), cName(E.bus), (tn - T0) / 1e3, wall_s());
+    cName(E.core), cName(E.bus), mName(E.mode), gGov.active ? gGov.hmxSleepTier : -1,
+    wantHmxTimeoutUs(gVoted || (!isQnn && !clients.empty()), E), (tn - T0) / 1e3, wall_s());
   if (n > 0) diagWriteAtomic(optDiagDir + "/status.json", buf, (size_t)min(n, (int)sizeof(buf) - 1));
 }
-static void statusLine() { string st = "STATUS=serving " + to_string(graphs.size()) + " socket(s), alloc " + (isQnn ? gAllocName : string(gMemfd ? "memfd" : "vk")) + ", graphs: " + gSetTxt + ", loaded: " + loadedList(); sdNotify(st.c_str()); }
+static void statusLine() { string st = "STATUS=serving " + to_string(graphs.size()) + " socket(s), alloc " + (isQnn ? gAllocName : string(stubAllocName())) + ", graphs: " + gSetTxt + ", loaded: " + loadedList(); sdNotify(st.c_str()); }
 static int loadedCount() { int n = 0; for (Graph* g : graphs) if (g->st == Graph::LOADED || g->st == Graph::LOADING) n++; return n; }
 static int optMaxGraphs = 0;   // 0 = off; the DSP session runs only about 52 graphs in total (measured), an ANF family counts its phase graphs
 static int loadedGraphs() { int n = 0; for (Graph* g : graphs) if (g->st == Graph::LOADED || g->st == Graph::LOADING) n += g->ng > 0 ? g->ng : 1; return n; }
@@ -2302,8 +2567,8 @@ static void resultsApply() {
     if (r->type == J_INFO) { if (r->ok) { if (!g->infoReady) infoApply(g, r->p); }
       else if (g->st == Graph::IDLE) { logf("graph %s: file %s missing or bad, the other graphs are not affected", g->sock.c_str(), g->path.c_str()); g->st = Graph::FAILED; g->retryAt = now_ms() + optGraphRetryMs; } }
     else if (r->type == J_LOAD) {
-      if (r->ok) { loadedApply(g, r); logf("graph %s (%s): context loaded %.1f ms; loaded now: %s", g->sock.c_str(), g->name.c_str(), r->ms, loadedList().c_str()); graphLoaded(g); statusLine(); diagFlushLog(true); diagWriteStatus(true); }
-      else { bool freed = false; if (r->ctxFail && !g->evictRetried) while (Graph* v = lruIdle()) { startUnload(v, "a load failed, freeing memory"); freed = true; }   // idle graphs may hold the memory: free them, then try once more
+      if (r->ok) { loadedApply(g, r); logf("graph %s (%s): context loaded %.1f ms; loaded now: %s", g->sock.c_str(), g->name.c_str(), r->ms, loadedList().c_str()); if (!gExiting) graphLoaded(g); statusLine(); diagFlushLog(true); diagWriteStatus(true); }
+      else if (!gExiting) { bool freed = false; if (r->ctxFail && !g->evictRetried) while (Graph* v = lruIdle()) { startUnload(v, "a load failed, freeing memory"); freed = true; }   // idle graphs may hold the memory: free them, then try once more
         if (freed) { g->evictRetried = true; post(J_LOAD, g); } else { logf("graph %s: load failed, next try after %d ms; the other graphs are not affected", g->sock.c_str(), optGraphRetryMs); graphFailed(g); diagFlushLog(true); diagWriteStatus(true); } } }
     else { g->st = Graph::IDLE; g->CTX = nullptr; g->G = nullptr; logf("graph %s: unloaded %.1f ms; loaded now: %s", g->sock.c_str(), r->ms, loadedList().c_str()); statusLine(); diagFlushLog(true); diagWriteStatus(true);
       const bool again = g->reload || g->pins > 0; g->reload = false; if (again && !gExiting) startLoad(g); }
@@ -2326,12 +2591,13 @@ static const char* kLowDir = "low4";
 struct SelfCheckMetrics { double meanDiff = 0, bigPct = 0; int maxDiff = 0; uint64_t anyDiff = 0, bigDiff = 0, totBytes = 0; };
 // 1 = right, 0 = wrong (mismatch / constant / NaN / excessive variance), -1 = could not run (missing/parse/load), -2 = execute error/timeout.
 // Raw client buffers: no shared buffer, nothing registered, context freed again.
+static int gSelfCheckRuns = 0;
 static int selfCheckRun(const string& path, uint64_t want, bool toleranceMode, uint64_t* got, double* exMs, string* why, SelfCheckMetrics* met = nullptr) {
   *got = 0; *exMs = 0;
   if (met) *met = SelfCheckMetrics{};
   if (!isQnn) {   // stub backend: FSR4NPUD_SELFCHECK_STUB="<released>,<low>" each ok | wrong | missing (tests of the choice only)
-    static int nth = 0; const char* e = getenv("FSR4NPUD_SELFCHECK_STUB"); string s = e ? e : "ok,ok"; size_t c = s.find(',');
-    const string v = nth++ == 0 ? s.substr(0, c) : (c == string::npos ? string("ok") : s.substr(c + 1));
+    const char* e = getenv("FSR4NPUD_SELFCHECK_STUB"); string s = e ? e : "ok,ok"; size_t c = s.find(',');
+    const string v = gSelfCheckRuns++ == 0 ? s.substr(0, c) : (c == string::npos ? string("ok") : s.substr(c + 1));
     if (v == "missing") { *why = "file missing (stub)"; return -1; } *got = v == "ok" ? want : want ^ 0x5a5a; *exMs = 0.01; return v == "ok" ? 1 : 0; }
   if (access(path.c_str(), R_OK) != 0) { *why = "file missing"; return -1; }
   Graph g; g.path = path; g.sock = "selfcheck"; Parsed o; if (!parseGraph(&g, o)) { parsedFree(o); *why = "the graph file cannot be read"; return -1; }
@@ -2493,8 +2759,110 @@ static int graphSetChoose() {
        "exit 4, no restart; Vela runs FSR 4 on the GPU", gname.c_str(), (unsigned long long)got, (unsigned long long)want, lw);
   sdNotify("STATUS=FAIL NPU self-check: released and low4 graphs wrong, NPU off"); return 4; }
 
+// The process used to reclaim these resources after every early return. An
+// embedder may start another run, so every path must stop and join both workers.
+struct DaemonResources {
+  std::thread loader, watchdog;
+  int inotifyFd = -1;
+  bool stopped = false;
+#ifdef FSR4NPUD_AS_LIBRARY
+  cpu_set_t callerAffinity{};
+  bool haveCallerAffinity = sched_getaffinity(0, sizeof callerAffinity, &callerAffinity) == 0;
+#endif
+
+  void shutdown() {
+    if (stopped) return;
+    stopped = true;
+#ifdef FSR4NPUD_AS_LIBRARY
+    fsr4npud_request_stop();
+#endif
+    gExiting = true;
+    if (loader.joinable()) {
+      { std::lock_guard<std::mutex> lock(gJobMu); gJobQuit = true; }
+      gJobCv.notify_one();
+      loader.join();
+      resultsApply();
+      gJobs.clear();
+    }
+    while (!clients.empty()) dropClient(clients.front(), "daemon exit");
+    if (inotifyFd >= 0) close(inotifyFd);
+    for (Graph* g : graphs) if (g->ls >= 0) { close(g->ls); g->ls = -1; }
+    if (gEpFd >= 0) { close(gEpFd); gEpFd = -1; }
+    {
+#ifdef FSR4NPUD_AS_LIBRARY
+      std::lock_guard<std::mutex> lock(gControlMu);
+#elif defined(__ANDROID__)
+      gSignalWakeFd = -1;
+#endif
+      if (gWakeFd >= 0) { close(gWakeFd); gWakeFd = -1; }
+    }
+    if (isQnn) {
+      powerVote(false, "daemon exit");
+      if (gPerf && gPcidValid) { gPerf->destroyPowerConfigId(gPcid); gPcidValid = false; }
+      for (Graph* g : graphs) {
+        if (g->CTX) {
+          gLoadStart = now_ms();
+          wdWake(true);
+          Q.contextFree(g->CTX, nullptr);
+          gLoadStart = 0;
+          g->CTX = nullptr;
+        }
+        if (g->sc) { S.systemContextFree(g->sc); g->sc = nullptr; }
+      }
+#ifdef FSR4NPUD_AS_LIBRARY
+      if (DV && Q.deviceFree) Q.deviceFree(DV);
+#endif
+      if (BE) Q.backendFree(BE);
+      if (rDeinit) rDeinit();
+    }
+    if (watchdog.joinable()) {
+      { std::lock_guard<std::mutex> lock(gWdMu); gWdQuit = true; }
+      gWdCv.notify_one();
+      watchdog.join();
+    }
+    if (VA.dev) {
+      auto destroy = (PFN_vkDestroyDevice)VA.gipa(VA.inst, "vkDestroyDevice");
+      if (destroy) destroy(VA.dev, nullptr);
+    }
+    if (VA.inst) {
+      auto destroy = (PFN_vkDestroyInstance)VA.gipa(VA.inst, "vkDestroyInstance");
+      if (destroy) destroy(VA.inst, nullptr);
+    }
+#ifdef FSR4NPUD_AS_LIBRARY
+    if (VA.so) dlclose(VA.so);
+    VA = {};
+    gCivacPool.stop();
+    if (haveCallerAffinity) (void)sched_setaffinity(0, sizeof callerAffinity, &callerAffinity);
+    if (gQnnLog && Q.logFree) Q.logFree(gQnnLog);
+    if (gQnnHtpSo) dlclose(gQnnHtpSo);
+    if (gQnnSystemSo) dlclose(gQnnSystemSo);
+    if (gRpcSo) dlclose(gRpcSo);
+    gQnnHtpSo = gQnnSystemSo = gRpcSo = nullptr;
+    gQnnLog = nullptr;
+    BE = DV = nullptr;
+    gPerf = nullptr;
+    Q = {}; S = {};
+    rAlloc = nullptr; rToFd = nullptr; rFree = nullptr; rDeinit = nullptr; rRegDma = nullptr;
+#endif
+  }
+
+  ~DaemonResources() {
+    shutdown();
+    for (Graph* g : graphs) delete g;
+    graphs.clear();
+  }
+};
+
+#ifdef FSR4NPUD_AS_LIBRARY
+static int daemonMain(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
-  T0 = now_ms(); setvbuf(stderr, nullptr, _IOLBF, 0);
+#endif
+  T0 = now_ms();
+#ifndef FSR4NPUD_AS_LIBRARY
+  setvbuf(stderr, nullptr, _IOLBF, 0);
+#endif
+  DaemonResources resources;
   if (const char* pl = getenv("FSR4NPUD_POWER_LIVE")) optPowerLive = pl;   // NPUPWR: the control file ("" or off: none)
   if (const char* dd = getenv("FSR4NPUD_DIAG_DIR")) optDiagDir = dd;
   if (const char* ps = getenv("FSR4NPUD_POWER_STATS_JOBS")) optPowerStatsJobs = atoi(ps);
@@ -2506,7 +2874,8 @@ int main(int argc, char** argv) {
   if (const char* pc = getenv("FSR4NPUD_POWER_CORNER")) if (*pc && !powerCornerParse(pc)) { fprintf(stderr, "FSR4NPUD_POWER_CORNER must be max, turbo_l3, turbo_l2, turbo_plus, turbo, nom_plus, nom, svs_plus, svs, svs2 or dcvs\n"); return 2; }
   string optPowerPreset;
   if (const char* pm = getenv("VELA_NPU_POWER_MODE")) if (*pm) optPowerPreset = pm;
-  for (int i = 1; i < argc; i++) { string a = argv[i]; auto nx = [&]() -> const char* { if (i + 1 >= argc) { fprintf(stderr, "missing value for %s\n", a.c_str()); exit(2); } return argv[++i]; };
+  for (int i = 1; i < argc; i++) { string a = argv[i]; bool missing = false;
+    auto nx = [&]() -> const char* { if (i + 1 >= argc) { missing = true; return ""; } return argv[++i]; };
     if (a == "--name") optName = nx(); else if (a == "--backend") optBackend = nx(); else if (a == "--ctx") optCtx = nx();
     else if (a == "--stub-bytes") optStubBytes = strtoull(nx(), 0, 10); else if (a == "--stub-nout") optStubNout = atoi(nx()); else if (a == "--stub-delay-us") optStubDelayUs = atoi(nx()); else if (a == "--stub-load-ms") optStubLoadMs = atoi(nx());
     else if (a == "--graphs") optGraphs = nx(); else if (a == "--graph-dir") optGraphDir = nx(); else if (a == "--socket-prefix") optSocketPrefix = nx(); else if (a == "--max-loaded") optMaxLoaded = atoi(nx()); else if (a == "--max-loaded-graphs") optMaxGraphs = atoi(nx()); else if (a == "--load-concurrent") optLoadConc = true; else if (a == "--load-serialized") optLoadConc = false;
@@ -2518,9 +2887,14 @@ int main(int argc, char** argv) {
     else if (a == "--diag-dir") optDiagDir = nx(); else if (a == "--power-mode-file") optPowerModeFile = nx();
     else if (a == "--power-preset") optPowerPreset = nx();
     else if (a == "--auto-chip-dir") optAutoChipDir = true;
-    else if (a == "--power-corner") { if (!powerCornerParse(nx())) { fprintf(stderr, "--power-corner must be max, turbo_l3, turbo_l2, turbo_plus, turbo, nom_plus, nom, svs_plus, svs, svs2 or dcvs\n"); return 2; } }
-    else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; } }
-  if (optAlloc != "auto" && optAlloc != "rpcmem" && optAlloc != "vk" && optAlloc != "memfd") { fprintf(stderr, "--alloc must be auto, rpcmem, vk or memfd\n"); return 2; }
+    else if (a == "--power-corner") { if (const char* corner = nx(); !missing && !powerCornerParse(corner)) { fprintf(stderr, "--power-corner must be max, turbo_l3, turbo_l2, turbo_plus, turbo, nom_plus, nom, svs_plus, svs, svs2 or dcvs\n"); return 2; } }
+    else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
+    if (missing) { fprintf(stderr, "missing value for %s\n", a.c_str()); return 2; }
+  }
+  if (!validAlloc(optAlloc, kAndroidBuild)) {
+    fprintf(stderr, "--alloc must be %s\n", kAndroidBuild ? "auto, rpcmem, vk, memfd or ahb" : "auto, rpcmem, vk or memfd");
+    return 2;
+  }
   if (!optGraphs.empty() && (optGraphDir.empty() || !optCtx.empty())) { fprintf(stderr, "--graphs needs --graph-dir and excludes --ctx\n"); return 2; }
   if (optMaxLoaded < 1) { fprintf(stderr, "--max-loaded must be at least 1\n"); return 2; }
   if (optGraphSet != "auto" && optGraphSet != "released" && optGraphSet != "low") { fprintf(stderr, "--graph-set / FSR4NPUD_GRAPH_SET must be auto, released or low\n"); return 2; }
@@ -2535,23 +2909,34 @@ int main(int argc, char** argv) {
   if (optPowerStatsJobs < 0) optPowerStatsJobs = 0;   // default off (avoids 2s sysfs battery polls unless explicitly requested)
   gPS0 = gPS = powerDefaults();   // NPUPWR: the start values = the package-15 vote of --power-corner
   if (!optPowerPreset.empty()) {
-    PowerSet ps; string err = psParse("preset=" + optPowerPreset, ps);
+    PowerSet ps; string err = parsePower("preset=" + optPowerPreset, gPS0, ps);
     if (!err.empty()) { fprintf(stderr, "--power-preset / VELA_NPU_POWER_MODE: %s\n", err.c_str()); return 2; }
     gPS0 = gPS = ps;
   }
   gPowerModeName = inferPowerModeName(gPS);
   govReset();
   gMemfd = optAlloc == "memfd";
+#ifdef __ANDROID__
+  gAllocAhb = optAlloc == "ahb";
+#endif
   if (optExecHardMs < optExecTimeoutMs) optExecHardMs = optExecTimeoutMs;
   allowUid.push_back(getuid()); if (getenv("SUDO_UID")) allowUid.push_back((uid_t)atoi(getenv("SUDO_UID")));
+#ifndef FSR4NPUD_AS_LIBRARY
   struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = onSig; sigaction(SIGTERM, &sa, nullptr); sigaction(SIGINT, &sa, nullptr); sigaction(SIGALRM, &sa, nullptr);
   signal(SIGPIPE, SIG_IGN);
+#ifndef __ANDROID__
   { struct sigaction cs; memset(&cs, 0, sizeof cs); cs.sa_flags = SA_SIGINFO | SA_RESETHAND;   // crash backtrace: print it on a fatal signal, then exit 139
     cs.sa_sigaction = [](int sg, siginfo_t* si, void*) { char b[128]; int n = snprintf(b, sizeof b, "CRASH fsr4npud signal %d fault addr %p backtrace:\n", sg, si->si_addr); if (write(2, b, n) < 0) {}
       void* bt[48]; int m = backtrace(bt, 48); backtrace_symbols_fd(bt, m, 2); _exit(139); };
     sigaction(SIGSEGV, &cs, nullptr); sigaction(SIGBUS, &cs, nullptr); sigaction(SIGABRT, &cs, nullptr); }
+#endif
   if (optMaxSec > 0) alarm((unsigned)optMaxSec);
-  if (optExecTimeoutMs > 0 || optPowerStatsJobs > 0) std::thread([] {
+#else
+  const double deadline = optMaxSec > 0 ? T0 + 1000.0 * optMaxSec : 0;
+#endif
+  isQnn = optBackend == "qnn";
+  if (!isQnn && optBackend != "stub") { fprintf(stderr, "backend must be stub or qnn\n"); return 2; }
+  if (optExecTimeoutMs > 0 || optPowerStatsJobs > 0) resources.watchdog = std::thread([] {
     demoteToSchedOther();   // never run watchdog at RT SCHED_FIFO priority
     uint64_t fired = 0;
     int batTick = 8;
@@ -2564,14 +2949,15 @@ int main(int argc, char** argv) {
                           gLoadStart.load(std::memory_order_relaxed) > 0.0;
         if (!busy) {
           gWdCv.wait(wl, [] {
-            return gWdActive.load(std::memory_order_acquire) ||
+            return gWdQuit || gWdActive.load(std::memory_order_acquire) ||
                    gHasClients.load(std::memory_order_relaxed) > 0 ||
                    gExecStart.load(std::memory_order_relaxed) > 0.0 ||
                    gLoadStart.load(std::memory_order_relaxed) > 0.0;
           });
         } else {
-          gWdCv.wait_for(wl, std::chrono::milliseconds(250));
+          if (!gWdQuit) gWdCv.wait_for(wl, std::chrono::milliseconds(250));
         }
+        if (gWdQuit) return;
       }
       if (optPowerStatsJobs > 0) {
         if (gHasClients.load(std::memory_order_relaxed) > 0) {
@@ -2581,7 +2967,7 @@ int main(int argc, char** argv) {
         }
       }
       if (optExecTimeoutMs <= 0) continue;
-      { double l0 = gLoadStart.load(std::memory_order_acquire); if (l0 > 0 && now_ms() - l0 >= optLoadHardMs) { logf("FAIL a context load or free hung for > %d ms (HTP/DSP session wedged): exiting 75 so systemd restarts a fresh session", optLoadHardMs); diagSetLastErr("context load hung >" + to_string(optLoadHardMs) + "ms"); diagFlushLog(true); sdNotify("STATUS=FAIL context load hung, restarting"); _exit(75); } }
+      { double l0 = gLoadStart.load(std::memory_order_acquire); if (l0 > 0 && now_ms() - l0 >= optLoadHardMs && gLoadStart.load(std::memory_order_acquire) == l0) { logf("FAIL a context load or free hung for > %d ms (HTP/DSP session wedged): exiting 75 so systemd restarts a fresh session", optLoadHardMs); diagSetLastErr("context load hung >" + to_string(optLoadHardMs) + "ms"); diagFlushLog(true); sdNotify("STATUS=FAIL context load hung, restarting"); _exit(75); } }
       uint64_t id = gExecId.load(std::memory_order_acquire); double s0 = gExecStart.load(std::memory_order_acquire); if (s0 <= 0 || id != gExecId.load(std::memory_order_acquire)) continue; double el = now_ms() - s0;
       if (el >= optExecTimeoutMs && fired != id) { fired = id; gExecTimedOutId = id;
         logf("WARN execute running > %d ms: client told E_TIMEOUT (falls back); restart only if still stuck at %d ms", optExecTimeoutMs, optExecHardMs);
@@ -2596,11 +2982,14 @@ int main(int argc, char** argv) {
           }
         }
         sdNotify("STATUS=WARN execute slow"); }
-      if (el >= optExecHardMs) { logf("FAIL execute hung for > %d ms (HTP/DSP session wedged): exiting 75 so systemd restarts a fresh session", optExecHardMs);
+      if (el >= optExecHardMs && gExecId.load(std::memory_order_acquire) == id &&
+          gExecStart.load(std::memory_order_acquire) == s0
+#ifdef FSR4NPUD_AS_LIBRARY
+          && isQnn
+#endif
+      ) { logf("FAIL execute hung for > %d ms (HTP/DSP session wedged): exiting 75 so systemd restarts a fresh session", optExecHardMs);
         diagSetLastErr("execute hung >" + to_string(optExecHardMs) + "ms"); diagFlushLog(true);
-        sdNotify("STATUS=FAIL execute hung, restarting"); _exit(75); } } }).detach();
-  isQnn = optBackend == "qnn";
-  if (!isQnn && optBackend != "stub") { fprintf(stderr, "backend must be stub or qnn\n"); return 2; }
+        sdNotify("STATUS=FAIL execute hung, restarting"); _exit(75); } } });
   if (!optGraphs.empty()) { size_t a = 0; while (a <= optGraphs.size()) { size_t b = optGraphs.find(',', a); if (b == string::npos) b = optGraphs.size(); string n = optGraphs.substr(a, b - a); a = b + 1; if (n.empty()) continue;
       Graph* g = new Graph(); g->sock = optSocketPrefix + n; g->path = optGraphDir + "/" + n + ".bin"; g->name = n; graphs.push_back(g); }
     if (graphs.empty()) { fprintf(stderr, "--graphs is empty\n"); return 2; } }
@@ -2608,6 +2997,17 @@ int main(int argc, char** argv) {
   const bool oneGraph = graphs[0]->keep;
   if (getenv("NOTIFY_SOCKET")) sdNotify(isQnn ? "STATUS=opening the QNN backend" : "STATUS=stub backend");
   if (isQnn) { if (qnnOpen()) allocDecide(); else { logf("FAIL qnn init (is cdsprpcd.service or vela-npu-listener.service running?)"); diagSetLastErr("qnn init failed"); diagFlushLog(true); diagWriteStatus(true); sdNotify("STATUS=FAIL qnn init"); return 3; } }
+#ifdef __ANDROID__
+  if (!isQnn && optAlloc == "auto") {
+    const int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    if (heap >= 0) close(heap);
+    else gAllocAhb = heapUnavailable(errno);
+  }
+  if (gAllocAhb && !ahbGetHandle()) {
+    logf("FAIL allocator ahb: AHardwareBuffer_getNativeHandle unavailable");
+    return 3;
+  }
+#endif
   if (optAutoChipDir && !oneGraph) {
     const int arch = effectiveHtpArch();
     const char* sub = (arch == 79) ? "v79" : (arch == 81) ? "v81" : nullptr;
@@ -2624,19 +3024,31 @@ int main(int argc, char** argv) {
       logf("auto-chip-dir: HTP v%d -> base dir %s/ (no chip subdir override)", arch, optGraphDir.c_str());
     }
   }
+  if (gStop) return 0;
   if (!oneGraph) { const int gr = graphSetChoose(); if (gr) { logf("fsr4npud exit %d", gr); diagSetLastErr("self-check exit " + to_string(gr)); diagFlushLog(true); diagWriteStatus(true); return gr; } }   // package 16: before any socket is bound
-  gWakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); if (gWakeFd < 0) { logf("FAIL eventfd: %s", strerror(errno)); return 1; }
+  {
+#ifdef FSR4NPUD_AS_LIBRARY
+    std::lock_guard<std::mutex> lock(gControlMu);
+    if (gStop.load()) return 0;
+#endif
+    gWakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  }
+  if (gWakeFd < 0) { logf("FAIL eventfd: %s", strerror(errno)); return 1; }
+#if defined(__ANDROID__) && !defined(FSR4NPUD_AS_LIBRARY)
+  gSignalWakeFd = gWakeFd;
+#endif
   if (oneGraph) {   // one graph: loaded before READY, a failure ends the process, as always
-    Graph* g = graphs[0]; Result r; r.g = g; double t0 = now_ms(); if (!contextLoad(&r)) { logf("FAIL qnn init (is cdsprpcd.service or vela-npu-listener.service running?)"); diagSetLastErr("oneGraph contextLoad failed"); diagFlushLog(true); diagWriteStatus(true); sdNotify("STATUS=FAIL qnn init"); return 3; }
+    Graph* g = graphs[0]; Result r; r.g = g; double t0 = now_ms(); if (!contextLoad(&r)) { parsedFree(r.p); logf("FAIL qnn init (is cdsprpcd.service or vela-npu-listener.service running?)"); diagSetLastErr("oneGraph contextLoad failed"); diagFlushLog(true); diagWriteStatus(true); sdNotify("STATUS=FAIL qnn init"); return 3; }
     loadedApply(g, &r); logf("context loaded %.1f ms", now_ms() - t0); if (!gAllocReady) allocVkTest(g); }
   int bound = 0;
   for (Graph* g : graphs) { int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0); sockaddr_un a{}; a.sun_family = AF_UNIX;
-    if (g->sock.size() >= sizeof a.sun_path - 1) { logf("FAIL socket name too long: %s", g->sock.c_str()); return 2; } memcpy(a.sun_path + 1, g->sock.data(), g->sock.size());
-    if (bind(ls, (sockaddr*)&a, (socklen_t)(offsetof(sockaddr_un, sun_path) + 1 + g->sock.size())) < 0) { logf("%s bind @%s: %s (another fsr4npud running?)", oneGraph ? "FAIL" : "SKIP", g->sock.c_str(), strerror(errno)); close(ls); continue; }
-    listen(ls, 8); g->ls = ls; bound++; }
+    if (g->sock.size() >= sizeof a.sun_path - 1) { logf("FAIL socket name too long: %s", g->sock.c_str()); if (ls >= 0) close(ls); return 2; } memcpy(a.sun_path + 1, g->sock.data(), g->sock.size());
+    if (::bind(ls, (sockaddr*)&a, (socklen_t)(offsetof(sockaddr_un, sun_path) + 1 + g->sock.size())) < 0) { logf("%s bind @%s: %s (another fsr4npud running?)", oneGraph ? "FAIL" : "SKIP", g->sock.c_str(), strerror(errno)); close(ls); continue; }
+    if (listen(ls, 8) < 0) { logf("FAIL listen @%s: %s", g->sock.c_str(), strerror(errno)); close(ls); continue; }
+    g->ls = ls; bound++; }
   if (!bound) { logf("FAIL no socket could be bound"); diagSetLastErr("no socket bound"); diagFlushLog(true); return 4; }
   { string bs; if (oneGraph) for (uint32_t k = 0; k < graphs[0]->nt; k++) bs += (k ? "," : "") + to_string(graphs[0]->bytes[k]);
-    logf("fsr4npud READY name=@%s sockets=%d backend=%s graph=%s tensors=%u bytes=%s max-loaded=%d alloc=%s diag=%s pid=%d uid=%u", graphs[0]->sock.c_str(), bound, optBackend.c_str(), oneGraph ? graphs[0]->name.c_str() : "on demand", graphs[0]->nt, bs.c_str(), optMaxLoaded, isQnn ? gAllocName.c_str() : gMemfd ? "memfd" : "vk", optDiagDir.empty() ? "off" : optDiagDir.c_str(), (int)getpid(), (unsigned)getuid()); }
+    logf("fsr4npud READY name=@%s sockets=%d backend=%s graph=%s tensors=%u bytes=%s max-loaded=%d alloc=%s diag=%s pid=%d uid=%u", graphs[0]->sock.c_str(), bound, optBackend.c_str(), oneGraph ? graphs[0]->name.c_str() : "on demand", graphs[0]->nt, bs.c_str(), optMaxLoaded, isQnn ? gAllocName.c_str() : stubAllocName(), optDiagDir.empty() ? "off" : optDiagDir.c_str(), (int)getpid(), (unsigned)getuid()); }
   sdNotify("READY=1"); statusLine();
   logf("power_live: control file %s (mode file %s), event-driven inotify; window stats every %d executes; start values %s", optPowerLive.empty() ? "off" : optPowerLive.c_str(), optPowerModeFile.empty() ? "off" : optPowerModeFile.c_str(), optPowerStatsJobs, psDesc(gPS0).c_str());
   if (optGov && !gPS0.gov) logf("power_gov OFF: --power-corner dcvs has no corner to steer");
@@ -2645,7 +3057,7 @@ int main(int argc, char** argv) {
   powerLiveCheck(true);
   diagFlushLog(true);
   diagWriteStatus(true);
-  std::thread loader(loaderMain);
+  resources.loader = std::thread(loaderMain);
   if (!oneGraph) for (Graph* g : graphs) if (g->ls >= 0) post(J_INFO, g);   // the sizes for HELLO and ALLOC, before the first client asks; a missing file shows in the log now
   gEpFd = epoll_create1(EPOLL_CLOEXEC);
   if (gEpFd < 0) { logf("FAIL epoll_create1: %s", strerror(errno)); return 1; }
@@ -2656,7 +3068,7 @@ int main(int argc, char** argv) {
   { epoll_event ev{}; ev.events = EPOLLIN; ev.data.u64 = epTag(EP_WAKE, 0);
     if (epoll_ctl(gEpFd, EPOLL_CTL_ADD, gWakeFd, &ev) < 0) { logf("FAIL epoll_ctl wakefd: %s", strerror(errno)); return 1; } }
   // Event-driven inotify on power_live and power_mode parent directories -> 0 Hz idle wakeups!
-  int gInotifyFd = -1;
+  int& gInotifyFd = resources.inotifyFd;
   bool inotifyOk = false;
   if (!optPowerLive.empty() || !optPowerModeFile.empty()) {
     gInotifyFd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -2676,6 +3088,13 @@ int main(int argc, char** argv) {
       if (!w1 && !w2) { close(gInotifyFd); gInotifyFd = -1; }
     }
   }
+#ifdef FSR4NPUD_AS_LIBRARY
+  {
+    std::lock_guard<std::mutex> lock(gControlMu);
+    if (!gStop.load()) gListeningSockets.store(bound);
+  }
+  applyLibraryPreset();  // requests queued while starting, before eventfd existed
+#endif
   auto findClient = [](int id) -> Client* { for (Client* c : clients) if (c->id == id) return c; return nullptr; };
   epoll_event evs[64];
   while (!gStop) {
@@ -2683,6 +3102,12 @@ int main(int argc, char** argv) {
     const double tn0 = now_ms();
     int to = -1;   // 0 Hz idle: sleep indefinitely when no timers are pending!
     auto clampTo = [&](int ms) { if (ms < 0) ms = 0; to = (to < 0) ? ms : min(to, ms); };
+#ifdef FSR4NPUD_AS_LIBRARY
+    if (deadline > 0) {
+      if (tn0 >= deadline) break;
+      clampTo((int)min<double>(INT_MAX, deadline - tn0 + 1));
+    }
+#endif
     if (gVoted && clients.empty()) {
       clampTo((int)(gIdleSince + optPowerGraceMs - tn0) + 1);
     } else if (gVoted && !clients.empty()) {
@@ -2695,6 +3120,7 @@ int main(int argc, char** argv) {
     }
     if (!inotifyOk && (!optPowerLive.empty() || !optPowerModeFile.empty())) clampTo(1000);
     int nEv = epoll_wait(gEpFd, evs, 64, to); if (nEv < 0) { if (errno == EINTR) continue; logf("epoll_wait: %s", strerror(errno)); gExitCode = 1; break; }
+    if (gStop) break;
     bool inotifyFired = false;
     for (int ei = 0; ei < nEv; ei++) {
       if ((EpKind)(evs[ei].data.u64 >> 56) == EP_INOTIFY) { inotifyFired = true; break; }
@@ -2735,7 +3161,16 @@ int main(int argc, char** argv) {
     for (int ei = 0; ei < nEv; ei++) {
       const uint64_t tag = evs[ei].data.u64;
       const EpKind kind = (EpKind)(tag >> 56);
-      if (kind == EP_WAKE) { wakeFired = true; continue; }
+      if (kind == EP_WAKE) {
+        wakeFired = true;
+#ifdef FSR4NPUD_AS_LIBRARY
+        // Drain first so a concurrent request cannot lose its notification.
+        uint64_t v;
+        if (read(gWakeFd, &v, sizeof v) < 0) {}
+        applyLibraryPreset();
+#endif
+        continue;
+      }
       if (kind == EP_INOTIFY) continue;
       if (kind != EP_LISTEN || !(evs[ei].events & EPOLLIN)) continue;
       Graph* g = graphs[(size_t)(tag & 0x00ffffffffffffffULL)];
@@ -2777,23 +3212,91 @@ int main(int argc, char** argv) {
         } else if (evs[ei].events & (EPOLLHUP | EPOLLERR)) dropClient(c, "socket closed (client died?)");
       }
     }
-    if (wakeFired) { uint64_t v; if (read(gWakeFd, &v, 8) != 8) {} resultsApply(); }
+    if (wakeFired) {
+#ifndef FSR4NPUD_AS_LIBRARY
+      uint64_t v; if (read(gWakeFd, &v, sizeof v) < 0) {}
+#endif
+      resultsApply();
+    }
     { double tn = now_ms(); for (Graph* g : graphs) if (g->st == Graph::LOADED && g->pins == 0 && !g->keep && tn - g->lastUse >= optGraphIdleMs) startUnload(g, "idle"); }
     if (optExitAfter > 0 && clientsDone >= optExitAfter) { logf("served %d clients, exiting", clientsDone); break; }
   }
-  if (gStop) logf("stop signal"); sdNotify("STOPPING=1"); winFlush("daemon exit");
-  gExiting = true;
-  { std::lock_guard<std::mutex> l(gJobMu); gJobQuit = true; gJobCv.notify_all(); } loader.join(); resultsApply();   // the job in hand ends first; queued jobs are dropped
-  while (!clients.empty()) dropClient(clients.front(), "daemon exit");
-  if (gInotifyFd >= 0) { epDelFd(gInotifyFd); close(gInotifyFd); gInotifyFd = -1; }
-  for (Graph* g : graphs) if (g->ls >= 0) { epDelFd(g->ls); close(g->ls); }
-  if (gEpFd >= 0) { close(gEpFd); gEpFd = -1; }
-  // release order: every client's memDeRegister -> munmap -> close fds -> free buffer (dropClient above), then the QNN
-  // context and backend (closes the fastrpc session), then rpcmem, then our Vulkan device last (vk buffers are already freed).
-  if (isQnn) { powerVote(false, "daemon exit"); if (gPerf && gPcidValid) { gPerf->destroyPowerConfigId(gPcid); gPcidValid = false; } for (Graph* g : graphs) if (g->CTX) { Q.contextFree(g->CTX, nullptr); g->CTX = nullptr; if (g->sc) S.systemContextFree(g->sc); g->sc = nullptr; } if (BE) Q.backendFree(BE); if (rDeinit) rDeinit(); }
-  if (VA.ok) { ((PFN_vkDestroyDevice)VA.gipa(VA.inst, "vkDestroyDevice"))(VA.dev, nullptr); ((PFN_vkDestroyInstance)VA.gipa(VA.inst, "vkDestroyInstance"))(VA.inst, nullptr); }
+#ifdef FSR4NPUD_AS_LIBRARY
+  if (gStop) logf("stop requested");
+#else
+  if (gStop) logf("stop signal");
+#endif
+  sdNotify("STOPPING=1"); winFlush("daemon exit");
+  resources.shutdown();
   logf("fsr4npud exit %d", gExitCode);
   diagFlushLog(true);
   diagWriteStatus(true);
   return gExitCode;
 }
+
+#ifdef FSR4NPUD_AS_LIBRARY
+// Reset per-run values only after the previous run has joined its workers.
+static void resetRunState() {
+  optDiagDir.clear(); optPowerModeFile.clear(); optPowerLive.clear();
+  optName = FSR4NPU_DEFAULT_NAME; optBackend = "stub"; optCtx.clear();
+  optStubBytes = 8294400;
+  optStubNout = 1; optStubDelayUs = optStubLoadMs = optExitAfter = optMaxSec = optQnnLog = 0;
+  optMaxClients = 4; allowUid.clear(); allowGid.clear();
+  optGraphs.clear(); optGraphDir.clear(); optSocketPrefix = "fsr4npud_";
+  optMaxLoaded = 3; optMaxGraphs = 0; optGraphIdleMs = 120000;
+  optGraphRetryMs = 10000; optLoadHardMs = 20000; optAutoChipDir = false;
+  optAlloc = "auto"; gAllocVk = gMemfd = false; gAllocReady = true; gAllocName = "?";
+  optExecTimeoutMs = 2000; optExecHardMs = 10000; gExitCode = 0;
+  optPowerGraceMs = 2000; gVoted = false; gIdleSince = gLastJobDoneMs = 0;
+  optPowerCorner = "turbo"; gCornerVal = DCVS_VOLTAGE_VCORNER_TURBO; gCornerDcvs = false;
+  gPS = {}; gPS0 = {}; gPSFile = gPSRcKnown = gHmxVoted = false; gPSGen = 0;
+  optPowerStatsJobs = -1; optGov = 1; optGovDownUs = 500; optGovUpUs = 150;
+  optGovQ = 25; optGovRails = 1; optGovFloorUs = 0; optGovMin = DCVS_VOLTAGE_VCORNER_SVS;
+  optPowerSleep = 1; optPowerSleepLat = 1000; optHmxSleepUs = 0; optGovLog = 0;
+  optGovFloorPct = 40; optGovWinJobs = 20; optGovWinMs = 500; optGovDownWins = 4;
+  gGov = {}; gGovLoggedActive = -1; gGovLastMode = UINT32_MAX; gStubPct = kStubPct;
+  gWinEx.clear(); gWinSvc.clear(); gWinT0 = 0; gWinN = 0; gCachedBatW = -1.0;
+  gDiagRing.clear(); gDiagRingBytes = 0; gDiagLastLogFlushMs = gDiagLastStatusMs = 0;
+  gDiagLastErr.clear(); gConsecQnnErr = 0; gTotalJobs = gTotalErrors = gSoftTotal = 0;
+  gPowerModeName = "auto"; gSoftN = 0; std::fill_n(gSoftT, 3, -1e18);
+  gExecId = gExecTimedOutId = 0; gExecSeq = 0; gExecStart = gLoadStart = 0.0;
+  gExecSock = gExecDone = -1; gHasClients = 0; gWdActive = false; gWdQuit = false;
+  isQnn = false; optLoadConc = true; gHtpArch = 0; gShareResSupport = 1;
+  gHmxV2Auto = gHmxV2ProbedOk = gExtrasProbed = false;
+  gOptRpcLatOk = gOptAdaptPollOk = gOptAdaptNeedsRpcPoll = gOptHmxTmoOk = true;
+  gLastRpcLat = gLastAdaptPoll = gLastHmxTmo = UINT32_MAX;
+  gLiveNext = 0; gLiveHad = gLiveAbsentLogged = gModeHad = false;
+  gLiveSig = {}; gModeSig = {};
+  clientSeq = clientsDone = 0; gExiting = gJobQuit = false;
+  gDelayUs = dtHash = gStInv = gCivacThreads = -1; gPhaseBad = gSelfCheckRuns = 0;
+  optGraphSet = optSelfCheck = "auto"; gSetTxt = "released (no self-check)";
+}
+
+int fsr4npud_run_main(int argc, char** argv) {
+  if (argc < 1 || !argv) return 2;
+  for (int i = 0; i < argc; ++i) if (!argv[i]) return 2;
+  {
+    std::lock_guard<std::mutex> lock(gControlMu);
+    if (gRunning) return -EBUSY;
+    gRunning = true;
+    gStop.store(false);
+    gPendingPreset = nullptr;
+  }
+  int rc = 1;
+#if defined(__cpp_exceptions)
+  try {
+#endif
+    resetRunState();
+    rc = daemonMain(argc, argv);
+#if defined(__cpp_exceptions)
+  } catch (const std::exception& e) {
+    logf("FAIL embedded daemon: %s", e.what());
+  }
+#endif
+  {
+    std::lock_guard<std::mutex> lock(gControlMu);
+    gRunning = false;
+  }
+  return rc;
+}
+#endif

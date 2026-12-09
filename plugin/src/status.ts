@@ -17,7 +17,7 @@ export type S3Log = {
 };
 export type Live = { model?: string; npu?: number; npuexact?: number; fastgrid?: number };
 export type NpuStatus = {
-  service?: { installed?: boolean; running?: boolean; unit_state?: string | null; install_mode?: "user" | "sysext" | null; cdsp_missing?: boolean; reason?: string | null } | null;
+  service?: { installed?: boolean; running?: boolean; unit_state?: string | null; install_mode?: "user" | "sysext" | null; cdsp_missing?: boolean; selfcheck_failed?: boolean; reason?: string | null } | null;
   layer?: { daemon?: boolean | null; jobs?: number | null; htp_ms?: number | null } | null;
 };
 export type TargetCandidate = { rel: string; name: string; size: number; auto?: boolean };
@@ -131,9 +131,10 @@ export function statusOf(gs: StatusIn): Status {
   const npuSvc = s3.npu?.service;
   const npuLayer = s3.npu?.layer;
   const npuNoCdsp = !!(npuSvc?.cdsp_missing || npuSvc?.reason === "no_cdsp");
+  const npuSelfcheck = !!(npuSvc?.selfcheck_failed || npuSvc?.reason === "selfcheck_failed");
   const npuDead = npuNoCdsp || (npuSvc?.unit_state === "failed" && !npuSvc?.running) || npuLayer?.daemon === false ||
     (npuLayer != null && npuLayer.jobs === 0 && npuSvc?.running === false);
-  const deadWhy = npuNoCdsp ? npuReason("no_cdsp") : npuReason("nodaemon");
+  const deadWhy = npuNoCdsp ? npuReason("no_cdsp") : npuSelfcheck ? npuReason("selfcheck_failed") : npuReason("nodaemon");
   if (L.mode === "anf") {
     // ANF's network runs on the NPU; until the NPU answers (the first frames) SGSR 2 draws, which the log shows as another mode
     if (npuDead) return { dot: YELLOW, text: `${t("st.works")} · ${model} ${t("st.onGpu")}`, sub: sizes, why: deadWhy };

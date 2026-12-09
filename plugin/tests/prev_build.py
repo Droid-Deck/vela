@@ -31,7 +31,11 @@ def old_af(assets, home, settings, live_dir, name="anyfsr4_fg", log=print, chip=
     os.makedirs(assets, exist_ok=True)
     man = os.path.join(assets, old.MANIFEST)
     if not os.path.isfile(man):
-        shutil.copyfile(os.path.join(ROOT, "_removed", "assets", "anyfsr4", old.MANIFEST), man)
+        src_man = os.path.join(ROOT, "_removed", "assets", "anyfsr4", old.MANIFEST)
+        if os.path.isfile(src_man):
+            shutil.copyfile(src_man, man)
+        else:
+            open(man, "w", encoding="utf-8").write('{"file_format_version": "1.0.0", "layer": {}}\n')
     for f in (old.LIB, old.PROVIDER):
         if not os.path.isfile(os.path.join(assets, f)):
             open(os.path.join(assets, f), "wb").write(b"so")

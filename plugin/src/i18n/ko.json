@@ -411,5 +411,16 @@
   "npu_upd.errService": "NPU 서비스를 시작할 수 없습니다.",
   "npu_upd.errCheck": "새 NPU 패키지가 시작 검사를 통과하지 못했습니다.",
   "npu_upd.switchUser": "비밀번호 없는 NPU로 전환",
-  "warn.armada_game_tweaks": "Armada 게임 트윅이 그래픽 실행 옵션을 덮어쓰고 있어 Vela와 충돌할 수 있습니다."
+  "warn.armada_game_tweaks": "Armada 게임 트윅이 그래픽 실행 옵션을 덮어쓰고 있어 Vela와 충돌할 수 있습니다.",
+  "hint.npu_selfcheck_off": "이 기기에서 NPU 자가 점검에 실패하여 GPU로 실행 중입니다.",
+  "hint.vulkan_try_dx12": "Vulkan으로 실행 중 — 완전한 FSR 4 지원을 위해 게임 설정 또는 실행 옵션에서 DirectX 12로 전환하세요.",
+  "hint.vulkan_no_dlss_dx12": "DLSS 없이 Vulkan으로 실행 중 — FSR 4를 사용하려면 게임 설정에서 DirectX 12로 전환하세요.",
+  "npu_reason.selfcheck_failed": "이 기기에서 NPU 자가 점검 실패 — GPU로 실행 중",
+  "sys.npuGpuFallback": "GPU 폴백",
+  "sys.npuSelfcheckNote": "이 기기에서 NPU 자가 점검을 통과하지 못했습니다. Vela가 NPU를 자동으로 비활성화하고 대신 GPU를 사용합니다.",
+  "sys.outdatedOs": "오래된 시스템 ({os}, Mesa {mesa}) — 최상의 호환성과 NPU 지원을 위해 ArmadaOS를 업데이트하세요.",
+  "sys.outdatedOsNoMesa": "오래된 시스템 ({os}) — 최상의 호환성과 NPU 지원을 위해 ArmadaOS를 업데이트하세요.",
+  "warn.llvmpipe_env": "실행 옵션에서 소프트웨어 렌더링(llvmpipe)이 강제되었습니다 — LIBGL_ALWAYS_SOFTWARE 또는 MESA_LOADER_DRIVER_OVERRIDE를 제거하세요.",
+  "warn.llvmpipe_gpu": "게임이 소프트웨어 렌더링(llvmpipe)으로 전환되었습니다 — OS/Mesa 드라이버 업데이트를 확인하세요.",
+  "warn.adapter_index": "게임 그래픽 설정이 기본값이 아닌 GPU adapterIndex를 가리킵니다 — 설정이 초기화되면 0으로 재설정하세요."
 }

@@ -22,7 +22,7 @@ assert presets.VK_DLSS_MODELS == ("fsr4", "fsr4fast") == presets.FSR4_MODELS
 
 # ---- the panel's models: FSR 4 is offered in every native Vulkan game (when the plugin carries it)
 on = dict(presets.models_for("fsr4", True, True, True, vulkan=True))
-assert on["fsr4"] and on["fsr4fast"] and on["fsr3"] and on["sgsr2"] and not on["anf"], on  # ANF never in a Vulkan game
+assert on["fsr4"] and on["fsr4fast"] and on["fsr3"] and on["sgsr2"] and "anf" not in on, on  # ANF never in a Vulkan game
 assert dict(presets.models_for("fsr4", True, True, True, vulkan=True)) == dict(presets.models_for("fsr4", True, True, True, vulkan=True, anf=False))
 assert not dict(presets.models_for("fsr4", False, True, True, vulkan=True))["fsr4"], "no FSR 4 build: still not offered"
 

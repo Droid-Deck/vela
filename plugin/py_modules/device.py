@@ -21,6 +21,8 @@ Policy:
 """
 import glob
 import os
+import re
+import subprocess
 
 SM8550, SM8650, SM8750, SM8850 = "SM8550", "SM8650", "SM8750", "SM8850"
 NO_FSR4 = "FSR 4 needs the Snapdragon 8 Gen 2 or newer NPU; use FSR 3, DittoSR or SGSR 2"  # = en.json model.why.chip_no_fsr4
@@ -147,3 +149,82 @@ def state(dev, pol):
     return {"soc": dev.get("soc") or "unknown", "gpu": dev.get("gpu"), "npu_arch": dev.get("npu_arch"),
             "npu": pol["npu"], "npu_graphs": pol["npu_graphs"], "fsr4": pol.get("fsr4", True), "fsr4fast": pol["fsr4fast"], "anf": pol.get("anf", False),
             "unavailable": list(pol["unavailable"]), "note": pol["note"]}
+
+
+# Minimum recommended ArmadaOS build date and Mesa version for full NPU / Adreno 8xx compatibility
+# (older builds like Armada 20261109 / Mesa 26.2.6 show NPU init and driver bugs in player reports).
+MIN_ARMADA_BUILD = 20261201
+MIN_MESA_VER = (26, 3, 0)
+_RX_BUILD_DATE = re.compile(r"(\d{8})")
+_RX_MESA_VER = re.compile(r"mesa-vulkan-drivers-(\d+)\.(\d+)\.(\d+)")
+
+
+def parse_os_release(path="/etc/os-release"):
+    """Parse key=value pairs from /etc/os-release."""
+    out = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln or ln.startswith("#") or "=" not in ln:
+                    continue
+                k, v = ln.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
+
+
+def parse_mesa_version(raw):
+    """Extract ('26.2.6', (26, 2, 6)) from `rpm -q mesa-vulkan-drivers` output, or (None, None)."""
+    m = _RX_MESA_VER.search(str(raw or ""))
+    if not m:
+        return None, None
+    t = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return f"{t[0]}.{t[1]}.{t[2]}", t
+
+
+def detect_os(root="/", runner=subprocess.run):
+    """Inspect ArmadaOS build date & Mesa driver version once at startup without crashing on non-Armada hosts."""
+    rel = parse_os_release(os.path.join(root, "etc", "os-release"))
+    ident = str(rel.get("ID") or "").lower()
+    pretty = str(rel.get("PRETTY_NAME") or "")
+    build_raw = str(rel.get("BUILD_ID") or rel.get("IMAGE_VERSION") or pretty)
+    is_armada = ident == "armada" or "armada" in pretty.lower()
+    m = _RX_BUILD_DATE.search(build_raw)
+    build_str = m.group(1) if m else None
+    build_date = int(build_str) if build_str else None
+    mesa, mesa_tuple = None, None
+    if is_armada:
+        try:
+            env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH")}
+            r = runner(["rpm", "-q", "mesa-vulkan-drivers"], capture_output=True, text=True, timeout=2, env=env)
+            if getattr(r, "returncode", 1) == 0:
+                mesa, mesa_tuple = parse_mesa_version(r.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {
+        "is_armada": is_armada,
+        "os_name": pretty or None,
+        "build_date": build_date,
+        "build_str": build_str,
+        "mesa": mesa,
+        "mesa_tuple": mesa_tuple,
+    }
+
+
+def os_warning(info):
+    """Return {'id': 'outdated_os', 'os', 'mesa'} when ArmadaOS build or Mesa driver is below minimum, else None."""
+    if not info or not info.get("is_armada"):
+        return None
+    bd = info.get("build_date")
+    mt = info.get("mesa_tuple")
+    old_build = bd is not None and bd < MIN_ARMADA_BUILD
+    old_mesa = mt is not None and tuple(mt) < MIN_MESA_VER
+    if not (old_build or old_mesa):
+        return None
+    return {
+        "id": "outdated_os",
+        "os": info.get("build_str") or info.get("os_name") or "unknown",
+        "mesa": info.get("mesa") or "",
+    }

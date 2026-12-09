@@ -248,7 +248,8 @@ void main() {
                 gameVal = f16vec2(texture(uGameValTex, flSampleUv).rg);
             }
 
-            f16vec4 wr = f16vec4(texture(uWeightsTex, flSampleUv));
+            vec2 wtUv = (isRife && !isNativeT) ? clamp(uv + 0.5 * (fl0 + fl1), vec2(0.0), vec2(1.0)) : flSampleUv;
+            f16vec4 wr = f16vec4(texture(uWeightsTex, wtUv));
             float16_t wsum4 = wr.x + wr.y + wr.z + wr.w;
             w4 = max(float16_t(0.0), float16_t(1.0) - wsum4);
             if (!isNativeT || hasGameMv) {

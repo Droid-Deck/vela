@@ -32,7 +32,7 @@ patches = data["patches"]
 ok(isinstance(patches, list) and len(set(patches)) == len(patches), "patches: no duplicates")
 ok(all(re.fullmatch(r"\d{4}[a-z]?", p) for p in patches), [p for p in patches if not re.fullmatch(r"\d{4}[a-z]?", p)])
 ok(patches == sorted(patches), "patches in ascending order")
-expected = {f"{n:04d}" for n in range(1, 60) if n not in (9, 22, 43)} | {"0024b", "0024c", "0024d", "0043a", "0043b", "0043c", "0060", "0061", "0062", "0063", "0064", "0065", "0066"}
+expected = {f"{n:04d}" for n in range(1, 60) if n not in (9, 22, 43)} | {"0024b", "0024c", "0024d", "0043a", "0043b", "0043c", "0060", "0061", "0062", "0063", "0064", "0065", "0066", "0067", "0068", "0069", "0070", "0071", "0072", "0073"}
 ok(set(patches) == expected, sorted(set(patches) ^ expected))
 
 ok(all(isinstance(data[k], bool) for k in ("vk_live", "dittosr_live", "fsr3_live", "anf_live")),

@@ -230,9 +230,14 @@ def verdict(scan, markers, static=False, s3_assets=True, ag_assets=True, appid=N
     api = [a for a in API_ORDER if a in markers]
     inputs = list(scan.get("inputs") or [])
     inputs_from = "files" if inputs else None
+    exe_inputs = sorted({m for m in markers if m not in API_ORDER})
     if not inputs:
-        inputs = sorted({m for m in markers if m not in API_ORDER})
+        inputs = exe_inputs
         inputs_from = "exe" if inputs else None
+    elif exe_inputs:
+        for ei in exe_inputs:
+            if ei not in inputs:
+                inputs.append(ei)
     out = {"api": api, "inputs": inputs, "inputs_from": inputs_from, "reason": None}
     if scan.get("anticheat"):
         return {**out, "kind": "none", "reason": "anticheat"}
