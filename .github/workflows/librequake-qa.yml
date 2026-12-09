@@ -27,11 +27,11 @@ jobs:
           make -C "$RUNNER_TEMP/vkquake/Quake" -j4 USE_CODEC_MP3=0 USE_CODEC_VORBIS=0
           mkdir "$RUNNER_TEMP/artifact"
           cp "$RUNNER_TEMP/vkquake/Quake/vkquake" "$RUNNER_TEMP/artifact/"
-          cp "$RUNNER_TEMP/vkquake/COPYING" "$RUNNER_TEMP/artifact/"
+          cp "$RUNNER_TEMP/vkquake/LICENSE.txt" "$RUNNER_TEMP/artifact/"
           cd "$RUNNER_TEMP/artifact"
           readelf -h vkquake | grep -E 'Machine: +AArch64'
           printf 'Source: https://github.com/Novum/vkQuake/tree/%s\n' "$commit" > SOURCE.txt
-          sha256sum vkquake COPYING SOURCE.txt > SHA256SUMS
+          sha256sum vkquake LICENSE.txt SOURCE.txt > SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: vkquake-linux-arm64-qa
