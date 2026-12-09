@@ -91,3 +91,39 @@ jobs:
           cc -std=c11 -fsyntax-only npu/src/tests/lib-signatures.c
           cc -O2 npu/src/fsr4npu.c npu/src/fsr4npu_check.c -o "$out/fsr4npu-check"
           python3 npu/src/tests/library.py "$out/libfsr4npud.so" "$out/fsr4npu-check"
+
+  guest-layer:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install Linux Vulkan build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ glslang-tools spirv-tools libvulkan-dev
+      - name: Build the Linux ARM64 universal upscaling layer
+        run: |
+          set -euo pipefail
+          src="$PWD/npu/src"
+          layer="$PWD/npu-layer/npusr"
+          out="$RUNNER_TEMP/vela-guest"
+          mkdir "$out"
+          sh "$layer/compile_shaders.sh" "$layer"
+          cc -O2 -fPIC -fvisibility=hidden -I "$src" -c "$src/fsr4npu.c" -o "$RUNNER_TEMP/fsr4npu.o"
+          c++ -O2 -std=c++17 -fPIC -fvisibility=hidden -shared -I "$src" -I "$layer/spv_hdr" \
+            "$layer/vela_npusr_layer.cpp" "$RUNNER_TEMP/fsr4npu.o" -o "$out/libVkLayer_VELA_npusr.so" \
+            -static-libstdc++ -static-libgcc -Wl,--no-undefined -Wl,--version-script="$layer/vela_npusr.map" \
+            -Wl,-z,now -lpthread
+          readelf -h "$out/libVkLayer_VELA_npusr.so" | grep -E 'Machine: +AArch64'
+          cp "$layer/VkLayer_VELA_npusr.json" LICENSE LICENSING.md "$out/"
+          cd "$out"
+          printf 'Source: https://github.com/%s/tree/%s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA" > SOURCE.txt
+          sha256sum libVkLayer_VELA_npusr.so VkLayer_VELA_npusr.json LICENSE LICENSING.md SOURCE.txt > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vela-upscaling-layer-linux-arm64
+          path: ${{ runner.temp }}/vela-guest/
+          if-no-files-found: error
+          retention-days: 14
