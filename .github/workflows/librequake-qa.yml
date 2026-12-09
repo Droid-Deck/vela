@@ -1,0 +1,40 @@
+name: Build vkQuake ARM64 QA client
+
+on:
+  push:
+    branches: [test/librequake-arm64]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Install the compiler and Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libsdl2-dev libvulkan-dev glslang-tools
+      - name: Build pinned upstream source without game assets
+        run: |
+          set -euo pipefail
+          commit=3006f70713166ef16642a75a14b562ddfc4d8006
+          git init --quiet "$RUNNER_TEMP/vkquake"
+          git -C "$RUNNER_TEMP/vkquake" fetch --depth=1 https://github.com/Novum/vkQuake.git "$commit"
+          git -C "$RUNNER_TEMP/vkquake" checkout --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/vkquake" rev-parse HEAD)" = "$commit"
+          make -C "$RUNNER_TEMP/vkquake/Quake" -j4 USE_CODEC_MP3=0 USE_CODEC_VORBIS=0
+          mkdir "$RUNNER_TEMP/artifact"
+          cp "$RUNNER_TEMP/vkquake/Quake/vkquake" "$RUNNER_TEMP/artifact/"
+          cp "$RUNNER_TEMP/vkquake/COPYING" "$RUNNER_TEMP/artifact/"
+          cd "$RUNNER_TEMP/artifact"
+          readelf -h vkquake | grep -E 'Machine: +AArch64'
+          printf 'Source: https://github.com/Novum/vkQuake/tree/%s\n' "$commit" > SOURCE.txt
+          sha256sum vkquake COPYING SOURCE.txt > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: vkquake-linux-arm64-qa
+          path: ${{ runner.temp }}/artifact/
+          if-no-files-found: error
+          retention-days: 7
