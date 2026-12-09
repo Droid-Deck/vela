@@ -14,9 +14,16 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 UPSTREAM = "906031bb00c15dd6a6bbbaa21c0eb0b724ca8437"
-WEIGHTS_SHA256 = "eaf7b5c3561672948f5d1e8621a69010574ddaacc3ec5870d07bb15bac308455"
+CHECKPOINTS = {
+    "eaf7b5c3561672948f5d1e8621a69010574ddaacc3ec5870d07bb15bac308455": (24, 24, 24, 24, 24),
+    "f2ea5237f933413d6e21aa70827cf20c5a7aa249df49c15f0f8f21814107bdd7": (12, 12, 12, 12),
+    "4bb8ef648d026d2b1fd887c2f7e9849a0a04c3d8d24335e3583203ff0e347f6b": (16, 16, 16, 16, 16),
+}
 PRESETS = {360: 640, 540: 960, 720: 1280}
-LAYERS = ("cin", *(f"conv.{i}" for i in range(4)), "cout")
+
+
+def checkpoint_layers(weights):
+    return ("cin", *(f"conv.{i}" for i in range(len(weights["layers"]) - 1)), "cout")
 
 
 def restore_array(data, dtype, shape, order):
@@ -40,14 +47,19 @@ class PublishedWeights(pickle.Unpickler):
 
 def read_weights(path):
     raw = path.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != WEIGHTS_SHA256:
-        raise ValueError("CuNNy weights do not match the pinned public checkpoint")
+    sha256 = hashlib.sha256(raw).hexdigest()
+    layers = CHECKPOINTS.get(sha256)
+    if layers is None:
+        raise ValueError("CuNNy weights do not match a pinned public checkpoint")
     data = PublishedWeights(io.BytesIO(raw)).load()
-    if data["layers"] != [24] * 5 or not data["rgb"] or not data["quant"] or data["quant-8"]:
+    if tuple(data["layers"]) != layers or not data["rgb"] or not data["quant"] or data["quant-8"]:
         raise ValueError("unexpected CuNNy checkpoint architecture")
-    expected = {f"{key}.weight": (24, 24, 3, 3) for key in LAYERS}
-    expected.update({"cin.weight": (24, 3, 3, 3), "cout.weight": (12, 24, 3, 3),
-                     "cin.bias": (24,), "cout.bias": (12,)})
+    names = checkpoint_layers(data)
+    channels = (3, *layers, 12)
+    expected = {f"{key}.weight": (out, inp, 3, 3)
+                for key, inp, out in zip(names, channels, channels[1:])}
+    expected.update({"cin.bias": (layers[0],), "cout.bias": (12,)})
+    data["checkpoint_sha256"] = sha256
     for key, shape in expected.items():
         arr = data[key]
         if arr.shape != shape or arr.dtype != np.float32 or not np.isfinite(arr).all():
@@ -58,7 +70,7 @@ def read_weights(path):
 def pack_residual(weights):
     """Convert PyTorch RGB-major phase ordering into Vela's phase-major RGB0."""
     source = weights["cout.weight"]
-    out = np.zeros((16, 24, 3, 3), dtype=np.float32)
+    out = np.zeros((16, source.shape[1], 3, 3), dtype=np.float32)
     bias = np.zeros(16, dtype=np.float32)
     for phase in range(4):
         for rgb in range(3):
@@ -100,7 +112,7 @@ def make_model(weights, width, height, name):
         return node("Conv", prefix, *args, kernel_shape=[3, 3])
     original = node("Transpose", "input_nchw", "rgb", perm=[0, 3, 1, 2])
     x = original
-    for i, layer in enumerate(LAYERS[:-1]):
+    for i, layer in enumerate(checkpoint_layers(weights)[:-1]):
         x = conv(f"conv{i}", x, weights[layer + ".weight"], weights.get(layer + ".bias"))
         x = node("Clip", f"clamp{i}", x, lower, upper)
     residual_w, residual_b = pack_residual(weights)
@@ -115,7 +127,7 @@ def make_model(weights, width, height, name):
         initializer=tensors)
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)],
                               ir_version=8, producer_name="DroidDeck CuNNy export")
-    helper.set_model_props(model, {"cunny_commit": UPSTREAM, "cunny_sha256": WEIGHTS_SHA256})
+    helper.set_model_props(model, {"cunny_commit": UPSTREAM, "cunny_sha256": weights["checkpoint_sha256"]})
     onnx.checker.check_model(model, full_check=True)
     return model
 

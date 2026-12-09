@@ -18,7 +18,7 @@ def reference(weights, rgb):
         result = np.einsum("nhwckl,ockl->nhwo", windows, kernel)
         return result if bias is None else result + bias
     x = rgb
-    for layer in ["cin", "conv.0", "conv.1", "conv.2", "conv.3"]:
+    for layer in ["cin", *(f"conv.{i}" for i in range(len(weights["layers"]) - 1))]:
         x = np.clip(conv(x, weights[layer + ".weight"], weights.get(layer + ".bias")), 0, 1)
     n, h, w, _ = rgb.shape
     x = conv(x, weights["cout.weight"], weights["cout.bias"])

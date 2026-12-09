@@ -37,6 +37,12 @@ jobs:
           CUNNY_WEIGHTS="$RUNNER_TEMP/weights.pickle" python3 -m unittest -v
           python3 export.py --weights "$RUNNER_TEMP/weights.pickle" --out "$RUNNER_TEMP/cunny-export"
           sha256sum "$RUNNER_TEMP"/cunny-export/*.onnx
+          for model in 3x12-NVL 4x16-NVL; do
+            curl --fail --location --silent --show-error --retry 3 \
+              "https://raw.githubusercontent.com/funnyplanter/CuNNy/906031bb00c15dd6a6bbbaa21c0eb0b724ca8437/pretrained/$model.pickle" \
+              --output "$RUNNER_TEMP/$model.pickle"
+            CUNNY_WEIGHTS="$RUNNER_TEMP/$model.pickle" python3 -m unittest -v
+          done
   v79-qa:
     # Do not fetch the proprietary SDK or upload binaries from fork PRs.
     if: github.event_name == 'push' && github.ref_name == 'droiddeck/cunny-public-model'
@@ -60,6 +66,11 @@ jobs:
           curl --fail --location --silent --show-error --retry 3 \
             https://raw.githubusercontent.com/funnyplanter/CuNNy/906031bb00c15dd6a6bbbaa21c0eb0b724ca8437/pretrained/4x24-NVL.pickle \
             --output "$RUNNER_TEMP/weights.pickle"
+          for model in 3x12-NVL 4x16-NVL; do
+            curl --fail --location --silent --show-error --retry 3 \
+              "https://raw.githubusercontent.com/funnyplanter/CuNNy/906031bb00c15dd6a6bbbaa21c0eb0b724ca8437/pretrained/$model.pickle" \
+              --output "$RUNNER_TEMP/$model.pickle"
+          done
       - name: Obtain official QAIRT host tools
         run: python3 stage_sdk_for_ci.py "$RUNNER_TEMP/qairt-build-tools"
       - name: Compile and verify one v79 context
@@ -72,5 +83,31 @@ jobs:
           path: |
             ${{ runner.temp }}/cunny-v79/cunny_m2x_540_d2s2.bin
             ${{ runner.temp }}/cunny-v79/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Compile and check 3x12-NVL
+        run: |
+          QAIRT_SDK_ROOT="$RUNNER_TEMP/qairt-build-tools" \
+            ./build_context.sh "$RUNNER_TEMP/3x12-NVL.pickle" 540 "$RUNNER_TEMP/cunny-v79-3x12-NVL"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cunny-540p-v79-qa-graph-3x12-NVL
+          path: |
+            ${{ runner.temp }}/cunny-v79-3x12-NVL/cunny_m2x_540_d2s2.bin
+            ${{ runner.temp }}/cunny-v79-3x12-NVL/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Compile and check 4x16-NVL
+        run: |
+          QAIRT_SDK_ROOT="$RUNNER_TEMP/qairt-build-tools" \
+            ./build_context.sh "$RUNNER_TEMP/4x16-NVL.pickle" 540 "$RUNNER_TEMP/cunny-v79-4x16-NVL"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cunny-540p-v79-qa-graph-4x16-NVL
+          path: |
+            ${{ runner.temp }}/cunny-v79-4x16-NVL/cunny_m2x_540_d2s2.bin
+            ${{ runner.temp }}/cunny-v79-4x16-NVL/SHA256SUMS
           if-no-files-found: error
           retention-days: 3
