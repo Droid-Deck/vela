@@ -55,6 +55,8 @@ from pathlib import Path
 import sys
 libs, work = map(Path, sys.argv[1:])
 htp = {
+    # The converter gives the single DLC graph the basename of float.dlc.
+    "graphs": [{"graph_names": ["float"], "O": 3, "vtcm_mb": 8}],
     "devices": [{"soc_id": 69, "dsp_arch": "v79"}],
 }
 (work / "htp.json").write_text(json.dumps(htp))
