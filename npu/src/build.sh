@@ -18,8 +18,10 @@ W="-O2 -g -Wall -Wno-unused-result -Wno-misleading-indentation"
 mkdir -p "$O"
 $CC $W -c "$HERE/fsr4npu.c" -o "$O/fsr4npu.o"
 $CXX $W -std=c++17 -I"$QI" -I"$HERE" "$HERE/fsr4npud.cpp" -o "$O/fsr4npud" -ldl -pthread -Wl,--disable-new-dtags,-rpath,'$ORIGIN'
+$CXX $W -std=c++17 -I"$HERE" "$HERE/vela_npu_compile.cpp" -o "$O/vela-npu-compile" -ldl -pthread -Wl,--disable-new-dtags,-rpath,'$ORIGIN'
 $CC $W -I"$HERE" "$HERE/fsr4npu_check.c" "$HERE/fsr4npu.c" -o "$O/fsr4npu-check" -static
 ${P}strip -o "$O/fsr4npud.stripped" "$O/fsr4npud"
+${P}strip -o "$O/vela-npu-compile.stripped" "$O/vela-npu-compile"
 ${P}readelf -d "$O/fsr4npud" | grep -E "NEEDED|RPATH"
 ${P}readelf -V "$O/fsr4npud" | grep -oE "GLIBC(XX)?_[0-9.]+" | sort -Vu | tail -3
 ls -la "$O"

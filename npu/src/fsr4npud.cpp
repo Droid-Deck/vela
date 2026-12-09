@@ -86,6 +86,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <dlfcn.h>
 #ifdef __ANDROID__
@@ -94,6 +95,7 @@ extern "C" {
 #include <linux/memfd.h>
 #elif !defined(FSR4NPUD_AS_LIBRARY)
 #include <execinfo.h>
+#include <sys/wait.h>
 #endif
 #include <fcntl.h>
 #include <linux/dma-buf.h>
@@ -113,6 +115,7 @@ extern "C" {
 #include <time.h>
 #include <unistd.h>
 #include "fsr4npud_options.h"
+#include "vwp2_index.h"
 using namespace std;
 
 static double now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
@@ -218,6 +221,10 @@ static uint64_t optStubBytes = 8294400; static int optStubNout = 1, optStubDelay
 static vector<uid_t> allowUid; static vector<gid_t> allowGid;
 // 3 loaded graphs: a game uses the Performance and Ultra Performance graphs of one output size and may pass through a second size.
 static string optGraphs, optGraphDir, optSocketPrefix = "fsr4npud_"; static int optMaxLoaded = 3, optGraphIdleMs = 120000, optGraphRetryMs = 10000, optLoadHardMs = 20000; static bool optAutoChipDir = false;
+static string optWpackDir, optCacheDir, optCompilerBin; static int optCompileTimeoutMs = 30000;
+static std::unordered_map<std::string, Vwp2EntryInfo> gWpackMap;
+static bool gUseLow4 = false;
+static std::mutex gCompileMu;
 // --alloc vk|rpcmem. Without /dev/dma_heap, rpcmem is FASTRPC_IOCTL_ALLOC_DMA_BUFF: the dma-buf's release
 // (fastrpc_release -> fastrpc_buf_free) dereferences buf->fl->cctx, and buf->fl is freed with the fastrpc session -> a client
 // or GPU import outliving the daemon's session is a use-after-free (seen as a kernel Oops). vk = a Turnip-exported
@@ -439,7 +446,8 @@ static void wdWake(bool active) {
 
 // ---------------- graphs (both backends)
 struct Graph {
-  string sock, path, name = "stub"; int ls = -1; bool keep = false;   // keep: --name mode, loaded at the start and never unloaded
+  string sock, path, key, name = "stub"; int ls = -1; bool keep = false;   // keep: --name mode, loaded at the start and never unloaded
+  string wpackPath, wpackEntry; uint64_t wpackTag = 0; bool fromWpack = false;
   enum State { IDLE, LOADING, LOADED, UNLOADING, FAILED } st = IDLE; bool infoReady = false, reload = false, evictRetried = false; double retryAt = 0, lastUse = 0;
   uint32_t nt = 0; uint64_t bytes[FSR4NPU_MAXT] = {}; int stubDelayUs = -1; int pins = 0;   // pins: connected clients
   // valid while LOADED; the loader thread owns them during LOADING and UNLOADING
@@ -1603,16 +1611,19 @@ static void allocDecide() {
     if (optAlloc == "rpcmem") { gAllocName = "rpcmem/fastrpc"; logf("allocator: rpcmem FORCED, exporter '%s' is NOT the system dma-heap (teardown can Oops on 7.2.6)", ex.c_str()); return; }
     logf("allocator auto: rpcmem exporter '%s' is not the system dma-heap -> vk", ex.c_str()); }
   gAllocReady = false; gAllocName = "vk?"; }
-static void allocVkTest(Graph* g) {   // can QNN register a Turnip dma-buf as SHARED_BUFFER? decided once
+static void allocVkTestCtx(Qnn_ContextHandle_t ctx, uint64_t bytes0, const Qnn_Tensor_t& t0, bool lockQnn) {   // can QNN register a Turnip dma-buf as SHARED_BUFFER? decided once
   gAllocReady = true;
-  uint64_t n = (g->bytes[0] + 4095) & ~4095ull; VkDeviceMemory vm = 0; int fd = vkAllocFd(n, &vm);
+  uint64_t n = (bytes0 + 4095) & ~4095ull; VkDeviceMemory vm = 0; int fd = vkAllocFd(n, &vm);
   if (fd < 0) { gAllocName = "rpcmem/fallback"; logf("allocator: vk export failed, using rpcmem (fastrpc-lifetime buffers)"); return; }
   Qnn_MemDescriptor_t md = QNN_MEM_DESCRIPTOR_INIT; QnnMemHtp_Descriptor_t hd; memset(&hd, 0, sizeof hd);
-  md.memShape = {g->T[0].v1.rank, g->T[0].v1.dimensions, nullptr}; md.dataType = g->T[0].v1.dataType;
+  md.memShape = {t0.v1.rank, t0.v1.dimensions, nullptr}; md.dataType = t0.v1.dataType;
   hd.type = QNN_HTP_MEM_SHARED_BUFFER; hd.size = n; hd.sharedBufferConfig.fd = fd; hd.sharedBufferConfig.offset = 0; md.memType = QNN_MEM_TYPE_CUSTOM; md.customInfo = &hd;
-  Qnn_MemHandle_t mh = nullptr; Qnn_ErrorHandle_t e; { std::lock_guard<std::mutex> ql(gQnnMu); e = Q.memRegister(g->CTX, &md, 1, &mh); if (e == QNN_SUCCESS) Q.memDeRegister(&mh, 1); }
+  Qnn_MemHandle_t mh = nullptr; Qnn_ErrorHandle_t e;
+  if (lockQnn) { std::lock_guard<std::mutex> ql(gQnnMu); e = Q.memRegister(ctx, &md, 1, &mh); if (e == QNN_SUCCESS) Q.memDeRegister(&mh, 1); }
+  else { e = Q.memRegister(ctx, &md, 1, &mh); if (e == QNN_SUCCESS) Q.memDeRegister(&mh, 1); }
   close(fd); VA.freeMem(VA.dev, vm, nullptr); gAllocVk = e == QNN_SUCCESS; gAllocName = gAllocVk ? "vk" : "rpcmem/fallback";
   logf("allocator: %s (vk SHARED_BUFFER self-test rc 0x%lx)", gAllocVk ? "vk dma-buf" : "rpcmem fallback", (unsigned long)e); }
+static void allocVkTest(Graph* g) { allocVkTestCtx(g->CTX, g->bytes[0], g->T[0], true); }
 
 // ---------------- clients & persistent epoll state
 static int gEpFd = -1;
@@ -2445,8 +2456,214 @@ static Qnn_ErrorHandle_t createCtxWithShareRes(const void* bin, size_t sz, Qnn_C
   }
   return Q.contextCreateFromBinary(BE, DV, nullptr, bin, sz, outCtx, nullptr);
 }
+static string resolveGraphAlias(const string& name) {
+  if (name == "rife425_lite_288x160_pyr_gs16") return "rife425_lite_288x160_pyr_gs16_b34";
+  if (name == "rife425_lite_256x160_pyr_gs16") return "rife415_lite_256x160_pyr_gs16_b23";
+  if (name == "rife415_lite_288x160_pyr_gs16") return "rife415_lite_288x160_pyr_gs16_b23";
+  if (name == "rife415_lite_256x160_pyr_gs16") return "rife415_lite_256x160_pyr_gs16_b23";
+  return name;
+}
+static string cacheDirForMode(bool low4) {
+  const int arch = effectiveHtpArch();
+  return optCacheDir + "/v" + to_string(arch > 0 ? arch : 73) + (low4 ? "_low4" : "");
+}
+static string cacheBinPath(const Graph* g, bool low4) {
+  return cacheDirForMode(low4) + "/" + g->wpackEntry + ".bin";
+}
+static string cacheTagPath(const string& binPath) { return binPath + ".tag"; }
+#if !defined(FSR4NPUD_AS_LIBRARY) && !defined(__ANDROID__)
+static bool mkdirsRecursive(const string& dir) {
+  if (dir.empty()) return true;
+  string cur;
+  size_t pos = 0;
+  if (dir[0] == '/') { cur = "/"; pos = 1; }
+  while (pos <= dir.size()) {
+    size_t nx = dir.find('/', pos);
+    string seg = (nx == string::npos) ? dir.substr(pos) : dir.substr(pos, nx - pos);
+    if (!seg.empty()) {
+      if (!cur.empty() && cur.back() != '/') cur.push_back('/');
+      cur += seg;
+      if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
+    }
+    if (nx == string::npos) break;
+    pos = nx + 1;
+  }
+  return true;
+}
+#endif
+static string resolveQnnHtpLibPath() {
+  Dl_info dli{};
+  if (Q.contextCreateFromBinary && dladdr((const void*)Q.contextCreateFromBinary, &dli) && dli.dli_fname && *dli.dli_fname) {
+    return dli.dli_fname;
+  }
+  if (const char* ld = getenv("LD_LIBRARY_PATH")) {
+    size_t a = 0;
+    string s = ld;
+    while (a <= s.size()) {
+      size_t b = s.find(':', a);
+      string dir = s.substr(a, b == string::npos ? string::npos : b - a);
+      if (!dir.empty()) {
+        string cand = dir + "/libQnnHtp.so";
+        if (access(cand.c_str(), R_OK) == 0) return cand;
+      }
+      if (b == string::npos) break;
+      a = b + 1;
+    }
+  }
+  return "libQnnHtp.so";
+}
+static string expectedCacheTagStr(const Graph* g, bool low4) {
+  const string libPath = resolveQnnHtpLibPath();
+  struct stat lst{};
+  uint64_t libSz = 0, libMt = 0;
+  if (libPath != "libQnnHtp.so" && stat(libPath.c_str(), &lst) == 0) {
+    libSz = (uint64_t)lst.st_size;
+    libMt = (uint64_t)lst.st_mtime;
+  }
+  char buf[160];
+  snprintf(buf, sizeof buf, "vwp2=%016llx arch=%d vtcm=%d lib=%llu:%llu",
+           (unsigned long long)g->wpackTag, effectiveHtpArch(), low4 ? 4 : 8,
+           (unsigned long long)libSz, (unsigned long long)libMt);
+  return buf;
+}
+static bool isCacheFresh(const Graph* g, const string& binPath, bool low4) {
+  if (access(binPath.c_str(), R_OK) != 0) return false;
+  FILE* f = fopen(cacheTagPath(binPath).c_str(), "r");
+  if (!f) return false;
+  char buf[256]{};
+  size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+  fclose(f);
+  while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) buf[--n] = 0;
+  return expectedCacheTagStr(g, low4) == buf;
+}
+static bool compileGraphIfNeeded(const Graph* g, const string& outBin, bool low4) {
+  if (!g || !g->fromWpack) return true;
+  if (isCacheFresh(g, outBin, low4)) return true;
+#if !defined(FSR4NPUD_AS_LIBRARY) && !defined(__ANDROID__)
+  std::lock_guard<std::mutex> clk(gCompileMu);
+  if (isCacheFresh(g, outBin, low4)) return true;
+  if (optCompilerBin.empty()) {
+    logf("FAIL graph @%s: compiler binary path not set", g->sock.c_str());
+    return false;
+  }
+  const size_t sl = outBin.rfind('/');
+  if (sl != string::npos && !mkdirsRecursive(outBin.substr(0, sl))) {
+    logf("FAIL graph @%s: cannot create cache dir %s (%s)", g->sock.c_str(), outBin.substr(0, sl).c_str(), strerror(errno));
+    return false;
+  }
+  const string libPath = resolveQnnHtpLibPath();
+  const int timeoutMs = optCompileTimeoutMs * (g->ng > 1 ? 4 : 1);
+  const bool applyLow4 = low4 && strncmp(g->key.c_str(), "anf", 3) != 0;
+  int pfd[2]{-1, -1};
+  if (pipe2(pfd, O_CLOEXEC) != 0) {
+    logf("FAIL graph @%s: pipe2 failed (%s)", g->sock.c_str(), strerror(errno));
+    return false;
+  }
+  const double t0 = now_ms();
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(pfd[0]); close(pfd[1]);
+    logf("FAIL graph @%s: fork failed (%s)", g->sock.c_str(), strerror(errno));
+    return false;
+  }
+  if (pid == 0) {
+    demoteToSchedOther();
+    close(pfd[0]);
+    dup2(pfd[1], STDOUT_FILENO);
+    dup2(pfd[1], STDERR_FILENO);
+    close(pfd[1]);
+    vector<const char*> args = {
+      optCompilerBin.c_str(),
+      "--wpack", g->wpackPath.c_str(),
+      "--graph", g->wpackEntry.c_str(),
+      "--out", outBin.c_str(),
+      "--lib", libPath.c_str(),
+    };
+    if (applyLow4) {
+      args.push_back("--vtcm"); args.push_back("4");
+      args.push_back("--patch-vtcm-mb"); args.push_back("8");
+    }
+    args.push_back(nullptr);
+    execv(optCompilerBin.c_str(), const_cast<char* const*>(args.data()));
+    fprintf(stderr, "FAIL: execv(%s): %s\n", optCompilerBin.c_str(), strerror(errno));
+    _exit(127);
+  }
+  close(pfd[1]);
+  int fl = fcntl(pfd[0], F_GETFL, 0);
+  if (fl >= 0) fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+  string tail;
+  bool timedOut = false, eof = false;
+  while (!eof) {
+    const double el = now_ms() - t0;
+    if (el >= timeoutMs) { timedOut = true; break; }
+    int rem = (int)max(1.0, (double)timeoutMs - el);
+    pollfd p{pfd[0], POLLIN, 0};
+    int pr = poll(&p, 1, rem);
+    if (pr < 0) { if (errno == EINTR) continue; break; }
+    if (pr == 0) { timedOut = true; break; }
+    char buf[4096];
+    for (;;) {
+      ssize_t nr = read(pfd[0], buf, sizeof buf);
+      if (nr > 0) {
+        tail.append(buf, (size_t)nr);
+        if (tail.size() > 8192) tail.erase(0, tail.size() - 8192);
+      } else if (nr == 0) {
+        eof = true; break;
+      } else {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+        eof = true; break;
+      }
+    }
+  }
+  close(pfd[0]);
+  if (timedOut) {
+    kill(pid, SIGKILL);
+  }
+  int st = 0;
+  while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+  const double ms = now_ms() - t0;
+  if (timedOut) {
+    unlink(outBin.c_str());
+    logf("FAIL graph @%s (%s): on-device compile timed out after %d ms", g->sock.c_str(), g->wpackEntry.c_str(), timeoutMs);
+    return false;
+  }
+  if (!WIFEXITED(st) || WEXITSTATUS(st) != 0 || access(outBin.c_str(), R_OK) != 0) {
+    string lastLine;
+    size_t pos = tail.rfind('\n');
+    size_t prev = (pos == tail.size() - 1 && pos > 0) ? tail.rfind('\n', pos - 1) : pos;
+    lastLine = (prev == string::npos) ? tail : tail.substr(prev + 1);
+    while (!lastLine.empty() && (lastLine.back() == '\n' || lastLine.back() == '\r')) lastLine.pop_back();
+    logf("FAIL graph @%s (%s): compiler exit=%d sig=%d (%s)", g->sock.c_str(), g->wpackEntry.c_str(),
+         WIFEXITED(st) ? WEXITSTATUS(st) : -1, WIFSIGNALED(st) ? WTERMSIG(st) : 0, lastLine.c_str());
+    return false;
+  }
+  const string tagStr = expectedCacheTagStr(g, low4);
+  if (!diagWriteAtomic(cacheTagPath(outBin), tagStr.data(), tagStr.size())) {
+    logf("WARN graph @%s: failed writing cache tag %s", g->sock.c_str(), cacheTagPath(outBin).c_str());
+  }
+  string okLine = "ok";
+  size_t okPos = tail.rfind("COMPILE_OK ");
+  if (okPos != string::npos) {
+    size_t eol = tail.find('\n', okPos);
+    okLine = tail.substr(okPos, eol == string::npos ? string::npos : eol - okPos);
+    while (!okLine.empty() && okLine.back() == '\r') okLine.pop_back();
+  }
+  logf("graph @%s (%s): compiled on-device in %.0f ms -> %s [%s]",
+       g->sock.c_str(), g->wpackEntry.c_str(), ms, outBin.c_str(), okLine.c_str());
+  return true;
+#else
+  (void)outBin; (void)low4;
+  return false;
+#endif
+}
+
 static bool contextLoad(Result* r) {
-  Graph* g = r->g; if (!parseGraph(g, r->p)) return false;
+  Graph* g = r->g;
+  if (g->fromWpack) {
+    const bool low4 = gUseLow4 && strncmp(g->key.c_str(), "anf", 3) != 0;
+    if (!compileGraphIfNeeded(g, g->path, low4)) return false;
+  }
+  if (!parseGraph(g, r->p)) return false;
   if (!isQnn) { if (r->p.stubLoadMs > 0) usleep(r->p.stubLoadMs * 1000); return true; }
   std::lock_guard<std::mutex> cl(gCtxLifeMu);
   std::unique_lock<std::mutex> ql(gQnnMu, std::defer_lock); if (!optLoadConc) ql.lock(); gLoadStart = now_ms(); wdWake(true);   // the hung-load clock starts with the call into the DSP
@@ -2607,6 +2824,7 @@ static int selfCheckRun(const string& path, uint64_t want, bool toleranceMode, u
     if (e != QNN_SUCCESS) { snprintf(b, sizeof b, "contextCreateFromBinary rc 0x%lx", (unsigned long)e); *why = b; ctx = nullptr; }
     else if ((e = Q.graphRetrieve(ctx, o.name.c_str(), &G)) != QNN_SUCCESS) { snprintf(b, sizeof b, "graphRetrieve rc 0x%lx", (unsigned long)e); *why = b; }
     else {
+      if (!gAllocReady) allocVkTestCtx(ctx, o.bytes[0], o.T[0], false);
       vector<vector<uint8_t>> buf(o.nt); Qnn_Tensor_t T[FSR4NPU_MAXT];
       for (uint32_t k = 0; k < o.nt; k++) { buf[k].assign(o.bytes[k], 0); T[k] = o.T[k]; T[k].v1.memType = QNN_TENSORMEMTYPE_RAW;
         T[k].v1.clientBuf.data = buf[k].data(); T[k].v1.clientBuf.dataSize = (uint32_t)o.bytes[k]; }
@@ -2686,10 +2904,15 @@ static int graphSetChoose() {
     int keptBase = 0;
     for (Graph* g : graphs) {
       // ANF graph families (anf*s32) are not built into low4/; also never rewrite any graph whose low4/ variant is absent.
-      if (strncmp(g->name.c_str(), "anf", 3) == 0) { keptBase++; continue; }
-      const string lp = low + "/" + g->name + ".bin";
+      if (strncmp(g->key.c_str(), "anf", 3) == 0) { keptBase++; continue; }
+      if (g->fromWpack) {
+        g->path = cacheBinPath(g, true);
+        gUseLow4 = true;
+        continue;
+      }
+      const string lp = low + "/" + g->key + ".bin";
       if (access(lp.c_str(), R_OK) == 0) g->path = lp;
-      else { keptBase++; logf("graph set: low4 variant missing for %s (%s), keeping base %s", g->name.c_str(), lp.c_str(), g->path.c_str()); }
+      else { keptBase++; logf("graph set: low4 variant missing for %s (%s), keeping base %s", g->key.c_str(), lp.c_str(), g->path.c_str()); }
     }
     if (keptBase > 0) logf("graph set: low4 active (%d graph(s) kept on base dir)", keptBase);
   };
@@ -2704,13 +2927,27 @@ static int graphSetChoose() {
   if (!useTolerance) {
     FILE* f = fopen((low + "/SELFCHECK").c_str(), "r"); char n[64], h[32];
     if (f) { if (fscanf(f, "%63s %31s", n, h) == 2 && strlen(h) == 16 && strspn(h, "0123456789abcdef") == 16) { gname = n; want = strtoull(h, nullptr, 16); } fclose(f); }
+    if (gname.empty()) {
+      for (Graph* g : graphs) {
+        if (g->key == "nf4_k1h_360" && g->fromWpack) {
+          gname = "nf4_k1h_360";
+          want = 0x80543bbaf9b5666dULL;
+          break;
+        }
+      }
+    }
   }
   if (useTolerance || gname.empty()) {
     // HTP v79 (SM8750) / v81 (SM8850) under default auto/warn: 3x nf4_k1h_360 quality-tolerance repeatability check.
     // Strict mode (or v73/v75 without low4/SELFCHECK): 3x nf4_k1h_360 bit-exact repeatability check.
     string probe, probePath;
-    for (Graph* g : graphs) if (g->name == "nf4_k1h_360") { probe = g->name; probePath = g->path; break; }
+    Graph* gProbe = nullptr;
+    for (Graph* g : graphs) if (g->key == "nf4_k1h_360") { probe = g->key; probePath = g->path; gProbe = g; break; }
     if (probe.empty()) { logf("graph set: released, no self-check (no %s/SELFCHECK)", low.c_str()); return 0; }
+    if (gProbe && gProbe->fromWpack && !compileGraphIfNeeded(gProbe, probePath, false)) {
+      logf("graph set: released. Repeatability self-check could not compile %s", probe.c_str());
+      return 0;
+    }
     uint64_t got = 0; double ex = 0; string why; SelfCheckMetrics met; const double t0 = now_ms();
     const int r = selfCheckRun(probePath, 0, useTolerance, &got, &ex, &why, &met);
     if (r == 1) {
@@ -2737,17 +2974,26 @@ static int graphSetChoose() {
          probe.c_str(), why.c_str(), (unsigned long long)got, useTolerance ? "v79/v81-tolerance" : "strict", arch);
     sdNotify("STATUS=FAIL NPU repeatability self-check: unstable output, NPU off"); return 4; }
   string scPath = optGraphDir + "/" + gname + ".bin";
-  for (Graph* g : graphs) if (g->name == gname) { scPath = g->path; break; }
+  Graph* gProbe = nullptr;
+  for (Graph* g : graphs) if (g->key == gname) { scPath = g->path; gProbe = g; break; }
+  if (gProbe && gProbe->fromWpack && !compileGraphIfNeeded(gProbe, scPath, false)) {
+    logf("graph set: released. Self-check could not compile %s", gname.c_str());
+    return 0;
+  }
   uint64_t got = 0, gotL = 0; double ex = 0, exL = 0; string why, whyL; const double t0 = now_ms();
   const int r = selfCheckRun(scPath, want, false, &got, &ex, &why);
   if (r == 1) { gSetTxt = "released (self-check ok)";
     logf("graph set: released. Self-check ok: %s hash %016llx in 3 of 3 runs, execute %.2f ms without a power vote, %.0f ms in all", gname.c_str(), (unsigned long long)got, ex, now_ms() - t0); return 0; }
   if (r == -1) { logf("graph set: released. The self-check could not run (%s %s): nothing is known about this unit's NPU memory", gname.c_str(), why.c_str()); return 0; }
-  const int rl = selfCheckRun(low + "/" + gname + ".bin", want, false, &gotL, &exL, &whyL);
+  const string lowPath = (gProbe && gProbe->fromWpack) ? cacheBinPath(gProbe, true) : (low + "/" + gname + ".bin");
+  if (gProbe && gProbe->fromWpack && !compileGraphIfNeeded(gProbe, lowPath, true)) {
+    whyL = "on-device low4 compile failed";
+  }
+  const int rl = (whyL.empty()) ? selfCheckRun(lowPath, want, false, &gotL, &exL, &whyL) : -1;
   if (rl == 1) { useLow(); gSetTxt = "low4 (self-check: released wrong, low4 ok)";
     logf("graph set: LOW. SELF-CHECK FAILED for the released %s: hash %016llx, expected %016llx (this unit's NPU memory gives wrong results in the upper VTCM window). "
-         "Every graph is loaded from %s (planned for a 4 MB window): its %s is right, execute %.2f ms (released %.2f ms), %.0f ms in all",
-         gname.c_str(), (unsigned long long)got, (unsigned long long)want, low.c_str(), gname.c_str(), exL, ex, now_ms() - t0); return 0; }
+         "Every graph is loaded from %s: its %s is right, execute %.2f ms (released %.2f ms), %.0f ms in all",
+         gname.c_str(), (unsigned long long)got, (unsigned long long)want, (gProbe && gProbe->fromWpack) ? cacheDirForMode(true).c_str() : low.c_str(), gname.c_str(), exL, ex, now_ms() - t0); return 0; }
   char lw[160]; if (rl < 0) snprintf(lw, sizeof lw, "the 4 MB-plan graph could not run (%s)", whyL.c_str()); else snprintf(lw, sizeof lw, "the 4 MB-plan graph is wrong too (hash %016llx)", (unsigned long long)gotL);
   if (warnOnly) {
     gSetTxt = "released (self-check WARN)";
@@ -2870,6 +3116,10 @@ int main(int argc, char** argv) {
   if (const char* sc = getenv("FSR4NPUD_SELFCHECK")) optSelfCheck = sc;
   if (const char* lc = getenv("FSR4NPUD_LOAD_CONCURRENT")) optLoadConc = atoi(lc) != 0;
   if (const char* ac = getenv("FSR4NPUD_AUTO_CHIP_DIR")) optAutoChipDir = atoi(ac) != 0;
+  if (const char* wd = getenv("FSR4NPUD_WPACK_DIR")) optWpackDir = wd;
+  if (const char* cd = getenv("FSR4NPUD_CACHE_DIR")) optCacheDir = cd;
+  if (const char* cb = getenv("FSR4NPUD_COMPILER_BIN")) optCompilerBin = cb;
+  if (const char* ct = getenv("FSR4NPUD_COMPILE_TIMEOUT_MS")) if (atoi(ct) > 0) optCompileTimeoutMs = atoi(ct);
   { const string ge = govEnv(); if (!ge.empty()) { fprintf(stderr, "%s\n", ge.c_str()); return 2; } }   // R4 governor
   if (const char* pc = getenv("FSR4NPUD_POWER_CORNER")) if (*pc && !powerCornerParse(pc)) { fprintf(stderr, "FSR4NPUD_POWER_CORNER must be max, turbo_l3, turbo_l2, turbo_plus, turbo, nom_plus, nom, svs_plus, svs, svs2 or dcvs\n"); return 2; }
   string optPowerPreset;
@@ -2887,6 +3137,10 @@ int main(int argc, char** argv) {
     else if (a == "--diag-dir") optDiagDir = nx(); else if (a == "--power-mode-file") optPowerModeFile = nx();
     else if (a == "--power-preset") optPowerPreset = nx();
     else if (a == "--auto-chip-dir") optAutoChipDir = true;
+    else if (a == "--wpack-dir") optWpackDir = nx();
+    else if (a == "--cache-dir") optCacheDir = nx();
+    else if (a == "--compiler-bin") optCompilerBin = nx();
+    else if (a == "--compile-timeout-ms") optCompileTimeoutMs = atoi(nx());
     else if (a == "--power-corner") { if (const char* corner = nx(); !missing && !powerCornerParse(corner)) { fprintf(stderr, "--power-corner must be max, turbo_l3, turbo_l2, turbo_plus, turbo, nom_plus, nom, svs_plus, svs, svs2 or dcvs\n"); return 2; } }
     else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     if (missing) { fprintf(stderr, "missing value for %s\n", a.c_str()); return 2; }
@@ -2991,9 +3245,9 @@ int main(int argc, char** argv) {
         diagSetLastErr("execute hung >" + to_string(optExecHardMs) + "ms"); diagFlushLog(true);
         sdNotify("STATUS=FAIL execute hung, restarting"); _exit(75); } } });
   if (!optGraphs.empty()) { size_t a = 0; while (a <= optGraphs.size()) { size_t b = optGraphs.find(',', a); if (b == string::npos) b = optGraphs.size(); string n = optGraphs.substr(a, b - a); a = b + 1; if (n.empty()) continue;
-      Graph* g = new Graph(); g->sock = optSocketPrefix + n; g->path = optGraphDir + "/" + n + ".bin"; g->name = n; graphs.push_back(g); }
+      Graph* g = new Graph(); g->sock = optSocketPrefix + n; g->path = optGraphDir + "/" + n + ".bin"; g->key = n; g->name = n; graphs.push_back(g); }
     if (graphs.empty()) { fprintf(stderr, "--graphs is empty\n"); return 2; } }
-  else { Graph* g = new Graph(); g->sock = optName; g->path = optCtx; g->keep = true; graphs.push_back(g); }
+  else { Graph* g = new Graph(); g->sock = optName; g->path = optCtx; g->key = "ctx"; g->keep = true; graphs.push_back(g); }
   const bool oneGraph = graphs[0]->keep;
   if (getenv("NOTIFY_SOCKET")) sdNotify(isQnn ? "STATUS=opening the QNN backend" : "STATUS=stub backend");
   if (isQnn) { if (qnnOpen()) allocDecide(); else { logf("FAIL qnn init (is cdsprpcd.service or vela-npu-listener.service running?)"); diagSetLastErr("qnn init failed"); diagFlushLog(true); diagWriteStatus(true); sdNotify("STATUS=FAIL qnn init"); return 3; } }
@@ -3014,14 +3268,70 @@ int main(int argc, char** argv) {
     if (sub) {
       int mapped = 0, kept = 0;
       for (Graph* g : graphs) {
-        if (strncmp(g->name.c_str(), "anf", 3) == 0) { kept++; continue; }
-        const string cp = optGraphDir + "/" + sub + "/" + g->name + ".bin";
+        if (strncmp(g->key.c_str(), "anf", 3) == 0) { kept++; continue; }
+        const string cp = optGraphDir + "/" + sub + "/" + g->key + ".bin";
         if (access(cp.c_str(), R_OK) == 0) { g->path = cp; mapped++; }
         else kept++;
       }
       logf("auto-chip-dir: HTP v%d -> %s/%s/ (%d graph(s) mapped, %d kept on base dir)", arch, optGraphDir.c_str(), sub, mapped, kept);
     } else {
       logf("auto-chip-dir: HTP v%d -> base dir %s/ (no chip subdir override)", arch, optGraphDir.c_str());
+    }
+  }
+  if (optWpackDir.empty() && !oneGraph && !optGraphDir.empty()) {
+    const string gp = optGraphDir + "/packs";
+    if (access((gp + "/fsr4.wpack").c_str(), R_OK) == 0) {
+      optWpackDir = gp;
+    } else {
+      const size_t sl = optGraphDir.rfind('/');
+      if (sl != string::npos) {
+        const string dp = (sl == 0 ? "" : optGraphDir.substr(0, sl)) + "/packs";
+        if (access((dp + "/fsr4.wpack").c_str(), R_OK) == 0) optWpackDir = dp;
+      }
+    }
+  }
+  if (!optWpackDir.empty() && !oneGraph) {
+    if (optCacheDir.empty()) {
+      if (const char* xdg = getenv("XDG_CACHE_HOME"); xdg && *xdg == '/') optCacheDir = string(xdg) + "/vela/npu";
+      else if (const char* hm = getenv("HOME"); hm && *hm == '/') optCacheDir = string(hm) + "/.cache/vela/npu";
+      else optCacheDir = "/var/cache/vela-npu";
+    }
+    if (optCompilerBin.empty()) {
+      char exe[512]{};
+      ssize_t el = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+      if (el > 0) {
+        string ep(exe, (size_t)el);
+        size_t sl = ep.rfind('/');
+        optCompilerBin = (sl == string::npos ? "." : ep.substr(0, sl)) + "/vela-npu-compile";
+      } else {
+        optCompilerBin = "vela-npu-compile";
+      }
+    }
+    gWpackMap.clear();
+    if (scanVwp2Dir(optWpackDir, gWpackMap)) {
+      int backed = 0;
+      for (Graph* g : graphs) {
+        if (access(g->path.c_str(), R_OK) == 0) continue;
+        const string canon = resolveGraphAlias(g->key);
+        auto it = gWpackMap.find(canon);
+        if (it == gWpackMap.end()) continue;
+        const Vwp2EntryInfo& info = it->second;
+        g->fromWpack = true;
+        g->wpackPath = info.wpackPath;
+        g->wpackEntry = canon;
+        g->wpackTag = info.cacheTag;
+        g->ng = (int)info.numSubgraphs;
+        g->nt = info.nt;
+        memcpy(g->bytes, info.bytes, sizeof g->bytes);
+        g->name = info.graphName;
+        g->infoReady = true;
+        g->path = cacheBinPath(g, false);
+        backed++;
+      }
+      logf("wpack: indexed %zu entries from %s (%d graph(s) backed by on-device compile cache %s)",
+           gWpackMap.size(), optWpackDir.c_str(), backed, cacheDirForMode(false).c_str());
+    } else {
+      logf("WARN wpack: no valid .wpack files found in %s", optWpackDir.c_str());
     }
   }
   if (gStop) return 0;
@@ -3058,7 +3368,7 @@ int main(int argc, char** argv) {
   diagFlushLog(true);
   diagWriteStatus(true);
   resources.loader = std::thread(loaderMain);
-  if (!oneGraph) for (Graph* g : graphs) if (g->ls >= 0) post(J_INFO, g);   // the sizes for HELLO and ALLOC, before the first client asks; a missing file shows in the log now
+  if (!oneGraph) for (Graph* g : graphs) if (g->ls >= 0 && !g->infoReady) post(J_INFO, g);   // the sizes for HELLO and ALLOC, before the first client asks; a missing file shows in the log now
   gEpFd = epoll_create1(EPOLL_CLOEXEC);
   if (gEpFd < 0) { logf("FAIL epoll_create1: %s", strerror(errno)); return 1; }
   for (size_t gi = 0; gi < graphs.size(); gi++) if (graphs[gi]->ls >= 0) {
@@ -3245,6 +3555,8 @@ static void resetRunState() {
   optGraphs.clear(); optGraphDir.clear(); optSocketPrefix = "fsr4npud_";
   optMaxLoaded = 3; optMaxGraphs = 0; optGraphIdleMs = 120000;
   optGraphRetryMs = 10000; optLoadHardMs = 20000; optAutoChipDir = false;
+  optWpackDir.clear(); optCacheDir.clear(); optCompilerBin.clear(); optCompileTimeoutMs = 30000;
+  gWpackMap.clear(); gUseLow4 = false;
   optAlloc = "auto"; gAllocVk = gMemfd = false; gAllocReady = true; gAllocName = "?";
   optExecTimeoutMs = 2000; optExecHardMs = 10000; gExitCode = 0;
   optPowerGraceMs = 2000; gVoted = false; gIdleSince = gLastJobDoneMs = 0;

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.25.0 (2026-12-09, with NPU Package 39)
+
+- **Much smaller NPU Package download and built-in multi-chip support:**
+  - Shrunk the NPU Package download noticeably (down to about 82 MB from 116 MB for user installs, and nearly half size at 92 MB down from 175 MB for system installs) by shipping a compact universal model pack instead of four separate device-specific copies.
+  - Added automatic on-device preparation for Snapdragon 8 Gen 2, 8 Gen 3, 8 Elite, and 8 Elite Gen 5: models prepare themselves right on your handheld on first use (about 1 to 2 seconds) and stay cached for fast, zero-wait startups afterward.
+  - Updated the built-in NPU installer and plugin checks so all FSR 4, Universal NPU Upscaling, Frame Generation, and smoothing modes are recognized automatically across supported handhelds.
+- **Honest status and easier Universal NPU Upscaling controls:**
+  - Fixed the top status bar and pill showing green "Active" when a game runs at full native resolution (such as 1080p Borderless or Unity games like *TUNIC*) with Source Resolution on Auto and upscaling is actually paused.
+  - Simplified the Source Resolution buttons to match your screen's exact scaling ratios (such as `540p (2×)` and `720p (1.5×)` on 1080p displays) and added 1-tap quick-enable buttons right inside the paused notice.
+- *Uses NPU Package 39 (available via the in-panel NPU updater or `install-vela-npu.sh`).*
+
 ## 0.24.0 (2026-12-09, with NPU Package 38)
 
 - **Cooler battery life and smoother Frame Generation:**

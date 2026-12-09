@@ -371,6 +371,7 @@ struct NpuConn {
   uint8_t* map = nullptr;
   VkBuffer buf = VK_NULL_HANDLE;
   VkDeviceMemory mem = VK_NULL_HANDLE;
+  bool firstJobDone = false;
 };
 
 struct FgSwapState {
@@ -1820,6 +1821,10 @@ static void schedulePacedPair(FgSwapState* s, uint32_t imgIdx1, VkSemaphore wait
 }
 
 static int runNpuSlot(NpuConn* c, int slot, int timeoutMs, double* outMs) {
+  if (!c->firstJobDone) {
+    if (timeoutMs < 6000) timeoutMs = 6000;
+    c->firstJobDone = true;
+  }
   double t0 = now_ms();
   if (c->hasPp2) {
     int sl = slot & 1;
@@ -1835,6 +1840,10 @@ static int runNpuSlot(NpuConn* c, int slot, int timeoutMs, double* outMs) {
 }
 
 static int runNpuSlot2(NpuConn* c, int inSlot, int outSlot, int timeoutMs, double* outMs, uint64_t kickFlags = 0) {
+  if (!c->firstJobDone) {
+    if (timeoutMs < 6000) timeoutMs = 6000;
+    c->firstJobDone = true;
+  }
   double t0 = now_ms();
   if (c->hasPp2) {
     int inSl = c->hasPp3 ? ((inSlot >= 0 ? inSlot : 0) % 3) : (inSlot & 1);
@@ -3741,6 +3750,7 @@ static bool connectNpu(DevData* d, const std::string& sockName, uint64_t wantIn,
     fsr4npu_close(c->h); c->h = nullptr;
     return false;
   }
+  c->firstJobDone = false;
   return importNpuDmabuf(d, sockName, c);
 }
 
@@ -3808,6 +3818,7 @@ static bool connectNpuFused(DevData* d, const std::string& sockName, int timeout
   }
   if (fi < 0 || wi < 0) { fsr4npu_close(c->h); c->h = nullptr; return false; }
   if (!allocNpuSlots(c, info)) { fsr4npu_close(c->h); c->h = nullptr; return false; }
+  c->firstJobDone = false;
   if (!importNpuDmabuf(d, sockName, c)) return false;
   *outFlowIdx = fi; *outWtIdx = wi; *outCutIdx = ci;
   *outInW = inW; *outInH = inH; *outWtW = wtW; *outWtH = wtH;

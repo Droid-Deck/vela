@@ -285,7 +285,7 @@
   "npu_extra.sr.surfCap": "Écran bloqué à {inW}×{inH} (max {outW}×{outH}) — remettez la résolution Steam par défaut et baissez-la en jeu.",
   "npu_extra.sr.resetRes": "Réinitialiser la résolution Steam",
   "npu_extra.sr.npuErr": "L'upscaler NPU n'a pas pu joindre le service NPU — vérifiez l'onglet Système.",
-  "npu_extra.sr.idleRes": "Jeu en {inW}×{inH} — baissez la résolution en jeu (Plein écran ou Fenêtré, pas Sans bordure) pour lancer l'upscaling.",
+  "npu_extra.sr.idleRes": "Mise à l'échelle en veille (jeu en {inW}×{inH}). Baissez la résolution en jeu pour plus de FPS ou choisissez une résolution source ci-dessous (Sans bordure / Unity) :",
   "npu_extra.sr.hint": "Laissez la résolution Steam par défaut et baissez-la en jeu (Plein écran/Fenêtré, ex. 720p ou 540p) — Vela upscale sur le NPU.",
   "npu_extra.fg.modeLabel": "Modèle",
   "npu_extra.fg.quality": "Qualité",
@@ -422,5 +422,8 @@
   "sys.outdatedOsNoMesa": "Système obsolète ({os}) — mettez à jour ArmadaOS pour une compatibilité optimale et le support NPU.",
   "warn.llvmpipe_env": "Le rendu logiciel (llvmpipe) est forcé dans les options de lancement — supprimez LIBGL_ALWAYS_SOFTWARE ou MESA_LOADER_DRIVER_OVERRIDE.",
   "warn.llvmpipe_gpu": "Le jeu est repassé en rendu logiciel (llvmpipe) — vérifiez la mise à jour OS/Mesa.",
-  "warn.adapter_index": "La configuration graphique pointe vers un GPU adapterIndex non standard — remettez-le à 0 si les paramètres graphiques se réinitialisent."
+  "warn.adapter_index": "La configuration graphique pointe vers un GPU adapterIndex non standard — remettez-le à 0 si les paramètres graphiques se réinitialisent.",
+  "ui.pill.srIdle": "En veille ({h}p)",
+  "ui.pill.srWait": "En attente",
+  "ui.status.waiting": "En attente"
 }

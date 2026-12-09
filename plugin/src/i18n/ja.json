@@ -285,7 +285,7 @@
   "npu_extra.sr.surfCap": "表示が {inW}×{inH} に固定されています（上限 {outW}×{outH}）— Steam 解像度をデフォルトに戻し、ゲーム設定で解像度を下げてください。",
   "npu_extra.sr.resetRes": "Steam 解像度をデフォルトに戻す",
   "npu_extra.sr.npuErr": "NPU 超解像が NPU サービスに接続できません — システムタブを確認してください。",
-  "npu_extra.sr.idleRes": "現在 {inW}×{inH} です — 超解像を開始するにはゲーム設定で解像度を下げてください（ボーダーレス不可、フルスクリーン／ウィンドウ）。",
+  "npu_extra.sr.idleRes": "アップスケール待機中 ({inW}×{inH})。FPSを上げるにはゲーム設定で解像度を下げるか、下から入力解像度を選んでください (ボーダーレス / Unity向け):",
   "npu_extra.sr.hint": "Steam 解像度はデフォルトのまま、ゲーム設定で解像度を下げてください（フルスクリーン／ウィンドウ、720p や 540p）— Vela が NPU でネイティブ解像度に拡大します。",
   "npu_extra.fg.modeLabel": "モデル",
   "npu_extra.fg.quality": "高画質",
@@ -422,5 +422,8 @@
   "sys.outdatedOsNoMesa": "システムが古い状態です ({os}) — 互換性と NPU サポートのため ArmadaOS を更新してください。",
   "warn.llvmpipe_env": "起動オプションでソフトウェア描画 (llvmpipe) が強制されています — LIBGL_ALWAYS_SOFTWARE または MESA_LOADER_DRIVER_OVERRIDE を削除してください。",
   "warn.llvmpipe_gpu": "ゲームがソフトウェア描画 (llvmpipe) にフォールバックしました — OS / Mesa ドライバの更新を確認してください。",
-  "warn.adapter_index": "グラフィック設定の GPU adapterIndex が既定値以外になっています — 設定がリセットされる場合は 0 に戻してください。"
+  "warn.adapter_index": "グラフィック設定の GPU adapterIndex が既定値以外になっています — 設定がリセットされる場合は 0 に戻してください。",
+  "ui.pill.srIdle": "待機中 ({h}p)",
+  "ui.pill.srWait": "待機中",
+  "ui.status.waiting": "待機中"
 }

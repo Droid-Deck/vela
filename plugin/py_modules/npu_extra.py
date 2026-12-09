@@ -543,6 +543,17 @@ class NpuExtra:
             dirs.append(gd)
         return dirs
 
+    def _pack_dirs(self):
+        dirs = [os.path.join(self._graph_dir, "packs")]
+        if self._graph_dir == npu.GRAPH_DIR and self.home:
+            up = npu.user_pack_dir(self.home)
+            if up and up not in dirs:
+                dirs.append(up)
+        return dirs
+
+    def _has_pack(self, pack_name):
+        return any(os.path.isfile(os.path.join(d, pack_name)) for d in self._pack_dirs())
+
     # -- availability (layer files in plugin + graphs / sockets in NPU package 21+)
 
     def sr_layer_found(self):
@@ -563,12 +574,16 @@ class NpuExtra:
             return False
 
     def sr_installed(self):
+        if self._has_pack("sr.wpack"):
+            return True
         socks = self._socks()
         if any(s in socks for s in SR_SOCKETS):
             return True
         return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_GRAPHS)
 
     def fg_installed(self):
+        if self._has_pack("fg.wpack"):
+            return True
         socks = self._socks()
         if any(s in socks for s in FG_FUSED_SOCKETS):
             return True
@@ -583,18 +598,24 @@ class NpuExtra:
         return any(all(os.path.isfile(os.path.join(d, g)) for g in FG_FAST_GRAPHS) for d in self._graph_dirs())
 
     def sr_cunny_installed(self):
+        if self._has_pack("sr.wpack"):
+            return True
         socks = self._socks()
         if any(s in socks for s in SR_CUNNY_SOCKETS):
             return True
         return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_CUNNY_GRAPHS)
 
     def sr_cunny_hq_installed(self):
+        if self._has_pack("sr.wpack"):
+            return True
         socks = self._socks()
         if any(s in socks for s in SR_CUNNY_HQ_SOCKETS):
             return True
         return any(os.path.isfile(os.path.join(d, g)) for d in self._graph_dirs() for g in SR_CUNNY_HQ_GRAPHS)
 
     def sr_ultra_installed(self):
+        if self._has_pack("sr.wpack"):
+            return True
         socks = self._socks()
         if any(s in socks for s in SR_ULTRA_SOCKETS):
             return True

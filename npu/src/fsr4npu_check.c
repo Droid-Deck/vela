@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
     for (uint32_t k = 1; k < info.ntensors; k++) memset(m + off[k], 0xA5 ^ r, info.bytes[k]);
     dsync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     fsr4npu_stats s; memset(&s, 0, sizeof s); double a = now_ms();
-    if ((st = fsr4npu_run(h, -1, 5000, &s))) { printf("FAIL run %d: %s\n", r, fsr4npu_strerror(st)); return 1; }
+    if ((st = fsr4npu_run(h, -1, r == 0 ? 15000 : 5000, &s))) { printf("FAIL run %d: %s\n", r, fsr4npu_strerror(st)); return 1; }
     ms[r] = now_ms() - a; ex[r] = s.exec_ns / 1e6;
     dsync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
     uint64_t hh = 1469598103934665603ULL; for (uint32_t k = 1; k < info.ntensors; k++) hh ^= fnv64(m + off[k], info.bytes[k]) + k;

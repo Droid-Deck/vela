@@ -285,7 +285,7 @@
   "npu_extra.sr.surfCap": "Display locked to {inW}×{inH} (max {outW}×{outH}) — reset Steam resolution to Default and pick a lower resolution in the game's settings.",
   "npu_extra.sr.resetRes": "Reset Steam resolution to Default",
   "npu_extra.sr.npuErr": "NPU upscaler could not connect to the NPU service — check the System tab.",
-  "npu_extra.sr.idleRes": "Game at {inW}×{inH} — lower the resolution in the game's video settings (use Fullscreen or Windowed, not Borderless) to start upscaling.",
+  "npu_extra.sr.idleRes": "Upscaling idle (game at {inW}×{inH}). Lower the resolution in the game's settings for higher FPS, or pick a source resolution below (for Borderless / Unity games):",
   "npu_extra.sr.hint": "Leave Steam resolution on Default and lower the resolution in the game's settings (Fullscreen/Windowed, e.g. 720p or 540p) — Vela will upscale it to native on the NPU.",
   "npu_extra.fg.modeLabel": "Model",
   "npu_extra.fg.quality": "Quality",
@@ -422,5 +422,8 @@
   "sys.outdatedOsNoMesa": "Outdated system ({os}) — update ArmadaOS for best compatibility and NPU support.",
   "warn.llvmpipe_env": "Software rendering (llvmpipe) is forced in launch options — remove LIBGL_ALWAYS_SOFTWARE or MESA_LOADER_DRIVER_OVERRIDE.",
   "warn.llvmpipe_gpu": "Game fell back to software rendering (llvmpipe) — check your OS/Mesa driver update.",
-  "warn.adapter_index": "Game graphics config points to a non-default GPU adapterIndex — reset it to 0 if graphics settings reset."
+  "warn.adapter_index": "Game graphics config points to a non-default GPU adapterIndex — reset it to 0 if graphics settings reset.",
+  "ui.pill.srIdle": "Idle ({h}p)",
+  "ui.pill.srWait": "Waiting",
+  "ui.status.waiting": "Waiting"
 }

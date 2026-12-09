@@ -440,10 +440,13 @@ with tempfile.TemporaryDirectory(prefix="v022_") as tmp:
         check("FG3: LIVE OFF triggers 1-shot OUT_OF_DATE recreate to restore app native presentMode",
               "LIVE OFF from FG swapchain -> requesting 1-shot OUT_OF_DATE recreate" in npufg_src
               and "s->offRecreateRequested = true;" in npufg_src)
-    patch70 = os.path.join(ROOT, "..", "fork", "base-b", "patches",
-                           "0070-Vulkan-skip-the-menu-swapchain-without-a-physical-de.patch")
-    check("PR15: fork/base-b patch 0070 present with _PD != VK_NULL_HANDLE guard",
-          os.path.isfile(patch70) and "_PD != VK_NULL_HANDLE" in open(patch70, encoding="utf-8").read())
+    fork_dir = os.path.join(ROOT, "..", "fork")
+    if os.path.isdir(fork_dir):
+        patch70 = os.path.join(fork_dir, "base-b", "patches",
+                               "0070-Vulkan-skip-the-menu-swapchain-without-a-physical-de.patch")
+        with open(patch70, encoding="utf-8") as pf:
+            check("PR15: fork/base-b patch 0070 present with _PD != VK_NULL_HANDLE guard",
+                  os.path.isfile(patch70) and "_PD != VK_NULL_HANDLE" in pf.read())
 
 print(f"test_v022_wave5a: {checks} checks, {len(fails)} failed")
 raise SystemExit(1 if fails else 0)

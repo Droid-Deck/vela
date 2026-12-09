@@ -14,12 +14,12 @@
 set -u
 umask 022
 export LC_ALL=C
-VER=38
-# TAG: the release that carries vela-npu-sysext-38.raw (Vela 0.24.0; the image is attached to that release as an asset)
-TAG=v0.24.0
+VER=39
+# TAG: the release that carries vela-npu-sysext-39.raw (Vela 0.25.0; the image is attached to that release as an asset)
+TAG=v0.25.0
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
-IMAGE_SHA256=b12f59953cc9d9ffb4d05468f46fedec2adb8cc3979d4bd7c7b07e82317c0c90
+IMAGE_SHA256=f93945978e24e8be398bcb16d8839961d638c12f696ad6940dbcd8acb115d99c
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.
@@ -345,7 +345,7 @@ $g FAILED ${h:-none}"; fi
 else say "  ANF graphs are not checked on $CHIP (Adreno Neural Fusion runs on the Snapdragon 8 Gen 2 and 8 Gen 3 only for now)"; fi
 say "  Universal NPU Upscaler & AMD FSR 4.0.2 ML FrameGen graphs (on-demand QNN HTP)"
 for g in cunny_m2x_540_d2s2 cunny_m2x_360_d2s2 cunny_m15x_720_d2s3 cunny_m2x_720_d2s2 cunny_m2x_800_d2s2 cunny_4x32_540_d2s2 cunny_8x32_540_d2s2 cunny4x32_m2x_600_d2s2 cunny8x32_m2x_600_d2s2 cunny4x32_m15x_800_d2s3 cunny8x32_m15x_800_d2s3 cunny4x32_m2x_720_d2s2 cunny8x32_m2x_720_d2s2 cunny4x32_m15x_720_d2s3 cunny8x32_m15x_720_d2s3 cunny_m15x_960_1712_d2s3 qsr_m2x_540_d2s2 qsr_m2x_360_d2s2 qsr_m15x_720_v2 sesr_m11_540_d2s2_fast mlfi_s3_320 mlfi_fused_320_w8a8 mlfi_fg2_192_s160_3lvl_u8 rife425_lite_288x160_pyr_gs16_b34 rife415_lite_288x160_pyr_gs16_b23 rife415_lite_256x160_pyr_gs16_b23 rife415_lite_224x128_pyr_gs16_b23; do s=fsr4npud_$g
-  [ -e "/usr/lib64/vela-npu/$g.bin" ] || [ -e "/usr/lib64/vela-npu/v79/$g.bin" ] || [ -e "/usr/lib64/vela-npu/v81/$g.bin" ] || continue
+  [ -e "/usr/lib64/vela-npu/$g.bin" ] || [ -e "/usr/lib64/vela-npu/v79/$g.bin" ] || [ -e "/usr/lib64/vela-npu/v81/$g.bin" ] || [ -e "/usr/lib64/vela-npu/packs/sr.wpack" ] || [ -e "/usr/lib64/vela-npu/packs/fg.wpack" ] || continue
   ok=0; tries=0; o=""
   while [ $tries -lt 3 ]; do tries=$((tries + 1))
     o=$(runuser -u "$USER_NAME" -- /usr/lib64/vela-npu/fsr4npu-check --name "$s" --runs 5 2>&1) || true

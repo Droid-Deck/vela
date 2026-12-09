@@ -285,7 +285,7 @@
   "npu_extra.sr.surfCap": "画面被锁在 {inW}×{inH}（上限 {outW}×{outH}）— 请将 Steam 分辨率重置为默认，并在游戏内调低分辨率。",
   "npu_extra.sr.resetRes": "重置 Steam 分辨率为默认",
   "npu_extra.sr.npuErr": "NPU 超分无法连接 NPU 服务 — 请检查「系统」页。",
-  "npu_extra.sr.idleRes": "游戏当前为 {inW}×{inH} — 请在游戏画质设置中调低分辨率（用全屏或窗口，勿用无边框）以启用超分。",
+  "npu_extra.sr.idleRes": "超分待机中 (游戏 {inW}×{inH})。在游戏内降低分辨率可提升 FPS，或在下方选择源分辨率 (适用于无边框 / Unity 游戏)：",
   "npu_extra.sr.hint": "Steam 分辨率保持默认，在游戏内调低分辨率（全屏/窗口，如 720p 或 540p）— Vela 将在 NPU 上超分至原生分辨率。",
   "npu_extra.fg.modeLabel": "模式",
   "npu_extra.fg.quality": "画质",
@@ -422,5 +422,8 @@
   "sys.outdatedOsNoMesa": "系统版本过旧 ({os}) — 请更新 ArmadaOS 以获得最佳兼容性和 NPU 支持。",
   "warn.llvmpipe_env": "启动项中强制启用了软件渲染 (llvmpipe) — 请移除 LIBGL_ALWAYS_SOFTWARE 或 MESA_LOADER_DRIVER_OVERRIDE。",
   "warn.llvmpipe_gpu": "游戏已回退到软件渲染 (llvmpipe) — 请检查系统或 Mesa 驱动更新。",
-  "warn.adapter_index": "游戏图形配置指向非默认 GPU adapterIndex — 若画质设置被重置请将其改回 0。"
+  "warn.adapter_index": "游戏图形配置指向非默认 GPU adapterIndex — 若画质设置被重置请将其改回 0。",
+  "ui.pill.srIdle": "待机 ({h}p)",
+  "ui.pill.srWait": "等待中",
+  "ui.status.waiting": "等待中"
 }

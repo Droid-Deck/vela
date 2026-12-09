@@ -285,7 +285,7 @@
   "npu_extra.sr.surfCap": "顯示被鎖在 {inW}×{inH}（上限 {outW}×{outH}）— 請將 Steam 解析度重設為預設，並在遊戲設定調低解析度。",
   "npu_extra.sr.resetRes": "重設 Steam 解析度為預設",
   "npu_extra.sr.npuErr": "NPU 升頻器無法連線至 NPU 服務 — 請檢查「系統」分頁。",
-  "npu_extra.sr.idleRes": "遊戲目前為 {inW}×{inH} — 請在遊戲視訊設定調低解析度（用全螢幕或視窗，勿用無邊框）以啟動升頻。",
+  "npu_extra.sr.idleRes": "超分待機中 (遊戲 {inW}×{inH})。在遊戲內降低解析度可提升 FPS，或在下方選擇來源解析度 (適用於無邊框 / Unity 遊戲)：",
   "npu_extra.sr.hint": "Steam 解析度保持預設，在遊戲設定中調低解析度（全螢幕/視窗，如 720p 或 540p）— Vela 將透過 NPU 升頻至原生解析度。",
   "npu_extra.fg.modeLabel": "模式",
   "npu_extra.fg.quality": "畫質",
@@ -422,5 +422,8 @@
   "sys.outdatedOsNoMesa": "系統版本過舊 ({os}) — 請更新 ArmadaOS 以獲得最佳相容性與 NPU 支援。",
   "warn.llvmpipe_env": "啟動選項中強制啟用了軟體算繪 (llvmpipe) — 請移除 LIBGL_ALWAYS_SOFTWARE 或 MESA_LOADER_DRIVER_OVERRIDE。",
   "warn.llvmpipe_gpu": "遊戲已回退至軟體算繪 (llvmpipe) — 請檢查系統或 Mesa 驅動程式更新。",
-  "warn.adapter_index": "遊戲圖形設定指向非預設 GPU adapterIndex — 若畫質設定遭重設請將其改回 0。"
+  "warn.adapter_index": "遊戲圖形設定指向非預設 GPU adapterIndex — 若畫質設定遭重設請將其改回 0。",
+  "ui.pill.srIdle": "待機 ({h}p)",
+  "ui.pill.srWait": "等待中",
+  "ui.status.waiting": "等待中"
 }

@@ -526,6 +526,7 @@ struct SwapState {
   VkSampler samp = VK_NULL_HANDLE;
 
   fsr4npu* npu = nullptr;
+  bool firstNpuDone = false;
   int dmabufFd = -1;
   uint64_t npuTot = 0, npuOff[FSR4NPU_MAXT] = {}, npuBytes[FSR4NPU_MAXT] = {};
   bool hasPp2 = false;
@@ -1023,15 +1024,17 @@ static void srWorkerLoop(DevData* d, SwapState* s) {
     double npuMs = 0.0;
     int rc = -1;
     if (wfRc == VK_SUCCESS && s->npu != nullptr) {
+      const int npuTmo = s->firstNpuDone ? 1000 : 6000;
+      s->firstNpuDone = true;
       if (s->hasPp2) {
         rc = fsr4npu_kick_slots(s->npu, slot, slot);
         if (rc == 0) {
-          rc = fsr4npu_wait(s->npu, 1000);
+          rc = fsr4npu_wait(s->npu, npuTmo);
         }
         npuMs = now_ms() - t1;
       } else {
         fsr4npu_stats nst{};
-        rc = fsr4npu_run(s->npu, -1, 1000, &nst);
+        rc = fsr4npu_run(s->npu, -1, npuTmo, &nst);
         double t2 = now_ms();
         npuMs = (nst.exec_ns > 0) ? (nst.exec_ns / 1e6) : (t2 - t1);
       }
@@ -2572,7 +2575,7 @@ static bool connectSrNpuBuf(DevData* d, SwapState* s, const std::string& model, 
   bool oldD2s2 = s->isD2s2;
   bool oldD2s3 = s->isD2s3;
   bool oldRgba4 = s->isRgba4;
-  s->npu = newNpu; s->dmabufFd = newFd; s->npuTot = newTot;
+  s->npu = newNpu; s->firstNpuDone = false; s->dmabufFd = newFd; s->npuTot = newTot;
   for (int k = 0; k < FSR4NPU_MAXT; k++) s->npuOff[k] = newOff[k];
   s->hasPp2 = hasPp2;
   s->inOff[0] = newOff[0]; s->inOff[1] = hasPp2 ? newIn1 : newOff[0];

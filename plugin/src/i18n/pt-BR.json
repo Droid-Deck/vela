@@ -285,7 +285,7 @@
   "npu_extra.sr.surfCap": "Tela travada em {inW}×{inH} (máx. {outW}×{outH}) — restaure a resolução do Steam para Padrão e reduza no jogo.",
   "npu_extra.sr.resetRes": "Restaurar resolução do Steam",
   "npu_extra.sr.npuErr": "O upscaler NPU não conectou ao serviço NPU — verifique a aba Sistema.",
-  "npu_extra.sr.idleRes": "Jogo em {inW}×{inH} — reduza a resolução no jogo (Tela cheia ou Janela, não Sem bordas) para ativar o upscale.",
+  "npu_extra.sr.idleRes": "Upscaling em espera (jogo em {inW}×{inH}). Reduza a resolução no jogo para mais FPS ou escolha uma resolução de origem abaixo (para Sem bordas / Unity):",
   "npu_extra.sr.hint": "Deixe a resolução do Steam em Padrão e reduza no jogo (Tela cheia/Janela, ex. 720p ou 540p) — o Vela faz upscale na NPU.",
   "npu_extra.fg.modeLabel": "Modelo",
   "npu_extra.fg.quality": "Qualidade",
@@ -422,5 +422,8 @@
   "sys.outdatedOsNoMesa": "Sistema desatualizado ({os}) — atualize o ArmadaOS para melhor compatibilidade e suporte à NPU.",
   "warn.llvmpipe_env": "Renderização por software (llvmpipe) forçada nas opções de inicialização — remova LIBGL_ALWAYS_SOFTWARE ou MESA_LOADER_DRIVER_OVERRIDE.",
   "warn.llvmpipe_gpu": "O jogo caiu para renderização por software (llvmpipe) — verifique atualizações do sistema/Mesa.",
-  "warn.adapter_index": "A configuração gráfica aponta para um GPU adapterIndex não padrão — redefina para 0 se os gráficos voltarem ao padrão."
+  "warn.adapter_index": "A configuração gráfica aponta para um GPU adapterIndex não padrão — redefina para 0 se os gráficos voltarem ao padrão.",
+  "ui.pill.srIdle": "Inativo ({h}p)",
+  "ui.pill.srWait": "Aguardando",
+  "ui.status.waiting": "Aguardando"
 }

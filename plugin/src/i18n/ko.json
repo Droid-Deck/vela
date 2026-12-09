@@ -285,7 +285,7 @@
   "npu_extra.sr.surfCap": "화면이 {inW}×{inH}(최대 {outW}×{outH})에 고정됨 — Steam 해상도를 기본값으로 되돌리고 게임 설정에서 해상도를 낮추세요.",
   "npu_extra.sr.resetRes": "Steam 해상도를 기본값으로 재설정",
   "npu_extra.sr.npuErr": "NPU 업스케일러가 NPU 서비스에 연결할 수 없습니다 — 시스템 탭을 확인하세요.",
-  "npu_extra.sr.idleRes": "현재 {inW}×{inH} — 업스케일링을 시작하려면 게임 비디오 설정에서 해상도를 낮추세요 (테두리 없음 불가, 전체 화면/창 모드).",
+  "npu_extra.sr.idleRes": "업스케일 대기 중 ({inW}×{inH}). FPS를 높이려면 게임 설정에서 해상도를 낮추거나 아래에서 입력 해상도를 선택하세요 (테두리 없음 / Unity용):",
   "npu_extra.sr.hint": "Steam 해상도는 기본값으로 두고 게임 설정에서 해상도를 낮추세요 (전체 화면/창 모드, 예: 720p·540p) — Vela가 NPU에서 네이티브로 업스케일합니다.",
   "npu_extra.fg.modeLabel": "모델",
   "npu_extra.fg.quality": "품질",
@@ -422,5 +422,8 @@
   "sys.outdatedOsNoMesa": "오래된 시스템 ({os}) — 최상의 호환성과 NPU 지원을 위해 ArmadaOS를 업데이트하세요.",
   "warn.llvmpipe_env": "실행 옵션에서 소프트웨어 렌더링(llvmpipe)이 강제되었습니다 — LIBGL_ALWAYS_SOFTWARE 또는 MESA_LOADER_DRIVER_OVERRIDE를 제거하세요.",
   "warn.llvmpipe_gpu": "게임이 소프트웨어 렌더링(llvmpipe)으로 전환되었습니다 — OS/Mesa 드라이버 업데이트를 확인하세요.",
-  "warn.adapter_index": "게임 그래픽 설정이 기본값이 아닌 GPU adapterIndex를 가리킵니다 — 설정이 초기화되면 0으로 재설정하세요."
+  "warn.adapter_index": "게임 그래픽 설정이 기본값이 아닌 GPU adapterIndex를 가리킵니다 — 설정이 초기화되면 0으로 재설정하세요.",
+  "ui.pill.srIdle": "대기 ({h}p)",
+  "ui.pill.srWait": "대기 중",
+  "ui.status.waiting": "대기 중"
 }

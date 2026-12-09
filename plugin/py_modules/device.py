@@ -90,10 +90,17 @@ def detect(root="/"):
 
 
 def v79_graphs(dirs):
-    """The first folder of dirs holding a v79 graph set (any *.bin), or None."""
+    """The first folder of dirs holding a v79/v81 graph set (any *.bin) or universal fsr4.wpack, or None."""
     for d in dirs:
         if glob.glob(os.path.join(d, "*.bin")):
             return d
+        for cand in (
+            os.path.join(d, "fsr4.wpack"),
+            os.path.join(os.path.dirname(d), "packs", "fsr4.wpack"),
+            os.path.join(os.path.dirname(os.path.dirname(d)), "packs", "fsr4.wpack"),
+        ):
+            if os.path.isfile(cand):
+                return d
     return None
 
 

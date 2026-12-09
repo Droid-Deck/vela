@@ -1336,6 +1336,8 @@ function Content() {
     const srSurfCap = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "surf_cap");
     const srNpuErr = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && srTel.state === "npu_err");
     const srIdleRes = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel && !srSurfCap && !srNpuErr && srTel.state === "idle_res");
+    const srTelActive = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srTel?.state === "active");
+    const srWaiting = !!(ready && gs?.running && nx && srModel !== "off" && !srNeedsRestart && srConflicts.length === 0 && !srSurfCap && !srNpuErr && !srIdleRes && !srTelActive);
     const gsLim = nx?.gs_fps_limit ?? 0;
     const fgMultNow: FgMultId = nx?.fg_mult === "auto" ? "auto" : (nx?.fg_mult ?? 2) >= 4 ? 4 : (nx?.fg_mult ?? 2) >= 3 ? 3 : 2;
     const fgMultNum = fgMultNow === "auto" ? (fgTel?.mult && fgTel.mult >= 2 ? fgTel.mult : 2) : fgMultNow;
@@ -1376,11 +1378,14 @@ function Content() {
           srPillText = `${srShort} · ${t("ui.pill.npuErr")}`;
           srPillTone = "amber";
         } else if (srIdleRes && srTel) {
-          srPillText = `${srShort} · ${srTel.inH}p`;
+          srPillText = `${srShort} · ${t("ui.pill.srIdle", { h: srTel.inH })}`;
           srPillTone = "amber";
-        } else if (gs.running && srTel?.state === "active") {
+        } else if (srTelActive && srTel) {
           srPillText = `${activeGraphShort} · ${srTel.inH}→${srTel.outH}p`;
           srPillTone = "green";
+        } else if (srWaiting) {
+          srPillText = `${srShort} · ${t("ui.pill.srWait")}`;
+          srPillTone = "amber";
         } else {
           srPillText = srRes === "game" ? srTitle : `${srShort} · ${srRes}`;
           srPillTone = "green";
@@ -1470,6 +1475,12 @@ function Content() {
       } else if ((supported && on && status?.dot === YELLOW) || srSurfCap || srNpuErr) {
         headerDot = DOT_AMBER;
         headerStatus = t("ui.status.attention");
+      } else if (srIdleRes) {
+        headerDot = DOT_AMBER;
+        headerStatus = (nx?.fg && fgTel?.state === "active") ? t("ui.status.attention") : t("ui.status.paused");
+      } else if (srWaiting && !(nx?.fg && fgTel?.state === "active")) {
+        headerDot = DOT_AMBER;
+        headerStatus = t("ui.status.waiting");
       } else if (gs.running) {
         headerDot = anyActive ? DOT_GREEN : DOT_MUTED;
         headerStatus = anyActive ? t("ui.status.active") : t("ui.status.running");
@@ -1483,7 +1494,7 @@ function Content() {
       s3, cdspMissing, on, supported, model, status, nx, blocked, fsr1, offered, why,
       kitNeedsRestart, srNeedsRestart, fgNeedsRestart, needRestart, hasConflict,
       srTel, fgTel, launchWarnings, srConflicts, fgConflicts, srModel, srRes,
-      srSurfCap, srNpuErr, srIdleRes, fgSteamCap, fgLowFps, miniTelemetry,
+      srSurfCap, srNpuErr, srIdleRes, srWaiting, fgSteamCap, fgLowFps, miniTelemetry,
       srPillText, srPillTone, fgPillText, fgPillTone, srTabOn, fgTabOn, headerDot, headerStatus,
     };
   }, [ready, gs, lang]);
@@ -1492,7 +1503,7 @@ function Content() {
     s3, cdspMissing, on, supported, model, status, nx, blocked, fsr1, offered, why,
     kitNeedsRestart, srNeedsRestart, fgNeedsRestart, needRestart, hasConflict,
     srTel, fgTel, launchWarnings, srConflicts, fgConflicts, srModel, srRes,
-    srSurfCap, srNpuErr, srIdleRes, fgSteamCap, fgLowFps, miniTelemetry,
+    srSurfCap, srNpuErr, srIdleRes, srWaiting, fgSteamCap, fgLowFps, miniTelemetry,
     srPillText, srPillTone, fgPillText, fgPillTone, srTabOn, fgTabOn, headerDot, headerStatus,
   } = derived;
   const sysBadge = !!(up.st?.available && !up.st?.managed_by_store)
@@ -1582,6 +1593,27 @@ function Content() {
       const curEdgeAa = typeof nx.sr_edge_aa === "number" ? nx.sr_edge_aa : 2;
       const sharpLevels: readonly number[] = [0, 1, 2, 3];
       const edgeAaLevels: readonly number[] = [0, 1, 2];
+      const curInRes: SrInResId = nx.sr_in_res ?? "auto";
+      const dispW = srTel?.outW || srTel?.inW || (typeof window !== "undefined" ? window.screen?.width : 0) || 1920;
+      const dispH = srTel?.outH || srTel?.inH || (typeof window !== "undefined" ? window.screen?.height : 0) || 1080;
+      const is1440 = dispH >= 1350;
+      const is16x10 = dispW > 0 && dispH > 0 && (dispW / dispH) < 1.70;
+      const quickInResOpts: readonly { id: SrInResId; label: string }[] = is1440
+        ? [
+            { id: "720p", label: "720p (2×)" },
+            ...(is16x10 ? [{ id: "800p" as const, label: "800p (2×)" }] : []),
+            { id: "960p", label: "960p (1.5×)" },
+          ]
+        : is16x10
+          ? [{ id: "600p", label: "600p (2×)" }, { id: "800p", label: "800p (1.5×)" }]
+          : [{ id: "540p", label: "540p (2×)" }, { id: "720p", label: "720p (1.5×)" }];
+      const inResOpts: readonly { id: SrInResId; label: string }[] = [
+        { id: "auto", label: t("pic.auto") },
+        ...quickInResOpts,
+        ...(curInRes !== "auto" && !quickInResOpts.some((o) => o.id === curInRes)
+          ? [{ id: curInRes, label: curInRes }]
+          : []),
+      ];
       return (
         <Focusable style={{ display: "flex", flexDirection: "column", gap: compact ? 6 : 7 }} flow-children="column">
           {compact && (
@@ -1657,33 +1689,26 @@ function Content() {
               </Focusable>
             </Focusable>
           )}
-          {srModel !== "off" && (() => {
-            const curInRes: SrInResId = nx.sr_in_res ?? "auto";
-            const show960 = (srTel?.outH ?? 0) >= 1350 || curInRes === "960p";
-            const inResOpts: readonly SrInResId[] = show960
-              ? ["auto", "540p", "720p", "800p", "960p"]
-              : ["auto", "540p", "720p", "800p"];
-            return (
-              <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
-                  <span style={SECTION_LABEL}>{t("npu_extra.sr.inRes")}</span>
-                  <span style={{ fontSize: 10.5, color: "#94a3b8" }}>{t("npu_extra.sr.sharpLive")}</span>
-                </div>
-                <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
-                  {inResOpts.map((opt) => {
-                    const lit = curInRes === opt;
-                    return (
-                      <VelaBtn key={opt} variant="tile" active={lit} busy={busy}
-                        onClick={() => !lit && pickNpuSr(srModel, srRes, !!nx.sr_temporal, curSharp, opt)}
-                        style={{ padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
-                        {opt === "auto" ? t("pic.auto") : opt}
-                      </VelaBtn>
-                    );
-                  })}
-                </Focusable>
+          {srModel !== "off" && (
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 4 }} flow-children="column">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "1px 2px 0" }}>
+                <span style={SECTION_LABEL}>{t("npu_extra.sr.inRes")}</span>
+                <span style={{ fontSize: 10.5, color: "#94a3b8" }}>{t("npu_extra.sr.sharpLive")}</span>
+              </div>
+              <Focusable style={{ display: "flex", gap: 4 }} flow-children="row">
+                {inResOpts.map((opt) => {
+                  const lit = curInRes === opt.id;
+                  return (
+                    <VelaBtn key={opt.id} variant="tile" active={lit} busy={busy}
+                      onClick={() => !lit && pickNpuSr(srModel, srRes, !!nx.sr_temporal, curSharp, opt.id, curEdgeAa)}
+                      style={{ padding: "6px 2px", textAlign: "center", fontSize: 11, fontWeight: lit ? 700 : 600 }}>
+                      {opt.label}
+                    </VelaBtn>
+                  );
+                })}
               </Focusable>
-            );
-          })()}
+            </Focusable>
+          )}
           {busy ? (
             <div style={HINT_LINE}>{t("t.busy")}</div>
           ) : srNeedsRestart ? (
@@ -1712,9 +1737,20 @@ function Content() {
               {t("npu_extra.sr.npuErr")}
             </div>
           ) : srIdleRes && srTel ? (
-            <div style={AMBER_PILL}>
-              {t("npu_extra.sr.idleRes", { inW: srTel.inW, inH: srTel.inH })}
-            </div>
+            <Focusable style={{ display: "flex", flexDirection: "column", gap: 6 }} flow-children="column">
+              <div style={AMBER_PILL}>
+                {t("npu_extra.sr.idleRes", { inW: srTel.inW, inH: srTel.inH })}
+              </div>
+              <Focusable style={{ display: "flex", gap: 5 }} flow-children="row">
+                {quickInResOpts.map((q) => (
+                  <VelaBtn key={q.id} variant="tile" busy={busy}
+                    onClick={() => pickNpuSr(srModel, srRes, !!nx.sr_temporal, curSharp, q.id, curEdgeAa)}
+                    style={{ padding: "6px 4px", textAlign: "center", fontSize: 11, fontWeight: 600 }}>
+                    {q.label}
+                  </VelaBtn>
+                ))}
+              </Focusable>
+            </Focusable>
           ) : gs.running && srModel !== "off" && srTel?.state === "active" ? (
             <div style={{ ...HINT_LINE, color: "#6ee7b7", fontWeight: 500 }}>
               ● {t("npu_extra.sr.active")} · {(srTel.graph?.startsWith("cunny_8x32_") || srTel.graph?.startsWith("cunny8x32_")) ? t("npu_extra.sr.cunnyHq") : (srTel.graph?.startsWith("cunny_") || srTel.graph?.startsWith("cunny4x32_")) ? "CuNNy" : srTel.graph?.startsWith("qsr_") ? "QuickSRNet" : srModel === "cunny_hq" ? t("npu_extra.sr.cunnyHq") : srModel === "cunny" ? "CuNNy" : "QuickSRNet"} · {srTel.inW}×{srTel.inH} → {srTel.outW}×{srTel.outH} · {srTel.npuMs.toFixed(1)} ms
@@ -2477,7 +2513,7 @@ function Content() {
             {TABS.map((tb) => {
               const act = tab === tb.id;
               let dotColor: string | null = null;
-              if (tb.id === "upscale" && srTabOn) dotColor = srNeedsRestart || kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED ? DOT_AMBER : DOT_GREEN;
+              if (tb.id === "upscale" && srTabOn) dotColor = srNeedsRestart || kitNeedsRestart || status?.dot === YELLOW || status?.dot === RED || srSurfCap || srNpuErr || srIdleRes || srWaiting ? DOT_AMBER : DOT_GREEN;
               if (tb.id === "fg" && fgTabOn) dotColor = fgNeedsRestart || fgLowFps ? DOT_AMBER : DOT_BLUE;
               if (tb.id === "system" && sysBadge) dotColor = DOT_AMBER;
               return (

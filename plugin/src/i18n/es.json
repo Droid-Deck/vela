@@ -285,7 +285,7 @@
   "npu_extra.sr.surfCap": "Pantalla bloqueada en {inW}×{inH} (máx. {outW}×{outH}) — restablece la resolución de Steam a Predeterminado y bájala en el juego.",
   "npu_extra.sr.resetRes": "Restablecer resolución de Steam",
   "npu_extra.sr.npuErr": "El reescalador NPU no pudo conectar con el servicio NPU — revisa la pestaña Sistema.",
-  "npu_extra.sr.idleRes": "Juego a {inW}×{inH} — baja la resolución en el juego (Pantalla completa o Ventana, no Sin bordes) para activar el reescalado.",
+  "npu_extra.sr.idleRes": "Escalado en pausa (juego en {inW}×{inH}). Baja la resolución en el juego para más FPS o elige una resolución de origen abajo (para Sin bordes / Unity):",
   "npu_extra.sr.hint": "Deja la resolución de Steam en Predeterminado y bájala en el juego (Pantalla completa/Ventana, ej. 720p o 540p) — Vela reescalará en la NPU.",
   "npu_extra.fg.modeLabel": "Modelo",
   "npu_extra.fg.quality": "Calidad",
@@ -422,5 +422,8 @@
   "sys.outdatedOsNoMesa": "Sistema desactualizado ({os}) — actualiza ArmadaOS para la mejor compatibilidad y soporte NPU.",
   "warn.llvmpipe_env": "El renderizado por software (llvmpipe) está forzado en los parámetros de lanzamiento — elimina LIBGL_ALWAYS_SOFTWARE o MESA_LOADER_DRIVER_OVERRIDE.",
   "warn.llvmpipe_gpu": "El juego volvió al renderizado por software (llvmpipe) — comprueba la actualización de tu sistema/Mesa.",
-  "warn.adapter_index": "La configuración gráfica apunta a un GPU adapterIndex no predeterminado — restablécelo a 0 si se reinician los ajustes gráficos."
+  "warn.adapter_index": "La configuración gráfica apunta a un GPU adapterIndex no predeterminado — restablécelo a 0 si se reinician los ajustes gráficos.",
+  "ui.pill.srIdle": "Inactivo ({h}p)",
+  "ui.pill.srWait": "Esperando",
+  "ui.status.waiting": "Esperando"
 }

@@ -285,7 +285,7 @@
   "npu_extra.sr.surfCap": "Anzeige gesperrt auf {inW}×{inH} (max. {outW}×{outH}) — Steam-Auflösung auf Standard setzen und im Spiel senken.",
   "npu_extra.sr.resetRes": "Steam-Auflösung zurücksetzen",
   "npu_extra.sr.npuErr": "NPU-Upscaler konnte nicht zum NPU-Dienst verbinden — System-Tab prüfen.",
-  "npu_extra.sr.idleRes": "Spiel bei {inW}×{inH} — Auflösung im Spiel senken (Vollbild/Fenster, nicht Randlos), um Upscaling zu starten.",
+  "npu_extra.sr.idleRes": "Upscaling pausiert (Spiel in {inW}×{inH}). Senke die Auflösung im Spiel für mehr FPS oder wähle unten eine Quellauflösung (für Rahmenlos / Unity):",
   "npu_extra.sr.hint": "Steam-Auflösung auf Standard lassen und im Spiel senken (Vollbild/Fenster, z. B. 720p oder 540p) — Vela skaliert auf der NPU hoch.",
   "npu_extra.fg.modeLabel": "Modell",
   "npu_extra.fg.quality": "Qualität",
@@ -422,5 +422,8 @@
   "sys.outdatedOsNoMesa": "Veraltetes System ({os}) — aktualisiere ArmadaOS für beste Kompatibilität und NPU-Unterstützung.",
   "warn.llvmpipe_env": "Software-Rendering (llvmpipe) ist in den Startoptionen erzwungen — entferne LIBGL_ALWAYS_SOFTWARE oder MESA_LOADER_DRIVER_OVERRIDE.",
   "warn.llvmpipe_gpu": "Spiel ist auf Software-Rendering (llvmpipe) zurückgefallen — prüfe OS- und Mesa-Treiberupdates.",
-  "warn.adapter_index": "Die Grafikkonfiguration verweist auf einen nicht standardmäßigen GPU adapterIndex — setze ihn auf 0, falls Einstellungen zurückgesetzt werden."
+  "warn.adapter_index": "Die Grafikkonfiguration verweist auf einen nicht standardmäßigen GPU adapterIndex — setze ihn auf 0, falls Einstellungen zurückgesetzt werden.",
+  "ui.pill.srIdle": "Inaktiv ({h}p)",
+  "ui.pill.srWait": "Wartet",
+  "ui.status.waiting": "Wartet"
 }

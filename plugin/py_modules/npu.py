@@ -66,6 +66,11 @@ def user_graph_dir(home):
 def user_lib_dir(home):
     """Rootless user-space NPU library directory (~/.local/share/vela/npu/lib)."""
     return os.path.join(home, USER_NPU_REL, "lib") if home else ""
+
+
+def user_pack_dir(home):
+    """Rootless user-space NPU VWP2 packs directory (~/.local/share/vela/npu/packs)."""
+    return os.path.join(home, USER_NPU_REL, "packs") if home else ""
 # ANF (package 18 candidate): the one daemon also serves the ANF families, sockets fsr4npud_anf<canvas>s32 (canvas = 2 x the render height:
 # 360, 480, 540, 648, 720), graph files <family>.bin next to the FSR 4 graphs, 32 phase graphs each; a family loads when the game asks for it
 # (--max-loaded-graphs 48). The graph files tell package 18 from 17.
@@ -341,14 +346,20 @@ class Npu:
             # the full network is on the system (sysext or rootless user-space install).
             socks = listening_sockets(self._proc, ttl=0.0 if fresh else UNIX_CACHE_TTL)
             running = any(s in socks for s in FULL_SOCKETS)
-            sysext_graphs = any(os.path.isfile(os.path.join(self._graph_dir, g)) for g in FULL_GRAPHS)
-            user_graphs = bool(self._user_graph_dir and any(os.path.isfile(os.path.join(self._user_graph_dir, g)) for g in FULL_GRAPHS))
+            sysext_wpack = os.path.isfile(os.path.join(self._graph_dir, "packs", "fsr4.wpack"))
+            user_pdir = os.path.join(os.path.dirname(self._user_graph_dir), "packs") if self._user_graph_dir else ""
+            user_wpack = bool(user_pdir and os.path.isfile(os.path.join(user_pdir, "fsr4.wpack")))
+            sysext_graphs = sysext_wpack or any(os.path.isfile(os.path.join(self._graph_dir, g)) for g in FULL_GRAPHS)
+            user_graphs = user_wpack or bool(self._user_graph_dir and any(os.path.isfile(os.path.join(self._user_graph_dir, g)) for g in FULL_GRAPHS))
             install_mode = "sysext" if sysext_graphs else ("user" if user_graphs else None)
             gdir = self._user_graph_dir if install_mode == "user" else self._graph_dir
+            pdir = os.path.join(self._graph_dir, "packs") if install_mode == "sysext" else (user_pdir if install_mode == "user" else "")
+            wpack_active = sysext_wpack if install_mode == "sysext" else (user_wpack if install_mode == "user" else False)
+            anf_wpack = bool(pdir and os.path.isfile(os.path.join(pdir, "anf.wpack")))
             graphs = sysext_graphs or user_graphs
             installed = running or graphs
             # 0.8.21: a graph file of package 14 tells whose unit names apply (user-space install always uses single vela-npu.service)
-            sizes_graph = os.path.isfile(os.path.join(gdir, SIZES_GRAPH))
+            sizes_graph = wpack_active or os.path.isfile(os.path.join(gdir, SIZES_GRAPH))
             pkg14 = True if install_mode == "user" else sizes_graph
             units = dict.fromkeys(OLD_UNITS, UNIT) if pkg14 else OLD_UNITS
             # systemctl only when the component is there and no daemon listens: the reason for the panel
@@ -370,15 +381,15 @@ class Npu:
                          "k1h_running": K1H_SOCKET in socks,
                          "k1h360_running": K1H360_SOCKET in socks,
                          "k1h450_running": K1H450_SOCKET in socks,
-                         "k1h450_graph": os.path.isfile(os.path.join(gdir, K1H450_GRAPH)),
-                         "up_graph": os.path.isfile(os.path.join(gdir, UP_GRAPH)),
+                         "k1h450_graph": wpack_active or os.path.isfile(os.path.join(gdir, K1H450_GRAPH)),
+                         "up_graph": wpack_active or os.path.isfile(os.path.join(gdir, UP_GRAPH)),
                          "up_running": {o: (s in socks) for o, s in UP_SOCKETS.items()},
-                         "anf_graphs": [f for f in ANF_FAMILIES if os.path.isfile(os.path.join(gdir, f + ".bin"))],
+                         "anf_graphs": list(ANF_FAMILIES) if anf_wpack else [f for f in ANF_FAMILIES if os.path.isfile(os.path.join(gdir, f + ".bin"))],
                          "anf_running": [f for f in ANF_FAMILIES if ("fsr4npud_" + f) in socks],
                          "anf_check": read_anf_check(self.home),
                          **units, "sizes_graph": sizes_graph,
                          "size_running": {o: (s in socks) for o, s in SIZE_SOCKETS.items()},
-                         "hires_graph": any(os.path.isfile(os.path.join(gdir, g)) for g in HIRES_GRAPHS),
+                         "hires_graph": wpack_active or any(os.path.isfile(os.path.join(gdir, g)) for g in HIRES_GRAPHS),
                          "hires_running": {o: (s in socks) for o, s in HIRES_SOCKETS.items()}}
             self._svc_at = now
         return dict(self._svc)

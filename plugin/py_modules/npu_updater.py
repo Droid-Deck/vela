@@ -938,11 +938,27 @@ class NpuUpdater:
 
     def _render_user_service(self, npu_dir):
         bin_path = os.path.join(npu_dir, "bin", "fsr4npud")
+        compiler_bin = os.path.join(npu_dir, "bin", "vela-npu-compile")
         lib_dir = os.path.join(npu_dir, "lib")
         adsp_dir = os.path.join(npu_dir, "adsp")
         graphs_dir = os.path.join(npu_dir, "graphs")
+        packs_dir = os.path.join(npu_dir, "packs")
+        has_wpack = False
+        try:
+            has_wpack = os.path.isdir(packs_dir) and any(
+                e.endswith(".wpack") and os.path.isfile(os.path.join(packs_dir, e))
+                for e in os.listdir(packs_dir)
+            )
+        except OSError:
+            pass
         graphs = self._discover_user_graphs(npu_dir)
         graphs_arg = f" --graphs {','.join(graphs)}" if graphs else ""
+        wpack_arg = (
+            f" --wpack-dir {packs_dir} --cache-dir %C/vela-npu"
+            f" --compiler-bin {compiler_bin} --compile-timeout-ms 90000"
+            if has_wpack else ""
+        )
+        cache_pre = "ExecStartPre=/usr/bin/mkdir -p %C/vela-npu\n" if has_wpack else ""
         adsp_paths = [adsp_dir]
         for d in _resolve_os_dsp_dirs():
             if d not in adsp_paths:
@@ -964,8 +980,9 @@ class NpuUpdater:
             "NotifyAccess=main\n"
             "RuntimeDirectory=vela-npu\n"
             "ExecStartPre=/usr/bin/mkdir -p %t/vela-npu/diag\n"
+            f"{cache_pre}"
             "CPUAffinity=4 5\n"
-            f"ExecStart={bin_path}{graphs_arg} --graph-dir {graphs_dir} --auto-chip-dir "
+            f"ExecStart={bin_path}{graphs_arg} --graph-dir {graphs_dir}{wpack_arg} --auto-chip-dir "
             "--max-loaded 6 --max-loaded-graphs 48 --graph-idle-ms 120000 --backend qnn "
             "--max-clients 4 --alloc vk --exec-timeout-ms 2000 --exec-hard-timeout-ms 10000 "
             "--power-grace-ms 2000 --power-preset auto --power-live %t/vela-npu/npu-power.ini "
@@ -1123,7 +1140,7 @@ class NpuUpdater:
             payload_dir = extract_dir
             if len(entries) == 1 and os.path.isdir(os.path.join(extract_dir, entries[0])):
                 inner = os.path.join(extract_dir, entries[0])
-                if os.path.isdir(os.path.join(inner, "graphs")) or os.path.isfile(os.path.join(inner, USER_RELEASE_NAME)):
+                if os.path.isdir(os.path.join(inner, "graphs")) or os.path.isdir(os.path.join(inner, "packs")) or os.path.isfile(os.path.join(inner, USER_RELEASE_NAME)):
                     payload_dir = inner
 
             # Ensure release.env records the installed package number if the archive omitted it

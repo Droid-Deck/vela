@@ -1,0 +1,67 @@
+drwxr-xr-x root/root                26 2025-11-01 00:00 squashfs-root
+drwxr-xr-x root/root                75 2025-11-01 00:00 squashfs-root/usr
+drwxr-xr-x root/root                36 2025-11-01 00:00 squashfs-root/usr/bin
+lrwxrwxrwx root/root                31 2025-11-01 00:00 squashfs-root/usr/bin/fsr4npu-check -> ../lib64/vela-npu/fsr4npu-check
+drwxr-xr-x root/root               103 2025-11-01 00:00 squashfs-root/usr/lib
+drwxr-xr-x root/root                56 2025-11-01 00:00 squashfs-root/usr/lib/extension-release.d
+-rw-r--r-- root/root              1519 2025-11-01 00:00 squashfs-root/usr/lib/extension-release.d/extension-release.armada-vela-npu
+drwxr-xr-x root/root                36 2025-11-01 00:00 squashfs-root/usr/lib/modules-load.d
+-rw-r--r-- root/root               270 2025-11-01 00:00 squashfs-root/usr/lib/modules-load.d/vela-npu.conf
+drwxr-xr-x root/root                27 2025-11-01 00:00 squashfs-root/usr/lib/rfsa
+drwxr-xr-x root/root               331 2025-11-01 00:00 squashfs-root/usr/lib/rfsa/adsp
+-rw-r--r-- root/root          11277560 2025-11-01 00:00 squashfs-root/usr/lib/rfsa/adsp/libQairtHtpV73Skel.so
+-rw-r--r-- root/root          11314428 2025-11-01 00:00 squashfs-root/usr/lib/rfsa/adsp/libQairtHtpV75Skel.so
+-rw-r--r-- root/root          11491916 2025-11-01 00:00 squashfs-root/usr/lib/rfsa/adsp/libQairtHtpV79Skel.so
+-rw-r--r-- root/root          12322384 2025-11-01 00:00 squashfs-root/usr/lib/rfsa/adsp/libQairtHtpV81Skel.so
+-rw-r--r-- root/root          11662584 2025-11-01 00:00 squashfs-root/usr/lib/rfsa/adsp/libQnnHtpV73.so
+-rw-r--r-- root/root          11277560 2025-11-01 00:00 squashfs-root/usr/lib/rfsa/adsp/libQnnHtpV73Skel.so
+-rw-r--r-- root/root          11670776 2025-11-01 00:00 squashfs-root/usr/lib/rfsa/adsp/libQnnHtpV75.so
+-rw-r--r-- root/root          11314428 2025-11-01 00:00 squashfs-root/usr/lib/rfsa/adsp/libQnnHtpV75Skel.so
+-rw-r--r-- root/root          11849720 2025-11-01 00:00 squashfs-root/usr/lib/rfsa/adsp/libQnnHtpV79.so
+-rw-r--r-- root/root          11491912 2025-11-01 00:00 squashfs-root/usr/lib/rfsa/adsp/libQnnHtpV79Skel.so
+-rw-r--r-- root/root          12749656 2025-11-01 00:00 squashfs-root/usr/lib/rfsa/adsp/libQnnHtpV81.so
+-rw-r--r-- root/root          12322384 2025-11-01 00:00 squashfs-root/usr/lib/rfsa/adsp/libQnnHtpV81Skel.so
+drwxr-xr-x root/root                29 2025-11-01 00:00 squashfs-root/usr/lib/systemd
+drwxr-xr-x root/root               160 2025-11-01 00:00 squashfs-root/usr/lib/systemd/system
+-rw-r--r-- root/root              1214 2025-11-01 00:00 squashfs-root/usr/lib/systemd/system/vela-npu-listener.service
+-rw-r--r-- root/root              1401 2025-11-01 00:00 squashfs-root/usr/lib/systemd/system/vela-npu-setup.service
+drwxr-xr-x root/root                44 2025-11-01 00:00 squashfs-root/usr/lib/systemd/system/vela-npu-setup.service.d
+-rw-r--r-- root/root              1680 2025-11-01 00:00 squashfs-root/usr/lib/systemd/system/vela-npu-setup.service.d/50-vela-npu-chip.conf
+-rw-r--r-- root/root              4450 2025-11-01 00:00 squashfs-root/usr/lib/systemd/system/vela-npu.service
+drwxr-xr-x root/root                44 2025-11-01 00:00 squashfs-root/usr/lib/systemd/system/vela-npu.service.d
+-rw-r--r-- root/root              6137 2025-11-01 00:00 squashfs-root/usr/lib/systemd/system/vela-npu.service.d/50-vela-npu-chip.conf
+drwxr-xr-x root/root                30 2025-11-01 00:00 squashfs-root/usr/lib/udev
+drwxr-xr-x root/root                40 2025-11-01 00:00 squashfs-root/usr/lib/udev/rules.d
+-rw-r--r-- root/root               813 2025-11-01 00:00 squashfs-root/usr/lib/udev/rules.d/70-vela-npu.rules
+drwxr-xr-x root/root                31 2025-11-01 00:00 squashfs-root/usr/lib64
+drwxr-xr-x root/root               499 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu
+-rw-r--r-- root/root              3088 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/MANIFEST.md5
+-rwxr-xr-x root/root             81576 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/cdsprpcd
+-rwxr-xr-x root/root            753704 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/fsr4npu-check
+-rwxr-xr-x root/root            337425 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/fsr4npud
+-rwxr-xr-x root/root           4267144 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libQnnHtp.so
+-rwxr-xr-x root/root          88307664 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libQnnHtpPrepare.so
+-rwxr-xr-x root/root            481352 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libQnnHtpV73Stub.so
+-rwxr-xr-x root/root            481352 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libQnnHtpV75Stub.so
+-rwxr-xr-x root/root            477256 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libQnnHtpV79Stub.so
+-rwxr-xr-x root/root            497736 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libQnnHtpV81Stub.so
+-rwxr-xr-x root/root           5364936 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libQnnSystem.so
+lrwxrwxrwx root/root                29 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libcdsp_default_listener.so -> libcdsp_default_listener.so.1
+lrwxrwxrwx root/root                33 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libcdsp_default_listener.so.1 -> libcdsp_default_listener.so.1.0.0
+-rwxr-xr-x root/root            109496 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libcdsp_default_listener.so.1.0.0
+lrwxrwxrwx root/root                15 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libcdsprpc.so -> libcdsprpc.so.1
+lrwxrwxrwx root/root                19 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libcdsprpc.so.1 -> libcdsprpc.so.1.0.0
+-rwxr-xr-x root/root           1653736 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/libcdsprpc.so.1.0.0
+drwxr-xr-x root/root                82 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/packs
+-rw-r--r-- root/root           1628711 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/packs/anf.wpack
+-rw-r--r-- root/root          15639598 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/packs/fg.wpack
+-rw-r--r-- root/root           2091391 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/packs/fsr4.wpack
+-rw-r--r-- root/root           1470280 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/packs/sr.wpack
+-rwxr-xr-x root/root            136593 2025-11-01 00:00 squashfs-root/usr/lib64/vela-npu/vela-npu-compile
+drwxr-xr-x root/root                31 2025-11-01 00:00 squashfs-root/usr/share
+drwxr-xr-x root/root                38 2025-11-01 00:00 squashfs-root/usr/share/licenses
+drwxr-xr-x root/root               124 2025-11-01 00:00 squashfs-root/usr/share/licenses/armada-vela-npu
+-rw-r--r-- root/root            129238 2025-11-01 00:00 squashfs-root/usr/share/licenses/armada-vela-npu/QNN_NOTICE.txt
+-rw-r--r-- root/root            147577 2025-11-01 00:00 squashfs-root/usr/share/licenses/armada-vela-npu/Qualcomm-AI-Stack-LICENSE.pdf
+-rw-r--r-- root/root              1542 2025-11-01 00:00 squashfs-root/usr/share/licenses/armada-vela-npu/README.txt
+-rw-r--r-- root/root              1565 2025-11-01 00:00 squashfs-root/usr/share/licenses/armada-vela-npu/fastrpc-BSD-3-Clause.txt
