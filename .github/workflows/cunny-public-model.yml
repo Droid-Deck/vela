@@ -1,0 +1,76 @@
+name: CuNNy public model
+on:
+  push:
+    branches: [droiddeck/cunny-public-model]
+    paths:
+      - 'npu/graphs/cunny-public/**'
+      - '.github/workflows/cunny-public-model.yml'
+  pull_request:
+    paths:
+      - 'npu/graphs/cunny-public/**'
+      - '.github/workflows/cunny-public-model.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: npu/graphs/cunny-public
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+      - name: Check public checkpoint and CPU parity
+        run: |
+          python3 -m pip install -r requirements.txt
+          curl --fail --location --silent --show-error --retry 3 \
+            https://raw.githubusercontent.com/funnyplanter/CuNNy/906031bb00c15dd6a6bbbaa21c0eb0b724ca8437/pretrained/4x24-NVL.pickle \
+            --output "$RUNNER_TEMP/weights.pickle"
+          CUNNY_WEIGHTS="$RUNNER_TEMP/weights.pickle" python3 -m unittest -v
+          python3 export.py --weights "$RUNNER_TEMP/weights.pickle" --out "$RUNNER_TEMP/cunny-export"
+          sha256sum "$RUNNER_TEMP"/cunny-export/*.onnx
+  v79-qa:
+    # Do not fetch the proprietary SDK or upload binaries from fork PRs.
+    if: github.event_name == 'push' && github.ref_name == 'droiddeck/cunny-public-model'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 18
+    defaults:
+      run:
+        working-directory: npu/graphs/cunny-public
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+      - name: Install host dependencies
+        run: |
+          python3 -m pip install -r requirements.txt 'onnxruntime==1.20.1' 'onnxsim==0.4.36' \
+            'scipy==1.15.3' 'packaging==24.0' 'pyyaml==6.0.3' 'mako==1.2.0' \
+            'opencv-python==4.8.1.78' 'tabulate==0.9.0' 'pandas==2.3.3' 'pydantic==2.8.2'
+          curl --fail --location --silent --show-error --retry 3 \
+            https://raw.githubusercontent.com/funnyplanter/CuNNy/906031bb00c15dd6a6bbbaa21c0eb0b724ca8437/pretrained/4x24-NVL.pickle \
+            --output "$RUNNER_TEMP/weights.pickle"
+      - name: Obtain official QAIRT host tools
+        run: python3 stage_sdk_for_ci.py "$RUNNER_TEMP/qairt-build-tools"
+      - name: Compile and verify one v79 context
+        run: |
+          QAIRT_SDK_ROOT="$RUNNER_TEMP/qairt-build-tools" \
+            ./build_context.sh "$RUNNER_TEMP/weights.pickle" 540 "$RUNNER_TEMP/cunny-v79"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cunny-540p-v79-qa-graph
+          path: |
+            ${{ runner.temp }}/cunny-v79/cunny_m2x_540_d2s2.bin
+            ${{ runner.temp }}/cunny-v79/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3

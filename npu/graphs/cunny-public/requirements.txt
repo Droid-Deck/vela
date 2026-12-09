@@ -1,0 +1,4 @@
+# QAIRT 2.48 uses NumPy 1.26.4; use Python 3.11.
+numpy==1.26.4
+onnx==1.17.0
+protobuf==5.29.5
