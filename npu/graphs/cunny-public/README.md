@@ -17,7 +17,7 @@ The exporter rejects any non-pinned checkpoint before parsing. The tests compare
 
 ## Build a Pocket FIT / SM8750 (v79) context
 
-On x86-64 Linux, get [QAIRT 2.48.0.260626 directly from Qualcomm](https://www.qualcomm.com/developer/software/qualcomm-ai-engine-direct-sdk) and prepare its host Python environment according to the SDK documentation. Then run:
+On x86-64 Linux, get [QAIRT 2.48.0.260626 directly from Qualcomm](https://www.qualcomm.com/developer/software/qualcomm-ai-engine-direct-sdk) and prepare its Python 3.12 host environment according to the SDK documentation. Then run:
 
 ```sh
 QAIRT_SDK_ROOT=/path/to/qairt/2.48.0.260626 ./build_context.sh weights.pickle 540 build-v79

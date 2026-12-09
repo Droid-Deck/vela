@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-#include <QnnSystemInterface.h>
+#include <System/QnnSystemInterface.h>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
