@@ -43,7 +43,10 @@ jobs:
           test "$("$llvm/llvm-nm" -D --defined-only --format=posix "$lib" | cut -d ' ' -f 1 | sort)" = "$(printf '%s\n' \
             fsr4npud_is_listening fsr4npud_listening_sockets fsr4npud_request_stop \
             fsr4npud_run_main fsr4npud_set_power_preset)"
-          ! "$llvm/llvm-readelf" -d "$lib" | grep -Ei 'NEEDED.*(qnn|qairt|cdsprpc)'
+          if "$llvm/llvm-readelf" -d "$lib" | grep -Ei 'NEEDED.*(qnn|qairt|cdsprpc)'; then
+            echo "Unexpected Qualcomm runtime dependency in the source-only artifact" >&2
+            exit 1
+          fi
           mkdir "$RUNNER_TEMP/artifact"
           cp "$lib" npu/src/fsr4npud_lib.h LICENSE LICENSING.md "$RUNNER_TEMP/artifact/"
           cd "$RUNNER_TEMP/artifact"
